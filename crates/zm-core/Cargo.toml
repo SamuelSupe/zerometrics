@@ -27,4 +27,6 @@ serde = { version = "1", features = ["derive", "rc"] }
 smallvec = "1"
 thiserror = "2"
 tracing = "0.1"
+
+[dev-dependencies]
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

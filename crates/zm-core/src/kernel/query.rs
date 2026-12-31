@@ -77,8 +77,14 @@ pub fn gather(pairs: &[[u64; 2]]) -> Option<(i64, Vec<u64>)> {
 /// integer sum is representable. The input is the entire nonempty column,
 /// already classified as finite and free of negative zero and subnormals.
 pub fn exact_integers(bits: &[u64]) -> bool {
+    if bits.is_empty() {
+        return true;
+    }
     let bound = ((1u64 << 53) / bits.len() as u64) as f64;
     let exact = |&word: &u64| {
+        if word == (-0.0f64).to_bits() {
+            return false;
+        }
         let f = f64::from_bits(word);
         f.abs() <= bound && f.trunc() == f
     };

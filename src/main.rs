@@ -48,7 +48,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    runtime::init("zerometrics=info,zm_storage=info,zm_cluster=info,zm_http=info");
+    runtime::init_default();
     let cli = Cli::parse();
     if cli.cluster.role.is_some() {
         ensure!(

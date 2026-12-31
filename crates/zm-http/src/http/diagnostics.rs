@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::{Overview, Stats};
 use serde_json::json;
 use std::{fmt::Write, sync::atomic::Ordering::Relaxed};
 
@@ -40,72 +41,86 @@ pub(super) async fn checkpoint(State(app): State<App>) -> Response {
         Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e),
     }
 }
-pub(super) async fn metrics(State(app): State<App>) -> Response {
-    let o = app.db.overview();
-    let s = app.db.stats();
-    let mut text = String::with_capacity(2500);
-    macro_rules! metric {
-        ($name:literal,$kind:literal,$value:expr) => {
-            let _ = writeln!(
-                text,
-                concat!(
-                    "# TYPE zerometrics_",
-                    $name,
-                    " ",
-                    $kind,
-                    "\nzerometrics_",
-                    $name,
-                    " {}"
-                ),
-                $value
-            );
-        };
+
+macro_rules! metric {
+    ($text:expr, $name:literal, $kind:literal, $value:expr) => {
+        let _ = writeln!(
+            $text,
+            concat!(
+                "# TYPE zerometrics_",
+                $name,
+                " ",
+                $kind,
+                "\nzerometrics_",
+                $name,
+                " {}"
+            ),
+            $value
+        );
+    };
+}
+
+fn escape_label_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
     }
-    metric!("up", "gauge", u8::from(app.db.ready()));
+    out
+}
+
+fn write_ingest_and_wal_metrics(text: &mut String, o: &Overview, s: &Stats) {
+    metric!(text, "samples_inserted_total", "counter", o.written);
+    metric!(text, "samples_recovered", "gauge", o.recovered);
+    metric!(text, "samples_durable", "gauge", o.durable);
+    metric!(text, "samples_rejected_total", "counter", o.rejected);
+    metric!(text, "samples_duplicate_total", "counter", o.duplicates);
+    metric!(text, "samples_late_total", "counter", o.late);
+    metric!(text, "queue_requests", "gauge", o.queued);
+    metric!(text, "queue_bytes", "gauge", o.queued_bytes);
     metric!(
-        "uptime_seconds",
-        "gauge",
-        app.started.elapsed().as_secs_f64()
+        text,
+        "queue_rejections_total",
+        "counter",
+        s.busy.load(Relaxed)
     );
-    metric!("recovery_seconds", "gauge", o.startup_ms as f64 / 1000.);
-    metric!("series", "gauge", o.series);
+    metric!(text, "wal_active_bytes", "gauge", o.wal_bytes);
     metric!(
-        "index_recovered_series",
-        "gauge",
-        app.db.catalog(|c| c.indexed_on_open())
-    );
-    metric!("samples_inserted_total", "counter", o.written);
-    metric!("samples_recovered", "gauge", o.recovered);
-    metric!("samples_durable", "gauge", o.durable);
-    metric!("samples_rejected_total", "counter", o.rejected);
-    metric!("samples_duplicate_total", "counter", o.duplicates);
-    metric!("samples_late_total", "counter", o.late);
-    metric!("queue_requests", "gauge", o.queued);
-    metric!("queue_bytes", "gauge", o.queued_bytes);
-    metric!("queue_rejections_total", "counter", s.busy.load(Relaxed));
-    metric!("wal_active_bytes", "gauge", o.wal_bytes);
-    metric!(
+        text,
         "wal_appended_bytes_total",
         "counter",
         s.wal_appended.load(Relaxed)
     );
     metric!(
+        text,
         "group_wait_seconds_total",
         "counter",
         s.group_wait_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "group_wait_max_seconds",
         "gauge",
         s.group_wait_max_ns.load(Relaxed) as f64 / 1e9
     );
-    metric!("wal_syncs_total", "counter", s.wal_syncs.load(Relaxed));
     metric!(
+        text,
+        "wal_syncs_total",
+        "counter",
+        s.wal_syncs.load(Relaxed)
+    );
+    metric!(
+        text,
         "wal_sync_seconds_total",
         "counter",
         s.wal_sync_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "wal_sync_max_seconds",
         "gauge",
         s.wal_sync_max_ns.load(Relaxed) as f64 / 1e9
@@ -127,103 +142,123 @@ pub(super) async fn metrics(State(app): State<App>) -> Response {
         s.wal_sync_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "wal_periodic_gap_seconds",
         "gauge",
         s.wal_periodic_gap_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "wal_periodic_max_gap_seconds",
         "gauge",
         s.wal_periodic_max_gap_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "wal_periodic_missed_total",
         "counter",
         s.wal_periodic_missed.load(Relaxed)
     );
-    metric!("commits_total", "counter", s.commits.load(Relaxed));
+    metric!(text, "commits_total", "counter", s.commits.load(Relaxed));
     metric!(
+        text,
         "commit_seconds_total",
         "counter",
         s.commit_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "commit_max_seconds",
         "gauge",
         s.commit_max_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "rotation_max_seconds",
         "gauge",
         s.rotation_max_ns.load(Relaxed) as f64 / 1e9
     );
-    metric!("checkpoint_pending", "gauge", o.pending_checkpoints);
+}
+
+fn write_storage_and_query_metrics(text: &mut String, app: &App, o: &Overview, s: &Stats) {
+    metric!(text, "checkpoint_pending", "gauge", o.pending_checkpoints);
     metric!(
+        text,
         "checkpoints_total",
         "counter",
         s.checkpoint_count.load(Relaxed)
     );
-    metric!("head_points", "gauge", o.head_points);
-    metric!("head_bytes", "gauge", o.head_bytes);
-    metric!("block_bytes", "gauge", o.block_bytes);
-    metric!("block_points", "gauge", o.block_points);
-    metric!("blocks", "gauge", o.blocks);
-    metric!("merges_total", "counter", o.merges);
-    metric!("merge_pending_bytes", "gauge", o.merge_pending_bytes);
+    metric!(text, "head_points", "gauge", o.head_points);
+    metric!(text, "head_bytes", "gauge", o.head_bytes);
+    metric!(text, "block_bytes", "gauge", o.block_bytes);
+    metric!(text, "block_points", "gauge", o.block_points);
+    metric!(text, "blocks", "gauge", o.blocks);
+    metric!(text, "merges_total", "counter", o.merges);
+    metric!(text, "merge_pending_bytes", "gauge", o.merge_pending_bytes);
     metric!(
+        text,
         "merge_oldest_seconds",
         "gauge",
         o.merge_oldest_ms as f64 / 1000.
     );
-    metric!("queries_total", "counter", s.queries.load(Relaxed));
+    metric!(text, "queries_total", "counter", s.queries.load(Relaxed));
     metric!(
+        text,
         "batch_queries_total",
         "counter",
         s.batch_queries.load(Relaxed)
     );
     metric!(
+        text,
         "batch_fallbacks_total",
         "counter",
         s.batch_fallbacks.load(Relaxed)
     );
     metric!(
+        text,
         "query_block_hits_total",
         "counter",
         s.query_block_hits.load(Relaxed)
     );
     metric!(
+        text,
         "query_block_misses_total",
         "counter",
         s.query_block_misses.load(Relaxed)
     );
     metric!(
+        text,
         "query_block_cache_bytes",
         "gauge",
         app.db.query_block_bytes()
     );
     let (hits, bytes, shifts) = app.range_cache.usage();
-    metric!("range_cache_hits_total", "counter", hits);
-    metric!("range_cache_shift_hits_total", "counter", shifts);
-    metric!("range_cache_bytes", "gauge", bytes);
+    metric!(text, "range_cache_hits_total", "counter", hits);
+    metric!(text, "range_cache_shift_hits_total", "counter", shifts);
+    metric!(text, "range_cache_bytes", "gauge", bytes);
     let (live, slow) = app.tracker.lock().counts();
-    metric!("queries_active", "gauge", live);
-    metric!("queries_slow_total", "counter", slow);
+    metric!(text, "queries_active", "gauge", live);
+    metric!(text, "queries_slow_total", "counter", slow);
     metric!(
+        text,
         "storage_errors_total",
         "counter",
         s.write_errors.load(Relaxed)
     );
     metric!(
+        text,
         "query_errors_total",
         "counter",
         s.query_errors.load(Relaxed)
     );
     metric!(
+        text,
         "query_seconds_total",
         "counter",
         s.query_ns.load(Relaxed) as f64 / 1e9
     );
     metric!(
+        text,
         "zerolang_enabled",
         "gauge",
         u8::from(crate::kernel::enabled())
@@ -239,37 +274,69 @@ pub(super) async fn metrics(State(app): State<App>) -> Response {
             );
         }
     }
+}
+
+fn write_tier_metrics(text: &mut String, app: &App) {
     for tier in app.db.tiers() {
+        let name = escape_label_value(&tier.name);
         let _ = writeln!(
             text,
-            "zerometrics_tier_bytes{{tier=\"{}\"}} {}",
-            tier.name, tier.bytes
+            "zerometrics_tier_bytes{{tier=\"{name}\"}} {}",
+            tier.bytes
         );
         let _ = writeln!(
             text,
-            "zerometrics_tier_windows{{tier=\"{}\"}} {}",
-            tier.name, tier.windows
+            "zerometrics_tier_windows{{tier=\"{name}\"}} {}",
+            tier.windows
         );
         let _ = writeln!(
             text,
-            "zerometrics_tier_pending_windows{{tier=\"{}\"}} {}",
-            tier.name, tier.pending_windows
+            "zerometrics_tier_pending_windows{{tier=\"{name}\"}} {}",
+            tier.pending_windows
         );
         let _ = writeln!(
             text,
-            "zerometrics_tier_eligible_windows{{tier=\"{}\"}} {}",
-            tier.name, tier.eligible_windows
+            "zerometrics_tier_eligible_windows{{tier=\"{name}\"}} {}",
+            tier.eligible_windows
         );
         let age = tier
             .first_pending_end_ms
             .map_or(0, |t| now_ms().saturating_sub(t).max(0));
         let _ = writeln!(
             text,
-            "zerometrics_tier_oldest_seconds{{tier=\"{}\"}} {}",
-            tier.name,
+            "zerometrics_tier_oldest_seconds{{tier=\"{name}\"}} {}",
             age as f64 / 1000.
         );
     }
+}
+
+pub(super) async fn metrics(State(app): State<App>) -> Response {
+    let o = app.db.overview();
+    let s = app.db.stats();
+    let mut text = String::with_capacity(2500);
+    metric!(text, "up", "gauge", u8::from(app.db.ready()));
+    metric!(
+        text,
+        "uptime_seconds",
+        "gauge",
+        app.started.elapsed().as_secs_f64()
+    );
+    metric!(
+        text,
+        "recovery_seconds",
+        "gauge",
+        o.startup_ms as f64 / 1000.
+    );
+    metric!(text, "series", "gauge", o.series);
+    metric!(
+        text,
+        "index_recovered_series",
+        "gauge",
+        app.db.catalog(|c| c.indexed_on_open())
+    );
+    write_ingest_and_wal_metrics(&mut text, &o, s);
+    write_storage_and_query_metrics(&mut text, &app, &o, s);
+    write_tier_metrics(&mut text, &app);
     (
         [(
             header::CONTENT_TYPE,

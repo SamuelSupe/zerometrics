@@ -83,6 +83,9 @@ impl Pinned {
                         continue;
                     }
                 };
+                if tx.is_closed() {
+                    break;
+                }
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     break;
                 };
@@ -100,7 +103,9 @@ impl Pinned {
                             .and_then(|v| v.first())
                             .is_some_and(|c| c.as_ref() == cert.as_ref())
                     {
-                        let _ = tx.send((stream, peer)).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), tx.send((stream, peer)))
+                                .await;
                     }
                 });
             }
@@ -151,7 +156,7 @@ async fn serve(
 ) -> Result<()> {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let wait = |mut r: tokio::sync::watch::Receiver<bool>| async move {
-        let _ = r.changed().await;
+        let _ = r.wait_for(|&stop| stop).await;
     };
     let auth = &a.platform().auth;
     let http = serve_http(web, app, auth, wait(rx.clone()));

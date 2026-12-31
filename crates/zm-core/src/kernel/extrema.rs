@@ -89,6 +89,7 @@ pub fn sum_exact(bits: &[u64]) -> f64 {
 /// Those invariants are established when the query column is loaded.
 #[inline]
 pub fn extreme<const MAX: bool>(bits: &[u64]) -> f64 {
+    assert!(!bits.is_empty(), "extreme requires a nonempty slice");
     let mut value = f64::from_bits(bits[0]);
     #[cfg(not(zero_native))]
     let rest = bits;

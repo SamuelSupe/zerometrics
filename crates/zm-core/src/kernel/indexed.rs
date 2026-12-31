@@ -8,12 +8,29 @@ use crate::{
 pub fn expand(batch: &mut Batch, first: SeriesId, ts: i64, run: Run<'_>) {
     let out = batch.reset_resolved();
     let words = run.words();
-    out.reserve(words.len());
+    let count = words.len();
+    if count == 0 {
+        return;
+    }
+    assert!(
+        u32::try_from(count - 1)
+            .ok()
+            .and_then(|off| first.checked_add(off))
+            .is_some(),
+        "indexed run series id overflow"
+    );
+    out.reserve(count);
     #[cfg(zero_native)]
-    if run.deltas().len() >= 80 && super::byte_shuffle_enabled() {
+    if run.width > 0 && run.deltas().len() >= 80 && super::byte_shuffle_enabled() {
+        assert!(
+            (1..=8).contains(&run.width)
+                && run.offset <= 8 - run.width
+                && run.deltas().len() >= (count - 1) * run.width,
+            "invalid indexed run layout"
+        );
         // The first value is always literal, even when the rest are XOR deltas.
         out.push(Input::resolved(first, ts, run.words().next().unwrap()));
-        native::consume(out, first, ts, run);
+        native::consume(out, first, ts, run, count);
     }
     let consumed = out.len();
     out.extend(
@@ -48,10 +65,16 @@ mod native {
         ) -> usize;
     }
 
-    pub(super) fn consume(out: &mut Vec<Input>, first: SeriesId, ts: i64, run: Run<'_>) {
+    pub(super) fn consume(
+        out: &mut Vec<Input>,
+        first: SeriesId,
+        ts: i64,
+        run: Run<'_>,
+        count: usize,
+    ) {
         const { assert!(size_of::<Params>() == 80) };
         static MASKS: [[[u8; 16]; 8]; 8] = crate::kernel::unpack::masks();
-        let mut data = run.deltas();
+        let mut data = &run.deltas()[..(count - 1) * run.width];
         let mut params = Params {
             indices: MASKS[run.width - 1][run.offset],
             base: [run.base; 2],
@@ -63,6 +86,9 @@ mod native {
             let bytes = (data.len() - 16).min(800) & !15;
             let n = bytes / 8;
             let start = out.len();
+            if start + n > count {
+                break;
+            }
             let id = u64::from(first) + start as u64;
             params.even[0] = id;
             params.odd[0] = id + 1;

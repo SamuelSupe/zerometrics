@@ -48,7 +48,10 @@ pub fn kahan_sum4(
     s3: &[Point24],
 ) -> [Option<(f64, f64)>; 4] {
     let n = s0.len();
-    debug_assert!(n == s1.len() && n == s2.len() && n == s3.len());
+    assert!(
+        n == s1.len() && n == s2.len() && n == s3.len(),
+        "kahan_sum4 requires equal-length slices"
+    );
     if n == 0 {
         return [None; 4];
     }
@@ -154,7 +157,7 @@ pub fn linear_regression(pts: &[Point24], t0: i64) -> (f64, f64, f64, f64) {
     let (mut sxy, mut cxy) = (0.0, 0.0);
     let (mut sx2, mut cx2) = (0.0, 0.0);
     for p in pts {
-        let x = ((p.ts - t0) as f64) / 1000.0;
+        let x = (p.ts.wrapping_sub(t0) as f64) / 1000.0;
         let y = p.val;
         kahan_add(&mut sx, &mut cx, x);
         kahan_add(&mut sy, &mut cy, y);

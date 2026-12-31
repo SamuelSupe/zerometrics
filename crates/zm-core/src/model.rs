@@ -129,13 +129,17 @@ pub fn labels(key: &[u8]) -> impl Iterator<Item = (&str, &str)> {
 
 pub fn label_bytes(mut key: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
-        if key.is_empty() {
+        if key.len() < 4 {
             return None;
         }
         let (a, b) = lengths(key);
+        let end = 4usize.checked_add(a)?.checked_add(b)?;
+        if end > key.len() {
+            return None;
+        }
         let k = &key[4..4 + a];
-        let v = &key[4 + a..4 + a + b];
-        key = &key[4 + a + b..];
+        let v = &key[4 + a..end];
+        key = &key[end..];
         Some((k, v))
     })
 }
@@ -211,14 +215,14 @@ impl<'a> SampleRef<'a> {
         self.detail.first().copied().unwrap_or(0)
     }
     pub fn start_ns(self) -> u64 {
-        if self.detail.is_empty() {
+        if self.detail.len() < DETAIL_HEADER {
             0
         } else {
             u64::from_le_bytes(self.detail[1..9].try_into().unwrap())
         }
     }
     pub fn end_ns(self) -> i128 {
-        let sub = if self.detail.is_empty() {
+        let sub = if self.detail.len() < DETAIL_HEADER {
             0
         } else {
             u32::from_le_bytes(self.detail[9..13].try_into().unwrap())
@@ -226,7 +230,8 @@ impl<'a> SampleRef<'a> {
         self.ts as i128 * 1_000_000 + sub as i128
     }
     pub fn histogram(self) -> Option<&'a [u8]> {
-        (self.flags() & HISTOGRAM != 0).then(|| &self.detail[DETAIL_HEADER..])
+        (self.flags() & HISTOGRAM != 0 && self.detail.len() >= DETAIL_HEADER)
+            .then(|| &self.detail[DETAIL_HEADER..])
     }
     pub fn is_delta(self) -> bool {
         self.flags() & DELTA != 0
@@ -295,6 +300,10 @@ pub struct Key {
 impl Key {
     pub fn resolved(self) -> Option<SeriesId> {
         (self.len == 0).then_some(self.off)
+    }
+    #[cfg(zero_native)]
+    pub(crate) fn words(self) -> [u64; 2] {
+        [self.hash, u64::from(self.off) | (u64::from(self.len) << 32)]
     }
 }
 
@@ -377,12 +386,19 @@ impl Batch {
     /// Upper bound for a single submission's sample log and dictionary
     /// frames, even if every label set is new and JSON escapes every byte.
     pub fn journal_bound(&self) -> usize {
-        let metadata = self
-            .metadata
-            .iter()
-            .map(|(name, m)| 128 + 6 * (name.len() + m.help.len() + m.unit.len()))
-            .sum::<usize>();
-        self.arena.len() + (24 * self.points.len()).max(2 * self.points.len() + metadata)
+        let metadata = self.metadata.iter().fold(0usize, |acc, (name, m)| {
+            let text = name
+                .len()
+                .saturating_add(m.help.len())
+                .saturating_add(m.unit.len());
+            acc.saturating_add(128usize.saturating_add(text.saturating_mul(6)))
+        });
+        self.arena.len().saturating_add(
+            self.points
+                .len()
+                .saturating_mul(24)
+                .max(self.points.len().saturating_mul(2).saturating_add(metadata)),
+        )
     }
     pub fn key(&mut self, labels: &mut [(&str, &str)]) -> Result<Key> {
         let off = u32::try_from(self.arena.len())?;
@@ -453,7 +469,7 @@ impl Batch {
                 // A scraper often sends the same sequence on every pass.
                 // Once two IDs are consecutive, check the next key directly.
                 // Neither a predicted ID nor a hash is proof of identity.
-                let next = prior.map(|(_, id)| id + 1);
+                let next = prior.and_then(|(_, id): (u32, SeriesId)| id.checked_add(1));
                 let predicted = next.filter(|&id| {
                     consecutive && (id as usize) < cat.len() && cat.key_equals(id, bytes)
                 });
@@ -523,19 +539,28 @@ impl Batch {
             return self.push(key, SampleRef::float(ts, value));
         }
         ensure!(self.len() < MAX_POINTS, "too many samples");
+        let detail_len = DETAIL_HEADER
+            .checked_add(hist.len())
+            .filter(|&n| n <= MAX_PAYLOAD)
+            .ok_or_else(|| anyhow::anyhow!("bad sample payload"))?;
+        ensure!(flags & !(HISTOGRAM | DELTA) == 0, "unknown sample flags");
+        ensure!(
+            (flags & HISTOGRAM != 0) == !hist.is_empty(),
+            "bad histogram payload"
+        );
+        ensure!(sub_ns < 1_000_000, "bad timestamp fraction");
         let offset = u32::try_from(self.arena.len())?;
+        self.arena.reserve(detail_len);
         self.arena.push(flags);
         self.arena.extend_from_slice(&start_ns.to_le_bytes());
         self.arena.extend_from_slice(&sub_ns.to_le_bytes());
         self.arena.extend_from_slice(hist);
-        let detail = &self.arena[offset as usize..];
-        check_detail(detail)?;
         self.points.push(Input {
             key,
             ts,
             bits: value.to_bits(),
             offset,
-            len: detail.len() as u32,
+            len: detail_len as u32,
         });
         Ok(())
     }
@@ -567,5 +592,31 @@ mod tests {
         let sample = batch.sample(&batch.points[0]);
         assert_eq!(sample.end_ns(), 123000234);
         assert_eq!(sample.start_ns(), 122000044);
+    }
+    #[test]
+    fn push_timed_rejects_invalid_detail_without_leaking_arena() {
+        let mut batch = Batch::default();
+        let key = batch.key(&mut [(NAME, "m")]).unwrap();
+        let before = batch.arena.len();
+        assert!(batch.push_timed(key, 1, 1.0, 0, 1_000_000, 0, &[]).is_err());
+        assert_eq!(batch.arena.len(), before);
+        assert!(batch.push_timed(key, 1, 1.0, 0, 0, HISTOGRAM, &[]).is_err());
+        assert_eq!(batch.arena.len(), before);
+        assert!(batch.push_timed(key, 1, 1.0, 0, 0, 0x80, &[]).is_err());
+        assert_eq!(batch.arena.len(), before);
+        assert!(batch.points.is_empty());
+    }
+    #[test]
+    fn malformed_detail_and_key_slices_do_not_panic() {
+        let short = SampleRef {
+            ts: 100,
+            bits: 0,
+            detail: &[HISTOGRAM, 1, 2],
+        };
+        assert_eq!(short.start_ns(), 0);
+        assert_eq!(short.end_ns(), 100_000_000);
+        assert_eq!(short.histogram(), None);
+        assert_eq!(label_bytes(&[1, 0, 1]).count(), 0);
+        assert_eq!(label_bytes(&[0xff, 0xff, 0xff, 0xff, 1, 2]).count(), 0);
     }
 }

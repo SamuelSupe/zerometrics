@@ -79,7 +79,9 @@ impl Access {
     }
     async fn source(&self, h: &HeaderMap, id: TenantId) -> Result<Principal, Denied> {
         let mut source = HeaderMap::new();
-        source.insert("x-scope-orgid", id.to_string().parse().unwrap());
+        let org_id =
+            header::HeaderValue::from_str(&id.to_string()).map_err(|_| Denied::Forbidden)?;
+        source.insert("x-scope-orgid", org_id);
         for (from, to) in [
             ("x-zm-source-authorization", "authorization"),
             ("x-zm-source-subject", "x-zm-subject"),

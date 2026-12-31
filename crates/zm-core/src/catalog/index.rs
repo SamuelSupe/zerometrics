@@ -64,18 +64,15 @@ impl IndexImage {
     }
 
     pub(super) fn decode_prefix(self, keys: &super::Keys, prefix_crc: u32) -> Result<Inverted> {
-        ensure!(
-            self.through <= keys.spans.len(),
-            "wrong index prefix length"
-        );
+        ensure!(self.through <= keys.len(), "wrong index prefix length");
         let mut input = &self.bytes[12..self.bytes.len() - 4];
         ensure!(word(&mut input)? == prefix_crc, "dictionary prefix differs");
         let mut raw_groups: Vec<(&str, Vec<(&str, Postings)>)> = Vec::new();
-        let mut pairs = 0;
+        let mut pairs = 0usize;
         for _ in 0..word(&mut input)? {
             let name = text(&mut input)?;
             let n = word(&mut input)? as usize;
-            pairs += n;
+            pairs = pairs.saturating_add(n);
             ensure!(
                 n > 0 && pairs <= MAX_PAIRS && n <= input.len() / 11,
                 "invalid posting list count"
@@ -197,6 +194,9 @@ impl Catalog {
         bytes.extend_from_slice(&self.key_crc.clone().finalize().to_le_bytes());
         bytes.extend_from_slice(&(self.postings.len() as u32).to_le_bytes());
         for (name, values) in &self.postings {
+            if bytes.len() + name.len() + 10 > MAX_BYTES {
+                return Ok(None);
+            }
             put_string(&mut bytes, name);
             bytes.extend_from_slice(&(values.len() as u32).to_le_bytes());
             for (label, posting) in values.iter() {
@@ -205,6 +205,7 @@ impl Catalog {
                     Postings::Large(bitmap) => bitmap.serialized_size(),
                     _ => 4 * posting.len(),
                 };
+                // Reserve 2B label len + label + 4B posting len + posting + 4B footer CRC.
                 if bytes.len() + label.len() + 10 + n > MAX_BYTES {
                     return Ok(None);
                 }

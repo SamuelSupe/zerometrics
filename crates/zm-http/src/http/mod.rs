@@ -5,8 +5,11 @@ mod cluster;
 mod control;
 mod diagnostics;
 mod otlp;
+mod promql_api;
 mod queries;
 mod remote_read;
+#[cfg(test)]
+mod tests;
 mod transport;
 pub use access::{Access, Inlet};
 pub use transport::standalone;
@@ -76,6 +79,14 @@ fn local_routes() -> Router {
         .route(queries::CANCEL_PATH, post(queries::cancel))
         .route("/api/v1/query", get(api::execute).post(api::execute))
         .route("/api/v1/query_range", get(api::execute).post(api::execute))
+        .route(
+            "/api/v1/format_query",
+            get(promql_api::format_query).post(promql_api::format_query),
+        )
+        .route(
+            "/api/v1/parse_query",
+            get(promql_api::parse_query).post(promql_api::parse_query),
+        )
         .route(
             "/api/v1/query_exemplars",
             get(api::exemplars).post(api::exemplars),

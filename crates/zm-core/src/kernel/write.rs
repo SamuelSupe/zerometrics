@@ -75,8 +75,11 @@ pub fn fresh(last: &[Last], ts: i64) -> bool {
 /// A failed SIMD group remains outside the Vec length and is retried once.
 pub fn gather(input: &[Input], first: SeriesId, ts: i64, words: &mut Vec<u64>) -> u64 {
     words.clear();
+    let Some(first_input) = input.first() else {
+        return 0;
+    };
     words.reserve(input.len());
-    let base = input[0].bits;
+    let base = first_input.bits;
     let mut mask = 0;
     #[cfg(zero_native)]
     if super::enabled() {
@@ -108,7 +111,13 @@ pub fn gather(input: &[Input], first: SeriesId, ts: i64, words: &mut Vec<u64>) -
         }
     }
     for p in &input[words.len()..] {
-        if !p.plain_at(first + words.len() as u32, ts) {
+        let Some(expected) = u32::try_from(words.len())
+            .ok()
+            .and_then(|off| first.checked_add(off))
+        else {
+            break;
+        };
+        if !p.plain_at(expected, ts) {
             break;
         }
         mask |= p.bits ^ base;
@@ -162,7 +171,10 @@ pub fn replica_gather(
     }
     let mut valid = true;
     for i in words.len()..limit {
-        if !input[i].plain_at(first + i as u32, ts) {
+        let Some(expected) = u32::try_from(i).ok().and_then(|off| first.checked_add(off)) else {
+            break;
+        };
+        if !input[i].plain_at(expected, ts) {
             break;
         }
         valid &= plain_before(&latest[i], ts);
@@ -185,6 +197,13 @@ pub fn append_rows(
         const { assert!(size_of::<HeadArgs>() == 48) };
         let n = words.len() & !3;
         assert!(dst.len() >= n && links.len() >= n && latest.len() >= n);
+        assert!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|len| start.checked_add(len))
+                .is_some(),
+            "head_run row index overflow"
+        );
         let mut pos = 0;
         while pos < n {
             let len = (n - pos).min(204);

@@ -48,8 +48,16 @@ pub fn xor_delta_decode(src: &[u8], init_bits: u64, dst: &mut [u64]) -> Result<u
             if packed < 0 {
                 bail!("invalid XOR window");
             }
-            let consumed = ((packed as u64) >> 32) as usize;
-            let written_words = (((packed as u64) & 0xffff_ffff) as usize) / 8;
+            let packed = packed as u64;
+            let consumed = (packed >> 32) as usize;
+            let written_bytes = (packed & 0xffff_ffff) as usize;
+            ensure!(
+                written_bytes.is_multiple_of(8)
+                    && written_bytes / 8 <= chunk_words
+                    && consumed <= src.len() - pos,
+                "invalid XOR decoder kernel return"
+            );
+            let written_words = written_bytes / 8;
             if written_words == 0 {
                 break;
             }
@@ -110,6 +118,7 @@ pub fn ts_delta_encode(ts: &[i64], out: &mut Vec<u8>) {
             let written = unsafe {
                 zm_ts_delta_encode(ts.as_ptr().add(i), chunk * 8, out.as_mut_ptr().add(start))
             };
+            assert!(written <= 2576, "ts_delta_encode output exceeded capacity");
             // SAFETY: leaf initialized `[start..start+written]` where `written <= 2576`.
             unsafe { out.set_len(start + written) };
             i += chunk;

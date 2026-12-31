@@ -63,7 +63,7 @@ pub fn group_v2_st(batch: &mut Batch, key: Key, wire: &mut &[u8]) -> bool {
         return false;
     }
     // Pack Key's two 64-bit words + base_arena_offset into 24-byte meta.
-    let key_words: [u64; 2] = unsafe { std::mem::transmute(key) };
+    let key_words = key.words();
     let meta = [key_words[0], key_words[1], u64::from(base_off)];
     let row_start = batch.points.len();
     let arena_start = batch.arena.len();

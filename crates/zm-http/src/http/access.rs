@@ -90,7 +90,7 @@ impl Access {
         };
         Ok(Arc::new(Self {
             backend,
-            pending: Semaphore::new(queue + concurrency),
+            pending: Semaphore::new(queue.saturating_add(concurrency)),
             verifier,
             lanes: Default::default(),
             queries: Arc::new(Semaphore::new(concurrency)),
@@ -135,25 +135,27 @@ impl Access {
             .concurrent_queries
             .unwrap_or(config.query_concurrency as u64)
             .min(config.query_concurrency as u64);
-        let capacity = config
-            .query_memory_mib
-            .min(q.query_memory_mib.unwrap_or(u64::MAX) as usize);
+        let slots_usize = usize::try_from(slots).unwrap_or(usize::MAX);
+        let capacity = config.query_memory_mib.min(
+            q.query_memory_mib
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX),
+        );
+        let queued_cap = self.platform().node_resources.query_queue_capacity.min(
+            q.queued_queries
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX),
+        );
         let lane = Arc::new(Lane {
             epoch: grant.auth_epoch,
-            pending: Semaphore::new(
-                self.platform()
-                    .node_resources
-                    .query_queue_capacity
-                    .min(q.queued_queries.unwrap_or(u64::MAX) as usize)
-                    + slots as usize,
-            ),
+            pending: Semaphore::new(queued_cap.saturating_add(slots_usize)),
             tracker: Default::default(),
             stats: Default::default(),
             queued: AtomicU64::new(0),
             limited: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
             wait_ms: AtomicU64::new(0),
-            slots: Arc::new(Semaphore::new(slots as usize)),
+            slots: Arc::new(Semaphore::new(slots_usize)),
             cache: Arc::new(crate::query::RangeCache::new(capacity)),
         });
         if let Some(old) = lanes.insert(grant.tenant, lane.clone()) {
@@ -390,8 +392,10 @@ impl Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(i) = self.0.take() {
-            tokio::spawn(async move {
+        if let Some(i) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
                 let _ = i
                     .charge(Charge::Release {
                         id: i.context().grant.request,

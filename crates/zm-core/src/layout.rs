@@ -50,11 +50,7 @@ impl Last {
     pub fn from_sample(p: SampleRef<'_>) -> Self {
         Self {
             ts: p.ts,
-            sub_ns: if p.detail.is_empty() {
-                0
-            } else {
-                le_u32(&p.detail[9..])
-            },
+            sub_ns: p.detail.get(9..13).map(le_u32).unwrap_or(0),
             flags: u32::from(p.flags()),
         }
     }
@@ -79,6 +75,14 @@ pub struct Run<'a> {
 
 impl<'a> Run<'a> {
     pub fn new(bytes: &'a [u8], count: usize, width: usize, offset: usize, base: u64) -> Self {
+        if count > 0 {
+            assert!(
+                width <= 8
+                    && (width == 0 || offset <= 8 - width)
+                    && bytes.len() >= 8 + (count - 1).saturating_mul(width),
+                "invalid packed run layout"
+            );
+        }
         Self {
             bytes,
             count,
@@ -100,7 +104,7 @@ impl<'a> Run<'a> {
 
     #[cfg(zero_native)]
     pub fn deltas(self) -> &'a [u8] {
-        &self.bytes[8..]
+        self.bytes.get(8..).unwrap_or(&[])
     }
 
     pub fn words(self) -> impl ExactSizeIterator<Item = u64> + 'a {

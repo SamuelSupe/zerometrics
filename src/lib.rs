@@ -16,6 +16,13 @@ pub use zm_storage::{config, ingest, storage, tenant};
 pub mod runtime {
     use tracing_subscriber::EnvFilter;
 
+    pub const DEFAULT_LOG_FILTER: &str =
+        "zerometrics=info,zm_storage=info,zm_cluster=info,zm_http=info";
+
+    pub fn init_default() {
+        init(DEFAULT_LOG_FILTER);
+    }
+
     pub fn init(default_filter: &str) {
         tracing_subscriber::fmt()
             .with_ansi(false)
@@ -35,11 +42,16 @@ pub mod runtime {
     }
 
     pub async fn terminate() {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
-        tokio::select! {
-            _ = term.recv() => {},
-            _ = tokio::signal::ctrl_c() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
 }

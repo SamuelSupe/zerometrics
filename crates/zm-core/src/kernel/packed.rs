@@ -68,6 +68,9 @@ impl Packed<'_> {
     /// Reduce consecutive whole bins without expanding the column. The first
     /// bin may include the unpacked base. A final short read uses reduce().
     pub fn bins(self, range: Range<usize>, width: usize, op: Stat, out: &mut Vec<f64>) {
+        assert!((1..=4).contains(&self.width) && self.offset <= 8 - self.width);
+        assert!(self.data.len().is_multiple_of(self.width));
+        assert!(range.start <= range.end && range.end <= self.data.len() / self.width + 1);
         assert!((1..=1024).contains(&width) && range.len().is_multiple_of(width));
         out.clear();
         out.reserve(range.len() / width);
@@ -87,6 +90,9 @@ impl Packed<'_> {
     }
 
     pub fn reduce(self, range: Range<usize>) -> Reduction {
+        assert!((1..=4).contains(&self.width) && self.offset <= 8 - self.width);
+        assert!(self.data.len().is_multiple_of(self.width));
+        assert!(range.start <= range.end && range.end <= self.data.len() / self.width + 1);
         let mut r = Reduction {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
@@ -205,6 +211,8 @@ mod native {
     }
 
     pub(super) fn classify(c: Packed<'_>) -> Option<(FloatFlags, bool)> {
+        assert!((1..=4).contains(&c.width) && c.offset <= 8 - c.width);
+        assert!(c.data.len().is_multiple_of(c.width));
         let len = c.data.len() / c.width + 1;
         let bound = ((1u64 << 53) / len as u64) as f64;
         let mut state = Flags {

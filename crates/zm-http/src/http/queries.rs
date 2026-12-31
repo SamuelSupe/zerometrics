@@ -198,7 +198,12 @@ impl Running {
         }
     }
     pub fn profile(&self) -> Arc<Profile> {
-        self.tracker.lock().live[&self.id].profile.clone()
+        self.tracker
+            .lock()
+            .live
+            .get(&self.id)
+            .map(|e| e.profile.clone())
+            .unwrap_or_default()
     }
     pub fn execute(&self, version: u64) {
         if let Some(v) = self.tracker.lock().live.get_mut(&self.id) {
@@ -226,15 +231,19 @@ impl Drop for Running {
         }
         if elapsed >= self.slow {
             db.slow_count += 1;
-            if db.slow.len() >= self.cap {
-                db.slow.pop_front();
+            if self.cap > 0 {
+                while db.slow.len() >= self.cap {
+                    db.slow.pop_front();
+                }
+                db.slow.push_back(sample.clone());
             }
-            db.slow.push_back(sample.clone());
         }
-        if db.recent.len() >= self.cap {
-            db.recent.pop_front();
+        if self.cap > 0 {
+            while db.recent.len() >= self.cap {
+                db.recent.pop_front();
+            }
+            db.recent.push_back(sample);
         }
-        db.recent.push_back(sample);
     }
 }
 
@@ -312,6 +321,7 @@ fn combine(parts: Vec<(String, Option<Value>)>, limits: &NodeResources) -> Value
                 .sum::<u64>()
         );
     }
+    let mut slow_rows = Vec::new();
     for k in ["active", "slow", "recent"] {
         let mut rows = parts
             .iter()
@@ -326,10 +336,13 @@ fn combine(parts: Vec<(String, Option<Value>)>, limits: &NodeResources) -> Value
             ))
         });
         rows.truncate(limits.query_history);
+        if k == "slow" {
+            slow_rows = rows.clone();
+        }
         data[k] = Value::Array(rows);
     }
     let mut groups = BTreeMap::<&str, (u64, u64, u64)>::new();
-    for v in data["slow"].as_array().unwrap() {
+    for v in &slow_rows {
         let group = groups
             .entry(v["fingerprint"].as_str().unwrap_or(""))
             .or_default();

@@ -45,7 +45,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    runtime::init("zerometrics=info,zm_storage=info,zm_cluster=info,zm_http=info");
+    runtime::init_default();
     let cli = Cli::parse();
     kernel::set_enabled(!cli.no_zerolang);
     let mut operation = AdminArgs::default();

@@ -2,7 +2,7 @@
 //! makes retries and gap repair independent of arrival order and restarts.
 use crate::{
     kernel::STALE_BITS,
-    model::{DELTA, DETAIL_HEADER, Point},
+    model::{DELTA, DETAIL_HEADER, Point, check_detail},
     wire::{Count, Histogram, Span, ZeroCount},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +23,7 @@ pub fn accumulate(rows: &mut [Point]) -> Result<()> {
     let mut sum = 0.;
     let mut previous: Option<Histogram> = None;
     for point in rows {
+        check_detail(&point.detail)?;
         let p = point.as_ref();
         ensure!(p.is_delta(), "inconsistent temporality");
         let reset = end != Some(p.start_ns() as i128);
@@ -72,21 +73,22 @@ pub fn compatible(a: &Histogram, b: &Histogram) -> bool {
 }
 
 pub fn buckets(spans: &[Span], deltas: &[i64]) -> Result<BTreeMap<i32, i64>> {
-    let (mut idx, mut count) = (0i32, 0i64);
+    let (mut idx, mut count) = (0i64, 0i64);
     let mut result = BTreeMap::new();
     let mut it = deltas.iter();
     for (i, span) in spans.iter().enumerate() {
         ensure!(i == 0 || span.offset >= 0, "overlapping bucket spans");
         idx = idx
-            .checked_add(span.offset)
+            .checked_add(i64::from(span.offset))
             .context("bucket index overflow")?;
         for _ in 0..span.length {
+            let bucket_idx = i32::try_from(idx).context("bucket index overflow")?;
             count = count
                 .checked_add(*it.next().context("missing histogram bucket")?)
                 .context("bucket overflow")?;
             ensure!(count >= 0, "negative bucket count");
             if count > 0 {
-                result.insert(idx, count);
+                result.insert(bucket_idx, count);
             }
             idx = idx.checked_add(1).context("bucket index overflow")?;
         }
@@ -98,25 +100,59 @@ pub fn buckets(spans: &[Span], deltas: &[i64]) -> Result<BTreeMap<i32, i64>> {
 pub fn pack(values: BTreeMap<i32, i64>) -> Result<(Vec<Span>, Vec<i64>)> {
     let mut spans: Vec<Span> = vec![];
     let mut deltas = Vec::with_capacity(values.len());
-    let (mut next, mut last) = (0i32, 0i64);
+    let (mut next, mut last) = (0i64, 0i64);
     for (idx, count) in values {
         ensure!(count >= 0, "negative bucket count");
         if count == 0 {
             continue;
         }
-        if !spans.is_empty() && idx == next {
-            spans.last_mut().unwrap().length += 1;
+        let idx64 = i64::from(idx);
+        if !spans.is_empty() && idx64 == next {
+            let len = &mut spans.last_mut().unwrap().length;
+            *len = len.checked_add(1).context("bucket span length overflow")?;
         } else {
-            spans.push(Span {
-                offset: idx.checked_sub(next).context("bucket gap overflow")?,
-                length: 1,
-            });
+            let gap = idx64.checked_sub(next).context("bucket gap overflow")?;
+            let offset = i32::try_from(gap).context("bucket gap overflow")?;
+            spans.push(Span { offset, length: 1 });
         }
-        next = idx.checked_add(1).context("bucket index overflow")?;
+        next = idx64 + 1;
         deltas.push(count - last);
         last = count;
     }
     Ok((spans, deltas))
+}
+
+fn validate_spans_and_counts(spans: &[Span], deltas: &[i64]) -> Result<()> {
+    let mut idx = 0i64;
+    let mut total = 0usize;
+    for (i, span) in spans.iter().enumerate() {
+        ensure!(i == 0 || span.offset >= 0, "overlapping bucket spans");
+        idx = idx
+            .checked_add(i64::from(span.offset))
+            .context("bucket index overflow")?;
+        let len = span.length as usize;
+        if len > 0 {
+            let last = idx
+                .checked_add(len as i64 - 1)
+                .context("bucket index overflow")?;
+            let _ = i32::try_from(idx).context("bucket index overflow")?;
+            let _ = i32::try_from(last).context("bucket index overflow")?;
+            idx = last + 1;
+        }
+        total = total
+            .checked_add(len)
+            .context("bucket span length overflow")?;
+    }
+    ensure!(
+        total == deltas.len(),
+        "histogram span/bucket length mismatch"
+    );
+    let mut acc = 0i64;
+    for &d in deltas {
+        acc = acc.checked_add(d).context("bucket overflow")?;
+        ensure!(acc >= 0, "negative bucket count");
+    }
+    Ok(())
 }
 
 fn add_side(
@@ -127,6 +163,7 @@ fn add_side(
 ) -> Result<()> {
     if spans == other_spans && deltas.len() == other.len() {
         ensure!(crate::kernel::add_deltas(deltas, other), "bucket overflow");
+        validate_spans_and_counts(spans, deltas)?;
     } else {
         let mut map = buckets(spans, deltas)?;
         for (idx, b) in buckets(other_spans, other)? {
@@ -154,6 +191,13 @@ pub fn integer_zero(h: &Histogram) -> Result<u64> {
 }
 pub fn add(a: &mut Histogram, b: &Histogram) -> Result<()> {
     ensure!(compatible(a, b), "incompatible histogram layouts");
+    ensure!(
+        a.positive_counts.is_empty()
+            && a.negative_counts.is_empty()
+            && b.positive_counts.is_empty()
+            && b.negative_counts.is_empty(),
+        "expected integer histogram"
+    );
     a.count = Some(Count::Int(
         integer_count(a)?
             .checked_add(integer_count(b)?)
@@ -178,4 +222,56 @@ pub fn add(a: &mut Histogram, b: &Histogram) -> Result<()> {
     )?;
     a.sum += b.sum;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::HISTOGRAM;
+
+    #[test]
+    fn aligned_histogram_add_catches_prefix_sum_overflow() {
+        // Individual deltas [4e18, 2e18] + [4e18, 2e18] = [8e18, 4e18] do not overflow i64,
+        // but the cumulative count of bucket 1 is 12e18 > i64::MAX!
+        let make = || Histogram {
+            count: Some(Count::Int(10_000_000_000_000_000_000)),
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![4_000_000_000_000_000_000, 2_000_000_000_000_000_000],
+            ..Default::default()
+        };
+        let mut a = make();
+        let b = make();
+        assert!(add(&mut a, &b).is_err());
+    }
+
+    #[test]
+    fn add_rejects_float_bucket_counts() {
+        let mut a = Histogram {
+            positive_counts: vec![1.0],
+            ..Default::default()
+        };
+        let b = Histogram::default();
+        assert!(add(&mut a, &b).is_err());
+    }
+
+    #[test]
+    fn buckets_and_pack_handle_i32_max_index() {
+        let mut m = BTreeMap::new();
+        m.insert(i32::MAX, 5);
+        let (spans, deltas) = pack(m.clone()).unwrap();
+        assert_eq!(buckets(&spans, &deltas).unwrap(), m);
+    }
+
+    #[test]
+    fn accumulate_rejects_corrupt_short_detail_without_panicking() {
+        let mut pts = vec![Point {
+            ts: 1000,
+            bits: 1.0f64.to_bits(),
+            detail: vec![DELTA | HISTOGRAM].into_boxed_slice(),
+        }];
+        assert!(accumulate(&mut pts).is_err());
+    }
 }

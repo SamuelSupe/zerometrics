@@ -36,13 +36,23 @@ impl Params {
             .with_context(|| format!("missing {name}"))
     }
     pub(super) fn limit(&self) -> Result<usize> {
-        Ok(self.get("limit").map(str::parse).transpose()?.unwrap_or(0))
+        let Some(v) = self.get("limit").filter(|s| !s.is_empty()) else {
+            return Ok(0);
+        };
+        let n: i64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid parameter \"limit\": {v:?}"))?;
+        ensure!(
+            n >= 0,
+            "invalid parameter \"limit\": limit must be non-negative"
+        );
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
     }
     pub(super) fn at(&self, name: &str, default: i64) -> Result<i64> {
-        self.get(name)
-            .map(timestamp)
-            .transpose()
-            .map(|t| t.unwrap_or(default))
+        match self.get(name).filter(|s| !s.is_empty()) {
+            Some(v) => promql_api::parse_http_timestamp(v),
+            None => Ok(default),
+        }
     }
     pub(super) fn query(&self, range: bool, headers: &HeaderMap) -> Result<Query> {
         let mut options = BTreeMap::new();
@@ -71,16 +81,21 @@ impl Params {
         )
     }
 }
-fn timestamp(value: &str) -> Result<i64> {
-    if let Ok(t) = value.parse::<f64>() {
-        ensure!(
-            t.is_finite() && t.abs() < (i64::MAX / 1000) as f64,
-            "invalid timestamp"
-        );
-        return Ok((t * 1000.).round() as i64);
-    }
-    Ok(chrono::DateTime::parse_from_rfc3339(value)?.timestamp_millis())
+
+#[derive(Debug)]
+enum MetadataQueryError {
+    Canceled,
+    Timeout,
 }
+impl std::fmt::Display for MetadataQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Canceled => "metadata query canceled",
+            Self::Timeout => "metadata query timed out",
+        })
+    }
+}
+impl std::error::Error for MetadataQueryError {}
 pub(super) struct Cancel(pub(super) Arc<AtomicBool>);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -176,14 +191,17 @@ pub(super) fn format_metadata<'a>(
     p: &Params,
     metadata: impl IntoIterator<Item = (&'a String, &'a model::Metadata)>,
 ) -> Result<Response> {
-    let limit = match p.limit()? {
-        0 => usize::MAX,
-        n => n,
+    let limit = match promql_api::parse_metadata_limit(p.get("limit"), "limit")? {
+        None => usize::MAX,
+        Some(n) if n < 0 => usize::MAX,
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
     };
+    let _ = promql_api::parse_metadata_limit(p.get("limit_per_metric"), "limit_per_metric")?;
+    let metric_filter = p.get("metric").filter(|s| !s.is_empty());
     Ok(success(
         metadata
             .into_iter()
-            .filter(|(k, _)| p.get("metric").is_none_or(|name| name == k.as_str()))
+            .filter(|(k, _)| metric_filter.is_none_or(|name| name == k.as_str()))
             .take(limit)
             .map(|(k, v)| (k, [v]))
             .collect::<BTreeMap<_, _>>(),
@@ -272,6 +290,10 @@ pub(super) async fn values(
     RawQuery(raw): RawQuery,
     body: Bytes,
 ) -> Response {
+    let name = match promql_api::normalize_label_name(&name) {
+        Ok(n) => n,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "bad_data", e),
+    };
     info(app, Params::parse(raw, body), Info::Values(name)).await
 }
 async fn info(app: App, p: Params, kind: Info) -> Response {
@@ -327,10 +349,10 @@ fn select_info(
 ) -> Result<Response> {
     let started = Instant::now();
     let check = || {
-        ensure!(!cancelled.load(Relaxed), "metadata query cancelled");
+        ensure!(!cancelled.load(Relaxed), MetadataQueryError::Canceled);
         ensure!(
             started.elapsed() < Duration::from_secs(120),
-            "metadata query timed out"
+            MetadataQueryError::Timeout
         );
         Ok(())
     };
@@ -407,13 +429,32 @@ pub(super) async fn metadata(State(app): State<App>, RawQuery(raw): RawQuery) ->
     }
 }
 
-fn selection_error(error_value: anyhow::Error, status: StatusCode, kind: &str) -> Response {
-    use crate::storage::object::ColdFailure;
-    match error_value.downcast_ref::<ColdFailure>() {
-        Some(ColdFailure::Quota) => error(StatusCode::TOO_MANY_REQUESTS, "execution", error_value),
-        Some(ColdFailure::Unavailable) => {
-            error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", error_value)
-        }
-        None => error(status, kind, error_value),
+pub(super) fn selection_error(
+    error_value: anyhow::Error,
+    status: StatusCode,
+    kind: &str,
+) -> Response {
+    use crate::storage::{SelectionLimit, object::ColdFailure};
+    if let Some(cold) = error_value.downcast_ref::<ColdFailure>() {
+        return match cold {
+            ColdFailure::Quota => error(StatusCode::TOO_MANY_REQUESTS, "execution", error_value),
+            ColdFailure::Unavailable => {
+                error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", error_value)
+            }
+        };
     }
+    if error_value.is::<SelectionLimit>() {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "execution", error_value);
+    }
+    if let Some(meta) = error_value.downcast_ref::<MetadataQueryError>() {
+        return match meta {
+            MetadataQueryError::Canceled => {
+                error(StatusCode::SERVICE_UNAVAILABLE, "canceled", error_value)
+            }
+            MetadataQueryError::Timeout => {
+                error(StatusCode::SERVICE_UNAVAILABLE, "timeout", error_value)
+            }
+        };
+    }
+    error(status, kind, error_value)
 }

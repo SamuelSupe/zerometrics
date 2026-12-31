@@ -98,11 +98,12 @@ pub(super) async fn write(State(app): State<Inlet>, headers: HeaderMap, body: By
         );
     }
     let mut raw = vec![];
-    let data = match headers
+    let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
-    {
-        Some("gzip") => {
+        .map(str::trim);
+    let data = match encoding {
+        Some(enc) if enc.eq_ignore_ascii_case("gzip") => {
             let mut gzip =
                 flate2::read::MultiGzDecoder::new(&body[..]).take((app.max_body() + 1) as u64);
             if let Err(e) = gzip.read_to_end(&mut raw) {
@@ -113,7 +114,8 @@ pub(super) async fn write(State(app): State<Inlet>, headers: HeaderMap, body: By
             }
             &raw[..]
         }
-        None | Some("identity") => &body[..],
+        None => &body[..],
+        Some(enc) if enc.eq_ignore_ascii_case("identity") || enc.is_empty() => &body[..],
         _ => {
             return reply(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -140,7 +142,7 @@ pub(super) async fn write(State(app): State<Inlet>, headers: HeaderMap, body: By
                 },
             );
             r.headers_mut()
-                .insert(header::RETRY_AFTER, "1".parse().unwrap());
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
             r
         }
         Err(ExportError::Write(e)) => {
@@ -153,7 +155,7 @@ pub(super) async fn write(State(app): State<Inlet>, headers: HeaderMap, body: By
                 },
             );
             r.headers_mut()
-                .insert(header::RETRY_AFTER, "1".parse().unwrap());
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
             r
         }
     }

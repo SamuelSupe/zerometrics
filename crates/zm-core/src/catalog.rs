@@ -2,465 +2,27 @@ use anyhow::{Result, ensure};
 use hashbrown::{HashMap, HashTable, hash_table::Entry};
 use rayon::prelude::*;
 use regex::Regex;
-use roaring::RoaringBitmap;
 use serde::Deserialize;
-use smallvec::SmallVec;
-use std::{borrow::Cow, collections::BTreeMap, hash::BuildHasher, ops::ControlFlow, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-use crate::model::{self, Metadata, SeriesId, fingerprint};
+use crate::model::{self, Metadata, SeriesId};
 
 mod index;
+mod keys;
+mod postings;
 mod values;
 pub use index::IndexImage;
+pub use keys::KeyBytes;
+use keys::Keys;
+pub use postings::Postings;
 use values::Values;
 
-const ARENA_PAGE: usize = 4 * 1024 * 1024;
 const SMALL_IDS: usize = 128;
 pub const ID_SHARDS: usize = 64;
-const MAX_INTERNED_PAIRS: usize = 262_144;
-const MAX_INTERNED_ENTRY_LEN: usize = 256;
-
-/// Stack-allocated canonical series key buffer (zero heap allocation for keys <= 256 bytes).
-pub type KeyBytes = SmallVec<[u8; 256]>;
 
 #[inline]
 pub fn id_shard_index(hash: u64) -> usize {
     (hash >> 58) as usize
-}
-
-/// Bounded interning table for canonical `[u16 klen][u16 vlen][k][v]` label entries.
-/// Compresses typical 10M-series catalogs ~10-14x in RAM while bounding worst-case Churn overhead.
-#[derive(Default)]
-struct PairTable {
-    bytes: Vec<u8>,
-    spans: Vec<u64>,
-    map: HashTable<u32>,
-    hasher: foldhash::fast::RandomState,
-    capped: bool,
-}
-
-impl PairTable {
-    #[inline]
-    fn get(&self, id: u32) -> &[u8] {
-        let span = self.spans[id as usize];
-        let off = (span >> 16) as usize;
-        let len = (span & 0xFFFF) as usize;
-        &self.bytes[off..off + len]
-    }
-
-    #[inline]
-    fn intern(&mut self, entry: &[u8]) -> Option<u32> {
-        if entry.len() > MAX_INTERNED_ENTRY_LEN {
-            return None;
-        }
-        let hash = self.hasher.hash_one(entry);
-        let bytes = &self.bytes;
-        let spans = &self.spans;
-        let hasher = &self.hasher;
-        let slice_of = |id: u32| -> &[u8] {
-            let span = spans[id as usize];
-            &bytes[(span >> 16) as usize..((span >> 16) as usize) + (span & 0xFFFF) as usize]
-        };
-        if let Some(&id) = self.map.find(hash, |&id| slice_of(id) == entry) {
-            return Some(id);
-        }
-        if self.spans.len() >= MAX_INTERNED_PAIRS {
-            self.capped = true;
-            return None;
-        }
-        let id = self.spans.len() as u32;
-        let off = self.bytes.len();
-        self.bytes.extend_from_slice(entry);
-        self.spans.push(((off as u64) << 16) | (entry.len() as u64));
-        let bytes = &self.bytes;
-        let spans = &self.spans;
-        self.map.insert_unique(hash, id, |&existing| {
-            let span = spans[existing as usize];
-            let s =
-                &bytes[(span >> 16) as usize..((span >> 16) as usize) + (span & 0xFFFF) as usize];
-            hasher.hash_one(s)
-        });
-        Some(id)
-    }
-}
-
-struct Keys {
-    pages: Vec<Vec<u8>>,
-    spans: Vec<u64>,
-    pairs: PairTable,
-    prev_ids: [u32; 8],
-    scratch: Vec<u8>,
-}
-
-impl Default for Keys {
-    fn default() -> Self {
-        Self {
-            pages: Vec::new(),
-            spans: Vec::new(),
-            pairs: PairTable::default(),
-            prev_ids: [u32::MAX; 8],
-            scratch: Vec::new(),
-        }
-    }
-}
-
-impl Keys {
-    fn push(&mut self, key: &[u8]) {
-        self.scratch.clear();
-        let mut pos = 0usize;
-        let mut idx = 0usize;
-        while pos < key.len() {
-            let klen = u16::from_le_bytes([key[pos], key[pos + 1]]) as usize;
-            let vlen = u16::from_le_bytes([key[pos + 2], key[pos + 3]]) as usize;
-            let entry_len = 4 + klen + vlen;
-            let entry = &key[pos..pos + entry_len];
-            pos += entry_len;
-            // Fast path: consecutive scraped series typically share 80%+ of their labels.
-            let pid = if idx < 8
-                && self.prev_ids[idx] != u32::MAX
-                && self.pairs.get(self.prev_ids[idx]) == entry
-            {
-                Some(self.prev_ids[idx])
-            } else {
-                let p = self.pairs.intern(entry);
-                if idx < 8 {
-                    self.prev_ids[idx] = p.unwrap_or(u32::MAX);
-                }
-                p
-            };
-            idx += 1;
-            match pid {
-                Some(id) if id < 128 => self.scratch.push(id as u8),
-                Some(id) if id < 128 + 16_384 => {
-                    let v = id - 128;
-                    self.scratch.push(0x80 | ((v >> 8) as u8));
-                    self.scratch.push(v as u8);
-                }
-                Some(id) => {
-                    let v = id - (128 + 16_384);
-                    self.scratch.push(0xC0 + ((v >> 16) as u8));
-                    self.scratch.push((v >> 8) as u8);
-                    self.scratch.push(v as u8);
-                }
-                None => {
-                    self.scratch.push(0xFF);
-                    self.scratch.extend_from_slice(entry);
-                }
-            }
-        }
-        let enc_len = self.scratch.len();
-        if self
-            .pages
-            .last()
-            .is_none_or(|p| p.len() + enc_len > ARENA_PAGE)
-        {
-            self.pages.push(Vec::with_capacity(ARENA_PAGE));
-        }
-        let page_no = self.pages.len() - 1;
-        let page = self.pages.last_mut().unwrap();
-        let offset = page_no * ARENA_PAGE + page.len();
-        self.spans.push(((offset as u64) << 20) | (enc_len as u64));
-        page.extend_from_slice(&self.scratch);
-    }
-
-    #[inline]
-    fn encoded(&self, id: SeriesId) -> &[u8] {
-        let span = self.spans[id as usize];
-        let offset = (span >> 20) as usize;
-        let len = (span & 0xF_FFFF) as usize;
-        &self.pages[offset / ARENA_PAGE][offset % ARENA_PAGE..][..len]
-    }
-
-    #[inline]
-    fn next_entry<'a>(&'a self, enc: &'a [u8], i: &mut usize) -> &'a [u8] {
-        let b0 = enc[*i];
-        if b0 < 0x80 {
-            *i += 1;
-            self.pairs.get(b0 as u32)
-        } else if b0 < 0xC0 {
-            let pid = 128 + ((((b0 & 0x3F) as u32) << 8) | enc[*i + 1] as u32);
-            *i += 2;
-            self.pairs.get(pid)
-        } else if b0 < 0xFF {
-            let pid = (128 + 16_384)
-                + ((((b0 - 0xC0) as u32) << 16)
-                    | ((enc[*i + 1] as u32) << 8)
-                    | (enc[*i + 2] as u32));
-            *i += 3;
-            self.pairs.get(pid)
-        } else {
-            let klen = u16::from_le_bytes([enc[*i + 1], enc[*i + 2]]) as usize;
-            let vlen = u16::from_le_bytes([enc[*i + 3], enc[*i + 4]]) as usize;
-            let len = 4 + klen + vlen;
-            let slice = &enc[*i + 1..*i + 1 + len];
-            *i += 1 + len;
-            slice
-        }
-    }
-
-    #[inline]
-    fn equals(&self, id: SeriesId, mut raw: &[u8]) -> bool {
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            if !raw.starts_with(entry) {
-                return false;
-            }
-            raw = &raw[entry.len()..];
-        }
-        raw.is_empty()
-    }
-
-    #[inline]
-    fn equals_id(&self, a: SeriesId, b: SeriesId) -> bool {
-        let ea = self.encoded(a);
-        let eb = self.encoded(b);
-        if ea == eb {
-            return true;
-        }
-        if !self.pairs.capped {
-            return false;
-        }
-        let mut raw = self.decode_small(b);
-        let _ = &mut raw;
-        self.equals(a, &raw)
-    }
-
-    #[inline]
-    fn decode_into(&self, id: SeriesId, out: &mut Vec<u8>) {
-        out.clear();
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            out.extend_from_slice(self.next_entry(enc, &mut i));
-        }
-    }
-
-    #[inline]
-    fn decode_small(&self, id: SeriesId) -> KeyBytes {
-        let mut out = KeyBytes::new();
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            out.extend_from_slice(self.next_entry(enc, &mut i));
-        }
-        out
-    }
-
-    #[inline]
-    fn fingerprint(&self, id: SeriesId) -> u64 {
-        let buf = self.decode_small(id);
-        fingerprint(&buf)
-    }
-
-    #[inline]
-    pub(super) fn label(&self, id: SeriesId, name: &str) -> &str {
-        let target = name.as_bytes();
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            let klen = u16::from_le_bytes([entry[0], entry[1]]) as usize;
-            let k = &entry[4..4 + klen];
-            match k.cmp(target) {
-                std::cmp::Ordering::Equal => {
-                    let vlen = u16::from_le_bytes([entry[2], entry[3]]) as usize;
-                    return std::str::from_utf8(&entry[4 + klen..4 + klen + vlen])
-                        .expect("validated label value");
-                }
-                std::cmp::Ordering::Greater => break,
-                std::cmp::Ordering::Less => {}
-            }
-        }
-        ""
-    }
-
-    #[inline]
-    fn for_each_label<'a>(&'a self, id: SeriesId, mut f: impl FnMut(&'a str, &'a str)) {
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            let klen = u16::from_le_bytes([entry[0], entry[1]]) as usize;
-            let vlen = u16::from_le_bytes([entry[2], entry[3]]) as usize;
-            let k = std::str::from_utf8(&entry[4..4 + klen]).expect("validated label name");
-            let v = std::str::from_utf8(&entry[4 + klen..4 + klen + vlen])
-                .expect("validated label value");
-            f(k, v);
-        }
-    }
-}
-
-#[derive(Clone)]
-pub enum Postings {
-    One(SeriesId),
-    Small(Vec<SeriesId>),
-    Large(Box<RoaringBitmap>),
-}
-
-impl Postings {
-    fn push(&mut self, id: SeriesId) {
-        match self {
-            Self::One(prev) => *self = Self::Small(vec![*prev, id]),
-            Self::Small(v) if v.len() < SMALL_IDS => v.push(id),
-            Self::Small(v) => {
-                v.push(id);
-                *self = Self::Large(Box::new(
-                    RoaringBitmap::from_sorted_iter(v.iter().copied()).unwrap(),
-                ));
-            }
-            Self::Large(v) => {
-                v.try_push(id).expect("sorted series IDs");
-            }
-        }
-    }
-    pub fn len(&self) -> usize {
-        match self {
-            Self::One(_) => 1,
-            Self::Small(v) => v.len(),
-            Self::Large(b) => b.len() as usize,
-        }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    pub fn contains(&self, id: SeriesId) -> bool {
-        match self {
-            Self::One(v) => *v == id,
-            Self::Small(v) => v.binary_search(&id).is_ok(),
-            Self::Large(b) => b.contains(id),
-        }
-    }
-    /// O(1) inline-first intersection check using `Value`'s inline `first` SeriesId before
-    /// chasing `many: Option<&Postings>`.
-    #[inline]
-    pub fn value_intersects_bitmap(
-        first: SeriesId,
-        many: Option<&Self>,
-        bitmap: &RoaringBitmap,
-        visible: usize,
-    ) -> bool {
-        if visible == 0 || (first as usize) >= visible || bitmap.is_empty() {
-            return false;
-        }
-        if bitmap.contains(first) {
-            return true;
-        }
-        many.is_some_and(|p| p.intersects_bitmap(bitmap, visible))
-    }
-
-    /// True if at least one ID `< visible` belongs to both `self` and `bitmap`.
-    /// Uses O(1) lookup for singletons and compressed Roaring block checks for large sets.
-    pub fn intersects_bitmap(&self, bitmap: &RoaringBitmap, visible: usize) -> bool {
-        if bitmap.is_empty() || visible == 0 {
-            return false;
-        }
-        let max_id = (visible - 1).min(u32::MAX as usize) as u32;
-        match self {
-            Self::One(id) => *id <= max_id && bitmap.contains(*id),
-            Self::Small(v) => v
-                .iter()
-                .copied()
-                .take_while(|&id| id <= max_id)
-                .any(|id| bitmap.contains(id)),
-            Self::Large(b) => {
-                if b.max().is_none_or(|m| m <= max_id) {
-                    !b.is_disjoint(bitmap)
-                } else {
-                    // Only rare when new series registered after snapshot visible limit.
-                    for id in b.iter() {
-                        if id > max_id {
-                            break;
-                        }
-                        if bitmap.contains(id) {
-                            return true;
-                        }
-                    }
-                    false
-                }
-            }
-        }
-    }
-    /// Return the smallest ID `< visible` belonging to both `self` and `mask` without
-    /// materializing the full intersection. Iterates the smaller set for O(1) early exit.
-    pub fn first_masked(&self, mask: &RoaringBitmap, visible: usize) -> Option<SeriesId> {
-        if mask.is_empty() || visible == 0 {
-            return None;
-        }
-        let max_id = (visible - 1).min(u32::MAX as usize) as u32;
-        match self {
-            Self::One(id) => (*id <= max_id && mask.contains(*id)).then_some(*id),
-            Self::Small(v) => v
-                .iter()
-                .copied()
-                .take_while(|&id| id <= max_id)
-                .find(|id| mask.contains(*id)),
-            Self::Large(b) => {
-                if b.len() <= mask.len() {
-                    b.iter()
-                        .take_while(|&id| id <= max_id)
-                        .find(|id| mask.contains(*id))
-                } else {
-                    mask.iter()
-                        .take_while(|&id| id <= max_id)
-                        .find(|id| b.contains(*id))
-                }
-            }
-        }
-    }
-    /// Append all IDs `< visible` that also belong to `mask` into `out`.
-    pub fn collect_masked(&self, mask: &RoaringBitmap, visible: usize, out: &mut Vec<SeriesId>) {
-        if mask.is_empty() || visible == 0 {
-            return;
-        }
-        let max_id = (visible - 1).min(u32::MAX as usize) as u32;
-        match self {
-            Self::One(id) => {
-                if *id <= max_id && mask.contains(*id) {
-                    out.push(*id);
-                }
-            }
-            Self::Small(v) => {
-                for &id in v {
-                    if id > max_id {
-                        break;
-                    }
-                    if mask.contains(id) {
-                        out.push(id);
-                    }
-                }
-            }
-            Self::Large(b) => {
-                for id in b.as_ref() & mask {
-                    if id > max_id {
-                        break;
-                    }
-                    out.push(id);
-                }
-            }
-        }
-    }
-    fn union(mut sets: Vec<Cow<'_, Self>>) -> Cow<'_, Self> {
-        if sets.len() == 1 {
-            return sets.pop().unwrap();
-        }
-        let mut bits = RoaringBitmap::new();
-        for p in sets {
-            match p.as_ref() {
-                Self::Large(b) => bits |= b.as_ref(),
-                _ => bits.extend(p.iter()),
-            }
-        }
-        Cow::Owned(Self::Large(Box::new(bits)))
-    }
-    pub fn iter(&self) -> Box<dyn Iterator<Item = SeriesId> + '_> {
-        match self {
-            Self::One(id) => Box::new(std::iter::once(*id)),
-            Self::Small(v) => Box::new(v.iter().copied()),
-            Self::Large(b) => Box::new(b.iter()),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -530,10 +92,7 @@ impl Catalog {
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact shard count"));
         Self {
-            keys: Keys {
-                spans: Vec::with_capacity(n),
-                ..Default::default()
-            },
+            keys: Keys::with_capacity(n),
             ids,
             postings: Inverted::new(),
             key_crc: crc32fast::Hasher::new(),
@@ -543,10 +102,10 @@ impl Catalog {
         }
     }
     pub fn len(&self) -> usize {
-        self.keys.spans.len()
+        self.keys.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.keys.spans.is_empty()
+        self.keys.is_empty()
     }
     #[inline]
     pub fn find(&self, hash: u64, key: &[u8]) -> Option<SeriesId> {
@@ -659,6 +218,7 @@ impl Catalog {
                             });
                         }
                         for (hash, id) in entries {
+                            ensure!((id as usize) < keys.len(), "series id out of bounds");
                             match table.entry(
                                 hash,
                                 |&existing| keys.equals_id(existing, id),
@@ -806,30 +366,30 @@ impl Catalog {
         // of probing every other posting for each candidate. Keep narrow
         // lookups and low selection limits lazy.
         if bound.min(limit) >= 2048
+            && include
+                .iter()
+                .all(|p| matches!(p.as_ref(), Postings::Large(_)))
             && let Some((first, others)) = include.split_first_mut()
             && (!others.is_empty()
                 || exclude
                     .iter()
                     .any(|p| matches!(p.as_ref(), Postings::Large(_))))
         {
-            // At this cardinality every positive list is a bitmap.
-            let Postings::Large(bits) = first.to_mut() else {
-                unreachable!()
-            };
-            for p in others {
-                check()?;
-                let Postings::Large(set) = p.as_ref() else {
-                    unreachable!()
-                };
-                *bits.as_mut() &= set.as_ref();
-            }
-            for p in &exclude {
-                if let Postings::Large(set) = p.as_ref() {
+            if let Postings::Large(bits) = first.to_mut() {
+                for p in others {
                     check()?;
-                    *bits.as_mut() -= set.as_ref();
+                    if let Postings::Large(set) = p.as_ref() {
+                        *bits.as_mut() &= set.as_ref();
+                    }
                 }
+                for p in &exclude {
+                    if let Postings::Large(set) = p.as_ref() {
+                        check()?;
+                        *bits.as_mut() -= set.as_ref();
+                    }
+                }
+                bound = bound.min(bits.len() as usize);
             }
-            bound = bound.min(bits.len() as usize);
             include.truncate(1);
             exclude.retain(|p| !matches!(p.as_ref(), Postings::Large(_)));
         }
@@ -838,6 +398,7 @@ impl Catalog {
         let candidates: Box<dyn Iterator<Item = SeriesId> + '_> = if bound.min(limit) >= 16
             && let [first, second, ..] = include.as_slice()
             && let (Postings::Small(a), Postings::Small(b)) = (first.as_ref(), second.as_ref())
+            && a.len().min(b.len()) <= SMALL_IDS
         {
             intersection = [0; SMALL_IDS];
             let n = crate::kernel::postings::intersect(a, b, &mut intersection);
@@ -984,6 +545,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::fingerprint;
     #[test]
     fn restored_label_values_survive_page_boundaries_and_posting_growth() -> Result<()> {
         let mut source = Catalog::default();
@@ -1184,6 +746,22 @@ mod tests {
         }
         assert_eq!(c.find(42, &keys[1]), Some(1));
         assert_eq!(c.find(42, &keys[0]), Some(0));
+        #[cfg(feature = "profile-kernels")]
+        {
+            let before = crate::kernel::profile::calls()
+                .find(|(n, _)| *n == "KEYDIFF")
+                .map(|(_, v)| v)
+                .unwrap_or(0);
+            assert!(c.key_equals(0, &keys[0]));
+            let after = crate::kernel::profile::calls()
+                .find(|(n, _)| *n == "KEYDIFF")
+                .map(|(_, v)| v)
+                .unwrap_or(0);
+            assert!(
+                after > before,
+                "long label entry must exercise keydiff leaf"
+            );
+        }
         let matches = [
             Matcher {
                 name: "host".into(),

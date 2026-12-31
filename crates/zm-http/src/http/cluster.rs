@@ -33,6 +33,14 @@ pub(super) fn routes(insert: bool) -> Router {
             .route("/api/v1/query", get(execute).post(execute))
             .route("/api/v1/query_range", get(execute).post(execute))
             .route(
+                "/api/v1/format_query",
+                get(promql_api::format_query).post(promql_api::format_query),
+            )
+            .route(
+                "/api/v1/parse_query",
+                get(promql_api::parse_query).post(promql_api::parse_query),
+            )
+            .route(
                 "/api/v1/query_exemplars",
                 get(api::exemplars).post(api::exemplars),
             )
@@ -58,7 +66,7 @@ fn unavailable(db: &Gateway, e: impl std::fmt::Display) -> Response {
         "required data unavailable",
     );
     r.headers_mut()
-        .insert(header::RETRY_AFTER, "1".parse().unwrap());
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     r
 }
 async fn execute(
@@ -84,6 +92,9 @@ async fn execute(
         {
             crate::tenant::auth::Denied::Quota.into_response()
         }
+        Err(e) if e.is::<crate::storage::SelectionLimit>() => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "execution", e)
+        }
         Err(e) => unavailable(&app.db, e),
     };
     stats
@@ -107,6 +118,10 @@ async fn values(
     RawQuery(q): RawQuery,
     b: Bytes,
 ) -> Response {
+    let name = match promql_api::normalize_label_name(&name) {
+        Ok(n) => n,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "bad_data", e),
+    };
     info(a, Params::parse(q, b), Some(Info::Values(name))).await
 }
 async fn metadata(State(a): State<Front>, RawQuery(q): RawQuery) -> Response {
@@ -115,7 +130,9 @@ async fn metadata(State(a): State<Front>, RawQuery(q): RawQuery) -> Response {
 async fn info(app: Front, p: Params, kind: Option<Info>) -> Response {
     let make = || -> Result<_> {
         let Some(ref k) = kind else {
-            let _ = p.limit()?;
+            let _ = promql_api::parse_metadata_limit(p.get("limit"), "limit")?;
+            let _ =
+                promql_api::parse_metadata_limit(p.get("limit_per_metric"), "limit_per_metric")?;
             return Ok((Scan::Metadata, 0));
         };
         let req = p.info_query(k)?;
@@ -154,6 +171,14 @@ async fn info(app: Front, p: Params, kind: Option<Info>) -> Response {
     };
     let data = match tokio::time::timeout_at(until, work).await {
         Ok(Ok(data)) => data,
+        Ok(Err(e))
+            if matches!(
+                e.downcast_ref::<crate::storage::object::ColdFailure>(),
+                Some(crate::storage::object::ColdFailure::Quota)
+            ) =>
+        {
+            return crate::tenant::auth::Denied::Quota.into_response();
+        }
         Ok(Err(e)) if e.is::<crate::storage::SelectionLimit>() => {
             return error(StatusCode::UNPROCESSABLE_ENTITY, "execution", e);
         }

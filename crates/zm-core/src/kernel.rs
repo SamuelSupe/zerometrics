@@ -100,6 +100,8 @@ mod extrema;
 pub mod indexed;
 mod pack;
 pub mod packed;
+#[cfg(test)]
+mod parity_tests;
 pub mod postings;
 pub mod promql;
 pub mod query;
