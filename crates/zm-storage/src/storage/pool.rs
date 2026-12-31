@@ -135,7 +135,7 @@ impl MaintActor {
         }
         if let Some(group) = {
             let v = core.view.read();
-            maintenance::next_group_for(core, &v.segments)
+            maintenance::next_group_for(core, &v)
         } {
             maintenance::compact(core, &group, 0)?;
             return Ok(Step::More);

@@ -16,7 +16,208 @@ const STALE: u8 = 8;
 const PACKED: u8 = 16;
 const FIXED_DETAIL: u8 = 32;
 const AFFINE: u8 = 64;
+const SCALED_DOD: u8 = 128;
 const MAX_BLOCK_POINTS: usize = 1_000_000;
+
+const POW10: [f64; 10] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+const MAX_SCALED: f64 = 4_503_599_627_370_495.0; // (1i64 << 52) - 1
+const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+const EXP_INF_MASK: u64 = 0x7ff0_0000_0000_0000;
+const SCALED_ORDER2: u8 = 0x10;
+
+#[inline]
+fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+#[inline]
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 128 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn read_var_fast(s: &mut &[u8]) -> Result<u64> {
+    let Some((&b, tail)) = s.split_first() else {
+        bail!("truncated integer")
+    };
+    if b < 128 {
+        *s = tail;
+        return Ok(b as u64);
+    }
+    read_var(s)
+}
+
+#[inline]
+fn scale_word(bits: u64, k: usize) -> Option<i64> {
+    if bits == NEG_ZERO_BITS || (bits & EXP_INF_MASK) == EXP_INF_MASK {
+        return None;
+    }
+    let v = f64::from_bits(bits);
+    let p = POW10[k];
+    let s = (v * p).round();
+    if !s.is_finite() || s.abs() > MAX_SCALED {
+        return None;
+    }
+    let si = s as i64;
+    let reconstructed = if k == 0 { si as f64 } else { (si as f64) / p };
+    (reconstructed.to_bits() == bits).then_some(si)
+}
+
+/// General lossless decimal-scaled integer delta / delta-of-delta encoder.
+/// Requires exact bit-for-bit IEEE-754 roundtrip `(scaled as f64 / 10^k).to_bits() == raw_bits`
+/// on every sample; rejects `-0.0`, `NaN`, `StaleNaN`, `±Inf`, and non-decimal binary floats.
+fn try_encode_scaled_dod(words: &[u64], max_bytes: usize, out: &mut Vec<u8>) -> bool {
+    if words.len() < 4 {
+        return false;
+    }
+    let mut k = 0usize;
+    for &bits in words {
+        if bits == NEG_ZERO_BITS || (bits & EXP_INF_MASK) == EXP_INF_MASK {
+            return false;
+        }
+        while k < POW10.len() && scale_word(bits, k).is_none() {
+            k += 1;
+        }
+        if k == POW10.len() {
+            return false;
+        }
+    }
+
+    let mut scaled = Vec::with_capacity(words.len());
+    let mut order1_bytes = 0usize;
+    let mut order2_bytes = 0usize;
+    let mut prev = 0i64;
+    let mut prev_d1 = 0i64;
+    for (i, &bits) in words.iter().enumerate() {
+        let Some(si) = scale_word(bits, k) else {
+            return false;
+        };
+        scaled.push(si);
+        if i == 0 {
+            let b = varint_len(zigzag_encode(si));
+            order1_bytes += b;
+            order2_bytes += b;
+        } else {
+            let d1 = si.wrapping_sub(prev);
+            let b1 = varint_len(zigzag_encode(d1));
+            order1_bytes += b1;
+            if i == 1 {
+                order2_bytes += b1;
+            } else {
+                let d2 = d1.wrapping_sub(prev_d1);
+                order2_bytes += varint_len(zigzag_encode(d2));
+            }
+            prev_d1 = d1;
+        }
+        prev = si;
+    }
+
+    let use_order2 = scaled.len() >= 3 && order2_bytes < order1_bytes;
+    let payload_bytes = 1 + if use_order2 {
+        order2_bytes
+    } else {
+        order1_bytes
+    };
+    if payload_bytes >= max_bytes {
+        return false;
+    }
+
+    out.reserve(payload_bytes);
+    let mode = (k as u8) | if use_order2 { SCALED_ORDER2 } else { 0 };
+    out.push(mode);
+    varint(out, zigzag_encode(scaled[0]));
+    if use_order2 {
+        let mut prev_d = scaled[1].wrapping_sub(scaled[0]);
+        varint(out, zigzag_encode(prev_d));
+        for i in 2..scaled.len() {
+            let d = scaled[i].wrapping_sub(scaled[i - 1]);
+            let dd = d.wrapping_sub(prev_d);
+            varint(out, zigzag_encode(dd));
+            prev_d = d;
+        }
+    } else {
+        for i in 1..scaled.len() {
+            let d = scaled[i].wrapping_sub(scaled[i - 1]);
+            varint(out, zigzag_encode(d));
+        }
+    }
+    true
+}
+
+fn decode_scaled_dod_words<'a>(
+    mut data: &'a [u8],
+    n: usize,
+    out: &mut Vec<u64>,
+) -> Result<&'a [u8]> {
+    let (&mode, rest) = data
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("truncated scaled column"))?;
+    data = rest;
+    let k = (mode & 0x0f) as usize;
+    let order2 = mode & SCALED_ORDER2 != 0;
+    ensure!(
+        k < POW10.len() && (mode & !(0x0f | SCALED_ORDER2)) == 0,
+        "invalid scaled column mode"
+    );
+    let mut acc = zigzag_decode(read_var_fast(&mut data)?);
+    out.clear();
+    out.reserve(n);
+    if k == 0 {
+        out.push((acc as f64).to_bits());
+        if n > 1 {
+            if order2 {
+                let mut delta = zigzag_decode(read_var_fast(&mut data)?);
+                acc = acc.wrapping_add(delta);
+                out.push((acc as f64).to_bits());
+                for _ in 2..n {
+                    let dd = zigzag_decode(read_var_fast(&mut data)?);
+                    delta = delta.wrapping_add(dd);
+                    acc = acc.wrapping_add(delta);
+                    out.push((acc as f64).to_bits());
+                }
+            } else {
+                for _ in 1..n {
+                    let d1 = zigzag_decode(read_var_fast(&mut data)?);
+                    acc = acc.wrapping_add(d1);
+                    out.push((acc as f64).to_bits());
+                }
+            }
+        }
+    } else {
+        let scale = POW10[k];
+        out.push(((acc as f64) / scale).to_bits());
+        if n > 1 {
+            if order2 {
+                let mut delta = zigzag_decode(read_var_fast(&mut data)?);
+                acc = acc.wrapping_add(delta);
+                out.push(((acc as f64) / scale).to_bits());
+                for _ in 2..n {
+                    let dd = zigzag_decode(read_var_fast(&mut data)?);
+                    delta = delta.wrapping_add(dd);
+                    acc = acc.wrapping_add(delta);
+                    out.push(((acc as f64) / scale).to_bits());
+                }
+            } else {
+                for _ in 1..n {
+                    let d1 = zigzag_decode(read_var_fast(&mut data)?);
+                    acc = acc.wrapping_add(d1);
+                    out.push(((acc as f64) / scale).to_bits());
+                }
+            }
+        }
+    }
+    Ok(data)
+}
 
 #[inline]
 fn varint(dst: &mut Vec<u8>, mut v: u64) {
@@ -151,6 +352,12 @@ fn encode_body(
     if (base ^ kernel::STALE_BITS) & !mask == 0 && kernel::first_stale(words).is_some() {
         flags |= STALE
     }
+    // Try bit-exact lossless decimal-scaled integer delta-of-delta for non-constant,
+    // non-PACKED columns (preserving zero-decode seekable PACKED SIMD kernels while
+    // crushing width > 4 fractional floats and irregular decimal series vs raw XOR).
+    let try_scaled = flags & (CONSTANT | PACKED | STALE) == 0;
+    let scaled_max_bytes = words.len() * 6;
+    let flags_pos = out.len();
     out.push(flags);
     varint(out, input.len() as u64);
     out.extend_from_slice(&first.to_le_bytes());
@@ -160,13 +367,21 @@ fn encode_body(
         varint(out, step)
     }
     out.extend_from_slice(&base.to_le_bytes());
-    if flags & PACKED != 0 {
-        // Deltas against a shared base, so a time slice can seek directly
-        // to its first value instead of replaying every preceding XOR.
-        out.push(((offset << 4) | width) as u8);
-        kernel::pack(out, &words[1..], base, offset, width);
-    } else if flags & CONSTANT == 0 {
-        kernel::codec::xor_delta_encode(words, out);
+    let mut encoded_scaled = false;
+    if try_scaled && try_encode_scaled_dod(words, scaled_max_bytes, out) {
+        flags = (flags & !(PACKED | FIXED_DETAIL)) | SCALED_DOD;
+        out[flags_pos] = flags;
+        encoded_scaled = true;
+    }
+    if !encoded_scaled {
+        if flags & PACKED != 0 {
+            // Deltas against a shared base, so a time slice can seek directly
+            // to its first value instead of replaying every preceding XOR.
+            out.push(((offset << 4) | width) as u8);
+            kernel::pack(out, &words[1..], base, offset, width);
+        } else if flags & CONSTANT == 0 {
+            kernel::codec::xor_delta_encode(words, out);
+        }
     }
     if flags & FIXED_DETAIL != 0 {
         varint(out, input[0].detail.len() as u64);
@@ -271,7 +486,7 @@ fn parse_prefix(mut data: &[u8]) -> Result<(u8, usize, i64, &[u8])> {
     data = &data[1..];
     let n = read_var(&mut data)? as usize;
     ensure!(
-        n > 0 && n <= MAX_BLOCK_POINTS && data.len() >= 16 && flags <= AFFINE,
+        n > 0 && n <= MAX_BLOCK_POINTS && data.len() >= 16,
         "invalid block header"
     );
     let first = le_u64(data) as i64;
@@ -579,6 +794,75 @@ fn decode_body<T: Value>(
     ensure!(data.len() >= 8, "truncated sample bits");
     let mut bits = le_u64(data);
     data = &data[8..];
+    if flags & SCALED_DOD != 0 {
+        ensure!(
+            flags & (CONSTANT | PACKED | AFFINE | FIXED_DETAIL) == 0,
+            "invalid scaled column flags"
+        );
+        let mut decoded = Vec::new();
+        data = decode_scaled_dod_words(data, n, &mut decoded)?;
+        ensure!(decoded[0] == bits, "scaled column base mismatch");
+        let start = out.len();
+        let mut skip = 0usize;
+        if flags & IRREGULAR == 0 {
+            if n > 1 {
+                validate_stride(first, n, stride)?;
+            }
+            let (begin, end) = regular_bounds(first, stride, n, lo, hi, last_only);
+            skip = begin;
+            if begin < end {
+                out.reserve(end - begin);
+                for (i, &word) in decoded.iter().enumerate().take(end).skip(begin) {
+                    let ts_i = first.wrapping_add(stride.wrapping_mul(i as u64) as i64);
+                    out.push(T::pair(ts_i, word));
+                }
+            }
+        } else if !times.is_empty() {
+            let mut begin = times.partition_point(|&t| t < lo);
+            let end = times.partition_point(|&t| t <= hi);
+            if last_only && begin < end {
+                begin = end - 1;
+            }
+            skip = begin;
+            if begin < end {
+                out.reserve(end - begin);
+                for i in begin..end {
+                    out.push(T::pair(times[i], decoded[i]));
+                }
+            }
+        } else {
+            let mut ts = first;
+            for (i, &word) in decoded.iter().enumerate() {
+                if i != 0 {
+                    let delta = read_var(&mut stamps)?;
+                    let next = ts.wrapping_add(delta as i64);
+                    ensure!(next > ts, "invalid timestamp delta");
+                    ts = next;
+                }
+                if ts < lo {
+                    skip += 1;
+                } else if ts <= hi {
+                    if last_only {
+                        out.truncate(start);
+                        skip = i;
+                    }
+                    out.push(T::pair(ts, word));
+                }
+            }
+        }
+        if flags & DETAIL != 0 {
+            for i in 0..n {
+                let len = read_var(&mut data)? as usize;
+                ensure!(data.len() >= len, "truncated sample detail");
+                if i >= skip && start + (i - skip) < out.len() {
+                    out[start + i - skip].set_detail(&data[..len])?;
+                }
+                data = &data[len..];
+            }
+        }
+        ensure!(data.is_empty(), "trailing column bytes");
+        return Ok(());
+    }
     if flags == AFFINE || flags & (PACKED | FIXED_DETAIL) != 0 || flags & !STALE == CONSTANT {
         let (mut begin, end) = regular_bounds(first, stride, n, lo, hi, last_only);
         if flags == AFFINE || flags & !STALE == CONSTANT {
@@ -1078,6 +1362,130 @@ mod tests {
                         "last_only n={n} kind={kind} [{lo}, {hi}]"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_dod_bit_exact_roundtrip_compression_and_special_float_rejection() {
+        // 1. Fractional gauge & monotonically increasing counter with jitter -> SCALED_DOD.
+        let mut gauge: Vec<SampleRef<'_>> = Vec::new();
+        let mut counter: Vec<SampleRef<'_>> = Vec::new();
+        let mut acc = 10_000i64;
+        for i in 0..720i64 {
+            let g_int = 4500 + ((i * 17) % 97) - ((i * 13) % 53);
+            let g = (g_int as f64) / 100.0;
+            gauge.push(SampleRef::float(1_700_000_000_000 + i * 15_000, g));
+            acc += 125 + ((i * 31) % 7) - 3;
+            let c = (acc as f64) / 1000.0;
+            counter.push(SampleRef::float(1_700_000_000_000 + i * 15_000, c));
+        }
+
+        let mut words = Vec::new();
+        for (label, samples) in [("gauge", &gauge), ("counter", &counter)] {
+            let mut buf = Vec::new();
+            if !try_regular(samples, &mut buf, &mut words) {
+                encode(samples, &mut buf, &mut words).unwrap();
+            }
+            assert_ne!(buf[0] & SCALED_DOD, 0, "{label} should use SCALED_DOD");
+
+            let packed = zstd::bulk::compress(&buf, 3).unwrap();
+            let bps = packed.len() as f64 / samples.len() as f64;
+            assert!(
+                bps < 1.5,
+                "{label} Zstd-3 SCALED_DOD bytes/sample = {bps:.3}, expected < 1.5"
+            );
+
+            // Regular values fast path matches every bit.
+            let mut dec_words = Vec::new();
+            let grid = regular_values(&buf, &mut dec_words).unwrap().unwrap();
+            assert_eq!(grid.first, samples[0].ts);
+            assert_eq!(grid.stride, 15_000);
+            assert_eq!(dec_words.len(), samples.len());
+            for (got, want) in dec_words.iter().zip(samples.iter()) {
+                assert_eq!(*got, want.bits, "{label} regular_values bit mismatch");
+            }
+
+            // Range decode and last_only match every bit.
+            let mut pts = Vec::new();
+            let lo = samples[100].ts;
+            let hi = samples[250].ts;
+            decode(&buf, lo, hi, &mut pts).unwrap();
+            assert_eq!(pts.len(), 151);
+            for (got, want) in pts.iter().zip(&samples[100..=250]) {
+                assert_eq!((got.ts, got.bits), (want.ts, want.bits));
+            }
+            pts.clear();
+            decode_selected(&buf, lo, hi, &mut pts, true).unwrap();
+            assert_eq!(pts.len(), 1);
+            assert_eq!(
+                (pts[0].ts, pts[0].bits),
+                (samples[250].ts, samples[250].bits)
+            );
+        }
+
+        // 2. Irregular timestamps + OTLP detail payload with decimal floats.
+        let detail_bytes = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0];
+        let mut irreg = Vec::new();
+        let mut ts = 1_000_000i64;
+        for i in 0..80i64 {
+            ts += 1_000 + (i % 5) * 137;
+            let v = ((i * 37 - 500) as f64) / 10_000.0;
+            irreg.push(SampleRef {
+                ts,
+                bits: v.to_bits(),
+                detail: &detail_bytes,
+            });
+        }
+        let mut buf = Vec::new();
+        encode(&irreg, &mut buf, &mut words).unwrap();
+        assert_ne!(buf[0] & SCALED_DOD, 0);
+        assert_ne!(buf[0] & DETAIL, 0);
+        assert_ne!(buf[0] & IRREGULAR, 0);
+        let mut pts = Vec::new();
+        decode(&buf, irreg[10].ts, irreg[50].ts, &mut pts).unwrap();
+        assert_eq!(pts.len(), 41);
+        for (got, want) in pts.iter().zip(&irreg[10..=50]) {
+            assert_eq!(
+                (got.ts, got.bits, got.detail.as_ref()),
+                (want.ts, want.bits, want.detail)
+            );
+        }
+
+        // 3. Special IEEE-754 bit patterns (-0.0, NaN, StaleNaN, +/-Inf, 0.1+0.2, subnormal)
+        //    must be rejected by SCALED_DOD and preserved bit-exact via fallback.
+        for special in [
+            (-0.0_f64).to_bits(),
+            f64::NAN.to_bits(),
+            kernel::STALE_BITS,
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            (0.1_f64 + 0.2_f64).to_bits(),
+            f64::from_bits(1).to_bits(),
+        ] {
+            let mut mixed: Vec<SampleRef<'_>> = (0..32i64)
+                .map(|i| SampleRef::float(1000 + i * 1000, (i as f64) * 0.25))
+                .collect();
+            mixed[15] = SampleRef {
+                ts: 1000 + 15 * 1000,
+                bits: special,
+                detail: &[],
+            };
+            let mut encoded = Vec::new();
+            encode(&mixed, &mut encoded, &mut words).unwrap();
+            assert_eq!(
+                encoded[0] & SCALED_DOD,
+                0,
+                "special bits {special:#018x} must not use SCALED_DOD"
+            );
+            let mut out = Vec::new();
+            decode(&encoded, i64::MIN, i64::MAX, &mut out).unwrap();
+            assert_eq!(out.len(), mixed.len());
+            for (got, want) in out.iter().zip(&mixed) {
+                assert_eq!(
+                    got.bits, want.bits,
+                    "bit mismatch for special {special:#018x}"
+                );
             }
         }
     }

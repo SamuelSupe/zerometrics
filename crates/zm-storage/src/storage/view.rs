@@ -332,7 +332,7 @@ impl Snapshot {
                 break;
             }
             scratch.clear();
-            self.core.blocks.visit_pages(
+            self.core.blocks.visit_pages_seq(
                 s,
                 &ids,
                 i64::MIN,

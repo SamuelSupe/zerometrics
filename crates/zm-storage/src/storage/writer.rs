@@ -183,6 +183,7 @@ pub(super) struct Writer {
     wal: Journal,
     defs: Journal,
     defs_synced: u64,
+    defs_compacted_series: usize,
     number: u64,
     last: PagedLast,
     records: wal::Encoder,
@@ -219,6 +220,7 @@ impl Writer {
             wal,
             defs,
             defs_synced,
+            defs_compacted_series: 0,
             number,
             last,
             records: wal::Encoder::default(),
@@ -238,7 +240,7 @@ impl Writer {
     }
 
     pub(super) fn sync(&mut self) -> Result<()> {
-        if self.core.stats.defs_durable.load(Acquire) < self.defs.length {
+        if self.defs_synced < self.defs.length {
             self.defs.sync()?;
             self.core
                 .stats
@@ -257,9 +259,43 @@ impl Writer {
         Ok(())
     }
 
+    fn maybe_compact_series_log(&mut self) -> Result<()> {
+        const MIN_COMPACT_BYTES: u64 = 128 * 1024;
+        let series = self.last.len();
+        if self.core.replicated
+            || self.core.exporting.load(Acquire)
+            || self.defs.length < MIN_COMPACT_BYTES
+            || self.defs_compacted_series >= series
+        {
+            return Ok(());
+        }
+        let before = self.defs.length;
+        let compacted = dictionary::compact(
+            &self.core.config.data_dir,
+            &self.core.catalog,
+            series,
+            self.core.config.identity.as_ref(),
+        )?;
+        let after = compacted.length;
+        self.defs = compacted;
+        self.defs_synced = after;
+        self.defs_compacted_series = series;
+        self.core.stats.defs_durable.store(after, Release);
+        tracing::info!(
+            series,
+            before_bytes = before,
+            after_bytes = after,
+            "compacted series.log"
+        );
+        Ok(())
+    }
+
     fn rotate(&mut self, explicit: bool) -> Result<u64> {
         let start = Instant::now();
         self.sync()?;
+        if explicit {
+            self.maybe_compact_series_log()?;
+        }
         if self.core.view.read().limit == 0 {
             if explicit {
                 self.core.compact_l0_epoch.fetch_add(1, Release);

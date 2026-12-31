@@ -286,6 +286,48 @@ impl Journal {
         self.frames += 1;
         Ok(())
     }
+    pub(super) fn create_temp(
+        path: &Path,
+        magic: [u8; 4],
+        identity: Option<&crate::tenant::Identity>,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Self {
+            file,
+            magic,
+            length: 0,
+            frames: 0,
+            domain: domain(identity),
+        })
+    }
+
+    pub(super) fn open_existing(
+        path: &Path,
+        magic: [u8; 4],
+        identity: Option<&crate::tenant::Identity>,
+        length: u64,
+        frames: u64,
+    ) -> Result<Self> {
+        let file = OpenOptions::new().read(true).append(true).open(path)?;
+        Ok(Self {
+            file,
+            magic,
+            length,
+            frames,
+            domain: domain(identity),
+        })
+    }
+
+    pub(super) fn sync_all(&self) -> Result<()> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
     pub fn sync(&self) -> Result<()> {
         #[cfg(feature = "fault-injection")]
         if self.magic == SERIES && std::env::var_os("ZM_TEST_FAIL_SERIES_SYNC").is_some() {

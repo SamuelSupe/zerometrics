@@ -133,9 +133,10 @@ pub(super) fn checkpoint_paced(
 
 const L0_FAN_IN: usize = 4;
 const FAN_IN: usize = 6;
+const L0_COMPACT_ALL_CAP: usize = 16;
 const L0_SIZE_MERGE_BYTES: u64 = 512 * 1024 * 1024;
 const L0_IDLE_TRANSCODE_BYTES: u64 = 512 * 1024;
-const IDLE_COMPACT_MS: i64 = 1_500;
+const IDLE_COMPACT_MS: i64 = 3_000;
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 fn eligible(s: &Segment, level: u8, late: bool) -> bool {
@@ -148,10 +149,15 @@ fn l0_compact_group(
     compact_l0: bool,
     allow_zstd: bool,
 ) -> Option<Vec<Arc<Segment>>> {
+    let cap = if compact_l0 {
+        L0_COMPACT_ALL_CAP
+    } else {
+        FAN_IN
+    };
     let group: Vec<_> = parts
         .iter()
         .filter(|s| eligible(s, 0, late))
-        .take(FAN_IN)
+        .take(cap)
         .cloned()
         .collect();
     if group.is_empty() {
@@ -177,8 +183,9 @@ fn l0_compact_group(
 }
 
 /// Include in-flight groups until the manifest transaction actually commits.
-/// Matches `next_group_for` exactly so `status/tsdb` reflects pending Zstd compaction.
-pub(super) fn backlog_for(core: &Core, parts: &[Arc<Segment>]) -> (u64, u64) {
+/// Matches `next_group_for` so `status/tsdb` reflects pending Zstd compaction.
+pub(super) fn backlog_for(core: &Core, state: &super::view::Published) -> (u64, u64) {
+    let parts = &state.segments;
     let now = super::now_ms();
     let compact_l0 = core.compact_l0_epoch.load(Acquire) > core.compact_l0_done.load(Acquire);
     let allow_zstd = core.config.segment_compression.use_zstd(1);
@@ -226,15 +233,22 @@ pub(super) fn next_group(parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
     next_group_with(parts, false, false)
 }
 
-pub(super) fn next_group_for(core: &Core, parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
+pub(super) fn next_group_for(
+    core: &Core,
+    state: &super::view::Published,
+) -> Option<Vec<Arc<Segment>>> {
+    let has_frozen = !state.frozen.is_empty();
     let epoch = core.compact_l0_epoch.load(Acquire);
     let done = core.compact_l0_done.load(Acquire);
     let last_write = core.stats.last_write_ms.load(Relaxed);
     let idle = last_write > 0 && super::now_ms().saturating_sub(last_write) >= IDLE_COMPACT_MS;
-    let compact_l0 = epoch > done || idle;
+    // Wait for any in-flight checkpoint seal (`state.frozen`) to publish before firing
+    // explicit or write-idle L0 compaction so all pending L0 segments merge together into
+    // a single clustered Zstd L1 segment instead of being transcoded one by one.
+    let compact_l0 = !has_frozen && (epoch > done || idle);
     let allow_zstd = core.config.segment_compression.use_zstd(1);
-    let group = next_group_with(parts, compact_l0, allow_zstd);
-    if group.is_none() && epoch > done {
+    let group = next_group_with(&state.segments, compact_l0, allow_zstd);
+    if group.is_none() && !has_frozen && epoch > done {
         core.compact_l0_done.fetch_max(epoch, Release);
     }
     group
@@ -275,7 +289,7 @@ pub(super) fn compactions(core: Arc<Core>, rx: Receiver<()>) {
             if core.stopping.load(Relaxed) {
                 return;
             }
-            let Some(group) = next_group_for(&core, &core.view.read().segments) else {
+            let Some(group) = next_group_for(&core, &core.view.read()) else {
                 break;
             };
             if let Err(error) = compact(&core, &group, 0) {

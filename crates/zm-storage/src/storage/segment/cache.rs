@@ -13,6 +13,7 @@ use crate::storage::{Stats, floats::Column};
 use anyhow::Result;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::{
     collections::VecDeque,
     sync::{
@@ -295,7 +296,9 @@ impl Blocks {
         decoded.ok_or_else(|| crate::storage::floats::Unsupported.into())
     }
 
-    /// Unified Segment-Major cached page scanner with coalesced cold `pread` + `posix_fadvise`.
+    /// Unified Segment-Major cached page scanner with coalesced cold `pread`,
+    /// `posix_fadvise` lookahead, and parallel Rayon CRC/decompression for multi-page
+    /// cold spans (outside all cache shard locks).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::storage) fn visit_pages(
         &self,
@@ -306,6 +309,40 @@ impl Blocks {
         buf: &mut Buffers,
         stats: &Stats,
         check: &impl Fn() -> Result<()>,
+        on_page: impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_pages_inner(seg, ids, lo, hi, buf, stats, check, true, on_page)
+    }
+
+    /// Strictly sequential variant of `visit_pages` for callers holding locks
+    /// (such as `Writer::commit` -> `Snapshot::latest_for_write`), ensuring Rayon
+    /// is never invoked while any write/catalog lock is held.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::storage) fn visit_pages_seq(
+        &self,
+        seg: &Segment,
+        ids: &[u32],
+        lo: i64,
+        hi: i64,
+        buf: &mut Buffers,
+        stats: &Stats,
+        check: &impl Fn() -> Result<()>,
+        on_page: impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_pages_inner(seg, ids, lo, hi, buf, stats, check, false, on_page)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_pages_inner(
+        &self,
+        seg: &Segment,
+        ids: &[u32],
+        lo: i64,
+        hi: i64,
+        buf: &mut Buffers,
+        stats: &Stats,
+        check: &impl Fn() -> Result<()>,
+        allow_parallel: bool,
         mut on_page: impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
     ) -> Result<()> {
         let mut plan = std::mem::take(&mut buf.plan);
@@ -351,6 +388,7 @@ impl Blocks {
                 let mut span_end = span_start + idx_i.packed as u64;
                 buf.cached_scratch.clear();
                 buf.cached_scratch.push(None);
+                let mut miss_count = 1usize;
                 let mut j = i + 1;
                 let mut last_miss_j = j;
                 while j < total {
@@ -365,6 +403,7 @@ impl Blocks {
                         buf.cached_scratch.push(Some(cached));
                     } else {
                         buf.cached_scratch.push(None);
+                        miss_count += 1;
                         span_end = new_end;
                         last_miss_j = j + 1;
                     }
@@ -384,25 +423,66 @@ impl Blocks {
                 buf.io_buf.resize(span_len, 0);
                 seg.read_local_range(span_start, &mut buf.io_buf[..span_len])?;
 
-                // Process `i..j` in exact ascending page order.
-                let cached_slots = std::mem::take(&mut buf.cached_scratch);
+                // Decompress & CRC-verify multi-page cold spans in parallel outside all locks.
+                let mut cached_slots = std::mem::take(&mut buf.cached_scratch);
                 let iter_res = (|| -> Result<()> {
-                    for (offset_idx, slot) in cached_slots.iter().enumerate() {
-                        let hit_m = &plan.pages[i + offset_idx];
-                        let idx_m = &seg.pages[hit_m.page_idx];
-                        let page = if let Some(hit) = slot {
-                            stats.query_block_hits.fetch_add(1, Relaxed);
-                            hit.clone()
-                        } else {
-                            let off = (idx_m.offset - span_start) as usize;
-                            let packed = &buf.io_buf[off..off + idx_m.packed as usize];
-                            let mut raw = Vec::new();
-                            seg.decompress_page(idx_m, packed, &mut raw)?;
-                            let p = Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
-                            stats.query_block_misses.fetch_add(1, Relaxed);
-                            self.insert_page((seg.cache_id, idx_m.offset), p)
-                        };
-                        on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+                    let parallel_min = if seg.is_zstd() { 4 } else { 8 };
+                    if allow_parallel && miss_count >= parallel_min {
+                        let io_slice = &buf.io_buf[..span_len];
+                        let miss_indices: Vec<usize> = cached_slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(offset_idx, slot)| slot.is_none().then_some(offset_idx))
+                            .collect();
+                        let decoded: Vec<(usize, Arc<CachedPage>)> = miss_indices
+                            .into_par_iter()
+                            .map(|offset_idx| -> Result<(usize, Arc<CachedPage>)> {
+                                let hit_m = &plan.pages[i + offset_idx];
+                                let idx_m = &seg.pages[hit_m.page_idx];
+                                let off = (idx_m.offset - span_start) as usize;
+                                let packed = &io_slice[off..off + idx_m.packed as usize];
+                                let mut raw = Vec::new();
+                                seg.decompress_page(idx_m, packed, &mut raw)?;
+                                let page =
+                                    Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
+                                Ok((offset_idx, page))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        // Install newly decompressed pages into Blocks sequentially & deliver in order.
+                        let mut dec_iter = decoded.into_iter().peekable();
+                        for (offset_idx, slot) in cached_slots.iter_mut().enumerate() {
+                            let hit_m = &plan.pages[i + offset_idx];
+                            let idx_m = &seg.pages[hit_m.page_idx];
+                            let page = if let Some(hit) = slot.as_ref() {
+                                stats.query_block_hits.fetch_add(1, Relaxed);
+                                hit.clone()
+                            } else {
+                                let (idx_check, p) = dec_iter.next().expect("decoded miss count");
+                                debug_assert_eq!(idx_check, offset_idx);
+                                stats.query_block_misses.fetch_add(1, Relaxed);
+                                self.insert_page((seg.cache_id, idx_m.offset), p)
+                            };
+                            on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+                        }
+                    } else {
+                        for (offset_idx, slot) in cached_slots.iter().enumerate() {
+                            let hit_m = &plan.pages[i + offset_idx];
+                            let idx_m = &seg.pages[hit_m.page_idx];
+                            let page = if let Some(hit) = slot {
+                                stats.query_block_hits.fetch_add(1, Relaxed);
+                                hit.clone()
+                            } else {
+                                let off = (idx_m.offset - span_start) as usize;
+                                let packed = &buf.io_buf[off..off + idx_m.packed as usize];
+                                let mut raw = Vec::new();
+                                seg.decompress_page(idx_m, packed, &mut raw)?;
+                                let p =
+                                    Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
+                                stats.query_block_misses.fetch_add(1, Relaxed);
+                                self.insert_page((seg.cache_id, idx_m.offset), p)
+                            };
+                            on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+                        }
                     }
                     Ok(())
                 })();

@@ -709,3 +709,178 @@ async fn sub_ns_to_plain_transition_clears_special_across_checkpoint_wal_and_evi
         );
     }
 }
+
+#[tokio::test]
+async fn parallel_cold_zstd_decompress_and_series_log_compaction_on_explicit_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        wal: WalMode::Async,
+        segment_compression: SegmentCompression::Auto,
+        query_block_cache_mib: 64,
+        expected_series: 12_000,
+        ..Default::default()
+    };
+    let base_ts = 1_700_000_000_000i64;
+    let total_series = 6_000u32;
+
+    // 0. Direct test of dictionary::append chunking > 4 MiB raw payload into compressed Zstd frames.
+    {
+        let dict_dir = tempfile::tempdir().unwrap();
+        let mut raw = Vec::with_capacity(5 << 20);
+        let mut kbuf = Vec::new();
+        for i in 0..45_000u32 {
+            let host = format!("host-prod-us-east-1-compute-node-{i:06}");
+            let svc = format!("svc-{:02}", i % 20);
+            kbuf.clear();
+            crate::model::encode_key(
+                &mut [
+                    (NAME, "uhc_client_requests_total"),
+                    ("cluster", "prod-us-east-1"),
+                    ("env", "prod"),
+                    ("service", &svc),
+                    ("instance", &host),
+                ],
+                &mut kbuf,
+            )
+            .unwrap();
+            dictionary::define(&mut raw, &kbuf);
+        }
+        assert!(raw.len() > (4 << 20), "raw payload must exceed 4 MiB");
+        let mut log =
+            journal::Journal::new(dict_dir.path(), "series.log", journal::SERIES).unwrap();
+        dictionary::append(&mut log, &raw, true).unwrap();
+        log.sync().unwrap();
+        assert!(
+            log.length < (raw.len() as u64) / 4,
+            "large >4 MiB dictionary batch must stay Zstd-compressed: raw={}, on_disk={}",
+            raw.len(),
+            log.length
+        );
+        assert!(log.frames >= 2, "must chunk >4 MiB batch across frames");
+        drop(log);
+        let (cat, _) = dictionary::open(dict_dir.path(), 45_000, false, false, None).unwrap();
+        assert_eq!(cat.len(), 45_000);
+    }
+
+    // 1. Write 6,000 series across many tiny 2-series batches (creating many small frames
+    //    and > 128 KiB series.log) across 2 checkpoints (2 L0 segments merging into 1 L1 Zstd
+    //    segment with >= 4 Zstd pages) with varied decimal-scaled values.
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        let mut s = 0u32;
+        while s < total_series {
+            let mut b = Batch::default();
+            for _ in 0..2 {
+                if s >= total_series {
+                    break;
+                }
+                let svc = format!("svc-{:02}", s % 15);
+                let host = format!(
+                    "host-prod-us-east-1-compute-node-{s:06}-w{:04x}",
+                    s.wrapping_mul(2654435761) & 0xffff
+                );
+                let k = b
+                    .key(&mut [
+                        (NAME, "http_request_duration_seconds_bucket"),
+                        ("env", "prod"),
+                        ("cluster", "prod-us-east-1"),
+                        ("region", "us-east-1"),
+                        ("service", &svc),
+                        ("instance", &host),
+                        ("le", if s.is_multiple_of(2) { "0.1" } else { "0.5" }),
+                    ])
+                    .unwrap();
+                for t in 0..120i64 {
+                    let h = ((s as u64).wrapping_mul(6364136223846793005)
+                        ^ (t as u64).wrapping_mul(1442695040888963407))
+                        % 100_000;
+                    let v = (h as f64) / 100.0;
+                    b.push(k, SampleRef::float(base_ts + t * 15_000, v))
+                        .unwrap();
+                }
+                s += 1;
+            }
+            db.write_at(b, base_ts + 3_000_000).await.unwrap();
+        }
+        let defs_before = fs::metadata(dir.path().join("series.log")).unwrap().len();
+        assert!(
+            defs_before >= 128 * 1024,
+            "expected >= 128 KiB pre-compaction series.log, got {defs_before}"
+        );
+        db.checkpoint().await.unwrap();
+        // Wait for single L1 Zstd compaction to complete.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let o = db.overview();
+                if o.merges > 0 && o.merge_pending_bytes == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("L1 Zstd compaction timed out");
+        let defs_after = fs::metadata(dir.path().join("series.log")).unwrap().len();
+        assert!(
+            defs_after < defs_before,
+            "explicit checkpoint must compact series.log: before={defs_before}, after={defs_after}"
+        );
+        let snap = db.snapshot();
+        assert_eq!(snap.state.segments.len(), 1);
+        assert!(snap.state.segments[0].is_zstd());
+        assert!(
+            snap.state.segments[0].pages.len() >= 4,
+            "need >= 4 Zstd pages to exercise parallel cold decompression"
+        );
+    }
+
+    // 2. Reopen cold (empty Blocks cache) and query ALL 6,000 series to exercise
+    //    parallel Rayon Zstd page decompression inside Blocks::visit_pages.
+    let reopened = Database::open(cfg.clone()).unwrap();
+    assert_eq!(reopened.snapshot().series_count(), total_series as usize);
+    let all_ids: Vec<u32> = (0..total_series).collect();
+    let mut budget = 256 << 20;
+    let spans = reopened
+        .snapshot()
+        .float_spans(&all_ids, base_ts, base_ts + 3_000_000, &mut budget, || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(spans.len(), total_series as usize);
+    assert!(reopened.stats().query_block_misses.load(Relaxed) >= 4);
+    for (s, slot) in spans.iter().enumerate() {
+        let sp = slot.as_ref().unwrap();
+        assert_eq!(sp.len(), 120);
+        let h0 = ((s as u64).wrapping_mul(6364136223846793005)) % 100_000;
+        let h_last = ((s as u64).wrapping_mul(6364136223846793005)
+            ^ 119u64.wrapping_mul(1442695040888963407))
+            % 100_000;
+        assert_eq!(sp.word(0), ((h0 as f64) / 100.0).to_bits());
+        assert_eq!(sp.word(119), ((h_last as f64) / 100.0).to_bits());
+    }
+
+    // 3. Append a brand-new series after series.log compaction, reopen, and verify durability.
+    let mut b_new = Batch::default();
+    let k_new = b_new
+        .key(&mut [(NAME, "post_compact_metric"), ("id", "new-1")])
+        .unwrap();
+    b_new
+        .push(k_new, SampleRef::float(base_ts + 2_000_000, 42.5))
+        .unwrap();
+    reopened.write_at(b_new, base_ts + 3_000_000).await.unwrap();
+    drop(reopened);
+
+    let reopened2 = Database::open(cfg).unwrap();
+    assert_eq!(
+        reopened2.snapshot().series_count(),
+        total_series as usize + 1
+    );
+    let last_id = total_series;
+    let rows = reopened2
+        .snapshot()
+        .raw(&[last_id], base_ts, base_ts + 3_000_000)
+        .unwrap();
+    assert_eq!(rows[0].len(), 1);
+    assert_eq!(rows[0][0].value(), 42.5);
+}

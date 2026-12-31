@@ -1,11 +1,12 @@
-use super::journal::{Journal, RawFrame, SERIES, le_u32};
+use super::journal::{Journal, RawFrame, SERIES, le_u32, sync_dir};
 use crate::{
     catalog::{Catalog, ID_SHARDS, IndexImage, id_shard_index},
     model::{self, Metadata, SeriesId, fingerprint},
 };
 use anyhow::{Context, Result, ensure};
+use parking_lot::RwLock;
 use rayon::prelude::*;
-use std::{io::Write, path::Path};
+use std::{cell::RefCell, io::Write, path::Path};
 
 const INDEX: &str = "postings.idx";
 
@@ -14,21 +15,200 @@ const INDEX: &str = "postings.idx";
 const PACKED_LZ4: &[u8; 6] = b"\0\0\xff\xff\xff\xff";
 const PACKED_ZSTD: &[u8; 6] = b"\0\0\xff\xff\xff\xfe";
 const MAX_PACKED_INPUT: usize = 4 << 20;
+const COMPACT_SLAB_BYTES: usize = 4 << 20;
+const COMPACT_LOCK_CHUNK: usize = 8192;
+const COMPACT_ZSTD_LEVEL: i32 = 3;
 
-pub fn append(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
+thread_local! {
+    static DICT_CCTX: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+    static DICT_DCTX: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+fn zstd_compress_frame(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    let mut buf = Vec::with_capacity(10 + bound);
+    buf.extend_from_slice(PACKED_ZSTD);
+    buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    buf.resize(10 + bound, 0);
+    let n = if level == 1 {
+        DICT_CCTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cctx = match slot.as_mut() {
+                Some(c) => c,
+                None => slot
+                    .insert(zstd::bulk::Compressor::new(1).context("zstd dict compressor init")?),
+            };
+            cctx.compress_to_buffer(raw, &mut buf[10..])
+                .context("zstd dictionary compression failed")
+        })?
+    } else {
+        zstd::bulk::compress_to_buffer(raw, &mut buf[10..], level)
+            .context("zstd dictionary compression failed")?
+    };
+    buf.truncate(10 + n);
+    Ok(buf)
+}
+
+fn append_chunk(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
     if indexed && (256..=MAX_PACKED_INPUT).contains(&raw.len()) {
-        let bound = zstd::zstd_safe::compress_bound(raw.len());
-        let mut buf = Vec::with_capacity(10 + bound);
-        buf.extend_from_slice(PACKED_ZSTD);
-        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        buf.resize(10 + bound, 0);
-        let n = zstd::bulk::compress_to_buffer(raw, &mut buf[10..], 1)
-            .context("zstd dictionary compression failed")?;
-        if n + 10 < raw.len() {
-            return log.append(&buf[..n + 10]);
+        let packed = zstd_compress_frame(raw, 1)?;
+        if packed.len() < raw.len() {
+            return log.append(&packed);
         }
     }
     log.append(raw)
+}
+
+/// Append dictionary records, splitting payloads > `MAX_PACKED_INPUT` along record
+/// boundaries so large batches stay Zstd-compressed instead of falling back to raw bytes.
+pub fn append(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
+    if !indexed || raw.len() <= MAX_PACKED_INPUT {
+        return append_chunk(log, raw, indexed);
+    }
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw.len() - pos < 2 {
+            break;
+        }
+        let n = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        let rec_len = if n == 0 {
+            if raw.len() - pos < 6 {
+                break;
+            }
+            6 + le_u32(&raw[pos + 2..]) as usize
+        } else {
+            2 + n
+        };
+        if pos + rec_len > raw.len() {
+            break;
+        }
+        if pos > start && (pos - start) + rec_len > MAX_PACKED_INPUT {
+            append_chunk(log, &raw[start..pos], indexed)?;
+            start = pos;
+        }
+        pos += rec_len;
+    }
+    if start < raw.len() {
+        append_chunk(log, &raw[start..], indexed)?;
+    }
+    Ok(())
+}
+
+/// Atomically compact standalone `series.log` into 4 MiB Zstd-3 frames while preserving
+/// exact `0..series` registration order, `key_crc`, domain binding, and all metadata.
+/// Holds `cat_lock.read()` only for short sequential chunks and runs Zstd compression in
+/// parallel outside all locks.
+pub(super) fn compact(
+    dir: &Path,
+    cat_lock: &RwLock<Catalog>,
+    series: usize,
+    identity: Option<&crate::tenant::Identity>,
+) -> Result<Journal> {
+    let mut slabs: Vec<Vec<u8>> = Vec::new();
+    let mut cur = Vec::with_capacity(COMPACT_SLAB_BYTES.min(series.saturating_mul(160).max(4096)));
+    let mut key_buf = Vec::with_capacity(256);
+    let mut id = 0usize;
+    while id < series {
+        let end = (id + COMPACT_LOCK_CHUNK).min(series);
+        let cat = cat_lock.read();
+        for sid in id..end {
+            key_buf.clear();
+            cat.key_into(sid as SeriesId, &mut key_buf);
+            let rec_len = 2 + key_buf.len();
+            if !cur.is_empty() && cur.len() + rec_len > COMPACT_SLAB_BYTES {
+                slabs.push(std::mem::take(&mut cur));
+                cur.reserve(COMPACT_SLAB_BYTES);
+            }
+            define(&mut cur, &key_buf);
+        }
+        id = end;
+    }
+    {
+        let cat = cat_lock.read();
+        for (name, meta) in &cat.metadata {
+            let mut mrec = Vec::new();
+            metadata(&mut mrec, name, meta)?;
+            if !cur.is_empty() && cur.len() + mrec.len() > COMPACT_SLAB_BYTES {
+                slabs.push(std::mem::take(&mut cur));
+            }
+            cur.extend_from_slice(&mrec);
+        }
+    }
+    if !cur.is_empty() {
+        slabs.push(cur);
+    }
+
+    // Compress all 4 MiB slabs in parallel with Zstd level 3 (reusing Compressor per worker).
+    let frames: Vec<Vec<u8>> = if slabs.len() >= 2 {
+        slabs
+            .into_par_iter()
+            .map_init(
+                || None::<zstd::bulk::Compressor<'static>>,
+                |cctx, raw| -> Result<Vec<u8>> {
+                    if (256..=MAX_PACKED_INPUT).contains(&raw.len()) {
+                        let comp = match cctx {
+                            Some(c) => c,
+                            None => cctx.insert(
+                                zstd::bulk::Compressor::new(COMPACT_ZSTD_LEVEL)
+                                    .context("zstd dict compressor init")?,
+                            ),
+                        };
+                        let bound = zstd::zstd_safe::compress_bound(raw.len());
+                        let mut buf = Vec::with_capacity(10 + bound);
+                        buf.extend_from_slice(PACKED_ZSTD);
+                        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                        buf.resize(10 + bound, 0);
+                        let n = comp
+                            .compress_to_buffer(&raw, &mut buf[10..])
+                            .context("zstd dictionary compaction failed")?;
+                        if 10 + n < raw.len() {
+                            buf.truncate(10 + n);
+                            return Ok(buf);
+                        }
+                    }
+                    Ok(raw)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        slabs
+            .into_iter()
+            .map(|raw| -> Result<Vec<u8>> {
+                if (256..=MAX_PACKED_INPUT).contains(&raw.len()) {
+                    let packed = zstd_compress_frame(&raw, COMPACT_ZSTD_LEVEL)?;
+                    if packed.len() < raw.len() {
+                        return Ok(packed);
+                    }
+                }
+                Ok(raw)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let tmp = dir.join(".series.log.compact.tmp");
+    let dst = dir.join("series.log");
+    let result = (|| -> Result<(u64, u64)> {
+        let mut j = Journal::create_temp(&tmp, SERIES, identity)?;
+        for frame in &frames {
+            j.append(frame)?;
+        }
+        j.sync_all()?;
+        let (len, count) = (j.length, j.frames);
+        drop(j);
+        std::fs::rename(&tmp, &dst)?;
+        sync_dir(dir)?;
+        Ok((len, count))
+    })();
+    match result {
+        Ok((len, count)) => Journal::open_existing(&dst, SERIES, identity, len, count),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 fn unpack_owned(frame: Vec<u8>) -> Result<Vec<u8>> {
@@ -47,8 +227,17 @@ fn unpack_owned(frame: Vec<u8>) -> Result<Vec<u8>> {
     );
     let mut unpacked = vec![0u8; n];
     let got = if zstd {
-        zstd::bulk::decompress_to_buffer(&frame[10..], &mut unpacked)
-            .context("zstd dictionary decompression failed")?
+        DICT_DCTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let dctx = match slot.as_mut() {
+                Some(d) => d,
+                None => slot.insert(
+                    zstd::bulk::Decompressor::new().context("zstd dict decompressor init")?,
+                ),
+            };
+            dctx.decompress_to_buffer(&frame[10..], &mut unpacked)
+                .context("zstd dictionary decompression failed")
+        })?
     } else {
         lz4_flex::block::decompress_into(&frame[10..], &mut unpacked)?
     };

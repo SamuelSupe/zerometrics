@@ -113,8 +113,7 @@ impl super::Database {
         let s = &core.stats;
         let v = core.view.read();
         let head = v.head.read();
-        let (merge_pending_bytes, merge_oldest_ms) =
-            super::maintenance::backlog_for(core, &v.segments);
+        let (merge_pending_bytes, merge_oldest_ms) = super::maintenance::backlog_for(core, &v);
         Overview {
             merge_pending_bytes,
             merge_oldest_ms,
