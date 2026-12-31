@@ -1,77 +1,73 @@
-//! Compact interned arena for canonical series keys.
-//! Compresses typical multi-million-series catalogs ~10-14x in RAM by interning
-//! repeated `[u16 klen][u16 vlen][k][v]` label entries up to a bounded cap.
+//! Compact zero-duplicate canonical series key arena.
+//!
+//! Each canonical series key is encoded as a varint sequence of `(NameId, ValueId)`
+//! pairs in canonical label-name byte order. All raw UTF-8 label name and value bytes
+//! live once in `Catalog`'s unified [`StringPool`]s — completely eliminating the
+//! `MAX_INTERNED_PAIRS` cliff and duplicate string copies across `Keys` and `Values`.
+use super::arena::StringPool;
+use super::{NameId, ValueId};
 use crate::model::{SeriesId, fingerprint};
-use hashbrown::HashTable;
+use anyhow::{Result, ensure};
 use smallvec::SmallVec;
-use std::hash::BuildHasher;
 
-const ARENA_PAGE: usize = 4 * 1024 * 1024;
-const MAX_INTERNED_PAIRS: usize = 262_144;
-const MAX_INTERNED_ENTRY_LEN: usize = 256;
+const ARENA_PAGE_SHIFT: usize = 22;
+const ARENA_PAGE: usize = 1 << ARENA_PAGE_SHIFT;
+const ARENA_PAGE_MASK: usize = ARENA_PAGE - 1;
+
+const PREV_CACHE_SLOTS: usize = 16;
 
 /// Stack-allocated canonical series key buffer (zero heap allocation for keys <= 256 bytes).
 pub type KeyBytes = SmallVec<[u8; 256]>;
+pub(super) type PushPairs = SmallVec<[(NameId, ValueId, bool); 16]>;
 
-#[derive(Default)]
-struct PairTable {
-    bytes: Vec<u8>,
-    spans: Vec<u64>,
-    map: HashTable<u32>,
-    hasher: foldhash::fast::RandomState,
-    capped: bool,
+/// Fast prefix-tag varint encoding for dense `u32` IDs (1B `< 128`, 2B `< 16,512`,
+/// 3B `< 4,210,816`, 5B full `u32::MAX` — unbounded with zero cap).
+#[inline(always)]
+fn encode_u32(v: u32, out: &mut Vec<u8>) {
+    if v < 128 {
+        out.push(v as u8);
+    } else if v < 128 + 16_384 {
+        let d = v - 128;
+        out.push(0x80 | ((d >> 8) as u8));
+        out.push(d as u8);
+    } else if v < 128 + 16_384 + (63 << 16) {
+        let d = v - (128 + 16_384);
+        out.push(0xC0 + ((d >> 16) as u8));
+        out.push((d >> 8) as u8);
+        out.push(d as u8);
+    } else {
+        out.push(0xFF);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
-impl PairTable {
-    #[inline]
-    fn get(&self, id: u32) -> &[u8] {
-        let span = self.spans[id as usize];
-        let off = (span >> 16) as usize;
-        let len = (span & 0xFFFF) as usize;
-        &self.bytes[off..off + len]
-    }
-
-    #[inline]
-    fn intern(&mut self, entry: &[u8]) -> Option<u32> {
-        if entry.len() > MAX_INTERNED_ENTRY_LEN {
-            return None;
-        }
-        let hash = self.hasher.hash_one(entry);
-        let bytes = &self.bytes;
-        let spans = &self.spans;
-        let hasher = &self.hasher;
-        let slice_of = |id: u32| -> &[u8] {
-            let span = spans[id as usize];
-            let off = (span >> 16) as usize;
-            &bytes[off..off + (span & 0xFFFF) as usize]
-        };
-        if let Some(&id) = self.map.find(hash, |&id| slice_of(id) == entry) {
-            return Some(id);
-        }
-        if self.spans.len() >= MAX_INTERNED_PAIRS {
-            self.capped = true;
-            return None;
-        }
-        let id = self.spans.len() as u32;
-        let off = self.bytes.len();
-        self.bytes.extend_from_slice(entry);
-        self.spans.push(((off as u64) << 16) | (entry.len() as u64));
-        let bytes = &self.bytes;
-        let spans = &self.spans;
-        self.map.insert_unique(hash, id, |&existing| {
-            let span = spans[existing as usize];
-            let off = (span >> 16) as usize;
-            hasher.hash_one(&bytes[off..off + (span & 0xFFFF) as usize])
-        });
-        Some(id)
+#[inline(always)]
+fn decode_u32(enc: &[u8], i: &mut usize) -> u32 {
+    let b0 = enc[*i];
+    if b0 < 0x80 {
+        *i += 1;
+        b0 as u32
+    } else if b0 < 0xC0 {
+        let v = 128 + ((((b0 & 0x3F) as u32) << 8) | enc[*i + 1] as u32);
+        *i += 2;
+        v
+    } else if b0 < 0xFF {
+        let v = (128 + 16_384)
+            + ((((b0 - 0xC0) as u32) << 16) | ((enc[*i + 1] as u32) << 8) | (enc[*i + 2] as u32));
+        *i += 3;
+        v
+    } else {
+        let v = u32::from_le_bytes([enc[*i + 1], enc[*i + 2], enc[*i + 3], enc[*i + 4]]);
+        *i += 5;
+        v
     }
 }
 
 pub(super) struct Keys {
     pages: Vec<Vec<u8>>,
     spans: Vec<u64>,
-    pairs: PairTable,
-    prev_ids: [u32; 8],
+    prev_pairs: [(NameId, ValueId); PREV_CACHE_SLOTS],
+    prev_len: usize,
     scratch: Vec<u8>,
 }
 
@@ -80,8 +76,8 @@ impl Default for Keys {
         Self {
             pages: Vec::new(),
             spans: Vec::new(),
-            pairs: PairTable::default(),
-            prev_ids: [u32::MAX; 8],
+            prev_pairs: [(u32::MAX, u32::MAX); PREV_CACHE_SLOTS],
+            prev_len: 0,
             scratch: Vec::new(),
         }
     }
@@ -105,49 +101,74 @@ impl Keys {
         self.spans.is_empty()
     }
 
-    pub(super) fn push(&mut self, key: &[u8]) {
+    /// Encode a canonical key into `(NameId, ValueId)` varints, interning any new
+    /// label names/values once in `names`/`values`. Optionally emits `(nid, vid, val_is_new)`
+    /// triples into `out_pairs` so live `Catalog::insert` can update postings without re-decoding.
+    pub(super) fn push(
+        &mut self,
+        key: &[u8],
+        names: &mut StringPool,
+        values: &mut StringPool,
+        mut out_pairs: Option<&mut PushPairs>,
+        mut on_new_name: impl FnMut(NameId, &StringPool),
+    ) -> Result<()> {
         self.scratch.clear();
+        if let Some(pairs) = out_pairs.as_deref_mut() {
+            pairs.clear();
+        }
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < key.len() {
+            ensure!(key.len() - pos >= 4, "truncated canonical key header");
             let klen = u16::from_le_bytes([key[pos], key[pos + 1]]) as usize;
             let vlen = u16::from_le_bytes([key[pos + 2], key[pos + 3]]) as usize;
-            let entry_len = 4 + klen + vlen;
-            let entry = &key[pos..pos + entry_len];
-            pos += entry_len;
-            // Fast path: consecutive scraped series typically share 80%+ of their labels.
-            let pid = if idx < 8
-                && self.prev_ids[idx] != u32::MAX
-                && self.pairs.get(self.prev_ids[idx]) == entry
-            {
-                Some(self.prev_ids[idx])
+            let end = pos + 4 + klen + vlen;
+            ensure!(end <= key.len(), "truncated canonical key entry");
+            let k = &key[pos + 4..pos + 4 + klen];
+            let v = &key[pos + 4 + klen..end];
+            pos = end;
+
+            // Fast path: consecutive scraped series typically share 75–85% of their labels.
+            let (nid, vid, val_is_new) = if idx < self.prev_len {
+                let (pn, pv) = self.prev_pairs[idx];
+                if names.get_bytes(pn) == k {
+                    if values.get_bytes(pv) == v {
+                        (pn, pv, false)
+                    } else {
+                        let (vid, is_new) = values.intern_bytes(v)?;
+                        self.prev_pairs[idx] = (pn, vid);
+                        (pn, vid, is_new)
+                    }
+                } else {
+                    let (nid, name_is_new) = names.intern_bytes(k)?;
+                    if name_is_new {
+                        on_new_name(nid, names);
+                    }
+                    let (vid, is_new) = values.intern_bytes(v)?;
+                    self.prev_pairs[idx] = (nid, vid);
+                    (nid, vid, is_new)
+                }
             } else {
-                let p = self.pairs.intern(entry);
-                if idx < 8 {
-                    self.prev_ids[idx] = p.unwrap_or(u32::MAX);
+                let (nid, name_is_new) = names.intern_bytes(k)?;
+                if name_is_new {
+                    on_new_name(nid, names);
                 }
-                p
+                let (vid, is_new) = values.intern_bytes(v)?;
+                if idx < PREV_CACHE_SLOTS {
+                    self.prev_pairs[idx] = (nid, vid);
+                }
+                (nid, vid, is_new)
             };
-            idx += 1;
-            match pid {
-                Some(id) if id < 128 => self.scratch.push(id as u8),
-                Some(id) if id < 128 + 16_384 => {
-                    let v = id - 128;
-                    self.scratch.push(0x80 | ((v >> 8) as u8));
-                    self.scratch.push(v as u8);
-                }
-                Some(id) => {
-                    let v = id - (128 + 16_384);
-                    self.scratch.push(0xC0 + ((v >> 16) as u8));
-                    self.scratch.push((v >> 8) as u8);
-                    self.scratch.push(v as u8);
-                }
-                None => {
-                    self.scratch.push(0xFF);
-                    self.scratch.extend_from_slice(entry);
-                }
+
+            encode_u32(nid, &mut self.scratch);
+            encode_u32(vid, &mut self.scratch);
+            if let Some(pairs) = out_pairs.as_deref_mut() {
+                pairs.push((nid, vid, val_is_new));
             }
+            idx += 1;
         }
+        self.prev_len = idx.min(PREV_CACHE_SLOTS);
+
         let enc_len = self.scratch.len();
         if self
             .pages
@@ -158,9 +179,10 @@ impl Keys {
         }
         let page_no = self.pages.len() - 1;
         let page = self.pages.last_mut().unwrap();
-        let offset = page_no * ARENA_PAGE + page.len();
+        let offset = (page_no << ARENA_PAGE_SHIFT) | page.len();
         self.spans.push(((offset as u64) << 20) | (enc_len as u64));
         page.extend_from_slice(&self.scratch);
+        Ok(())
     }
 
     #[inline]
@@ -168,128 +190,172 @@ impl Keys {
         let span = self.spans[id as usize];
         let offset = (span >> 20) as usize;
         let len = (span & 0xF_FFFF) as usize;
-        &self.pages[offset / ARENA_PAGE][offset % ARENA_PAGE..][..len]
+        &self.pages[offset >> ARENA_PAGE_SHIFT][offset & ARENA_PAGE_MASK..][..len]
     }
 
     #[inline]
-    pub(super) fn next_entry<'a>(&'a self, enc: &'a [u8], i: &mut usize) -> &'a [u8] {
-        let b0 = enc[*i];
-        if b0 < 0x80 {
-            *i += 1;
-            self.pairs.get(b0 as u32)
-        } else if b0 < 0xC0 {
-            let pid = 128 + ((((b0 & 0x3F) as u32) << 8) | enc[*i + 1] as u32);
-            *i += 2;
-            self.pairs.get(pid)
-        } else if b0 < 0xFF {
-            let pid = (128 + 16_384)
-                + ((((b0 - 0xC0) as u32) << 16)
-                    | ((enc[*i + 1] as u32) << 8)
-                    | (enc[*i + 2] as u32));
-            *i += 3;
-            self.pairs.get(pid)
-        } else {
-            let klen = u16::from_le_bytes([enc[*i + 1], enc[*i + 2]]) as usize;
-            let vlen = u16::from_le_bytes([enc[*i + 3], enc[*i + 4]]) as usize;
-            let len = 4 + klen + vlen;
-            let slice = &enc[*i + 1..*i + 1 + len];
-            *i += 1 + len;
-            slice
+    pub(super) fn for_each_pair(&self, id: SeriesId, mut f: impl FnMut(NameId, ValueId)) {
+        let enc = self.encoded(id);
+        let mut i = 0;
+        while i < enc.len() {
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            f(nid, vid);
         }
     }
 
     #[inline]
-    pub(super) fn equals(&self, id: SeriesId, mut raw: &[u8]) -> bool {
+    pub(super) fn label_value_id(&self, id: SeriesId, target_nid: NameId) -> Option<ValueId> {
         let enc = self.encoded(id);
         let mut i = 0;
         while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            let Some((head, tail)) = raw.split_at_checked(entry.len()) else {
-                return false;
-            };
-            if !crate::kernel::key_equal(head, entry) {
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            if nid == target_nid {
+                return Some(vid);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn label_value_ids(
+        &self,
+        id: SeriesId,
+        target_nids: &[NameId],
+        out: &mut [Option<ValueId>],
+    ) {
+        assert_eq!(
+            target_nids.len(),
+            out.len(),
+            "target_nids and out must have equal length"
+        );
+        out.fill(None);
+        if target_nids.is_empty() {
+            return;
+        }
+        let enc = self.encoded(id);
+        let mut i = 0;
+        let mut found = 0usize;
+        while i < enc.len() {
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            for (slot, &target) in out.iter_mut().zip(target_nids) {
+                if target == nid && slot.is_none() {
+                    *slot = Some(vid);
+                    found += 1;
+                }
+            }
+            if found == target_nids.len() {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn equals(
+        &self,
+        id: SeriesId,
+        names: &StringPool,
+        values: &StringPool,
+        mut raw: &[u8],
+    ) -> bool {
+        let enc = self.encoded(id);
+        let mut i = 0;
+        while i < enc.len() {
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            if raw.len() < 4 {
                 return false;
             }
-            raw = tail;
+            let klen = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+            let vlen = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+            let name = names.get_bytes(nid);
+            let val = values.get_bytes(vid);
+            if klen != name.len() || vlen != val.len() {
+                return false;
+            }
+            let entry_len = 4 + klen + vlen;
+            if raw.len() < entry_len {
+                return false;
+            }
+            // Exercise `crate::kernel::key_equal` (native `zm_keydiff` leaf on >= 64B slices)
+            // directly on name/value slices with zero copy; also cover the rare case where the
+            // combined entry is >= 64B while both individual slices are < 64B.
+            if klen < 64 && vlen < 64 && entry_len >= 64 {
+                let mut stack_entry = [0u8; 132];
+                stack_entry[..4].copy_from_slice(&raw[..4]);
+                stack_entry[4..4 + klen].copy_from_slice(name);
+                stack_entry[4 + klen..entry_len].copy_from_slice(val);
+                if !crate::kernel::key_equal(&raw[..entry_len], &stack_entry[..entry_len]) {
+                    return false;
+                }
+            } else if !crate::kernel::key_equal(&raw[4..4 + klen], name)
+                || !crate::kernel::key_equal(&raw[4 + klen..entry_len], val)
+            {
+                return false;
+            }
+            raw = &raw[entry_len..];
         }
         raw.is_empty()
     }
 
+    /// Because interning is unbounded and canonical label order is unique,
+    /// two series keys are equal if and only if their encoded bytes are equal.
     #[inline]
     pub(super) fn equals_id(&self, a: SeriesId, b: SeriesId) -> bool {
-        let ea = self.encoded(a);
-        let eb = self.encoded(b);
-        if ea == eb {
-            return true;
-        }
-        if !self.pairs.capped {
-            return false;
-        }
-        let raw = self.decode_small(b);
-        self.equals(a, &raw)
+        self.encoded(a) == self.encoded(b)
     }
 
     #[inline]
-    pub(super) fn decode_into(&self, id: SeriesId, out: &mut Vec<u8>) {
+    pub(super) fn decode_into(
+        &self,
+        id: SeriesId,
+        names: &StringPool,
+        values: &StringPool,
+        out: &mut Vec<u8>,
+    ) {
         out.clear();
         let enc = self.encoded(id);
         let mut i = 0;
         while i < enc.len() {
-            out.extend_from_slice(self.next_entry(enc, &mut i));
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            let k = names.get_bytes(nid);
+            let v = values.get_bytes(vid);
+            out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(v);
         }
     }
 
     #[inline]
-    pub(super) fn decode_small(&self, id: SeriesId) -> KeyBytes {
+    pub(super) fn decode_small(
+        &self,
+        id: SeriesId,
+        names: &StringPool,
+        values: &StringPool,
+    ) -> KeyBytes {
         let mut out = KeyBytes::new();
         let enc = self.encoded(id);
         let mut i = 0;
         while i < enc.len() {
-            out.extend_from_slice(self.next_entry(enc, &mut i));
+            let nid = decode_u32(enc, &mut i);
+            let vid = decode_u32(enc, &mut i);
+            let k = names.get_bytes(nid);
+            let v = values.get_bytes(vid);
+            out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(v);
         }
         out
     }
 
     #[inline]
-    pub(super) fn fingerprint(&self, id: SeriesId) -> u64 {
-        let buf = self.decode_small(id);
+    pub(super) fn fingerprint(&self, id: SeriesId, names: &StringPool, values: &StringPool) -> u64 {
+        let buf = self.decode_small(id, names, values);
         fingerprint(&buf)
-    }
-
-    #[inline]
-    pub(super) fn label(&self, id: SeriesId, name: &str) -> &str {
-        let target = name.as_bytes();
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            let klen = u16::from_le_bytes([entry[0], entry[1]]) as usize;
-            let k = &entry[4..4 + klen];
-            match k.cmp(target) {
-                std::cmp::Ordering::Equal => {
-                    let vlen = u16::from_le_bytes([entry[2], entry[3]]) as usize;
-                    return std::str::from_utf8(&entry[4 + klen..4 + klen + vlen])
-                        .expect("validated label value");
-                }
-                std::cmp::Ordering::Greater => break,
-                std::cmp::Ordering::Less => {}
-            }
-        }
-        ""
-    }
-
-    #[inline]
-    pub(super) fn for_each_label<'a>(&'a self, id: SeriesId, mut f: impl FnMut(&'a str, &'a str)) {
-        let enc = self.encoded(id);
-        let mut i = 0;
-        while i < enc.len() {
-            let entry = self.next_entry(enc, &mut i);
-            let klen = u16::from_le_bytes([entry[0], entry[1]]) as usize;
-            let vlen = u16::from_le_bytes([entry[2], entry[3]]) as usize;
-            let k = std::str::from_utf8(&entry[4..4 + klen]).expect("validated label name");
-            let v = std::str::from_utf8(&entry[4 + klen..4 + klen + vlen])
-                .expect("validated label value");
-            f(k, v);
-        }
     }
 }

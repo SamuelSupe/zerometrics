@@ -305,19 +305,50 @@ async fn info(app: App, p: Params, kind: Info) -> Response {
         );
     };
     let snapshot = app.db.snapshot();
-    // Fast pure-in-memory path for unfiltered /labels and /label/<name>/values:
-    // skips spawn_blocking thread-hop, BTreeSet construction, and serde_json::Value AST.
-    if !matches!(kind, Info::Series) && !p.0.iter().any(|(k, _)| k == "match[]") {
+    // Fast pure-in-memory path for /labels and /label/<name>/values (both unfiltered AND
+    // match[]-filtered when non-blocking): skips spawn_blocking thread-hop, Vec<SeriesId>
+    // materialization, BTreeSet construction, and serde_json::Value AST.
+    if !matches!(kind, Info::Series) {
         let req = match p.info_query(&kind) {
             Ok(req) => req,
             Err(e) => return selection_error(e, StatusCode::BAD_REQUEST, "bad_data"),
         };
-        let fast = match &kind {
-            Info::Values(name) => {
-                snapshot.try_fast_label_values_json(name, req.start, req.end, req.limit)
+        let fast = if req.selectors.is_empty() {
+            match &kind {
+                Info::Values(name) => {
+                    snapshot.try_fast_label_values_json(name, req.start, req.end, req.limit)
+                }
+                Info::Names => snapshot.try_fast_label_names_json(req.start, req.end, req.limit),
+                Info::Series => Ok(None),
             }
-            Info::Names => snapshot.try_fast_label_names_json(req.start, req.end, req.limit),
-            Info::Series => Ok(None),
+        } else if !snapshot.has_rollups() {
+            let compiled: Result<Vec<query::Selector>> = req
+                .selectors
+                .iter()
+                .map(|s| query::compile_selector(s))
+                .collect();
+            let compiled = match compiled {
+                Ok(c) => c,
+                Err(e) => return selection_error(e, StatusCode::BAD_REQUEST, "bad_data"),
+            };
+            let sel_refs: Vec<(&[crate::catalog::Matcher], _)> = compiled
+                .iter()
+                .map(|sel| {
+                    (sel.matchers.as_slice(), move |i: usize, v: &str| {
+                        sel.matches(i, v)
+                    })
+                })
+                .collect();
+            match &kind {
+                Info::Values(name) => snapshot.try_fast_label_values_matching_json(
+                    name, &sel_refs, req.start, req.end, req.limit,
+                ),
+                Info::Names => snapshot
+                    .try_fast_label_names_matching_json(&sel_refs, req.start, req.end, req.limit),
+                Info::Series => Ok(None),
+            }
+        } else {
+            Ok(None)
         };
         match fast {
             Ok(Some(body)) => {
@@ -357,59 +388,99 @@ fn select_info(
         Ok(())
     };
     let req = p.info_query(&kind)?;
-    let mut ids: Vec<SeriesId> = vec![];
+    let compiled: Vec<query::Selector> = req
+        .selectors
+        .iter()
+        .map(|s| query::compile_selector(s))
+        .collect::<Result<Vec<_>>>()?;
     let mut derived = BTreeSet::new();
-    for s in &req.selectors {
-        let selector = query::compile_selector(s)?;
+    if snapshot.has_rollups() {
+        for selector in &compiled {
+            let extra = snapshot.derived(
+                &selector.matchers,
+                req.start,
+                req.end,
+                snapshot.config().query_memory_mib * 1024 * 1024,
+                |i, v| selector.matches(i, v),
+                check,
+            )?;
+            derived.extend(extra.into_iter().map(|(k, _)| k));
+            ensure!(
+                derived.len() <= snapshot.config().query_max_series,
+                "too many derived series"
+            );
+        }
+    }
+    let sel_refs: Vec<(&[crate::catalog::Matcher], _)> = compiled
+        .iter()
+        .map(|sel| {
+            (sel.matchers.as_slice(), move |i: usize, v: &str| {
+                sel.matches(i, v)
+            })
+        })
+        .collect();
+    match &kind {
+        Info::Values(name) => {
+            let extra: Vec<Vec<u8>> = derived.into_iter().collect();
+            let body = snapshot.label_values_matching_json(
+                name, &sel_refs, req.start, req.end, req.limit, &extra, check,
+            )?;
+            return Ok(response(200, Bytes::from(body)));
+        }
+        Info::Names => {
+            let extra: Vec<Vec<u8>> = derived.into_iter().collect();
+            let body = snapshot.label_names_matching_json(
+                &sel_refs, req.start, req.end, req.limit, &extra, check,
+            )?;
+            return Ok(response(200, Bytes::from(body)));
+        }
+        Info::Series => {
+            if derived.is_empty()
+                && let Some(body) = snapshot.try_series_matching_json(
+                    &sel_refs,
+                    req.start,
+                    req.end,
+                    req.limit,
+                    snapshot.config().query_max_series,
+                    check,
+                )?
+            {
+                return Ok(response(200, Bytes::from(body)));
+            }
+        }
+    }
+    let mut ids: Vec<SeriesId> = vec![];
+    for selector in &compiled {
         ids.extend(snapshot.try_matching(
             &selector.matchers,
             usize::MAX,
             |i, v| selector.matches(i, v),
             check,
         )?);
-        let extra = snapshot.derived(
-            &selector.matchers,
-            req.start,
-            req.end,
-            snapshot.config().query_memory_mib * 1024 * 1024,
-            |i, v| selector.matches(i, v),
-            check,
-        )?;
-        derived.extend(extra.into_iter().map(|(k, _)| k));
-        ensure!(
-            derived.len() <= snapshot.config().query_max_series,
-            "too many derived series"
-        );
     }
-    if !req.selectors.is_empty() {
+    if !compiled.is_empty() {
         ids.sort_unstable();
         ids.dedup();
     }
-    match &kind {
-        Info::Values(name) => {
-            let matched = (!req.selectors.is_empty()).then_some(ids.as_slice());
-            let extra: Vec<Vec<u8>> = derived.into_iter().collect();
-            let body = snapshot
-                .label_values_json(name, matched, req.start, req.end, req.limit, &extra, check)?;
-            return Ok(response(200, Bytes::from(body)));
-        }
-        Info::Names => {
-            let matched = (!req.selectors.is_empty()).then_some(ids.as_slice());
-            let extra: Vec<Vec<u8>> = derived.into_iter().collect();
-            let body =
-                snapshot.label_names_json(matched, req.start, req.end, req.limit, &extra, check)?;
-            return Ok(response(200, Bytes::from(body)));
-        }
-        Info::Series => {}
-    }
     let mut present_keys: Vec<Vec<u8>> = derived.into_iter().collect();
+    let max_series = snapshot.config().query_max_series;
+    let mut present_ids: Vec<SeriesId> = Vec::new();
     for batch in ids.chunks(1024) {
         check()?;
         let present = snapshot.present(batch, req.start, req.end)?;
-        for (i, key) in snapshot.keys(batch).into_iter().enumerate() {
-            if present[i] {
-                present_keys.push(key);
+        present_ids.clear();
+        for (&id, ok) in batch.iter().zip(present) {
+            if ok {
+                present_ids.push(id);
             }
+        }
+        if !present_ids.is_empty() {
+            // Only decode keys for series actually present in [start, end].
+            present_keys.extend(snapshot.keys(&present_ids));
+            ensure!(
+                present_keys.len() <= max_series + 1024 || snapshot.config().cluster_ha.is_some(),
+                "series selection limit exceeded"
+            );
         }
     }
     format_info_keys(
@@ -417,7 +488,7 @@ fn select_info(
         req.limit,
         std::iter::empty(),
         present_keys.iter().map(Vec::as_slice),
-        Some(snapshot.config().query_max_series),
+        Some(max_series),
     )
 }
 pub(super) async fn metadata(State(app): State<App>, RawQuery(raw): RawQuery) -> Response {

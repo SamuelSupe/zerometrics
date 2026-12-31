@@ -81,10 +81,11 @@ impl Postings {
                 .take_while(|&id| id <= max_id)
                 .any(|id| bitmap.contains(id)),
             Self::Large(b) => {
-                if b.max().is_none_or(|m| m <= max_id) {
+                if b.max().is_none_or(|m| m <= max_id) || bitmap.max().is_none_or(|m| m <= max_id) {
                     !b.is_disjoint(bitmap)
                 } else {
-                    // Only rare when new series registered after snapshot visible limit.
+                    // Only rare when new series registered after snapshot visible limit
+                    // AND caller bitmap also exceeds visible.
                     for id in b.iter() {
                         if id > max_id {
                             break;
@@ -160,7 +161,56 @@ impl Postings {
         }
     }
 
-    pub(super) fn union(mut sets: Vec<Cow<'_, Self>>) -> Cow<'_, Self> {
+    pub fn from_sorted_ids(ids: Vec<SeriesId>) -> Self {
+        match ids.len() {
+            0 => Self::Small(Vec::new()),
+            1 => Self::One(ids[0]),
+            n if n <= SMALL_IDS => Self::Small(ids),
+            _ => Self::Large(Box::new(
+                RoaringBitmap::from_sorted_iter(ids).expect("sorted series IDs"),
+            )),
+        }
+    }
+
+    pub fn max_id(&self) -> Option<SeriesId> {
+        match self {
+            Self::One(id) => Some(*id),
+            Self::Small(v) => v.last().copied(),
+            Self::Large(b) => b.max(),
+        }
+    }
+
+    pub fn to_bitmap(&self, visible: usize) -> RoaringBitmap {
+        if visible == 0 {
+            return RoaringBitmap::new();
+        }
+        let max_id = (visible - 1).min(u32::MAX as usize) as u32;
+        match self {
+            Self::One(id) => {
+                let mut b = RoaringBitmap::new();
+                if *id <= max_id {
+                    b.insert(*id);
+                }
+                b
+            }
+            Self::Small(v) => {
+                let end = v.partition_point(|&id| id <= max_id);
+                RoaringBitmap::from_sorted_iter(v[..end].iter().copied())
+                    .expect("sorted posting slice")
+            }
+            Self::Large(b) => {
+                if b.max().is_none_or(|m| m <= max_id) {
+                    b.as_ref().clone()
+                } else {
+                    let mut out = b.as_ref().clone();
+                    out.remove_range((max_id + 1)..=u32::MAX);
+                    out
+                }
+            }
+        }
+    }
+
+    pub fn union(mut sets: Vec<Cow<'_, Self>>) -> Cow<'_, Self> {
         if sets.len() == 1 {
             return sets.pop().unwrap();
         }

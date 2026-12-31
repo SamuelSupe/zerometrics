@@ -1,8 +1,10 @@
-//! Pure-Rust RE2-compatible label matchers with fast-path optimizations.
+//! Pure-Rust RE2-compatible label matchers with fast-path optimizations and
+//! structured [`MatcherPlan`] required-literal extraction.
 use anyhow::{Result, bail, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub use zm_core::catalog::MatcherPlan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -63,6 +65,13 @@ enum FastRegex {
     ExactSet(Vec<String>),
     Prefix(String),
     Suffix(String),
+    Substring(String),
+    Filtered {
+        prefix: Option<String>,
+        suffix: Option<String>,
+        required: Vec<String>,
+        re: Arc<Regex>,
+    },
     Full(Arc<Regex>),
 }
 
@@ -71,264 +80,72 @@ pub struct CompiledMatcher {
     pub matcher: Matcher,
     op: MatchOp,
     re: Option<FastRegex>,
+    plan: MatcherPlan,
     matches_empty: bool,
 }
 
 /// Normalize Go RE2 regex syntax quirks to Rust `regex` (linear-time NFA).
 /// PromQL anchors every regexp matcher as `^(?s:<pattern>)$`.
 pub(crate) fn normalize_re2_pattern(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len() + 16);
-    out.push_str(r"\A(?s:");
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    let mut in_class = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            match next {
-                // In Go RE2, `\d`, `\D`, `\w`, `\W`, `\s`, `\S` are ALWAYS ASCII-only,
-                // whereas `.` matches any Unicode scalar value.
-                'd' if !in_class => {
-                    out.push_str("[0-9]");
-                    i += 2;
-                    continue;
-                }
-                'D' if !in_class => {
-                    out.push_str("[^0-9]");
-                    i += 2;
-                    continue;
-                }
-                'w' if !in_class => {
-                    out.push_str("[0-9A-Za-z_]");
-                    i += 2;
-                    continue;
-                }
-                'W' if !in_class => {
-                    out.push_str("[^0-9A-Za-z_]");
-                    i += 2;
-                    continue;
-                }
-                's' if !in_class => {
-                    out.push_str(r"[\t\n\f\r ]");
-                    i += 2;
-                    continue;
-                }
-                'S' if !in_class => {
-                    out.push_str(r"[^\t\n\f\r ]");
-                    i += 2;
-                    continue;
-                }
-                'd' => {
-                    out.push_str("0-9");
-                    i += 2;
-                    continue;
-                }
-                'D' => {
-                    out.push_str("[^0-9]");
-                    i += 2;
-                    continue;
-                }
-                'w' => {
-                    out.push_str("0-9A-Za-z_");
-                    i += 2;
-                    continue;
-                }
-                'W' => {
-                    out.push_str("[^0-9A-Za-z_]");
-                    i += 2;
-                    continue;
-                }
-                's' => {
-                    out.push_str(r"\t\n\f\r ");
-                    i += 2;
-                    continue;
-                }
-                'S' => {
-                    out.push_str(r"[^\t\n\f\r ]");
-                    i += 2;
-                    continue;
-                }
-                // Go RE2 supports octal escapes `\0`..`\377` (1 to 3 octal digits, max 0377).
-                '0'..='7' => {
-                    let mut val = (next as u32) - ('0' as u32);
-                    let mut j = i + 2;
-                    while j < chars.len() && j < i + 4 && matches!(chars[j], '0'..='7') {
-                        val = val * 8 + ((chars[j] as u32) - ('0' as u32));
-                        j += 1;
-                    }
-                    if val <= 0o377 {
-                        out.push_str(&format!("\\u{{{val:04x}}}"));
-                        i = j;
-                        continue;
-                    }
-                    out.push(c);
-                    out.push(next);
-                    i += 2;
-                    continue;
-                }
-                // Go RE2 only allows `\Q...\E` outside character classes.
-                'Q' if !in_class => {
-                    i += 2;
-                    let mut lit = String::new();
-                    while i < chars.len() {
-                        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'E' {
-                            i += 2;
-                            break;
-                        }
-                        lit.push(chars[i]);
-                        i += 1;
-                    }
-                    out.push_str(&regex::escape(&lit));
-                    continue;
-                }
-                _ => {
-                    out.push(c);
-                    out.push(next);
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        if c == '[' && !in_class {
-            in_class = true;
-            out.push(c);
-            i += 1;
-            if i < chars.len() && chars[i] == '^' {
-                out.push('^');
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == ']' {
-                out.push_str(r"\]");
-                i += 1;
-            } else if i < chars.len() && chars[i] == '-' {
-                // Leading `-` in `[...]` is literal; escaping it prevents `[--a]` from
-                // triggering Rust `regex` set-difference while preserving range `-`..`a`.
-                out.push_str(r"\-");
-                i += 1;
-            }
-            continue;
-        }
-        if c == ']' && in_class {
-            in_class = false;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        // Inside Go RE2 character classes, `[` is literal unless starting a POSIX class `[:...:]`.
-        if c == '[' && in_class {
-            if i + 1 < chars.len() && chars[i + 1] == ':' {
-                // Consume POSIX character class `[:name:]` or `[:^name:]` without ending `in_class`.
-                if let Some(end_off) = chars[i + 2..]
-                    .windows(2)
-                    .position(|w| w[0] == ':' && w[1] == ']')
-                {
-                    let end = i + 2 + end_off + 2;
-                    for &pc in &chars[i..end] {
-                        out.push(pc);
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            out.push_str(r"\[");
-            i += 1;
-            continue;
-        }
-        // Go RE2 does not have Rust `regex` character-class set operators (`--`, `&&`, `~~`).
-        // For `--`, preserve the first `-` (which may be a range operator like `[a--b]` invalid range
-        // or `[!--b]` valid range) and escape the second `-` as literal.
-        if in_class && i + 1 < chars.len() && chars[i + 1] == c {
-            if c == '-' {
-                out.push('-');
-                out.push_str(r"\-");
-                i += 2;
-                continue;
-            }
-            if matches!(c, '&' | '~') {
-                out.push('\\');
-                out.push(c);
-                i += 1;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out.push_str(r")\z");
-    out
+    zm_core::catalog::normalize_re2_pattern(pattern)
 }
 
-fn is_plain_literal(s: &str) -> bool {
-    !s.bytes().any(|b| {
-        matches!(
-            b,
-            b'\\'
-                | b'.'
-                | b'+'
-                | b'*'
-                | b'?'
-                | b'('
-                | b')'
-                | b'|'
-                | b'['
-                | b']'
-                | b'{'
-                | b'}'
-                | b'^'
-                | b'$'
-        )
-    })
-}
-
-fn compile_fast_regex(pattern: &str) -> Result<FastRegex> {
-    if pattern == ".*" {
-        return Ok(FastRegex::MatchAll);
-    }
-    if is_plain_literal(pattern) {
-        return Ok(FastRegex::Exact(pattern.to_owned()));
-    }
-    if let Some(prefix) = pattern.strip_suffix(".*")
-        && is_plain_literal(prefix)
-    {
-        return Ok(FastRegex::Prefix(prefix.to_owned()));
-    }
-    if let Some(suffix) = pattern.strip_prefix(".*")
-        && is_plain_literal(suffix)
-    {
-        return Ok(FastRegex::Suffix(suffix.to_owned()));
-    }
-    if !pattern.contains('\\')
-        && !pattern.contains('(')
-        && !pattern.contains('[')
-        && pattern.contains('|')
-    {
-        let parts: Vec<&str> = pattern.split('|').collect();
-        if parts.iter().all(|p| is_plain_literal(p)) {
-            return Ok(FastRegex::ExactSet(
-                parts.into_iter().map(str::to_owned).collect(),
-            ));
+fn compile_fast_regex(pattern: &str) -> Result<(FastRegex, MatcherPlan)> {
+    let plan = zm_core::catalog::analyze_regex_plan(pattern);
+    let fast = match &plan {
+        MatcherPlan::MatchAll => FastRegex::MatchAll,
+        MatcherPlan::Exact(s) => FastRegex::Exact(s.clone()),
+        MatcherPlan::ExactSet(set) => FastRegex::ExactSet(set.clone()),
+        MatcherPlan::Prefix(p) => FastRegex::Prefix(p.clone()),
+        MatcherPlan::Suffix(s) => FastRegex::Suffix(s.clone()),
+        MatcherPlan::Substring(s) => FastRegex::Substring(s.clone()),
+        MatcherPlan::Filtered {
+            prefix,
+            suffix,
+            required,
+            ..
+        } => {
+            let normalized = normalize_re2_pattern(pattern);
+            let re = Regex::new(&normalized)
+                .map_err(|e| anyhow::anyhow!("error parsing regexp `{pattern}`: {e}"))?;
+            if prefix.is_some() || suffix.is_some() || !required.is_empty() {
+                FastRegex::Filtered {
+                    prefix: prefix.clone(),
+                    suffix: suffix.clone(),
+                    required: required.clone(),
+                    re: Arc::new(re),
+                }
+            } else {
+                FastRegex::Full(Arc::new(re))
+            }
         }
-    }
-    let normalized = normalize_re2_pattern(pattern);
-    let re = Regex::new(&normalized)
-        .map_err(|e| anyhow::anyhow!("error parsing regexp `{pattern}`: {e}"))?;
-    Ok(FastRegex::Full(Arc::new(re)))
+        MatcherPlan::Full => {
+            let normalized = normalize_re2_pattern(pattern);
+            let re = Regex::new(&normalized)
+                .map_err(|e| anyhow::anyhow!("error parsing regexp `{pattern}`: {e}"))?;
+            FastRegex::Full(Arc::new(re))
+        }
+    };
+    Ok((fast, plan))
 }
 
 impl CompiledMatcher {
     pub fn new(matcher: Matcher) -> Result<Self> {
         ensure!(!matcher.name.is_empty(), "empty label name in matcher");
         let op = MatchOp::from_u8(matcher.op)?;
-        let re = match op {
-            MatchOp::Equal | MatchOp::NotEqual => None,
-            MatchOp::Regexp | MatchOp::NotRegexp => Some(compile_fast_regex(&matcher.value)?),
+        let (re, plan) = match op {
+            MatchOp::Equal | MatchOp::NotEqual => (None, MatcherPlan::Exact(matcher.value.clone())),
+            MatchOp::Regexp | MatchOp::NotRegexp => {
+                let (fast, plan) = compile_fast_regex(&matcher.value)?;
+                (Some(fast), plan)
+            }
         };
         let matches_empty = Self::eval(op, &matcher.value, re.as_ref(), "");
         Ok(Self {
             matcher,
             op,
             re,
+            plan,
             matches_empty,
         })
     }
@@ -342,6 +159,25 @@ impl CompiledMatcher {
             Some(FastRegex::ExactSet(set)) => set.iter().any(|s| s == v),
             Some(FastRegex::Prefix(p)) => v.starts_with(p.as_str()),
             Some(FastRegex::Suffix(s)) => v.ends_with(s.as_str()),
+            Some(FastRegex::Substring(s)) => {
+                zm_core::catalog::contains_bytes(v.as_bytes(), s.as_bytes())
+            }
+            Some(FastRegex::Filtered {
+                prefix,
+                suffix,
+                required,
+                re,
+            }) => {
+                let vb = v.as_bytes();
+                prefix
+                    .as_deref()
+                    .is_none_or(|p| vb.starts_with(p.as_bytes()))
+                    && suffix.as_deref().is_none_or(|s| vb.ends_with(s.as_bytes()))
+                    && required
+                        .iter()
+                        .all(|lit| zm_core::catalog::contains_bytes(vb, lit.as_bytes()))
+                    && re.is_match(v)
+            }
             Some(FastRegex::Full(r)) => r.is_match(v),
         };
         match op {
@@ -358,6 +194,11 @@ impl CompiledMatcher {
     #[inline]
     pub fn matches_empty(&self) -> bool {
         self.matches_empty
+    }
+
+    #[inline]
+    pub fn plan(&self) -> &MatcherPlan {
+        &self.plan
     }
 }
 
@@ -381,6 +222,11 @@ impl CompiledSelector {
         self.compiled[i].matches(v)
     }
 
+    #[inline]
+    pub fn plan(&self, i: usize) -> &MatcherPlan {
+        self.compiled[i].plan()
+    }
+
     pub fn matches_all(&self, mut lookup: impl FnMut(&str) -> &str) -> bool {
         self.compiled
             .iter()
@@ -389,5 +235,135 @@ impl CompiledSelector {
 
     pub fn has_non_empty_matcher(&self) -> bool {
         self.compiled.iter().any(|m| !m.matches_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matcher_plan_and_fast_regex_re2_parity() {
+        let patterns = [
+            "",
+            ".*",
+            ".*.*",
+            "exact",
+            "api-.*",
+            ".*-prod",
+            ".*deadbeef.*",
+            ".*0042.*",
+            ".*000.*",
+            ".+deadbeef.+",
+            "east|south|north",
+            "(east|south|north)",
+            "|b",
+            "a|",
+            ".*(deadbeef|cafebabe).*",
+            "api-(v1|v2)-.*-prod",
+            "(?i).*deadbeef.*",
+            "(?m)^foo$",
+            r"pod-\d+-east",
+            r"\Qfoo.bar*\E.*",
+            r"foo\012bar",
+            r"[--a]+",
+            "(ab){2}",
+            "(foo){1,3}.*",
+            "(?:alpha|beta)-\\w+",
+            "主机.*",
+            ".*主机.*",
+        ];
+        let corpus = [
+            "",
+            "exact",
+            "api-gateway",
+            "api-v1-xyz-prod",
+            "api-v2--prod",
+            "api-v3-xyz-prod",
+            "svc-prod",
+            "deadbeef",
+            "x-deadbeef-y",
+            "x-DEADBEEF-y",
+            "x-deadbeef",
+            "deadbeef-y",
+            "00042",
+            "client-0042-a",
+            "client-000-a",
+            "east",
+            "west",
+            "south",
+            "north",
+            "a",
+            "b",
+            "cafebabe",
+            "xx-cafebabe-yy",
+            "foo\nbar",
+            "foo",
+            "bar\nfoo\nbaz",
+            "pod-123-east",
+            "pod-abc-east",
+            "foo.bar*baz",
+            "fooxbary",
+            "-a-",
+            "abab",
+            "foofoo-tail",
+            "alpha-abc_1",
+            "主机65",
+            "pre-主机-post",
+        ];
+
+        assert_eq!(
+            CompiledMatcher::new(Matcher::new("k", MatchOp::Regexp, ".*deadbeef.*"))
+                .unwrap()
+                .plan(),
+            &MatcherPlan::Substring("deadbeef".into())
+        );
+        assert!(matches!(
+            CompiledMatcher::new(Matcher::new("k", MatchOp::Regexp, ".*(deadbeef|cafebabe).*"))
+                .unwrap()
+                .plan(),
+            MatcherPlan::Filtered { any_of, .. } if any_of.len() == 2
+        ));
+        assert!(matches!(
+            CompiledMatcher::new(Matcher::new("k", MatchOp::Regexp, ".+deadbeef.+"))
+                .unwrap()
+                .plan(),
+            MatcherPlan::Filtered { required, .. } if required == &["deadbeef"]
+        ));
+        assert!(matches!(
+            CompiledMatcher::new(Matcher::new("k", MatchOp::Regexp, "(?i).*deadbeef.*"))
+                .unwrap()
+                .plan(),
+            MatcherPlan::Full
+        ));
+
+        for pat in patterns {
+            let reference = Regex::new(&normalize_re2_pattern(pat)).unwrap();
+            for op in [MatchOp::Regexp, MatchOp::NotRegexp] {
+                let cm = CompiledMatcher::new(Matcher::new("k", op, pat)).unwrap();
+                assert_eq!(
+                    cm.matches_empty(),
+                    reference.is_match("") ^ (op == MatchOp::NotRegexp),
+                    "matches_empty mismatch for {op:?} `{pat}`"
+                );
+                for &val in &corpus {
+                    let expected = reference.is_match(val) ^ (op == MatchOp::NotRegexp);
+                    assert_eq!(
+                        cm.matches(val),
+                        expected,
+                        "RE2 mismatch for {op:?} `{pat}` on `{val:?}` (plan={:?})",
+                        cm.plan()
+                    );
+                }
+            }
+        }
+
+        // Invalid regexes must still fail compilation cleanly.
+        for bad in ["[unclosed", "(abc", "*invalid", "a{100000000}"] {
+            assert!(
+                CompiledMatcher::new(Matcher::new("k", MatchOp::Regexp, bad)).is_err(),
+                "invalid pattern `{bad}` must error"
+            );
+        }
     }
 }
