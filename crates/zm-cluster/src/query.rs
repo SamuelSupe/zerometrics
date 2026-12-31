@@ -840,4 +840,164 @@ mod tests {
         assert!(batch::decode_bridge_rows(&valid).is_err());
         assert!(decode_bridge_series(&valid).is_err());
     }
+
+    #[tokio::test]
+    async fn batch_window_stats_linreg_and_quantile_match_raw_bit_for_bit() {
+        let dir_batch = tempfile::tempdir().unwrap();
+        let dir_raw = tempfile::tempdir().unwrap();
+        let db_batch = Database::open(Config {
+            data_dir: dir_batch.path().into(),
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_raw = Database::open(Config {
+            data_dir: dir_raw.path().into(),
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let seed = |b: &mut Batch| {
+            // Exact group 107 / functions.test:1516 integer sequence [0, 8, 8, 2, 3].
+            let k1 = b.key(&mut [(NAME, "int_metric")]).unwrap();
+            for (i, v) in [0.0, 8.0, 8.0, 2.0, 3.0].into_iter().enumerate() {
+                b.push(k1, SampleRef::float((i as i64) * 15_000, v))
+                    .unwrap();
+            }
+            // Irregular non-dyadic ms timestamps with integer values (tests linreg rounding).
+            let k2 = b.key(&mut [(NAME, "irreg_int")]).unwrap();
+            for (ts, v) in [
+                (10_000, 0.0),
+                (10_300, 8.0),
+                (10_900, 8.0),
+                (11_800, 2.0),
+                (13_100, 3.0),
+                (14_700, 7.0),
+                (16_600, 1.0),
+            ] {
+                b.push(k2, SampleRef::float(ts, v)).unwrap();
+            }
+            // Identical non-dyadic samples for quantile_over_time(0.3, [0.1, 0.1]).
+            let k3 = b.key(&mut [(NAME, "const_tenth")]).unwrap();
+            for ts in [15_000, 30_000, 45_000, 60_000] {
+                b.push(k3, SampleRef::float(ts, 0.1)).unwrap();
+            }
+            // Constant +Inf series for deriv/predict_linear fallback parity.
+            let k4 = b.key(&mut [(NAME, "const_inf")]).unwrap();
+            for ts in [15_000, 30_000, 45_000] {
+                b.push(k4, SampleRef::float(ts, f64::INFINITY)).unwrap();
+            }
+        };
+        let mut b1 = Batch::default();
+        let mut b2 = Batch::default();
+        seed(&mut b1);
+        seed(&mut b2);
+        db_batch.write_at(b1, 70_000).await.unwrap();
+        db_raw.write_at(b2, 70_000).await.unwrap();
+
+        let cases = [
+            ("stdvar_over_time(int_metric[2m])", true),
+            ("stddev_over_time(int_metric[2m])", true),
+            ("deriv(int_metric[2m])", true),
+            ("predict_linear(int_metric[2m], 60)", true),
+            ("deriv(irreg_int[2m])", true),
+            ("predict_linear(irreg_int[2m], 37.5)", true),
+            ("quantile_over_time(0.3, const_tenth[2m])", true),
+            ("deriv(const_inf[2m])", false),
+            ("predict_linear(const_inf[2m], 60)", false),
+        ];
+
+        for stage in ["head", "checkpointed"] {
+            if stage == "checkpointed" {
+                db_batch.checkpoint().await.unwrap();
+                db_raw.checkpoint().await.unwrap();
+            }
+            for (expr, expect_pushed) in cases {
+                for eval_ms in [60_000, 65_000] {
+                    let before = db_batch
+                        .snapshot()
+                        .query_stats()
+                        .batch_queries
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let (sb, bb) = evaluate(
+                        db_batch.snapshot(),
+                        Query::instant(expr, eval_ms),
+                        Arc::default(),
+                    )
+                    .unwrap();
+                    let (sr, br) = evaluate(
+                        db_raw.snapshot(),
+                        Query::instant(expr, eval_ms),
+                        Arc::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(sb, sr, "{stage} status mismatch on instant `{expr}`");
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bb).unwrap(),
+                        serde_json::from_slice::<serde_json::Value>(&br).unwrap(),
+                        "{stage} instant 0-ULP mismatch on `{expr}` at {eval_ms}"
+                    );
+                    let after = db_batch
+                        .snapshot()
+                        .query_stats()
+                        .batch_queries
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if expect_pushed {
+                        assert!(
+                            after > before,
+                            "{stage}: expected batch pushdown on instant `{expr}`"
+                        );
+                    }
+                }
+
+                let opts = [("start", "15"), ("end", "65"), ("step", "10")].into();
+                let q = Query::from_http(expr, &opts, true, 70_000, "").unwrap();
+                let before = db_batch
+                    .snapshot()
+                    .query_stats()
+                    .batch_queries
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let (sb, bb) = evaluate(db_batch.snapshot(), q.clone(), Arc::default()).unwrap();
+                let (sr, br) = evaluate(db_raw.snapshot(), q, Arc::default()).unwrap();
+                assert_eq!(sb, sr, "{stage} status mismatch on range `{expr}`");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bb).unwrap(),
+                    serde_json::from_slice::<serde_json::Value>(&br).unwrap(),
+                    "{stage} range 0-ULP mismatch on `{expr}`"
+                );
+                let after = db_batch
+                    .snapshot()
+                    .query_stats()
+                    .batch_queries
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if expect_pushed {
+                    assert!(
+                        after > before,
+                        "{stage}: expected batch pushdown on range `{expr}`"
+                    );
+                }
+            }
+        }
+
+        // Exact Prometheus 3.17.0 value for group 107 stdvar_over_time.
+        let (_, body) = evaluate(
+            db_batch.snapshot(),
+            Query::instant("stdvar_over_time(int_metric[2m])", 60_000),
+            Arc::default(),
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["data"]["result"][0]["value"][1], "10.559999999999999");
+
+        // Exact Prometheus 3.17.0 value for identical-sample quantile_over_time.
+        let (_, body) = evaluate(
+            db_batch.snapshot(),
+            Query::instant("quantile_over_time(0.3, const_tenth[2m])", 60_000),
+            Arc::default(),
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["data"]["result"][0]["value"][1], "0.1");
+    }
 }

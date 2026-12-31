@@ -6,7 +6,7 @@ use crate::kernel::packed::Stat;
 use crate::storage::floats::Span;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use stats::{QuantileScratch, SlidingStats, linreg_float, var_float};
+use stats::{QuantileScratch, linreg_float, var_float};
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -250,45 +250,7 @@ impl Windows {
         }
         self.events.clear();
         let op = self.function;
-        let exact_sum = matches!(
-            op,
-            SumOverTime | AvgOverTime | StddevOverTime | StdvarOverTime | Deriv | PredictLinear
-        ) && s.exact_sum(&mut self.input);
-        let reg_stride = if matches!(op, Deriv | PredictLinear) && exact_sum {
-            if s.stride() > 0 {
-                s.stride()
-            } else {
-                let lo0 = self.bounds.first().map_or(0, |b| b.lo);
-                let hi_end = self.bounds.last().map_or(0, |b| b.hi);
-                if hi_end.saturating_sub(lo0) >= 2 {
-                    let d = s.time(lo0 + 1).wrapping_sub(s.time(lo0));
-                    if d > 0
-                        && (lo0 + 2..hi_end).all(|k| s.time(k).wrapping_sub(s.time(k - 1)) == d)
-                    {
-                        d
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                }
-            }
-        } else {
-            0
-        };
-        let fast_reg_linreg = matches!(op, Deriv | PredictLinear) && exact_sum && reg_stride > 0;
-        let origin_ts = if s.is_empty() { 0 } else { s.time(0) };
-        let span_dt = if s.len() >= 2 {
-            (s.time(s.len() - 1) as i128 - origin_ts as i128).abs()
-        } else {
-            0
-        };
-        let fast_int_linreg = !fast_reg_linreg
-            && matches!(op, Deriv | PredictLinear)
-            && exact_sum
-            && s.len() <= 10_000_000
-            && span_dt <= 100_000_000_000;
-        let fast_int_var = matches!(op, StddevOverTime | StdvarOverTime) && exact_sum;
+        let exact_sum = matches!(op, SumOverTime | AvgOverTime) && s.exact_sum(&mut self.input);
         let endpoints = matches!(op, Selector | LastOverTime | Delta)
             || s.ascending() && matches!(op, Rate | Increase | Resets | MaxOverTime | MinOverTime);
         let mut bin_width = None;
@@ -337,34 +299,31 @@ impl Windows {
         if op == Changes || (!s.ascending() && matches!(op, Rate | Increase | Resets)) {
             crate::kernel::steps::events(bits, op == Changes, &mut self.events);
         }
-        let pts_base =
-            if matches!(op, Deriv | PredictLinear) && !fast_reg_linreg && !fast_int_linreg {
-                self.pts.clear();
-                let lo0 = self.bounds.first().map_or(0, |b| b.lo);
-                let hi_end = self.bounds.last().map_or(0, |b| b.hi);
-                self.pts.reserve(hi_end.saturating_sub(lo0));
-                for (k, &word) in bits
-                    .iter()
-                    .enumerate()
-                    .take(hi_end.min(bits.len()))
-                    .skip(lo0)
-                {
-                    self.pts.push(zm_core::kernel::promql::Point24 {
-                        ts: s.time(k),
-                        val: f64::from_bits(word),
-                        st: 0,
-                    });
-                }
-                lo0
-            } else {
-                0
-            };
+        let pts_base = if matches!(op, Deriv | PredictLinear) {
+            self.pts.clear();
+            let lo0 = self.bounds.first().map_or(0, |b| b.lo);
+            let hi_end = self.bounds.last().map_or(0, |b| b.hi);
+            self.pts.reserve(hi_end.saturating_sub(lo0));
+            for (k, &word) in bits
+                .iter()
+                .enumerate()
+                .take(hi_end.min(bits.len()))
+                .skip(lo0)
+            {
+                self.pts.push(zm_core::kernel::promql::Point24 {
+                    ts: s.time(k),
+                    val: f64::from_bits(word),
+                    st: 0,
+                });
+            }
+            lo0
+        } else {
+            0
+        };
         let (mut first, mut end) = (0, 0);
         self.extrema.clear();
         let (mut front, mut next, mut cut) = (0, 0, 0);
         let (mut prev_lo, mut prev_hi, mut running) = (0, 0, 0.);
-        let mut sliding = SlidingStats::default();
-        let reg_stride_dt = (reg_stride as f64) / 1000.0;
         let mut sorted_valid = false;
         let multi_step = self.bounds.len() >= 2;
         for (i, (slot, b)) in group.slots.iter_mut().zip(&self.bounds).enumerate() {
@@ -508,30 +467,6 @@ impl Windows {
                     }
                     change * factor
                 }
-                Deriv | PredictLinear if fast_reg_linreg => {
-                    if hi - lo < 2 {
-                        continue;
-                    }
-                    let predict_t = if op == PredictLinear {
-                        let t_secs = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                        Some((t_secs, self.start + i as i64 * self.step, s.time(lo)))
-                    } else {
-                        None
-                    };
-                    sliding.linreg_regular(bits, lo, hi, reg_stride_dt, predict_t)?
-                }
-                Deriv | PredictLinear if fast_int_linreg => {
-                    if hi - lo < 2 {
-                        continue;
-                    }
-                    let predict_t = if op == PredictLinear {
-                        let t_secs = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                        Some((t_secs, self.start + i as i64 * self.step))
-                    } else {
-                        None
-                    };
-                    sliding.linreg_int(s, bits, lo, hi, origin_ts, predict_t)?
-                }
                 Deriv | PredictLinear => {
                     if hi - lo < 2 {
                         continue;
@@ -543,9 +478,6 @@ impl Windows {
                         None
                     };
                     linreg_float(&self.pts[lo - pts_base..hi - pts_base], predict_t)
-                }
-                StddevOverTime | StdvarOverTime if fast_int_var => {
-                    sliding.var_int(bits, lo, hi, op == StddevOverTime)
                 }
                 StddevOverTime | StdvarOverTime => var_float(bits, lo, hi, op == StddevOverTime)?,
                 QuantileOverTime => {
