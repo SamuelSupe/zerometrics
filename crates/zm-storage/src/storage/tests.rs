@@ -4,6 +4,7 @@ use std::time::Duration;
 
 mod hardening;
 mod runs;
+mod v07;
 
 fn config(dir: &tempfile::TempDir) -> Config {
     Config {
@@ -391,9 +392,13 @@ async fn query_wire_rows_match_snapshot_across_head_backfill_and_delta_prefix() 
 }
 
 #[tokio::test]
-async fn corrupt_sealed_payload_prevents_recovery_even_when_index_is_intact() {
+async fn corrupt_sealed_payload_prevents_recovery_in_full_mode_and_fails_on_read_by_default() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(&tmp);
+    assert_eq!(
+        cfg.verify_segments,
+        crate::config::VerifySegments::FooterAndIndex
+    );
     let db = Database::open(cfg.clone()).unwrap();
     db.write_at(batch(&[1, 2, 3]), 3).await.unwrap();
     db.checkpoint().await.unwrap();
@@ -403,10 +408,25 @@ async fn corrupt_sealed_payload_prevents_recovery_even_when_index_is_intact() {
     let mut data = fs::read(&path).unwrap();
     data[0] ^= 1;
     fs::write(path, data).unwrap();
-    let e = Database::open(cfg)
+
+    // Opt-in Full verification catches corrupt data pages immediately at startup.
+    let full_cfg = Config {
+        verify_segments: crate::config::VerifySegments::Full,
+        ..cfg.clone()
+    };
+    let e = Database::open(full_cfg)
         .err()
-        .expect("corrupt page should fail startup");
+        .expect("corrupt page should fail startup in Full verify mode");
     assert!(format!("{e:#}").contains("corrupt page"));
+
+    // Default FooterAndIndex opens quickly while still CRC-verifying data pages on every read.
+    let reopened = Database::open(cfg).unwrap();
+    let snap = reopened.snapshot();
+    let read_err = snap
+        .query_rows(&[0], i64::MIN, i64::MAX, 1 << 20, || Ok(()))
+        .err()
+        .expect("corrupt page must fail on query read");
+    assert!(format!("{read_err:#}").contains("corrupt page"));
 }
 
 #[tokio::test]

@@ -144,37 +144,6 @@ impl Column {
         }
         ((t.saturating_sub(self.first) / self.stride) as usize + 1).min(self.len)
     }
-    /// Exact existence check for at least one sample in `[lo, hi]`, O(1) for regular grids.
-    #[inline]
-    pub(super) fn has_point_in(&self, lo: i64, hi: i64) -> bool {
-        if self.len == 0 || lo > hi || hi < self.first {
-            return false;
-        }
-        if self.stride == 0 {
-            let last = self.times[self.len - 1];
-            if lo > last {
-                return false;
-            }
-            if lo <= self.first {
-                return true;
-            }
-            let pos = self.times.partition_point(|&t| t < lo);
-            pos < self.len && self.times[pos] <= hi
-        } else {
-            let last = self.first as i128 + self.stride as i128 * (self.len - 1) as i128;
-            if (lo as i128) > last {
-                return false;
-            }
-            if lo <= self.first {
-                return true;
-            }
-            let delta = (lo as i128 - self.first as i128) as u128;
-            let stride = self.stride as u128;
-            let i = delta.div_ceil(stride);
-            let ts = self.first as i128 + (i as i128) * (stride as i128);
-            ts <= hi as i128
-        }
-    }
     fn slice<'a>(&'a self, range: Range<usize>, scratch: &'a mut Vec<u64>) -> &'a [u64] {
         match &self.values {
             Values::Words(words) => &words[range],
@@ -362,10 +331,18 @@ impl Snapshot {
         let mut buf = Buffers::for_snapshot(self);
         let mut rows: Vec<Row> = (0..ids.len()).map(|_| Row::default()).collect();
         for seg in &self.state.segments {
+            if seg.part.max < lo || seg.part.min > hi {
+                continue;
+            }
             check()?;
-            self.core
-                .blocks
-                .visit(seg, ids, lo..=hi, &mut buf, &self.core.stats, |i, c| {
+            self.core.blocks.visit(
+                seg,
+                ids,
+                lo..=hi,
+                &mut buf,
+                &self.core.stats,
+                &check,
+                |i, c| {
                     let start = if lo <= c.first { 0 } else { c.cut(lo - 1) };
                     let end = c.cut(hi);
                     if start < end {
@@ -384,7 +361,8 @@ impl Snapshot {
                         }
                     }
                     Ok(())
-                })?;
+                },
+            )?;
         }
         let mut visit = |head: &Head, bound: usize| -> Result<()> {
             if head.min > hi || head.max < lo {
@@ -425,5 +403,10 @@ impl Snapshot {
 impl Database {
     pub fn query_block_bytes(&self) -> usize {
         self.inner.core.blocks.bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_block_columns(&self) -> usize {
+        self.inner.core.blocks.decoded_columns_count()
     }
 }

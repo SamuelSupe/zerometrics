@@ -231,11 +231,16 @@ impl Manager {
                         "incorrect remote window"
                     );
                 }
+                let verify_full = config.verify_segments == crate::config::VerifySegments::Full;
                 let mut local = parts.clone();
                 for p in parts {
-                    if let Err(e) =
-                        Segment::open(&config.data_dir, p.clone()).and_then(|f| f.verify(&mut buf))
-                    {
+                    let res = Segment::open(&config.data_dir, p.clone()).and_then(|f| {
+                        if verify_full || remote.is_some() {
+                            f.verify(&mut buf)?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(e) = res {
                         if remote.is_none() {
                             return Err(e);
                         }

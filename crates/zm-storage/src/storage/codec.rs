@@ -1,5 +1,6 @@
 //! Per-series column encoding. Regular timestamps use only a first timestamp
 //! and a stride. Values use integer operations on the raw IEEE-754 bits.
+pub(super) mod miniblock;
 pub(super) mod transfer;
 use super::journal::{le_u32, le_u64};
 use crate::{
@@ -432,20 +433,14 @@ pub(super) fn decode_selected<T: Value>(
 }
 
 /// Compact timestamp-only summary for one encoded column in an immutable page.
+#[cfg(test)]
 pub(super) enum StampSpan {
     Regular { first: i64, stride: u64, len: u32 },
     Irregular(Box<[i64]>),
 }
 
+#[cfg(test)]
 impl StampSpan {
-    #[inline]
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::Regular { .. } => 0,
-            Self::Irregular(times) => times.len() * size_of::<i64>(),
-        }
-    }
-
     #[inline]
     pub(super) fn has_point_in(&self, lo: i64, hi: i64) -> bool {
         if lo > hi {
@@ -487,6 +482,7 @@ impl StampSpan {
 }
 
 /// Extract only the timestamps from an encoded column (skips all float/XOR/detail decoding).
+#[cfg(test)]
 pub(super) fn read_stamps(data: &[u8]) -> Result<StampSpan> {
     let (flags, n, first, mut data) = parse_prefix(data)?;
     if flags & IRREGULAR == 0 {

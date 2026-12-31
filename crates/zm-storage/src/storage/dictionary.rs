@@ -11,16 +11,19 @@ const INDEX: &str = "postings.idx";
 
 // An empty key followed by a length above MAX_FRAME is reserved for a
 // compressed dictionary block. The outer frame authenticates its scope.
-const PACKED: &[u8; 6] = b"\0\0\xff\xff\xff\xff";
+const PACKED_LZ4: &[u8; 6] = b"\0\0\xff\xff\xff\xff";
+const PACKED_ZSTD: &[u8; 6] = b"\0\0\xff\xff\xff\xfe";
 const MAX_PACKED_INPUT: usize = 4 << 20;
 
 pub fn append(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
     if indexed && (256..=MAX_PACKED_INPUT).contains(&raw.len()) {
-        let mut buf = Vec::with_capacity(10 + lz4_flex::block::get_maximum_output_size(raw.len()));
-        buf.extend_from_slice(PACKED);
+        let bound = zstd::zstd_safe::compress_bound(raw.len());
+        let mut buf = Vec::with_capacity(10 + bound);
+        buf.extend_from_slice(PACKED_ZSTD);
         buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        buf.resize(buf.capacity(), 0);
-        let n = lz4_flex::block::compress_into(raw, &mut buf[10..])?;
+        buf.resize(10 + bound, 0);
+        let n = zstd::bulk::compress_to_buffer(raw, &mut buf[10..], 1)
+            .context("zstd dictionary compression failed")?;
         if n + 10 < raw.len() {
             return log.append(&buf[..n + 10]);
         }
@@ -29,9 +32,13 @@ pub fn append(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
 }
 
 fn unpack_owned(frame: Vec<u8>) -> Result<Vec<u8>> {
-    if !frame.starts_with(PACKED) {
+    let zstd = if frame.starts_with(PACKED_ZSTD) {
+        true
+    } else if frame.starts_with(PACKED_LZ4) {
+        false
+    } else {
         return Ok(frame);
-    }
+    };
     ensure!(frame.len() > 10, "short packed dictionary frame");
     let n = le_u32(&frame[6..]) as usize;
     ensure!(
@@ -39,10 +46,13 @@ fn unpack_owned(frame: Vec<u8>) -> Result<Vec<u8>> {
         "invalid packed dictionary length"
     );
     let mut unpacked = vec![0u8; n];
-    ensure!(
-        lz4_flex::block::decompress_into(&frame[10..], &mut unpacked)? == n,
-        "short packed dictionary payload"
-    );
+    let got = if zstd {
+        zstd::bulk::decompress_to_buffer(&frame[10..], &mut unpacked)
+            .context("zstd dictionary decompression failed")?
+    } else {
+        lz4_flex::block::decompress_into(&frame[10..], &mut unpacked)?
+    };
+    ensure!(got == n, "short packed dictionary payload");
     Ok(unpacked)
 }
 

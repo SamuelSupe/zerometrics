@@ -3,7 +3,7 @@
 use super::{
     checkpoint::{self, Manifest},
     dictionary,
-    head::Last,
+    head::{Last, LatestSummary},
     journal::{Journal, SERIES},
     segment,
 };
@@ -215,7 +215,7 @@ impl Fixture {
                 },
             )?;
         }
-        let mut latest = Vec::with_capacity(series as usize);
+        let mut latest = LatestSummary::new(series as usize);
         for id in 0..series {
             self.key(id, &mut key)?;
             dictionary::define(&mut buf, &key);
@@ -228,9 +228,10 @@ impl Fixture {
             } else {
                 SEED - 1
             };
-            latest.push(Last::from_sample(
-                templates[self.kind(id / POOL)][slot].as_ref(),
-            ));
+            latest.record(
+                id,
+                Last::from_sample(templates[self.kind(id / POOL)][slot].as_ref()),
+            );
         }
         if !buf.is_empty() {
             defs.append(&buf)?;

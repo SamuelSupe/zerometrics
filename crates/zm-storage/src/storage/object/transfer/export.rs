@@ -133,7 +133,7 @@ impl Snapshot {
                     last: points
                         .last()
                         .map(|p| super::Last::from_sample(p.as_ref()))
-                        .unwrap_or(last[id as usize]),
+                        .unwrap_or_else(|| last.get_persisted(id)),
                     boundary: prefix.pop(),
                     points,
                 };

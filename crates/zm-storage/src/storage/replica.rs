@@ -53,7 +53,7 @@ impl Shared {
 pub struct Replica {
     pub(super) core: Arc<Core>,
     writer: Writer,
-    latest: Arc<Mutex<Vec<Last>>>,
+    latest: Arc<Mutex<LatestSummary>>,
     next: u64,
     previewed_through: i64,
 }
@@ -88,6 +88,7 @@ impl Replica {
             defs,
             active,
             last,
+            latest_summary,
         }: Loaded,
     ) -> Result<Self> {
         let writer = Writer::new(
@@ -95,14 +96,15 @@ impl Replica {
             wal,
             defs,
             active,
-            last.clone(),
+            last,
             super::writer::NotifySender::new(bounded(1).0),
+            None,
             None,
         );
         Ok(Self {
             writer,
             core,
-            latest: Arc::new(Mutex::new(last)),
+            latest: Arc::new(Mutex::new(latest_summary)),
             next: active,
             previewed_through: i64::MIN,
         })
@@ -172,6 +174,7 @@ impl Replica {
                 head,
                 series,
                 total: self.points(),
+                explicit: false,
             })
         };
         Frozen {
@@ -294,7 +297,7 @@ impl Replica {
 pub struct Frozen {
     core: Arc<Core>,
     seal: Option<Seal>,
-    latest: Arc<Mutex<Vec<Last>>>,
+    latest: Arc<Mutex<LatestSummary>>,
 }
 
 impl Frozen {

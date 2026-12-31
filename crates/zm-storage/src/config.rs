@@ -19,16 +19,27 @@ pub enum WalMode {
 #[serde(rename_all = "lowercase")]
 pub enum VerifySegments {
     /// Verify every sealed page CRC at startup (strongest startup integrity check).
-    #[default]
     Full,
     /// Verify segment footers and page indices at startup; page CRCs are still checked on every read.
-    Index,
+    #[default]
+    #[serde(
+        alias = "index",
+        alias = "footer-and-index",
+        alias = "footer_and_index"
+    )]
+    #[value(
+        alias = "index",
+        alias = "footer-and-index",
+        alias = "footer_and_index",
+        alias = "footerandindex"
+    )]
+    FooterAndIndex,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum SegmentCompression {
-    /// Hot L0/L1 segments use LZ4 for maximum decode speed; cold L2+ compacted segments use Zstd.
+    /// Hot L0 segments use LZ4 for fast sealing; compacted L1+ segments use Zstd.
     #[default]
     Auto,
     /// Always use LZ4 across all segment levels.
@@ -41,7 +52,7 @@ impl SegmentCompression {
     #[inline]
     pub fn use_zstd(self, level: u8) -> bool {
         match self {
-            Self::Auto => level >= 2,
+            Self::Auto => level >= 1,
             Self::Lz4 => false,
             Self::Zstd => true,
         }
@@ -233,7 +244,7 @@ impl Default for Config {
             http_addr: "127.0.0.1:8428".parse().unwrap(),
             grpc_addr: "127.0.0.1:4317".parse().unwrap(),
             wal: WalMode::Sync,
-            verify_segments: VerifySegments::Full,
+            verify_segments: VerifySegments::FooterAndIndex,
             segment_compression: SegmentCompression::Auto,
             flush_interval: Duration::from_secs(1),
             backfill_window: Duration::from_secs(7200),

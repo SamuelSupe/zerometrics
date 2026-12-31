@@ -29,7 +29,7 @@ struct WriteActor {
 
 struct CheckpointActor {
     seals: Option<Receiver<Seal>>,
-    last: Vec<Last>,
+    last: LatestSummary,
     closed: bool,
 }
 
@@ -135,7 +135,7 @@ impl MaintActor {
         }
         if let Some(group) = {
             let v = core.view.read();
-            maintenance::next_group(&v.segments)
+            maintenance::next_group_for(core, &v.segments)
         } {
             maintenance::compact(core, &group, 0)?;
             return Ok(Step::More);
@@ -262,6 +262,7 @@ impl Pool {
             defs,
             active,
             last,
+            latest_summary,
         } = Database::load(cfg, Some((self.pages.clone(), false)))?;
         let (tx, incoming) = bounded(1024);
         let (seal_tx, seals) = bounded(2);
@@ -290,8 +291,9 @@ impl Pool {
             wal,
             defs,
             active,
-            last.clone(),
+            last,
             writer::NotifySender::with_notify(seal_tx, checkpoint_notify.clone()),
+            Some(writer::MergeWake::Notify(maint_notify.clone())),
             periodic,
         );
         let writer_actor = Arc::new(Mutex::new(WriteActor {
@@ -302,7 +304,7 @@ impl Pool {
         }));
         let checkpoint_actor = Arc::new(Mutex::new(CheckpointActor {
             seals: Some(seals),
-            last,
+            last: latest_summary,
             closed: false,
         }));
         let maint_actor = Arc::new(Mutex::new(MaintActor {

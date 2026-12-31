@@ -431,7 +431,7 @@ pub fn install_scoped(
     let mut defs = Journal::new_bound(dst, "series.log", journal::SERIES, Some(&h.identity))?;
     let mut bytes = Vec::new();
     let mut orders = Orders::default();
-    let mut latest = Vec::new();
+    let mut latest = crate::storage::head::LatestSummary::default();
     let mut next = None;
     let mut raw = None;
     let mut scratch = Vec::new();
@@ -461,7 +461,7 @@ pub fn install_scoped(
                             "wrong target shard"
                         );
                         orders.push(row.order);
-                        latest.push(row.last);
+                        latest.record(id, row.last);
                         dictionary::define(&mut bytes, &row.key);
                         if bytes.len() >= 1 << 20 {
                             dictionary::append(&mut defs, &bytes, indexed)?;
@@ -495,6 +495,7 @@ pub fn install_scoped(
     defs.sync()?;
     m.through = 1;
     m.series = orders.len();
+    latest.resize(orders.len());
     checkpoint::write_latest(dst, 1, &latest)?;
     if prefix.count > 0 {
         m.boundary = Some(prefix);

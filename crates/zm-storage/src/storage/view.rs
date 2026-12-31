@@ -3,7 +3,7 @@ mod labels;
 use super::{
     Core,
     head::Head,
-    segment::{Buffers, Segment},
+    segment::{Buffers, Segment, decode_raw_page_points},
 };
 use crate::{
     catalog::Filter,
@@ -258,7 +258,29 @@ impl Snapshot {
                 break;
             }
             out.resize_with(wanted.len(), Vec::new);
-            s.select(&wanted, i64::MIN, hi, &mut out, &mut buf, true)?;
+            self.core.blocks.visit_pages(
+                s,
+                &wanted,
+                i64::MIN,
+                hi,
+                &mut buf,
+                &self.core.stats,
+                &|| Ok(()),
+                |page, _idx, ks, ks_len| {
+                    decode_raw_page_points(
+                        page.kind,
+                        &page.raw,
+                        page.series_count,
+                        &wanted,
+                        ks,
+                        ks_len,
+                        i64::MIN,
+                        hi,
+                        &mut out,
+                        true,
+                    )
+                },
+            )?;
             for (&i, points) in positions.iter().zip(&mut out) {
                 if let Some(p) = points.pop()
                     && best[i].as_ref().is_none_or(|q| p.ts > q.ts)
@@ -266,6 +288,77 @@ impl Snapshot {
                     best[i] = Some(p);
                 }
                 points.clear();
+            }
+        }
+        Ok(best)
+    }
+
+    /// Resolve the single latest sample for `id` while caller already holds `head` exclusively
+    /// (deadlock-free lookup for sparse `PagedLast` resolution inside `Writer::commit`).
+    pub(super) fn latest_for_write(
+        &self,
+        head: &Head,
+        id: SeriesId,
+        buf: &mut Buffers,
+        scratch: &mut Vec<Point>,
+    ) -> Result<Option<Point>> {
+        let mut best: Option<Point> = None;
+        head.visit(id, head.len(), i64::MIN, i64::MAX, |p, late| {
+            if best.as_ref().is_none_or(|old| old.ts < p.ts) {
+                best = Some(p.to_owned());
+            }
+            late
+        });
+        for (_, h) in self.state.frozen.iter().rev() {
+            let h = h.read();
+            h.visit(id, h.len(), i64::MIN, i64::MAX, |p, late| {
+                if best.as_ref().is_none_or(|old| old.ts < p.ts) {
+                    best = Some(p.to_owned());
+                }
+                late
+            });
+        }
+        let mut segments: Vec<_> = self
+            .state
+            .segments
+            .iter()
+            .chain(&self.state.boundary)
+            .filter(|s| s.present_ids_cached().is_none_or(|b| b.contains(id)))
+            .collect();
+        segments.sort_unstable_by_key(|s| std::cmp::Reverse(s.part.max));
+        let ids = [id];
+        for s in segments {
+            if best.as_ref().is_some_and(|p| p.ts >= s.part.max) {
+                break;
+            }
+            scratch.clear();
+            self.core.blocks.visit_pages(
+                s,
+                &ids,
+                i64::MIN,
+                i64::MAX,
+                buf,
+                &self.core.stats,
+                &|| Ok(()),
+                |page, _idx, ks, ks_len| {
+                    decode_raw_page_points(
+                        page.kind,
+                        &page.raw,
+                        page.series_count,
+                        &ids,
+                        ks,
+                        ks_len,
+                        i64::MIN,
+                        i64::MAX,
+                        std::slice::from_mut(scratch),
+                        true,
+                    )
+                },
+            )?;
+            if let Some(p) = scratch.pop()
+                && best.as_ref().is_none_or(|q| p.ts > q.ts)
+            {
+                best = Some(p);
             }
         }
         Ok(best)
@@ -358,7 +451,32 @@ impl Snapshot {
             return Ok(out);
         }
         for part in &self.state.segments {
-            part.collect(ids, lo, hi, &mut out, buf)?;
+            if part.part.max < lo || part.part.min > hi {
+                continue;
+            }
+            self.core.blocks.visit_pages(
+                part,
+                ids,
+                lo,
+                hi,
+                buf,
+                &self.core.stats,
+                &|| Ok(()),
+                |page, _idx, ks, ks_len| {
+                    decode_raw_page_points(
+                        page.kind,
+                        &page.raw,
+                        page.series_count,
+                        ids,
+                        ks,
+                        ks_len,
+                        lo,
+                        hi,
+                        &mut out,
+                        false,
+                    )
+                },
+            )?;
         }
         for (_, head) in &self.state.frozen {
             let head = head.read();

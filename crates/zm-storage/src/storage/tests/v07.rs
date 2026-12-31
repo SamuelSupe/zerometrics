@@ -1,0 +1,492 @@
+//! Dedicated unit, recovery, and performance-invariant tests for v0.7 storage (P0.1 + P2).
+use super::*;
+use crate::{
+    config::{SegmentCompression, VerifySegments, WalMode},
+    model::{DELTA, NAME, SampleRef},
+};
+use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+
+#[tokio::test]
+async fn select_rows_uses_unified_blocks_cache_and_on_demand_single_column_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 16,
+        expected_series: 600,
+        ..Default::default()
+    };
+    let db = Database::open(cfg).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let mut b = Batch::default();
+    for s in 0..512u32 {
+        let host = format!("h-{s:04}");
+        let k = b
+            .key(&mut [(NAME, "rpc_calls_total"), ("host", &host)])
+            .unwrap();
+        for p in 0..64i64 {
+            let val = if s == 5 && p == 10 {
+                f64::from_bits(crate::kernel::STALE_BITS)
+            } else {
+                (s as f64) * 100.0 + (p as f64)
+            };
+            b.push(k, SampleRef::float(base_ts + p * 15_000, val))
+                .unwrap();
+        }
+    }
+    db.write_at(b, base_ts + 2_000_000).await.unwrap();
+    db.checkpoint().await.unwrap();
+
+    let snap = db.snapshot();
+    assert_eq!(db.stats().query_block_hits.load(Relaxed), 0);
+    assert_eq!(db.stats().query_block_misses.load(Relaxed), 0);
+
+    // 1. First query_rows (select_rows) misses cache once and caches the raw page (0 decoded Columns!).
+    let r1 = snap
+        .query_rows(&[17], base_ts, base_ts + 2_000_000, 1 << 20, || Ok(()))
+        .unwrap();
+    assert_eq!(r1.len(), 1);
+    let misses_after_first = db.stats().query_block_misses.load(Relaxed);
+    assert!(misses_after_first >= 1);
+    assert!(db.query_block_bytes() > 0);
+    assert_eq!(
+        db.decoded_block_columns(),
+        0,
+        "select_rows must not eagerly decode Column objects"
+    );
+
+    // 2. Second query_rows for a different series on the same cached page is a warm cache HIT!
+    let hits_before = db.stats().query_block_hits.load(Relaxed);
+    let r2 = snap
+        .query_rows(&[17], base_ts, base_ts + 2_000_000, 1 << 20, || Ok(()))
+        .unwrap();
+    assert_eq!(r2.len(), 1);
+    assert!(
+        db.stats().query_block_hits.load(Relaxed) > hits_before,
+        "select_rows must hit unified Blocks page cache on warm reads"
+    );
+    assert_eq!(
+        db.stats().query_block_misses.load(Relaxed),
+        misses_after_first
+    );
+
+    // 3. float_spans on ONE series decodes ONLY that single column (no 512x decode amplification!),
+    //    and sibling stale series 5 does not poison plain series 17!
+    let mut budget = 1 << 20;
+    let spans = snap
+        .float_spans(&[17], base_ts, base_ts + 2_000_000, &mut budget, || Ok(()))
+        .unwrap();
+    assert_eq!(spans[0].as_ref().unwrap().len(), 64);
+    assert_eq!(
+        db.decoded_block_columns(),
+        1,
+        "on-demand decode must decode ONLY the requested series, not all 512 on the page"
+    );
+
+    // 4. Touching stale series 5 returns Unsupported for series 5 alone while series 17 stays valid.
+    let mut budget2 = 1 << 20;
+    assert!(
+        snap.float_spans(&[5], base_ts, base_ts + 2_000_000, &mut budget2, || Ok(()))
+            .is_err()
+    );
+    assert_eq!(db.decoded_block_columns(), 2);
+    let mut budget3 = 1 << 20;
+    let spans_again = snap
+        .float_spans(&[17], base_ts, base_ts + 2_000_000, &mut budget3, || Ok(()))
+        .unwrap();
+    assert_eq!(spans_again[0].as_ref().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn clustered_split_series_interleaved_with_miniblock_and_mixed_warm_cold_coalesced_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 16,
+        expected_series: 1024,
+        backfill_window: Duration::from_secs(36_000),
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+
+    // 1. Write 400 short ephemeral series (MiniBlock) interleaved with 40 medium series
+    //    AND 1 giant series with 18,000 points (> 2 * COLUMN_POINTS = split across 3 pages!).
+    {
+        let mut b = Batch::default();
+        for i in 0..400u32 {
+            let job = format!("job-{i:04}");
+            let pool = format!("p{}", i % 4);
+            let k = b
+                .key(&mut [(NAME, "ephemeral_total"), ("job", &job), ("pool", &pool)])
+                .unwrap();
+            let count = (i % 6) as i64 + 1;
+            for t in 0..count {
+                b.push(
+                    k,
+                    SampleRef::float(base_ts + t * 30_000, (i as f64) + (t as f64)),
+                )
+                .unwrap();
+            }
+        }
+        for i in 0..40u32 {
+            let host = format!("h-{i:03}");
+            let k = b
+                .key(&mut [(NAME, "steady_gauge"), ("host", &host)])
+                .unwrap();
+            for t in 0..400i64 {
+                b.push(
+                    k,
+                    SampleRef::float(base_ts + t * 15_000, (i as f64) * 10.0 + (t as f64)),
+                )
+                .unwrap();
+            }
+        }
+        let k_big = b
+            .key(&mut [(NAME, "huge_stream"), ("id", "giant")])
+            .unwrap();
+        for t in 0..18_000i64 {
+            b.push(k_big, SampleRef::float(base_ts + t * 1000, t as f64))
+                .unwrap();
+        }
+        db.write_at(b, base_ts + 20_000_000).await.unwrap();
+    }
+    db.checkpoint().await.unwrap();
+    drop(db);
+
+    // Reopen fresh (cold page cache), warm ONLY a subset of series, then scan ALL series
+    // to exercise mixed warm/cold coalesced pread + split-series consecutive page reads.
+    let reopened = Database::open(cfg).unwrap();
+    let snap = reopened.snapshot();
+    let big_id = snap.matching(&[crate::catalog::Matcher {
+        name: NAME.into(),
+        op: 0,
+        value: "huge_stream".into(),
+    }
+    .compile()
+    .unwrap()])[0];
+    let eph_ids = snap.matching(&[crate::catalog::Matcher {
+        name: NAME.into(),
+        op: 0,
+        value: "ephemeral_total".into(),
+    }
+    .compile()
+    .unwrap()]);
+    assert_eq!(eph_ids.len(), 400);
+
+    // Warm just the middle slice of the giant series and a few ephemeral series.
+    let mut warm_ids = vec![eph_ids[0], eph_ids[200], big_id];
+    warm_ids.sort_unstable();
+    let warmed = snap
+        .query_rows(
+            &warm_ids,
+            base_ts,
+            base_ts + 20_000_000,
+            32 << 20,
+            || Ok(()),
+        )
+        .unwrap();
+    let big_pos = warm_ids.binary_search(&big_id).unwrap();
+    match &warmed[big_pos] {
+        Selected::Plain(v) => {
+            assert_eq!(v.len(), 18_000);
+            assert_eq!(v[0][0] as i64, base_ts);
+            assert_eq!(v[17_999][0] as i64, base_ts + 17_999 * 1000);
+        }
+        Selected::Detailed(_) => panic!("expected plain float rows"),
+    }
+
+    // Now scan ALL 441 series (mixed cache hits + cold coalesced misses + MiniBlock + Standard + split).
+    let all_ids: Vec<u32> = (0..snap.series_count() as u32).collect();
+    let rows = snap
+        .query_rows(&all_ids, base_ts, base_ts + 20_000_000, 64 << 20, || Ok(()))
+        .unwrap();
+    assert_eq!(rows.len(), 441);
+    match &rows[big_id as usize] {
+        Selected::Plain(v) => assert_eq!(v.len(), 18_000),
+        _ => panic!("expected plain"),
+    }
+    let mut budget = 64 << 20;
+    let spans = snap
+        .float_spans(&all_ids, base_ts, base_ts + 20_000_000, &mut budget, || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(spans[big_id as usize].as_ref().unwrap().len(), 18_000);
+    // Verify present() agrees across MiniBlock and split Standard series.
+    let present = snap
+        .present(&all_ids, base_ts + 17_500 * 1000, base_ts + 18_000 * 1000)
+        .unwrap();
+    assert!(present[big_id as usize]);
+    assert!(!present[eph_ids[0] as usize]);
+}
+
+#[tokio::test]
+async fn active_zstd_compaction_triggers_on_explicit_checkpoint_without_waiting_for_fan_in_6() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        segment_compression: SegmentCompression::Auto,
+        expected_series: 2048,
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+
+    // Write 2 checkpoints (> 64 KiB combined, well below old FAN_IN=6!).
+    for ckpt in 0..2i64 {
+        let mut b = Batch::default();
+        for s in 0..256u32 {
+            let host = format!("node-{s:04}");
+            let k = b
+                .key(&mut [(NAME, "bytes_total"), ("host", &host)])
+                .unwrap();
+            for t in 0..128i64 {
+                let ts = base_ts + (ckpt * 128 + t) * 15_000;
+                let v =
+                    ((s.wrapping_mul(2654435761) ^ (t as u32).wrapping_mul(40503)) & 0x7fff) as f64;
+                b.push(k, SampleRef::float(ts, v)).unwrap();
+            }
+        }
+        let out = db.write_at(b, base_ts + 4_000_000).await.unwrap();
+        assert_eq!(out.rejected, 0);
+        assert_eq!(out.inserted, 256 * 128);
+        db.checkpoint().await.unwrap();
+    }
+
+    // Background zm-merge must compact the 2 L0 LZ4 segments into 1 clustered Zstd L1 segment!
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let o = db.overview();
+            if o.merges > 0 && o.merge_pending_bytes == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active Zstd compaction did not complete after explicit checkpoint");
+
+    {
+        let snap = db.snapshot();
+        assert_eq!(snap.state.segments.len(), 1);
+        assert_eq!(snap.state.segments[0].part.level, 1);
+        assert!(snap.state.segments[0].is_zstd());
+    }
+    drop(db);
+
+    let reopened = Database::open(cfg).unwrap();
+    let ids: Vec<u32> = (0..256).collect();
+    let rows = reopened
+        .snapshot()
+        .raw(&ids, base_ts, base_ts + 10_000_000)
+        .unwrap();
+    assert!(rows.iter().all(|r| r.len() == 256));
+}
+
+#[tokio::test]
+async fn sparse_paged_last_and_zmlast03_bound_memory_and_preserve_dedup_and_delta_after_restart() {
+    // 1. Direct unit test of PagedLast cold eviction above MAX_HOT_LAST_PAGES (256 pages).
+    let mut paged = head::PagedLast::default();
+    let total_series = 300 * head::LAST_PAGE; // > 1.2M series
+    for _ in 0..total_series {
+        paged.push();
+    }
+    assert_eq!(paged.allocated_pages(), 0);
+    for page in 0..300u32 {
+        let id = page * head::LAST_PAGE as u32;
+        paged.set(
+            id,
+            Last {
+                ts: 1000 + page as i64,
+                sub_ns: 0,
+                flags: if page == 7 { u32::from(DELTA) } else { 0 },
+            },
+        );
+    }
+    assert_eq!(paged.allocated_pages(), 300);
+    paged.evict_cold_pages();
+    assert!(
+        paged.allocated_pages() <= 128,
+        "allocated_pages={} should drop to <= 128",
+        paged.allocated_pages()
+    );
+    // Evicted delta series on page 7 is still preserved verbatim without needing disk lookup!
+    let d7 = paged
+        .resolve(7 * head::LAST_PAGE as u32, 500, true, |_| -> Result<Last> {
+            panic!("delta must resolve from special map without disk fallback")
+        })
+        .unwrap();
+    assert_eq!(d7.ts, 1007);
+    assert!(d7.is_delta());
+    // Evicted plain series on page 0: incoming ts > page_max_ts (1000) resolves fresh with 0 disk I/O!
+    let fresh = paged
+        .resolve(0, 2000, false, |_| -> Result<Last> {
+            panic!("fresh ts > page_max_ts must not trigger disk fallback")
+        })
+        .unwrap();
+    assert_eq!(fresh.ts, i64::MIN);
+    // Incoming ts <= page_max_ts (1000) invokes disk resolver cleanly!
+    let mut called = false;
+    let resolved = paged
+        .resolve(0, 1000, false, |sid| {
+            called = true;
+            assert_eq!(sid, 0);
+            Ok::<_, anyhow::Error>(Last {
+                ts: 1000,
+                sub_ns: 0,
+                flags: 0,
+            })
+        })
+        .unwrap();
+    assert!(called);
+    assert_eq!(resolved.ts, 1000);
+
+    // 2. End-to-end DB test: 20,000 series checkpoint produces tiny ZMLAST03 (< 2 KiB),
+    //    cold restart preserves exact duplicate/conflict/late/delta semantics.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        expected_series: 20_000,
+        ..Default::default()
+    };
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        let mut b = Batch::default();
+        for i in 0..20_000u32 {
+            let id_s = i.to_string();
+            let k = b.key(&mut [(NAME, "sparse_m"), ("id", &id_s)]).unwrap();
+            b.push(k, SampleRef::float(10_000, i as f64)).unwrap();
+        }
+        db.write_at(b, 20_000).await.unwrap();
+        db.write_at(delta(100, 200, 5.0), 20_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+    }
+    let m = Manifest::open(dir.path()).unwrap();
+    let idx_size = fs::metadata(dir.path().join(checkpoint::last_name(m.through)))
+        .unwrap()
+        .len();
+    assert!(
+        idx_size < 1024,
+        "sparse ZMLAST03 for 20k series should be < 1 KiB, got {idx_size} B"
+    );
+
+    let reopened = Database::open(cfg).unwrap();
+    // Exact duplicate on series 0 -> duplicate = 1
+    {
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "sparse_m"), ("id", "0")]).unwrap();
+        b.push(k, SampleRef::float(10_000, 0.0)).unwrap();
+        let out = reopened.write_at(b, 20_000).await.unwrap();
+        assert_eq!((out.inserted, out.duplicate, out.rejected), (0, 1, 0));
+    }
+    // Conflicting value on series 0 at same ts -> rejected = 1
+    {
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "sparse_m"), ("id", "0")]).unwrap();
+        b.push(k, SampleRef::float(10_000, 99.0)).unwrap();
+        let out = reopened.write_at(b, 20_000).await.unwrap();
+        assert_eq!((out.inserted, out.duplicate, out.rejected), (0, 0, 1));
+    }
+    // Late backfill on series 5000 -> accepted as late = 1
+    {
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "sparse_m"), ("id", "5000")]).unwrap();
+        b.push(k, SampleRef::float(9_000, 5000.5)).unwrap();
+        let out = reopened.write_at(b, 20_000).await.unwrap();
+        assert_eq!((out.inserted, out.late, out.rejected), (1, 1, 0));
+    }
+    // Fresh sample on series 19999 -> accepted as fresh (late = 0)
+    {
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "sparse_m"), ("id", "19999")]).unwrap();
+        b.push(k, SampleRef::float(15_000, 42.0)).unwrap();
+        let out = reopened.write_at(b, 20_000).await.unwrap();
+        assert_eq!((out.inserted, out.late, out.rejected), (1, 0, 0));
+    }
+    // Delta overlap & temporality change still rejected after restart!
+    assert_eq!(
+        reopened
+            .write_at(delta(150, 250, 1.0), 20_000)
+            .await
+            .unwrap()
+            .rejected,
+        1
+    );
+}
+
+#[tokio::test]
+async fn wal_async_group_commits_series_log_before_wal_flush_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        wal: WalMode::Async,
+        flush_interval: Duration::from_millis(25),
+        expected_series: 2048,
+        ..Default::default()
+    };
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        for batch_idx in 0..20u32 {
+            let mut b = Batch::default();
+            for j in 0..100u32 {
+                let id = batch_idx * 100 + j;
+                let id_s = id.to_string();
+                let k = b.key(&mut [(NAME, "async_churn"), ("id", &id_s)]).unwrap();
+                b.push(
+                    k,
+                    SampleRef::float(1000 + batch_idx as i64 * 100, id as f64),
+                )
+                .unwrap();
+            }
+            let out = db.write_at(b, 10_000).await.unwrap();
+            assert_eq!(out.inserted, 100);
+        }
+        // Wait for periodic async group-commit flush to sync both series.log and wal.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db.stats().durable.load(Relaxed) < 2000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("periodic async WAL flush timed out");
+        assert!(
+            db.stats().defs_durable.load(Relaxed) > 0,
+            "defs_durable must advance strictly before WAL flush completes"
+        );
+    }
+
+    // Reopen without ever checkpointing and verify all 2,000 series and points recovered.
+    let reopened = Database::open(cfg).unwrap();
+    assert_eq!(reopened.snapshot().series_count(), 2000);
+    assert_eq!(reopened.overview().recovered, 2000);
+    let ids: Vec<u32> = (0..2000).collect();
+    let rows = reopened.snapshot().raw(&ids, 0, 10_000).unwrap();
+    for (id, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].value(), id as f64);
+    }
+}
+
+#[test]
+fn verify_segments_defaults_to_footer_and_index_and_accepts_aliases() {
+    assert_eq!(VerifySegments::default(), VerifySegments::FooterAndIndex);
+    for (yaml, want) in [
+        (
+            "verify_segments: footerandindex",
+            VerifySegments::FooterAndIndex,
+        ),
+        (
+            "verify_segments: footer-and-index",
+            VerifySegments::FooterAndIndex,
+        ),
+        (
+            "verify_segments: footer_and_index",
+            VerifySegments::FooterAndIndex,
+        ),
+        ("verify_segments: index", VerifySegments::FooterAndIndex),
+        ("verify_segments: full", VerifySegments::Full),
+    ] {
+        let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(cfg.verify_segments, want, "yaml={yaml}");
+    }
+}

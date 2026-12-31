@@ -2,7 +2,7 @@ use super::{
     Core, Snapshot,
     checkpoint::wal_name,
     dictionary,
-    head::{Head, Last},
+    head::{Head, Last, PagedLast, is_unresolved},
     journal::{Journal, WAL},
     maintenance::Seal,
     segment::Buffers,
@@ -18,7 +18,7 @@ use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::{
     sync::{
         Arc,
-        atomic::Ordering::{Relaxed, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
     time::{Duration, Instant},
 };
@@ -72,8 +72,26 @@ pub(super) enum Command {
 }
 
 pub(super) struct Flush {
+    defs: Option<std::fs::File>,
+    defs_through: u64,
     file: std::fs::File,
     through: u64,
+}
+
+pub(super) enum MergeWake {
+    Channel(Sender<()>),
+    Notify(Arc<tokio::sync::Notify>),
+}
+
+impl MergeWake {
+    pub(super) fn wake(&self) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.try_send(());
+            }
+            Self::Notify(n) => n.notify_one(),
+        }
+    }
 }
 
 pub(super) struct NotifySender<T> {
@@ -132,6 +150,13 @@ fn record_sync(core: &Core, through: u64, start: Instant) {
 
 pub(super) fn flush_one(core: &Core, task: Flush, previous: &mut Instant) -> Result<()> {
     let start = Instant::now();
+    if let Some(defs) = &task.defs {
+        defs.sync_data()
+            .map_err(|e| anyhow::Error::new(e).context("periodic dictionary sync failed"))?;
+        core.stats
+            .defs_durable
+            .fetch_max(task.defs_through, Release);
+    }
     task.file
         .sync_data()
         .map_err(|e| anyhow::Error::new(e).context("periodic WAL sync failed"))?;
@@ -157,8 +182,9 @@ pub(super) struct Writer {
     core: Arc<Core>,
     wal: Journal,
     defs: Journal,
+    defs_synced: u64,
     number: u64,
-    last: Vec<Last>,
+    last: PagedLast,
     records: wal::Encoder,
     run: Vec<u64>,
     definitions: Vec<u8>,
@@ -168,26 +194,31 @@ pub(super) struct Writer {
     last_sync: Instant,
     rotated: Instant,
     seals: NotifySender<Seal>,
+    merge_wake: Option<MergeWake>,
     periodic: Option<NotifySender<Flush>>,
     scratch: Buffers,
     overlap: Vec<Point>,
 }
 
 impl Writer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         core: Arc<Core>,
         wal: Journal,
         defs: Journal,
         number: u64,
-        last: Vec<Last>,
+        last: PagedLast,
         seals: NotifySender<Seal>,
+        merge_wake: Option<MergeWake>,
         periodic: Option<NotifySender<Flush>>,
     ) -> Self {
         let submitted = core.stats.recovered.load(Relaxed);
+        let defs_synced = defs.length;
         Self {
             core,
             wal,
             defs,
+            defs_synced,
             number,
             last,
             records: wal::Encoder::default(),
@@ -199,6 +230,7 @@ impl Writer {
             last_sync: Instant::now(),
             rotated: Instant::now(),
             seals,
+            merge_wake,
             periodic,
             scratch: Buffers::default(),
             overlap: vec![],
@@ -206,6 +238,14 @@ impl Writer {
     }
 
     pub(super) fn sync(&mut self) -> Result<()> {
+        if self.core.stats.defs_durable.load(Acquire) < self.defs.length {
+            self.defs.sync()?;
+            self.core
+                .stats
+                .defs_durable
+                .fetch_max(self.defs.length, Release);
+            self.defs_synced = self.defs.length;
+        }
         if self.core.stats.durable.load(Relaxed) >= self.submitted {
             return Ok(());
         }
@@ -217,10 +257,16 @@ impl Writer {
         Ok(())
     }
 
-    fn rotate(&mut self) -> Result<u64> {
+    fn rotate(&mut self, explicit: bool) -> Result<u64> {
         let start = Instant::now();
         self.sync()?;
         if self.core.view.read().limit == 0 {
+            if explicit {
+                self.core.compact_l0_epoch.fetch_add(1, Release);
+                if let Some(wake) = &self.merge_wake {
+                    wake.wake();
+                }
+            }
             return Ok(self.number - 1);
         }
         let n = self.number;
@@ -245,12 +291,14 @@ impl Writer {
         self.wal = log;
         self.rotated = Instant::now();
         self.core.stats.wal_bytes.store(0, Relaxed);
+        self.last.evict_cold_pages();
         self.seals
             .send(Seal {
                 number: n,
                 head: old,
                 series: self.last.len(),
                 total: self.submitted,
+                explicit,
             })
             .map_err(|_| anyhow::anyhow!("checkpoint worker has stopped"))?;
         self.core
@@ -265,17 +313,24 @@ impl Writer {
             return Ok(());
         }
         if let Some(tx) = &self.periodic
-            && self.synced < self.submitted
+            && (self.synced < self.submitted || self.defs_synced < self.defs.length)
             && self.last_sync.elapsed() >= self.core.config.flush_interval
         {
             if tx.is_full() {
                 self.core.stats.wal_periodic_missed.fetch_add(1, Relaxed);
             }
+            let defs_target = self.defs.length;
+            let defs = (self.defs_synced < defs_target)
+                .then(|| self.defs.sync_handle())
+                .transpose()?;
             tx.send(Flush {
+                defs,
+                defs_through: defs_target,
                 file: self.wal.sync_handle()?,
                 through: self.submitted,
             })
             .map_err(|_| anyhow::anyhow!("WAL sync worker stopped"))?;
+            self.defs_synced = defs_target;
             self.synced = self.submitted;
             self.last_sync = Instant::now();
         }
@@ -287,7 +342,7 @@ impl Writer {
                         || self.wal.length >= 1024 * 1024 * 1024))
         };
         if rotate {
-            self.rotate()?;
+            self.rotate(false)?;
         }
         Ok(())
     }
@@ -347,7 +402,14 @@ impl Writer {
                     return Ok(Some("conflicting timestamp"));
                 }
                 seen_existing.push((id, point));
-                let last = &self.last[id as usize];
+                let last = self.last.resolve(id, point.ts, point.is_delta(), |sid| {
+                    Ok::<_, anyhow::Error>(
+                        snapshot
+                            .latest_for_write(head, sid, &mut self.scratch, &mut self.overlap)?
+                            .map(|pt| Last::from_sample(pt.as_ref()))
+                            .unwrap_or_default(),
+                    )
+                })?;
                 if last.ts != i64::MIN && point.is_delta() != last.is_delta() {
                     return Ok(Some("series temporality changed"));
                 }
@@ -357,7 +419,7 @@ impl Writer {
                         head,
                         id,
                         point,
-                        last,
+                        &last,
                         &mut self.scratch,
                         &mut self.overlap,
                     )?
@@ -397,15 +459,27 @@ impl Writer {
         first_insert: &mut i64,
         result: &mut Outcome,
     ) -> (usize, bool) {
-        let end = batch.len().min(i + wal::MAX_RUN);
-        let input = &batch.points[i..end];
-        let latest = &mut self.last[id as usize..];
+        let max_len = (batch.len() - i).min(wal::MAX_RUN);
+        let Some((latest, page_fresh)) = self.last.run_slice_mut(id, max_len, ts) else {
+            return (1, false);
+        };
+        let input = &batch.points[i..i + latest.len()];
         let mut mask = 0;
         let fresh = if REPLICATED {
-            crate::kernel::write::replica_gather(input, id, ts, latest, &mut self.run)
+            let ok = crate::kernel::write::replica_gather(input, id, ts, latest, &mut self.run);
+            ok || (page_fresh
+                && self.run.len() >= 16
+                && latest[..self.run.len()]
+                    .iter()
+                    .all(|l| is_unresolved(*l) || (l.ts < ts && l.sub_ns == 0 && l.flags == 0)))
         } else {
             mask = crate::kernel::write::gather(input, id, ts, &mut self.run);
-            self.run.len() >= 16 && crate::kernel::write::fresh(&latest[..self.run.len()], ts)
+            self.run.len() >= 16
+                && (crate::kernel::write::fresh(&latest[..self.run.len()], ts)
+                    || (page_fresh
+                        && latest[..self.run.len()].iter().all(|l| {
+                            is_unresolved(*l) || (l.ts < ts && l.sub_ns == 0 && l.flags == 0)
+                        })))
         };
         let n = self.run.len();
         if n >= 16 && fresh {
@@ -580,13 +654,20 @@ impl Writer {
                             created.push(i);
                         }
                         dictionary::define(&mut self.definitions, key);
-                        self.last.push(Last::default());
+                        self.last.push();
                         id
                     };
                     cached = Some((key.as_ptr(), id));
                     id
                 };
-                let last = &mut self.last[id as usize];
+                let last = self.last.resolve(id, p.ts, p.is_delta(), |sid| {
+                    Ok::<_, anyhow::Error>(
+                        snapshot
+                            .latest_for_write(&head, sid, &mut self.scratch, &mut self.overlap)?
+                            .map(|pt| Last::from_sample(pt.as_ref()))
+                            .unwrap_or_default(),
+                    )
+                })?;
                 let late = p.ts < last.ts;
                 if last.ts != i64::MIN && p.is_delta() != last.is_delta() {
                     result.reject(i, "series temporality changed");
@@ -605,7 +686,7 @@ impl Writer {
                         &head,
                         id,
                         p,
-                        last,
+                        &last,
                         &mut self.scratch,
                         &mut self.overlap,
                     )?;
@@ -633,7 +714,7 @@ impl Writer {
                     }
                     head.append(id, p, late);
                     if !late {
-                        *last = Last::from_sample(p);
+                        self.last.set(id, Last::from_sample(p));
                     }
                     result.inserted += 1;
                     result.late += usize::from(late);
@@ -690,8 +771,9 @@ impl Writer {
             Vec::new()
         };
         if !self.definitions.is_empty() {
-            // WAL rows are references. A crash must never leave a durable reference
-            // to an unknown series, even when the sample WAL uses async acknowledgement.
+            // WAL rows are references. Write definitions to series.log strictly before
+            // WAL append. In wal: sync mode, fdatasync per batch; in wal: async mode,
+            // group-commit fdatasync(series.log) strictly before each periodic/rotation WAL flush.
             dictionary::append(
                 &mut self.defs,
                 &self.definitions,
@@ -699,8 +781,10 @@ impl Writer {
             )?;
             #[cfg(feature = "fault-injection")]
             super::crash_at("dictionary_before_sync");
-            if !REPLICATED {
+            if !REPLICATED && core.config.wal == WalMode::Sync {
                 self.defs.sync()?;
+                core.stats.defs_durable.fetch_max(self.defs.length, Release);
+                self.defs_synced = self.defs.length;
             }
         }
         let new_points = inserted != 0;
@@ -737,6 +821,9 @@ impl Writer {
         }
         drop(manifest);
         let stats = &core.stats;
+        if new_points {
+            stats.last_write_ms.store(super::now_ms(), Relaxed);
+        }
         stats.written.fetch_add(inserted, Relaxed);
         stats.wal_bytes.store(self.wal.length, Relaxed);
         for w in writes {
@@ -755,7 +842,7 @@ impl Writer {
         loop {
             ensure!(self.core.failure.lock().is_none(), "storage worker failed");
             self.maintenance()?;
-            let wait = if self.submitted > self.synced {
+            let wait = if self.submitted > self.synced || self.defs_synced < self.defs.length {
                 self.core
                     .config
                     .flush_interval
@@ -787,7 +874,7 @@ impl Writer {
         ensure!(self.core.failure.lock().is_none(), "storage worker failed");
         if self.periodic.is_none()
             && !self.core.stopping.load(Relaxed)
-            && self.submitted > self.synced
+            && (self.submitted > self.synced || self.defs_synced < self.defs.length)
             && self.last_sync.elapsed() >= self.core.config.flush_interval
         {
             self.sync()?;
@@ -808,7 +895,7 @@ impl Writer {
     ) -> Result<bool> {
         match cmd {
             Command::Shutdown => return Ok(false),
-            Command::Checkpoint(reply) => match self.rotate() {
+            Command::Checkpoint(reply) => match self.rotate(true) {
                 Ok(n) => {
                     let _ = reply.send(Ok(n));
                 }

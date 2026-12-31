@@ -1,17 +1,17 @@
 use super::{
     Core, checkpoint,
-    head::{Head, Last},
+    head::{Head, LatestSummary},
     segment::{self, Segment},
 };
 use anyhow::{Context, Result, ensure};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::RwLock;
 use std::{
     sync::{
         Arc,
-        atomic::Ordering::{Relaxed, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Seal {
@@ -19,15 +19,16 @@ pub(super) struct Seal {
     pub head: Arc<RwLock<Head>>,
     pub series: usize,
     pub total: u64,
+    pub explicit: bool,
 }
 
-// The checkpoint worker advances its own high-water marks in order.
-// Freezing a head never copies the entire live index on the commit thread.
+// The checkpoint worker advances its own compact summary in order.
+// Freezing a head never copies a dense O(N) Last table on the commit thread.
 pub(super) fn checkpoints(
     core: Arc<Core>,
     rx: Receiver<Seal>,
     merge: Sender<()>,
-    mut latest: Vec<Last>,
+    mut latest: LatestSummary,
 ) {
     while let Ok(task) = rx.recv() {
         if let Err(error) = checkpoint_one(&core, task, &mut latest) {
@@ -38,13 +39,14 @@ pub(super) fn checkpoints(
     }
 }
 
-pub(super) fn checkpoint_one(core: &Core, task: Seal, latest: &mut Vec<Last>) -> Result<()> {
+pub(super) fn checkpoint_one(core: &Core, task: Seal, latest: &mut LatestSummary) -> Result<()> {
     checkpoint_paced(core, task, latest, 0)
 }
+
 pub(super) fn checkpoint_paced(
     core: &Core,
     task: Seal,
-    latest: &mut Vec<Last>,
+    latest: &mut LatestSummary,
     rate: usize,
 ) -> Result<()> {
     let start = Instant::now();
@@ -52,7 +54,7 @@ pub(super) fn checkpoint_paced(
     let dir = &core.config.data_dir;
     let head = task.head.read();
     let mut parts = vec![];
-    latest.resize(task.series, Last::default());
+    latest.resize(task.series);
     let use_zstd = core.config.segment_compression.use_zstd(0);
     if head.len() != head.late {
         parts.push(segment::seal(
@@ -61,6 +63,7 @@ pub(super) fn checkpoint_paced(
             &head,
             false,
             latest,
+            Some(&core.catalog),
             rate,
             use_zstd,
         )?);
@@ -72,6 +75,7 @@ pub(super) fn checkpoint_paced(
             &head,
             true,
             latest,
+            Some(&core.catalog),
             rate,
             use_zstd,
         )?);
@@ -100,6 +104,9 @@ pub(super) fn checkpoint_paced(
         state.segments.extend(parts);
         state.frozen.retain(|(id, _)| *id != n);
     }
+    if task.explicit {
+        core.compact_l0_epoch.fetch_add(1, Release);
+    }
     core.stats.checkpoint.store(n, Release);
     core.stats.checkpoint_count.fetch_add(1, Relaxed);
     checkpoint::remove(dir, &checkpoint::wal_name(n));
@@ -124,18 +131,80 @@ pub(super) fn checkpoint_paced(
     Ok(())
 }
 
+const L0_FAN_IN: usize = 4;
 const FAN_IN: usize = 6;
+const L0_SIZE_MERGE_BYTES: u64 = 512 * 1024 * 1024;
+const L0_IDLE_TRANSCODE_BYTES: u64 = 512 * 1024;
+const IDLE_COMPACT_MS: i64 = 1_500;
+const IDLE_POLL: Duration = Duration::from_millis(500);
+
 fn eligible(s: &Segment, level: u8, late: bool) -> bool {
     s.local() && s.part.level == level && s.part.late == late && s.part.count < 1_000_000_000
 }
 
+fn l0_compact_group(
+    parts: &[Arc<Segment>],
+    late: bool,
+    compact_l0: bool,
+    allow_zstd: bool,
+) -> Option<Vec<Arc<Segment>>> {
+    let group: Vec<_> = parts
+        .iter()
+        .filter(|s| eligible(s, 0, late))
+        .take(FAN_IN)
+        .cloned()
+        .collect();
+    if group.is_empty() {
+        return None;
+    }
+    let total_size: u64 = group.iter().map(|s| s.part.size).sum();
+    if group.len() >= L0_FAN_IN || (group.len() >= 2 && total_size >= L0_SIZE_MERGE_BYTES) {
+        return Some(group);
+    }
+    if compact_l0 {
+        if group.len() >= 2 {
+            return Some(group);
+        }
+        if allow_zstd
+            && group.len() == 1
+            && !group[0].is_zstd()
+            && group[0].part.size >= L0_IDLE_TRANSCODE_BYTES
+        {
+            return Some(group);
+        }
+    }
+    None
+}
+
 /// Include in-flight groups until the manifest transaction actually commits.
-/// A group becomes eligible when the last of its inputs is created.
-pub(super) fn backlog(parts: &[Arc<Segment>]) -> (u64, u64) {
+/// Matches `next_group_for` exactly so `status/tsdb` reflects pending Zstd compaction.
+pub(super) fn backlog_for(core: &Core, parts: &[Arc<Segment>]) -> (u64, u64) {
     let now = super::now_ms();
+    let compact_l0 = core.compact_l0_epoch.load(Acquire) > core.compact_l0_done.load(Acquire);
+    let allow_zstd = core.config.segment_compression.use_zstd(1);
     let mut oldest = now;
-    let mut bytes = 0;
-    for level in 0..4 {
+    let mut bytes = 0u64;
+
+    for late in [false, true] {
+        let l0s: Vec<_> = parts.iter().filter(|s| eligible(s, 0, late)).collect();
+        let total: u64 = l0s.iter().map(|s| s.part.size).sum();
+        let should = l0s.len() >= L0_FAN_IN
+            || (l0s.len() >= 2 && total >= L0_SIZE_MERGE_BYTES)
+            || (compact_l0
+                && (l0s.len() >= 2
+                    || (allow_zstd
+                        && l0s.len() == 1
+                        && !l0s[0].is_zstd()
+                        && l0s[0].part.size >= L0_IDLE_TRANSCODE_BYTES)));
+        if should {
+            bytes += total;
+            if let Some(created) = l0s.iter().map(|s| s.created_ms).max() {
+                oldest = oldest.min(created);
+            }
+        }
+    }
+
+    for level in 1..4 {
         for late in [false, true] {
             let (mut count, mut size, mut created) = (0, 0, 0);
             for s in parts.iter().filter(|s| eligible(s, level, late)) {
@@ -152,8 +221,36 @@ pub(super) fn backlog(parts: &[Arc<Segment>]) -> (u64, u64) {
     }
     (bytes, now.saturating_sub(oldest) as u64)
 }
+
 pub(super) fn next_group(parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
-    for level in 0..4 {
+    next_group_with(parts, false, false)
+}
+
+pub(super) fn next_group_for(core: &Core, parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
+    let epoch = core.compact_l0_epoch.load(Acquire);
+    let done = core.compact_l0_done.load(Acquire);
+    let last_write = core.stats.last_write_ms.load(Relaxed);
+    let idle = last_write > 0 && super::now_ms().saturating_sub(last_write) >= IDLE_COMPACT_MS;
+    let compact_l0 = epoch > done || idle;
+    let allow_zstd = core.config.segment_compression.use_zstd(1);
+    let group = next_group_with(parts, compact_l0, allow_zstd);
+    if group.is_none() && epoch > done {
+        core.compact_l0_done.fetch_max(epoch, Release);
+    }
+    group
+}
+
+fn next_group_with(
+    parts: &[Arc<Segment>],
+    compact_l0: bool,
+    allow_zstd: bool,
+) -> Option<Vec<Arc<Segment>>> {
+    for late in [false, true] {
+        if let Some(group) = l0_compact_group(parts, late, compact_l0, allow_zstd) {
+            return Some(group);
+        }
+    }
+    for level in 1..4 {
         for late in [false, true] {
             let group: Vec<_> = parts
                 .iter()
@@ -170,18 +267,25 @@ pub(super) fn next_group(parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
 }
 
 pub(super) fn compactions(core: Arc<Core>, rx: Receiver<()>) {
-    while rx.recv().is_ok() {
+    loop {
+        if core.stopping.load(Relaxed) {
+            return;
+        }
         loop {
             if core.stopping.load(Relaxed) {
                 return;
             }
-            let Some(group) = next_group(&core.view.read().segments) else {
+            let Some(group) = next_group_for(&core, &core.view.read().segments) else {
                 break;
             };
             if let Err(error) = compact(&core, &group, 0) {
                 core.fail(error.context("compaction failed"));
                 return;
             }
+        }
+        match rx.recv_timeout(IDLE_POLL) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -202,7 +306,16 @@ pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Resul
         u8::from(group[0].part.late)
     );
     let use_zstd = core.config.segment_compression.use_zstd(level);
-    let merged = segment::merge(dir, file, group, level, i64::MIN, rate, use_zstd)?;
+    let merged = segment::merge(
+        dir,
+        file,
+        group,
+        level,
+        i64::MIN,
+        Some(&core.catalog),
+        rate,
+        use_zstd,
+    )?;
     let count = merged.part.count;
     let old = |name: &str| group.iter().any(|p| p.part.file == name);
     {

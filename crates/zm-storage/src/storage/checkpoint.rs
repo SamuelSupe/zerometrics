@@ -1,5 +1,5 @@
 use super::{
-    head::Last,
+    head::{LAST_PAGE, Last, LatestSummary},
     journal::{self, atomic_file, le_u32, le_u64},
     segment::{Part, Segment},
 };
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::Path,
     sync::Arc,
 };
@@ -94,8 +94,7 @@ impl Pacer {
 }
 
 pub const MANIFEST: &str = "MANIFEST";
-const LAST_V2: &[u8; 8] = b"ZMLAST02";
-const LAST_ROWS: usize = 65_536;
+const LAST_V3: &[u8; 8] = b"ZMLAST03";
 pub fn wal_name(n: u64) -> String {
     format!("wal-{n:016x}.log")
 }
@@ -209,82 +208,99 @@ impl Manifest {
             .map(|p| Segment::open(dir, p).map(Arc::new))
             .collect()
     }
-    pub fn load_latest(&self, dir: &Path, series: usize) -> Result<Vec<Last>> {
+    pub fn load_latest(&self, dir: &Path, series: usize) -> Result<LatestSummary> {
         ensure!(self.series <= series, "series dictionary is incomplete");
-        let mut out = Vec::with_capacity(series);
+        let mut summary = LatestSummary::new(series);
         if self.through != 0 {
-            let mut f = File::open(dir.join(last_name(self.through)))?;
-            // Version 1 had no header, just fixed-width entries and one CRC.
-            let mut magic = [0; 8];
-            let compressed = f.read_exact(&mut magic).is_ok() && &magic == LAST_V2;
-            if !compressed {
-                let expected = (self.series as u64)
-                    .checked_mul(12)
-                    .and_then(|v| v.checked_add(4))
-                    .context("latest index length overflow")?;
-                ensure!(f.metadata()?.len() == expected, "bad latest index length");
-                std::io::Seek::rewind(&mut f)?;
+            let bytes = fs::read(dir.join(last_name(self.through)))?;
+            ensure!(bytes.len() >= 24, "short latest index");
+            ensure!(&bytes[..8] == LAST_V3, "unsupported latest index format");
+            let payload = &bytes[8..bytes.len() - 4];
+            let expected_crc = le_u32(&bytes[bytes.len() - 4..]);
+            ensure!(
+                crc32fast::hash(payload) == expected_crc,
+                "bad latest index checksum"
+            );
+            let mut pos = 0usize;
+            ensure!(payload.len() >= 12, "truncated latest index header");
+            let stored_series = le_u64(&payload[pos..]) as usize;
+            pos += 8;
+            ensure!(stored_series == self.series, "latest index series mismatch");
+            let num_pages = le_u32(&payload[pos..]) as usize;
+            pos += 4;
+            ensure!(
+                num_pages == stored_series.div_ceil(LAST_PAGE),
+                "latest index page count mismatch"
+            );
+            let page_bytes = num_pages
+                .checked_mul(8)
+                .context("latest index page length overflow")?;
+            ensure!(
+                payload.len() >= pos + page_bytes + 4,
+                "truncated latest index pages"
+            );
+            for i in 0..num_pages {
+                summary.page_max_ts[i] = le_u64(&payload[pos + i * 8..]) as i64;
             }
-            let mut buf = vec![0; 12 * LAST_ROWS];
-            let mut packed = Vec::new();
-            let mut crc = crc32fast::Hasher::new();
-            while out.len() < self.series {
-                let n = (self.series - out.len()).min(LAST_ROWS);
-                let chunk = &mut buf[..n * 12];
-                if compressed {
-                    let mut length = [0; 4];
-                    f.read_exact(&mut length)?;
-                    let size = le_u32(&length) as usize;
-                    ensure!(
-                        size <= lz4_flex::block::get_maximum_output_size(chunk.len()),
-                        "invalid latest index block length"
-                    );
-                    packed.resize(size, 0);
-                    f.read_exact(&mut packed)?;
-                    ensure!(
-                        lz4_flex::block::decompress_into(&packed, chunk)? == chunk.len(),
-                        "short latest index block"
-                    );
-                } else {
-                    f.read_exact(chunk)?;
-                }
-                crc.update(chunk);
-                for item in chunk.as_chunks::<12>().0 {
-                    let meta = le_u32(&item[8..]);
-                    out.push(Last {
-                        ts: le_u64(item) as i64,
-                        sub_ns: meta & 0xffffff,
+            pos += page_bytes;
+            let num_special = le_u32(&payload[pos..]) as usize;
+            pos += 4;
+            let special_bytes = num_special
+                .checked_mul(16)
+                .context("latest index special length overflow")?;
+            ensure!(
+                payload.len() == pos + special_bytes,
+                "trailing or truncated latest index bytes"
+            );
+            summary.special.reserve(num_special);
+            for i in 0..num_special {
+                let rec = &payload[pos + i * 16..pos + (i + 1) * 16];
+                let id = le_u32(rec);
+                let ts = le_u64(&rec[4..]) as i64;
+                let meta = le_u32(&rec[12..]);
+                ensure!(
+                    (id as usize) < stored_series,
+                    "latest index series id out of bounds"
+                );
+                summary.special.insert(
+                    id,
+                    Last {
+                        ts,
+                        sub_ns: meta & 0x00ff_ffff,
                         flags: meta >> 24,
-                    });
-                }
+                    },
+                );
             }
-            f.read_exact(&mut buf[..4])?;
-            ensure!(crc.finalize() == le_u32(&buf), "bad latest index checksum");
-            ensure!(f.read(&mut buf[..1])? == 0, "trailing latest index bytes");
         }
-        out.resize(series, Last::default());
-        Ok(out)
+        Ok(summary)
     }
 }
 
-pub fn write_latest(dir: &Path, n: u64, last: &[Last]) -> Result<()> {
+pub fn write_latest(dir: &Path, n: u64, summary: &LatestSummary) -> Result<()> {
+    let num_pages = summary.series.div_ceil(LAST_PAGE);
+    let mut special: Vec<(u32, Last)> = summary.special.iter().map(|(&id, &l)| (id, l)).collect();
+    special.sort_unstable_by_key(|&(id, _)| id);
+
+    let payload_len = 8 + 4 + num_pages * 8 + 4 + special.len() * 16;
+    let mut buf = Vec::with_capacity(8 + payload_len + 4);
+    buf.extend_from_slice(LAST_V3);
+    buf.extend_from_slice(&(summary.series as u64).to_le_bytes());
+    buf.extend_from_slice(&(num_pages as u32).to_le_bytes());
+    for i in 0..num_pages {
+        let ts = summary.page_max_ts.get(i).copied().unwrap_or(i64::MIN);
+        buf.extend_from_slice(&ts.to_le_bytes());
+    }
+    buf.extend_from_slice(&(special.len() as u32).to_le_bytes());
+    for (id, l) in special {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&l.ts.to_le_bytes());
+        buf.extend_from_slice(&(l.sub_ns | (l.flags << 24)).to_le_bytes());
+    }
+    let crc = crc32fast::hash(&buf[8..]);
+    buf.extend_from_slice(&crc.to_le_bytes());
+
     atomic_file(dir, &last_name(n), |file| {
-        let mut crc = crc32fast::Hasher::new();
-        file.write_all(LAST_V2)?;
-        let mut buf = Vec::with_capacity(12 * LAST_ROWS);
-        let mut packed = vec![0; lz4_flex::block::get_maximum_output_size(12 * LAST_ROWS)];
-        for chunk in last.chunks(LAST_ROWS) {
-            buf.clear();
-            for l in chunk {
-                buf.extend_from_slice(&l.ts.to_le_bytes());
-                buf.extend_from_slice(&(l.sub_ns | l.flags << 24).to_le_bytes());
-            }
-            crc.update(&buf);
-            let n = lz4_flex::block::compress_into(&buf, &mut packed)?;
-            file.write_all(&(n as u32).to_le_bytes())?;
-            file.write_all(&packed[..n])?;
-        }
-        file.write_all(&crc.finalize().to_le_bytes())?;
+        file.write_all(&buf)?;
         Ok(())
     })
 }
@@ -431,18 +447,22 @@ mod tests {
 
         // Corrupt latest index checksum and trailing bytes.
         let latest_dir = tempfile::tempdir().unwrap();
-        let rows = [Last {
+        let mut summary = LatestSummary::new(1);
+        let row = Last {
             ts: 100,
             sub_ns: 7,
             flags: 2,
-        }];
-        write_latest(latest_dir.path(), 1, &rows).unwrap();
+        };
+        summary.record(0, row);
+        write_latest(latest_dir.path(), 1, &summary).unwrap();
         let m = Manifest {
             through: 1,
             series: 1,
             ..Default::default()
         };
-        assert_eq!(m.load_latest(latest_dir.path(), 2).unwrap()[0], rows[0]);
+        let loaded = m.load_latest(latest_dir.path(), 2).unwrap();
+        assert_eq!(loaded.page_max_ts[0], 100);
+        assert_eq!(loaded.get_persisted(0), row);
 
         let idx_path = latest_dir.path().join(last_name(1));
         let mut bytes = fs::read(&idx_path).unwrap();

@@ -38,7 +38,9 @@ use crate::{catalog::Catalog, config::Config, model::Batch};
 use anyhow::{Context, Result, ensure};
 use checkpoint::{Manifest, wal_name};
 use crossbeam_channel::{Sender, bounded};
-use head::{Head, Last};
+#[cfg(test)]
+use head::Last;
+use head::{Head, LatestSummary, PagedLast};
 use journal::{Journal, WAL};
 use maintenance::Seal;
 use parking_lot::{Mutex, RwLock};
@@ -85,6 +87,8 @@ struct Core {
     failure: Mutex<Option<String>>,
     stopping: AtomicBool,
     exporting: AtomicBool,
+    compact_l0_epoch: std::sync::atomic::AtomicU64,
+    compact_l0_done: std::sync::atomic::AtomicU64,
     tiers: rollup::Manager,
     _lock: Option<File>,
 }
@@ -137,6 +141,8 @@ impl Core {
             failure: Mutex::new(None),
             stopping: AtomicBool::new(false),
             exporting: AtomicBool::new(false),
+            compact_l0_epoch: std::sync::atomic::AtomicU64::new(0),
+            compact_l0_done: std::sync::atomic::AtomicU64::new(0),
             _lock: lock,
         });
         Ok(core)
@@ -221,7 +227,8 @@ struct Loaded {
     wal: Journal,
     defs: Journal,
     active: u64,
-    last: Vec<Last>,
+    last: PagedLast,
+    latest_summary: LatestSummary,
 }
 
 impl Database {
@@ -307,9 +314,10 @@ impl Database {
                 Ok::<_, anyhow::Error>((parts, boundary))
             },
         );
-        let (catalog, defs, mut last) = dict_res?;
+        let (catalog, defs, mut latest_summary) = dict_res?;
         let (parts, boundary) = seg_res?;
         let series = catalog.len();
+        let mut last = PagedLast::from_summary(&latest_summary, series);
         let mut count = manifest.count;
         let core = Core::from_manifest(
             config,
@@ -320,6 +328,7 @@ impl Database {
             blocks.map(|(b, _)| b),
             (parts, boundary),
         )?;
+        core.stats.defs_durable.store(defs.length, Release);
         {
             let manifest = core.manifest.lock();
             let dir = &core.config.data_dir;
@@ -344,12 +353,10 @@ impl Database {
                 n == active,
                 |data| {
                     wal::decode(data, |id, p, late| {
-                        let l = last
-                            .get_mut(id as usize)
-                            .context("WAL references unknown series")?;
-                        if p.ts > l.ts {
-                            *l = Last::from_sample(p)
-                        }
+                        ensure!(
+                            last.apply_recovered(id, p, late),
+                            "WAL references unknown series"
+                        );
                         restored.append(id, p, late);
                         Ok(())
                     })
@@ -373,8 +380,9 @@ impl Database {
                         head: Arc::new(RwLock::new(restored)),
                         series,
                         total: count,
+                        explicit: false,
                     },
-                    &mut last,
+                    &mut latest_summary,
                 )?;
             }
         }
@@ -398,6 +406,7 @@ impl Database {
             defs,
             active,
             last,
+            latest_summary,
         })
     }
     pub fn open(config: Config) -> Result<Self> {
@@ -408,6 +417,7 @@ impl Database {
             defs,
             active,
             last,
+            latest_summary,
         } = Self::load(config, None)?;
         let count = core.stats.recovered.load(Relaxed);
         let series = last.len();
@@ -415,7 +425,6 @@ impl Database {
         let (seal_tx, seal_rx) = bounded(1);
         let (merge_tx, merge_rx) = bounded(1);
         let _ = merge_tx.try_send(());
-        let checkpoint_latest = last.clone();
         let mut workers = vec![];
         let periodic = if core.config.wal == crate::config::WalMode::Async {
             let (tx, rx) = bounded(1);
@@ -436,6 +445,7 @@ impl Database {
             active,
             last,
             writer::NotifySender::new(seal_tx),
+            Some(writer::MergeWake::Channel(merge_tx.clone())),
             periodic.map(writer::NotifySender::new),
         );
         let merge_worker = thread::Builder::new().name("zm-merge".into()).spawn({
@@ -444,7 +454,7 @@ impl Database {
         })?;
         let seal_worker = thread::Builder::new().name("zm-checkpoint".into()).spawn({
             let core = core.clone();
-            move || maintenance::checkpoints(core, seal_rx, merge_tx, checkpoint_latest)
+            move || maintenance::checkpoints(core, seal_rx, merge_tx, latest_summary)
         })?;
         let writer_worker = thread::Builder::new().name("zm-writer".into()).spawn({
             let core = core.clone();

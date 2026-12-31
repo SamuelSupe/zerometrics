@@ -1,6 +1,10 @@
 //! PromQL and rollups use the same 16-byte pairs for plain floats. A side
 //! record promotes only its own series, even in a mixed selection.
-use super::{Snapshot, codec, head::Head, segment::Buffers};
+use super::{
+    Snapshot, codec,
+    head::Head,
+    segment::{Buffers, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD, for_each_matching_col, row},
+};
 use crate::model::{Point, SampleRef, SeriesId};
 use anyhow::{Result, ensure};
 
@@ -34,6 +38,28 @@ impl Selected {
             unreachable!()
         };
         points
+    }
+
+    fn miniblock_column(
+        &mut self,
+        view: &codec::miniblock::MiniPageView<'_>,
+        col_idx: usize,
+        lo: i64,
+        hi: i64,
+        left: &mut usize,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(v) => {
+                let n = v.len();
+                view.decode_series(col_idx, lo, hi, v, false)?;
+                charge(left, 16 * (v.len() - n))
+            }
+            Self::Detailed(v) => {
+                let n = v.len();
+                view.decode_series(col_idx, lo, hi, v, false)?;
+                charge(left, 16 * (v.len() - n))
+            }
+        }
     }
 
     fn column(&mut self, data: &[u8], lo: i64, hi: i64, left: &mut usize) -> Result<()> {
@@ -175,13 +201,57 @@ impl Snapshot {
                 }
             }
             if let Some(anchor) = &self.state.boundary {
-                anchor.walk(&keys, i64::MIN, hi, &mut Buffers::default(), |k, data| {
-                    let mut row = Selected::Detailed(vec![]);
-                    row.column(data, i64::MIN, hi, &mut left)?;
-                    ensure!(row.len() <= 1, "multiple Delta anchors");
-                    before[deltas[k].0] = row.detailed().pop();
-                    Ok(())
-                })?;
+                let mut bbuf = Buffers::default();
+                self.core.blocks.visit_pages(
+                    anchor,
+                    &keys,
+                    i64::MIN,
+                    hi,
+                    &mut bbuf,
+                    &self.core.stats,
+                    &check,
+                    |page, _idx, ks, ks_len| match page.kind {
+                        PAGE_KIND_STANDARD => for_each_matching_col(
+                            page.kind,
+                            &page.raw,
+                            page.series_count,
+                            &keys,
+                            ks,
+                            ks_len,
+                            |k, col_idx| {
+                                let mut r = Selected::Detailed(vec![]);
+                                r.column(
+                                    row(&page.raw, page.series_count, col_idx)?,
+                                    i64::MIN,
+                                    hi,
+                                    &mut left,
+                                )?;
+                                ensure!(r.len() <= 1, "multiple Delta anchors");
+                                before[deltas[k].0] = r.detailed().pop();
+                                Ok(())
+                            },
+                        ),
+                        PAGE_KIND_MINIBLOCK => {
+                            let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
+                            for_each_matching_col(
+                                page.kind,
+                                &page.raw,
+                                page.series_count,
+                                &keys,
+                                ks,
+                                ks_len,
+                                |k, col_idx| {
+                                    let mut r = Selected::Detailed(vec![]);
+                                    r.miniblock_column(&view, col_idx, i64::MIN, hi, &mut left)?;
+                                    ensure!(r.len() <= 1, "multiple Delta anchors");
+                                    before[deltas[k].0] = r.detailed().pop();
+                                    Ok(())
+                                },
+                            )
+                        }
+                        k => anyhow::bail!("unknown page kind {k}"),
+                    },
+                )?;
             }
         }
         Ok(rows
@@ -236,11 +306,59 @@ impl Snapshot {
                     .collect()
             };
             if let Some(boundary) = &self.state.boundary {
-                boundary.walk(&keys, i64::MIN, hi, &mut Buffers::default(), |k, data| {
-                    prefix[k].column(data, i64::MIN, hi, &mut scratch)?;
-                    prefix[k].order();
-                    Ok(())
-                })?;
+                let mut bbuf = Buffers::default();
+                self.core.blocks.visit_pages(
+                    boundary,
+                    &keys,
+                    i64::MIN,
+                    hi,
+                    &mut bbuf,
+                    &self.core.stats,
+                    &check,
+                    |page, _idx, ks, ks_len| match page.kind {
+                        PAGE_KIND_STANDARD => for_each_matching_col(
+                            page.kind,
+                            &page.raw,
+                            page.series_count,
+                            &keys,
+                            ks,
+                            ks_len,
+                            |k, col_idx| {
+                                prefix[k].column(
+                                    row(&page.raw, page.series_count, col_idx)?,
+                                    i64::MIN,
+                                    hi,
+                                    &mut scratch,
+                                )?;
+                                prefix[k].order();
+                                Ok(())
+                            },
+                        ),
+                        PAGE_KIND_MINIBLOCK => {
+                            let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
+                            for_each_matching_col(
+                                page.kind,
+                                &page.raw,
+                                page.series_count,
+                                &keys,
+                                ks,
+                                ks_len,
+                                |k, col_idx| {
+                                    prefix[k].miniblock_column(
+                                        &view,
+                                        col_idx,
+                                        i64::MIN,
+                                        hi,
+                                        &mut scratch,
+                                    )?;
+                                    prefix[k].order();
+                                    Ok(())
+                                },
+                            )
+                        }
+                        k => anyhow::bail!("unknown page kind {k}"),
+                    },
+                )?;
             }
             for (&(idx, _), mut history) in chunk.iter().zip(prefix) {
                 let previous = history.detailed();
@@ -274,11 +392,53 @@ impl Snapshot {
             return Ok(rows);
         }
         let mut buf = Buffers::for_snapshot(self);
+        // Segment-Major scan routed through the unified Blocks page cache with
+        // coalesced cold pread, posix_fadvise prefetch, and on-demand single-series decode.
         for seg in &self.state.segments {
+            if seg.part.max < lo || seg.part.min > hi {
+                continue;
+            }
             check()?;
-            seg.walk(ids, lo, hi, &mut buf, |k, data| {
-                rows[k].column(data, lo, hi, left)
-            })?;
+            self.core.blocks.visit_pages(
+                seg,
+                ids,
+                lo,
+                hi,
+                &mut buf,
+                &self.core.stats,
+                check,
+                |page, _idx, ks, ks_len| match page.kind {
+                    PAGE_KIND_STANDARD => for_each_matching_col(
+                        page.kind,
+                        &page.raw,
+                        page.series_count,
+                        ids,
+                        ks,
+                        ks_len,
+                        |k, col_idx| {
+                            rows[k].column(
+                                row(&page.raw, page.series_count, col_idx)?,
+                                lo,
+                                hi,
+                                left,
+                            )
+                        },
+                    ),
+                    PAGE_KIND_MINIBLOCK => {
+                        let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
+                        for_each_matching_col(
+                            page.kind,
+                            &page.raw,
+                            page.series_count,
+                            ids,
+                            ks,
+                            ks_len,
+                            |k, col_idx| rows[k].miniblock_column(&view, col_idx, lo, hi, left),
+                        )
+                    }
+                    k => anyhow::bail!("unknown page kind {k}"),
+                },
+            )?;
         }
         let mut scan = |head: &Head, bound: usize| -> Result<()> {
             for (i, (&id, row)) in ids.iter().zip(&mut rows).enumerate() {

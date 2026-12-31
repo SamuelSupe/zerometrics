@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 const SYNC_MS: [u64; 12] = [1, 2, 4, 8, 16, 32, 50, 100, 250, 500, 1000, 2000];
 
@@ -27,6 +27,8 @@ pub struct Stats {
     pub written: AtomicU64,
     pub recovered: AtomicU64,
     pub durable: AtomicU64,
+    pub defs_durable: AtomicU64,
+    pub last_write_ms: AtomicI64,
     pub duplicates: AtomicU64,
     pub rejected: AtomicU64,
     pub late: AtomicU64,
@@ -111,7 +113,8 @@ impl super::Database {
         let s = &core.stats;
         let v = core.view.read();
         let head = v.head.read();
-        let (merge_pending_bytes, merge_oldest_ms) = super::maintenance::backlog(&v.segments);
+        let (merge_pending_bytes, merge_oldest_ms) =
+            super::maintenance::backlog_for(core, &v.segments);
         Overview {
             merge_pending_bytes,
             merge_oldest_ms,
