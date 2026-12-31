@@ -87,6 +87,11 @@ impl LatestSummary {
                     }
                 })
                 .or_insert(last);
+        } else if let Some(&cur) = self.special.get(&id)
+            && !cur.is_delta()
+            && last.ts >= cur.ts
+        {
+            self.special.remove(&id);
         }
     }
 
@@ -240,6 +245,11 @@ impl PagedLast {
         if is_special(last) {
             self.page_has_special[page_idx] = true;
             self.special.insert(id, last);
+        } else if let Some(&cur) = self.special.get(&id)
+            && !cur.is_delta()
+            && last.ts >= cur.ts
+        {
+            self.special.remove(&id);
         }
     }
 
@@ -279,26 +289,33 @@ impl PagedLast {
         }
         let page_idx = idx / LAST_PAGE;
         let off = idx % LAST_PAGE;
-        let sample_last = Last::from_sample(p);
-        if is_special(sample_last) {
-            self.page_has_special[page_idx] = true;
-            self.special
-                .entry(id)
-                .and_modify(|cur| {
-                    if p.ts > cur.ts {
-                        *cur = sample_last;
+        if !late {
+            let sample_last = Last::from_sample(p);
+            if is_special(sample_last) {
+                self.page_has_special[page_idx] = true;
+                self.special
+                    .entry(id)
+                    .and_modify(|cur| {
+                        if p.ts >= cur.ts {
+                            *cur = sample_last;
+                        }
+                    })
+                    .or_insert(sample_last);
+            } else if let Some(&cur) = self.special.get(&id)
+                && !cur.is_delta()
+                && p.ts >= cur.ts
+            {
+                self.special.remove(&id);
+            }
+            if let Some(page) = self.pages[page_idx].as_deref_mut() {
+                let slot = &mut page[off];
+                if !is_unresolved(*slot) {
+                    if p.ts > slot.ts {
+                        *slot = sample_last;
                     }
-                })
-                .or_insert(sample_last);
-        }
-        if let Some(page) = self.pages[page_idx].as_deref_mut() {
-            let slot = &mut page[off];
-            if !is_unresolved(*slot) {
-                if p.ts > slot.ts {
+                } else if p.ts > self.page_max_ts[page_idx] {
                     *slot = sample_last;
                 }
-            } else if !late && p.ts > self.page_max_ts[page_idx] {
-                *slot = sample_last;
             }
         }
         if p.ts > self.page_max_ts[page_idx] {
@@ -347,6 +364,14 @@ impl PagedLast {
                             }
                         })
                         .or_insert(slot);
+                } else {
+                    let id = base_id + off as u32;
+                    if let Some(&cur) = self.special.get(&id)
+                        && !cur.is_delta()
+                        && slot.ts >= cur.ts
+                    {
+                        self.special.remove(&id);
+                    }
                 }
             }
             self.page_max_ts[page_idx] = max_ts;

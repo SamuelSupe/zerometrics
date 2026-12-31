@@ -490,3 +490,222 @@ fn verify_segments_defaults_to_footer_and_index_and_accepts_aliases() {
         assert_eq!(cfg.verify_segments, want, "yaml={yaml}");
     }
 }
+
+#[tokio::test]
+async fn sub_ns_to_plain_transition_clears_special_across_checkpoint_wal_and_eviction() {
+    // 1. Direct PagedLast & LatestSummary test covering set -> evict_cold_pages,
+    //    LatestSummary::record, and apply_recovered (both !late superseding and late special).
+    let mut summary = head::LatestSummary::new(head::LAST_PAGE * 300);
+    summary.record(
+        0,
+        Last {
+            ts: 1_000,
+            sub_ns: 5,
+            flags: 0,
+        },
+    );
+    assert!(summary.special.contains_key(&0));
+    summary.record(
+        0,
+        Last {
+            ts: 2_000,
+            sub_ns: 0,
+            flags: 0,
+        },
+    );
+    assert!(
+        !summary.special.contains_key(&0),
+        "newer plain sample must clear superseded sub_ns entry in LatestSummary"
+    );
+
+    let mut paged = head::PagedLast::default();
+    for _ in 0..(300 * head::LAST_PAGE) {
+        paged.push();
+    }
+    // Page 0 gets sub_ns=5 at ts=1000, then plain at ts=2000; remaining 299 pages force eviction of page 0.
+    paged.set(
+        0,
+        Last {
+            ts: 1_000,
+            sub_ns: 5,
+            flags: 0,
+        },
+    );
+    paged.set(
+        0,
+        Last {
+            ts: 2_000,
+            sub_ns: 0,
+            flags: 0,
+        },
+    );
+    for page in 1..300u32 {
+        paged.set(
+            page * head::LAST_PAGE as u32,
+            Last {
+                ts: 1_000 + page as i64,
+                sub_ns: 0,
+                flags: 0,
+            },
+        );
+    }
+    paged.evict_cold_pages();
+    let mut invoked = false;
+    let resolved = paged
+        .resolve(0, 1_500, false, |sid| {
+            invoked = true;
+            assert_eq!(sid, 0);
+            Ok::<_, anyhow::Error>(Last {
+                ts: 2_000,
+                sub_ns: 0,
+                flags: 0,
+            })
+        })
+        .unwrap();
+    assert!(
+        invoked,
+        "evicted plain series must resolve from storage, not return stale sub_ns special"
+    );
+    assert_eq!(resolved.ts, 2_000);
+    assert_eq!(resolved.sub_ns, 0);
+
+    // Late special sample during WAL recovery must never mask a newer plain sample.
+    let mut summary2 = head::LatestSummary::new(16);
+    summary2.record(
+        1,
+        Last {
+            ts: 2_000,
+            sub_ns: 0,
+            flags: 0,
+        },
+    );
+    let mut paged2 = head::PagedLast::from_summary(&summary2, 16);
+    let mut late_batch = Batch::default();
+    let lk = late_batch.key(&mut [(NAME, "late_subns")]).unwrap();
+    late_batch.push_timed(lk, 500, 1.0, 0, 9, 0, &[]).unwrap();
+    let late_sample = late_batch.sample(&late_batch.points[0]);
+    assert!(paged2.apply_recovered(1, late_sample, true));
+    let mut called_late = false;
+    let r2 = paged2
+        .resolve(1, 1_500, false, |_| {
+            called_late = true;
+            Ok::<_, anyhow::Error>(Last {
+                ts: 2_000,
+                sub_ns: 0,
+                flags: 0,
+            })
+        })
+        .unwrap();
+    assert!(called_late);
+    assert_eq!(r2.ts, 2_000);
+
+    // 2. End-to-end DB test:
+    //    (a) sub_ns > 0 -> checkpoint -> newer plain -> checkpoint -> reopen -> intermediate/dup/conflict.
+    //    (b) sub_ns > 0 -> checkpoint -> newer plain in WAL (no checkpoint) -> reopen -> intermediate/dup/conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        expected_series: 64,
+        ..Default::default()
+    };
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        let mut b1 = Batch::default();
+        let k1 = b1.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b1.push_timed(k1, 10_000, 1.0, 0, 7, 0, &[]).unwrap();
+        db.write_at(b1, 50_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+
+        let mut b2 = Batch::default();
+        let k2 = b2.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b2.push(k2, SampleRef::float(20_000, 2.0)).unwrap();
+        db.write_at(b2, 50_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+    }
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        // Intermediate ts=15_000 must be classified late=1 (ts < 20_000, NOT fresh > 10_000!).
+        let mut b_mid = Batch::default();
+        let km = b_mid.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_mid.push(km, SampleRef::float(15_000, 1.5)).unwrap();
+        let out_mid = db.write_at(b_mid, 50_000).await.unwrap();
+        assert_eq!(
+            (out_mid.inserted, out_mid.late, out_mid.rejected),
+            (1, 1, 0)
+        );
+
+        // Exact duplicate at ts=20_000 -> duplicate=1.
+        let mut b_dup = Batch::default();
+        let kd = b_dup.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_dup.push(kd, SampleRef::float(20_000, 2.0)).unwrap();
+        let out_dup = db.write_at(b_dup, 50_000).await.unwrap();
+        assert_eq!(
+            (out_dup.inserted, out_dup.duplicate, out_dup.rejected),
+            (0, 1, 0)
+        );
+
+        // Conflicting value at ts=20_000 -> rejected=1.
+        let mut b_bad = Batch::default();
+        let kb = b_bad.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_bad.push(kb, SampleRef::float(20_000, 99.0)).unwrap();
+        let out_bad = db.write_at(b_bad, 50_000).await.unwrap();
+        assert_eq!((out_bad.inserted, out_bad.rejected), (0, 1));
+
+        // Part (b): sub_ns > 0 checkpointed, then newer plain sample left in WAL only (no checkpoint).
+        let mut b3 = Batch::default();
+        let k3 = b3.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b3.push_timed(k3, 30_000, 3.0, 0, 9, 0, &[]).unwrap();
+        db.write_at(b3, 50_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+
+        let mut b4 = Batch::default();
+        let k4 = b4.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b4.push(k4, SampleRef::float(40_000, 4.0)).unwrap();
+        db.write_at(b4, 50_000).await.unwrap();
+    }
+    {
+        let db = Database::open(cfg).unwrap();
+        // After WAL recovery, ts=35_000 must be late=1, ts=40_000 val=4.0 duplicate=1, val=99.0 rejected=1.
+        let mut b_mid = Batch::default();
+        let km = b_mid.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_mid.push(km, SampleRef::float(35_000, 3.5)).unwrap();
+        let out_mid = db.write_at(b_mid, 50_000).await.unwrap();
+        assert_eq!(
+            (out_mid.inserted, out_mid.late, out_mid.rejected),
+            (1, 1, 0)
+        );
+
+        let mut b_dup = Batch::default();
+        let kd = b_dup.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_dup.push(kd, SampleRef::float(40_000, 4.0)).unwrap();
+        let out_dup = db.write_at(b_dup, 50_000).await.unwrap();
+        assert_eq!(
+            (out_dup.inserted, out_dup.duplicate, out_dup.rejected),
+            (0, 1, 0)
+        );
+
+        let mut b_bad = Batch::default();
+        let kb = b_bad.key(&mut [(NAME, "subns_transition")]).unwrap();
+        b_bad.push(kb, SampleRef::float(40_000, 99.0)).unwrap();
+        let out_bad = db.write_at(b_bad, 50_000).await.unwrap();
+        assert_eq!((out_bad.inserted, out_bad.rejected), (0, 1));
+
+        // Verify all valid points are strictly ordered and intact on readback.
+        let rows = db.snapshot().raw(&[0], 0, 50_000).unwrap();
+        let got: Vec<(i64, u32)> = rows[0]
+            .iter()
+            .map(|p| (p.ts, Last::from_sample(p.as_ref()).sub_ns))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (10_000, 7),
+                (15_000, 0),
+                (20_000, 0),
+                (30_000, 9),
+                (35_000, 0),
+                (40_000, 0),
+            ]
+        );
+    }
+}
