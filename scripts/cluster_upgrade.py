@@ -73,9 +73,13 @@ class Upgrade:
         versions = [m.pop("version") for m in (first, second)]
         check(first == second and first["protocol"] == 6,
               "different layouts, architectures or protocol versions")
-        check(all(re.fullmatch(r"0\.6\.[0-9]+", v) for v in versions) and
-              int(versions[0].split(".")[-1]) <= int(versions[1].split(".")[-1]),
-              "only forward upgrades within the 0.6 release line are supported")
+        parsed = [
+            tuple(int(x) for x in v.split("."))
+            for v in versions
+            if re.fullmatch(r"0\.[67]\.[0-9]+", v)
+        ]
+        check(len(parsed) == 2 and parsed[0] <= parsed[1],
+              "only forward upgrades within the 0.6/0.7 release line are supported")
         check(self.old != self.new, "candidate already installed")
         status = self.admin("preflight", binary=self.candidate)
         check(status["completed"] and not status["route"]["pending"],

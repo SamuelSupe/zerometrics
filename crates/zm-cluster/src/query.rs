@@ -1238,4 +1238,127 @@ mod tests {
         let (st_dup, body_dup) = evaluate(db_batch.snapshot(), q_dup, Arc::default()).unwrap();
         assert_eq!(st_dup, 422, "{}", String::from_utf8_lossy(&body_dup));
     }
+
+    #[tokio::test]
+    async fn v07_value_id_projection_and_trigram_morsel_integration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(Config {
+            data_dir: dir.path().into(),
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Seed >4,500 distinct `pod` values (above TRIGRAM_THRESHOLD=4096) so Trigram regex
+        // pushdown and NameId/ValueId morsel projection both exercise their hot paths.
+        let base = 1_704_067_200_000i64;
+        let step_ms = 15_000i64;
+        let mut b = Batch::default();
+        let mut expected_needle = 0usize;
+        for i in 0..4_500usize {
+            let pod = if i % 151 == 0 {
+                expected_needle += 1;
+                format!("svc-alpha-needle-{i:04}")
+            } else {
+                format!("svc-beta-worker-{i:04}")
+            };
+            let zone = format!("z-{}", i % 3);
+            let team = format!("t-{}", i % 5);
+            let k = b
+                .key(&mut [
+                    (NAME, "v07_req_total"),
+                    ("pod", &pod),
+                    ("team", &team),
+                    ("zone", &zone),
+                ])
+                .unwrap();
+            for s in 0..6i64 {
+                b.push(k, SampleRef::float(base + s * step_ms, (s * 10 + 1) as f64))
+                    .unwrap();
+            }
+        }
+        db.write_at(b, base + 6 * step_ms).await.unwrap();
+        db.checkpoint().await.unwrap();
+
+        // Verify `CatalogView` integer `NameId`/`ValueId` projection directly.
+        let snap = db.snapshot();
+        let cat_view = morsel::LocalCatalogView::new(snap.clone());
+        assert!(zm_promql::CatalogView::name_id(&cat_view, "zone").is_some());
+        assert!(zm_promql::CatalogView::name_id(&cat_view, "missing_lbl").is_none());
+        let mut ext = zm_promql::ExtractedLabels::default();
+        let sample_ids: Vec<u32> = (0..32).collect();
+        zm_promql::CatalogView::extract_labels_batch(
+            &cat_view,
+            &sample_ids,
+            &["zone", "team", "missing_lbl"],
+            &mut ext,
+        );
+        assert_eq!(ext.num_rows, 32);
+        assert_eq!(ext.num_cols, 3);
+        for row in 0..32 {
+            assert_eq!(ext.val_str(ext.get(row, 0)), format!("z-{}", row % 3));
+            assert_eq!(ext.val_str(ext.get(row, 1)), format!("t-{}", row % 5));
+            assert_eq!(ext.get(row, 2), 0);
+        }
+
+        // Verify Trigram substring regex + `by (zone, team)` + `without (pod)` over MorselSource.
+        let start_s = ((base + 2 * step_ms) / 1000).to_string();
+        let end_s = ((base + 5 * step_ms) / 1000).to_string();
+        let opts = [
+            ("start", start_s.as_str()),
+            ("end", end_s.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+        let q = Query::from_http(
+            r#"count by (zone) (rate(v07_req_total{pod=~".*needle.*"}[1m]))"#,
+            &opts,
+            true,
+            base + 6 * step_ms,
+            "",
+        )
+        .unwrap();
+        let (st, body) = evaluate(snap.clone(), q, Arc::default()).unwrap();
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let results = doc["data"]["result"].as_array().unwrap();
+        assert_eq!(results.len(), 3, "{doc}");
+        let total: usize = results
+            .iter()
+            .map(|r| {
+                r["values"][0][1]
+                    .as_str()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(total, expected_needle, "{doc}");
+
+        // Also verify `without (pod)` (`series_pairs_without` + `encode_pairs_into`) parity.
+        let q_without = Query::from_http(
+            r#"count without (pod) (v07_req_total{pod=~".*needle.*"})"#,
+            &opts,
+            true,
+            base + 6 * step_ms,
+            "",
+        )
+        .unwrap();
+        let (st2, body2) = evaluate(snap, q_without, Arc::default()).unwrap();
+        assert_eq!(st2, 200, "{}", String::from_utf8_lossy(&body2));
+        let doc2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        let total2: usize = doc2["data"]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["values"][0][1]
+                    .as_str()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(total2, expected_needle, "{doc2}");
+    }
 }

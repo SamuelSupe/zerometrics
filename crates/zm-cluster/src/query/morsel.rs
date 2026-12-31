@@ -7,21 +7,21 @@
 //!    columnar `Span`/`Packed` kernels) with clean per-morsel fallback to `Snapshot::query_rows`
 //!    whenever a morsel contains NaN, Inf, StaleNaN, Start Timestamps, Deltas, or Native Histograms.
 //! 3. Projecting/extracting ONLY requested grouping/join labels under a single catalog read lock
-//!    per morsel (structured to plug directly into `@p1-index`'s `Catalog::series_label_value_ids` API).
+//!    per morsel using `Catalog`'s integer `NameId`/`ValueId` API (`series_label_value_id`,
+//!    `series_label_value_ids`, `series_pairs_without`, `encode_pairs_into`, `value_str`).
 use super::{Context, batch::Windows, detailed_to_series};
 use crate::{
-    catalog::Matcher,
+    catalog::{Matcher, NameId, ValueId},
     model::Point,
     storage::{Selected, Snapshot, floats::Unsupported},
 };
 use anyhow::{Result, ensure};
-use hashbrown::HashTable;
+use hashbrown::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use zm_promql::{
     BatchValues, CatalogView, CompiledSelector, CounterResetHint, ExtractedLabels, FPoint,
     FloatHistogram, HPoint, HistOverlay, KeyArena, Labels, MorselEval, MorselSource, MorselStats,
-    SelectedSeries, WindowMorselReq, WindowOp, canonical_drop_name, canonical_has_metadata_labels,
-    canonical_project, is_stale_nan,
+    SelectedSeries, WindowMorselReq, WindowOp, canonical_has_metadata_labels, is_stale_nan,
 };
 
 /// Read-only `CatalogView` over a local `Snapshot`.
@@ -38,6 +38,10 @@ impl LocalCatalogView {
 }
 
 impl CatalogView for LocalCatalogView {
+    fn name_id(&self, name: &str) -> Option<u32> {
+        self.snapshot.with_catalog(|cat| cat.name_id(name))
+    }
+
     fn project_batch(
         &self,
         ids: &[u32],
@@ -50,38 +54,107 @@ impl CatalogView for LocalCatalogView {
         let mut total_orig = 0usize;
         let mut had_meta = false;
         let mut scratch = Vec::with_capacity(128);
-        let mut raw = Vec::new();
-        let grp_opt = (!grouping.is_empty()).then_some(grouping);
         self.snapshot.with_catalog(|cat| {
-            for &id in ids {
-                match cat.project_key(id, grp_opt, without, plain, drop_name, &mut scratch) {
-                    Ok(orig_len) => {
-                        total_orig += orig_len;
-                        out.push(&scratch);
-                    }
-                    Err(_) => {
-                        // Series carries `__type__` or `__unit__` metadata label: handle cleanly.
-                        had_meta = true;
-                        cat.key_into(id, &mut raw);
-                        total_orig += raw.len();
-                        scratch.clear();
-                        if plain {
-                            if drop_name {
-                                canonical_drop_name(&raw, &mut scratch);
-                            } else {
-                                scratch.extend_from_slice(&raw);
-                            }
-                        } else {
-                            canonical_project(
-                                &raw,
-                                grouping,
-                                without,
-                                without || drop_name,
-                                &mut scratch,
-                            );
+            let type_nid = cat.name_id("__type__");
+            let unit_nid = cat.name_id("__unit__");
+            let any_meta = type_nid.is_some() || unit_nid.is_some();
+            let mut pairs: Vec<(NameId, ValueId)> = Vec::with_capacity(16);
+
+            if plain {
+                if !drop_name {
+                    for &id in ids {
+                        cat.key_into(id, &mut scratch);
+                        total_orig += scratch.len();
+                        if any_meta && !had_meta && canonical_has_metadata_labels(&scratch) {
+                            had_meta = true;
                         }
                         out.push(&scratch);
                     }
+                } else {
+                    let mut meta_exclude: Vec<NameId> = Vec::with_capacity(2);
+                    if let Some(n) = type_nid {
+                        meta_exclude.push(n);
+                    }
+                    if let Some(n) = unit_nid {
+                        meta_exclude.push(n);
+                    }
+                    for &id in ids {
+                        if any_meta
+                            && !had_meta
+                            && (type_nid
+                                .is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                                || unit_nid
+                                    .is_some_and(|n| cat.series_label_value_id(id, n).is_some()))
+                        {
+                            had_meta = true;
+                        }
+                        cat.series_pairs_without(id, &meta_exclude, true, &mut pairs);
+                        cat.encode_pairs_into(&pairs, &mut scratch);
+                        total_orig += scratch.len();
+                        out.push(&scratch);
+                    }
+                }
+            } else if without {
+                let mut exclude_nids: Vec<NameId> = Vec::with_capacity(grouping.len() + 2);
+                for g in grouping {
+                    if let Some(nid) = cat.name_id(g)
+                        && !exclude_nids.contains(&nid)
+                    {
+                        exclude_nids.push(nid);
+                    }
+                }
+                if let Some(n) = type_nid
+                    && !exclude_nids.contains(&n)
+                {
+                    exclude_nids.push(n);
+                }
+                if let Some(n) = unit_nid
+                    && !exclude_nids.contains(&n)
+                {
+                    exclude_nids.push(n);
+                }
+                for &id in ids {
+                    if any_meta
+                        && !had_meta
+                        && (type_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                            || unit_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some()))
+                    {
+                        had_meta = true;
+                    }
+                    cat.series_pairs_without(id, &exclude_nids, true, &mut pairs);
+                    cat.encode_pairs_into(&pairs, &mut scratch);
+                    total_orig += scratch.len();
+                    out.push(&scratch);
+                }
+            } else {
+                let mut names: Vec<&str> = grouping.iter().map(String::as_str).collect();
+                names.sort_unstable();
+                names.dedup();
+                if drop_name {
+                    names.retain(|&n| !matches!(n, "__name__" | "__type__" | "__unit__"));
+                }
+                let nids: Vec<NameId> = names.iter().filter_map(|&n| cat.name_id(n)).collect();
+                let mut row_vids: Vec<Option<ValueId>> = vec![None; nids.len()];
+                for &id in ids {
+                    if any_meta
+                        && !had_meta
+                        && (type_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                            || unit_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some()))
+                    {
+                        had_meta = true;
+                    }
+                    pairs.clear();
+                    if !nids.is_empty() {
+                        cat.series_label_value_ids(id, &nids, &mut row_vids);
+                        for (&nid, &vid_opt) in nids.iter().zip(&row_vids) {
+                            if let Some(vid) = vid_opt {
+                                pairs.push((nid, vid));
+                            }
+                        }
+                    }
+                    cat.encode_pairs_into(&pairs, &mut scratch);
+                    total_orig += scratch.len();
+                    out.push(&scratch);
                 }
             }
         });
@@ -94,17 +167,44 @@ impl CatalogView for LocalCatalogView {
         if ids.is_empty() || ncols == 0 {
             return;
         }
-        // NOTE: Once `@p1-index`'s `Catalog::name_id` / `series_label_value_ids` API merges,
-        // this loop directly delegates to integer `ValueId` lookup without hashing strings!
-        let hasher = foldhash::fast::RandomState::default();
-        let mut table: HashTable<u32> = HashTable::with_capacity(64);
         self.snapshot.with_catalog(|cat| {
-            for (row, &id) in ids.iter().enumerate() {
-                for (col, &name) in names.iter().enumerate() {
-                    let v = cat.label(id, name);
-                    if !v.is_empty() {
-                        let vid = out.intern(&mut table, &hasher, v.as_bytes());
-                        out.set(row, col, vid);
+            // Resolve label names -> compact `NameId`s ONCE per morsel.
+            let mut active_cols: Vec<usize> = Vec::with_capacity(ncols);
+            let mut active_nids: Vec<NameId> = Vec::with_capacity(ncols);
+            for (col, &name) in names.iter().enumerate() {
+                if let Some(nid) = cat.name_id(name) {
+                    active_cols.push(col);
+                    active_nids.push(nid);
+                }
+            }
+            if active_nids.is_empty() {
+                return;
+            }
+            // Deduplicate via catalog's globally interned integer `ValueId` (zero string hashing,
+            // zero `memcmp`, zero UTF-8 recheck!).
+            let mut vid_map: HashMap<ValueId, u32> = HashMap::with_capacity(64);
+            if active_nids.len() == 1 {
+                let col = active_cols[0];
+                let nid = active_nids[0];
+                for (row, &id) in ids.iter().enumerate() {
+                    if let Some(cat_vid) = cat.series_label_value_id(id, nid) {
+                        let lvid = *vid_map
+                            .entry(cat_vid)
+                            .or_insert_with(|| out.push_value(cat.value_str(cat_vid).as_bytes()));
+                        out.set(row, col, lvid);
+                    }
+                }
+            } else {
+                let mut row_vids: Vec<Option<ValueId>> = vec![None; active_nids.len()];
+                for (row, &id) in ids.iter().enumerate() {
+                    cat.series_label_value_ids(id, &active_nids, &mut row_vids);
+                    for (&col, &vid_opt) in active_cols.iter().zip(&row_vids) {
+                        if let Some(cat_vid) = vid_opt {
+                            let lvid = *vid_map.entry(cat_vid).or_insert_with(|| {
+                                out.push_value(cat.value_str(cat_vid).as_bytes())
+                            });
+                            out.set(row, col, lvid);
+                        }
                     }
                 }
             }
@@ -113,20 +213,24 @@ impl CatalogView for LocalCatalogView {
 
     fn collect_non_counter_names(&self, ids: &[u32]) -> Vec<String> {
         let mut out = Vec::new();
-        let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+        let mut seen_vids: HashSet<ValueId> = HashSet::new();
         self.snapshot.with_catalog(|cat| {
+            let Some(metric_nid) = cat.metric_name_id() else {
+                return;
+            };
             for &id in ids {
-                let name = cat.label(id, crate::model::NAME);
-                if !name.is_empty()
-                    && !name.ends_with("_total")
-                    && !name.ends_with("_sum")
-                    && !name.ends_with("_count")
-                    && !name.ends_with("_bucket")
-                    && !seen.contains(name)
+                if let Some(vid) = cat.series_label_value_id(id, metric_nid)
+                    && seen_vids.insert(vid)
                 {
-                    let owned = name.to_owned();
-                    seen.insert(owned.clone());
-                    out.push(owned);
+                    let name = cat.value_str(vid);
+                    if !name.is_empty()
+                        && !name.ends_with("_total")
+                        && !name.ends_with("_sum")
+                        && !name.ends_with("_count")
+                        && !name.ends_with("_bucket")
+                    {
+                        out.push(name.to_owned());
+                    }
                 }
             }
         });
@@ -135,20 +239,39 @@ impl CatalogView for LocalCatalogView {
 
     fn materialize_keys(&self, ids: &[u32], drop_name: bool, out: &mut KeyArena) -> bool {
         let mut had_meta = false;
-        let mut raw = Vec::with_capacity(128);
-        let mut dropped = Vec::with_capacity(128);
+        let mut scratch = Vec::with_capacity(128);
         self.snapshot.with_catalog(|cat| {
-            for &id in ids {
-                cat.key_into(id, &mut raw);
-                if canonical_has_metadata_labels(&raw) {
-                    had_meta = true;
+            let type_nid = cat.name_id("__type__");
+            let unit_nid = cat.name_id("__unit__");
+            let any_meta = type_nid.is_some() || unit_nid.is_some();
+            if drop_name {
+                let mut meta_exclude: Vec<NameId> = Vec::with_capacity(2);
+                if let Some(n) = type_nid {
+                    meta_exclude.push(n);
                 }
-                if drop_name {
-                    dropped.clear();
-                    canonical_drop_name(&raw, &mut dropped);
-                    out.push(&dropped);
-                } else {
-                    out.push(&raw);
+                if let Some(n) = unit_nid {
+                    meta_exclude.push(n);
+                }
+                let mut pairs: Vec<(NameId, ValueId)> = Vec::with_capacity(16);
+                for &id in ids {
+                    if any_meta
+                        && !had_meta
+                        && (type_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                            || unit_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some()))
+                    {
+                        had_meta = true;
+                    }
+                    cat.series_pairs_without(id, &meta_exclude, true, &mut pairs);
+                    cat.encode_pairs_into(&pairs, &mut scratch);
+                    out.push(&scratch);
+                }
+            } else {
+                for &id in ids {
+                    cat.key_into(id, &mut scratch);
+                    if any_meta && !had_meta && canonical_has_metadata_labels(&scratch) {
+                        had_meta = true;
+                    }
+                    out.push(&scratch);
                 }
             }
         });
@@ -158,10 +281,16 @@ impl CatalogView for LocalCatalogView {
     fn canonical_key(&self, id: u32, drop_name: bool, out: &mut Vec<u8>) {
         self.snapshot.with_catalog(|cat| {
             if drop_name {
-                let mut raw = Vec::with_capacity(128);
-                cat.key_into(id, &mut raw);
-                out.clear();
-                canonical_drop_name(&raw, out);
+                let mut meta_exclude: Vec<NameId> = Vec::with_capacity(2);
+                if let Some(n) = cat.name_id("__type__") {
+                    meta_exclude.push(n);
+                }
+                if let Some(n) = cat.name_id("__unit__") {
+                    meta_exclude.push(n);
+                }
+                let mut pairs: Vec<(NameId, ValueId)> = Vec::with_capacity(16);
+                cat.series_pairs_without(id, &meta_exclude, true, &mut pairs);
+                cat.encode_pairs_into(&pairs, out);
             } else {
                 cat.key_into(id, out);
             }
@@ -169,8 +298,12 @@ impl CatalogView for LocalCatalogView {
     }
 
     fn label_of(&self, id: u32, name: &str) -> String {
-        self.snapshot
-            .with_catalog(|cat| cat.label(id, name).to_owned())
+        self.snapshot.with_catalog(|cat| {
+            cat.name_id(name)
+                .and_then(|nid| cat.series_label_value_id(id, nid))
+                .map(|vid| cat.value_str(vid).to_owned())
+                .unwrap_or_default()
+        })
     }
 
     fn catalog_has_metadata_labels(&self) -> bool {
@@ -184,11 +317,15 @@ impl CatalogView for LocalCatalogView {
             return false;
         }
         self.snapshot.with_catalog(|cat| {
-            if cat.label_value_count("__type__") == 0 && cat.label_value_count("__unit__") == 0 {
+            let type_nid = cat.name_id("__type__");
+            let unit_nid = cat.name_id("__unit__");
+            if type_nid.is_none() && unit_nid.is_none() {
                 return false;
             }
             for &id in ids {
-                if !cat.label(id, "__type__").is_empty() || !cat.label(id, "__unit__").is_empty() {
+                if type_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                    || unit_nid.is_some_and(|n| cat.series_label_value_id(id, n).is_some())
+                {
                     return true;
                 }
             }

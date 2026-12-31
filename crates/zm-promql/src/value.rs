@@ -1082,6 +1082,19 @@ impl ExtractedLabels {
         std::str::from_utf8(self.val_bytes(id)).unwrap_or("")
     }
 
+    /// Append a distinct non-empty value directly into the flat dictionary (`0` for empty),
+    /// used when the caller already deduplicates by catalog integer `ValueId`.
+    #[inline]
+    pub fn push_value(&mut self, val: &[u8]) -> u32 {
+        if val.is_empty() {
+            return 0;
+        }
+        let id = self.dict_offsets.len() as u32;
+        self.dict_bytes.extend_from_slice(val);
+        self.dict_offsets.push(self.dict_bytes.len() as u32);
+        id
+    }
+
     /// Intern a non-empty UTF-8 value slice into this batch's flat dictionary (`0` for empty).
     #[inline]
     pub fn intern(

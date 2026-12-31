@@ -1,6 +1,6 @@
 [package]
 name = "zm-storage"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "ZeroMetrics TSDB storage engine, sparse paged Head, rollup tiers, object cold tier, tenant isolation, and ingest codecs"
