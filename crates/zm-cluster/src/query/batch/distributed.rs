@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Arc};
 
-fn checked(data: &[u8]) -> Result<Plan> {
+pub(super) fn checked(data: &[u8]) -> Result<Plan> {
     let p: Plan = serde_json::from_slice(data)?;
     ensure!(
         p.window > 0
@@ -21,16 +21,56 @@ fn checked(data: &[u8]) -> Result<Plan> {
             && p.start >= 0
             && p.end >= p.start
             && p.end < i64::MAX - p.step
+            && p.start
+                .checked_sub(p.window)
+                .and_then(|v| v.checked_add(1))
+                .is_some()
             && p.max_samples == 50_000_000
             && (p.step > 0 || p.start == p.end),
         "invalid window plan"
     );
+    match p.function {
+        super::Function::QuantileOverTime => {
+            ensure!(
+                p.param
+                    .is_some_and(|q| q.is_finite() && (0.0..=1.0).contains(&q)),
+                Unsupported
+            );
+        }
+        super::Function::PredictLinear => {
+            ensure!(p.param.is_some_and(f64::is_finite), Unsupported);
+        }
+        _ => {}
+    }
     Ok(p)
 }
 
 pub fn window_bounds(data: &[u8]) -> Option<(i64, i64)> {
     let plan = checked(data).ok()?;
-    Some((plan.start - plan.window + 1, plan.end))
+    let lo = plan.start.checked_sub(plan.window)?.checked_add(1)?;
+    Some((lo, plan.end))
+}
+
+fn check_window_budget(p: &Plan, steps: usize, matched: u64, charge: u64) -> Result<()> {
+    let intermediate = usize::try_from(matched)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(steps)
+        .saturating_mul(8);
+    let charge = usize::try_from(charge).unwrap_or(usize::MAX);
+    ensure!(
+        intermediate <= p.max_samples
+            && charge.saturating_add(5) <= (p.max_samples - intermediate).saturating_mul(16),
+        Unsupported
+    );
+    Ok(())
+}
+
+/// Enforce the global PromQL 50M intermediate sample budget across all merged
+/// 4+ node partial-fold evaluators before accepting the combined fold payload.
+pub(crate) fn check_window_sample_budget(plan: &[u8], matched: u64, charge: u64) -> Result<()> {
+    let p = checked(plan)?;
+    let steps = Windows::new(&p)?.steps();
+    check_window_budget(&p, steps, matched, charge)
 }
 
 /// Associative and commutative aggregations (`min`, `max`, `count`, `group`) can
@@ -198,14 +238,7 @@ pub(in crate::query) fn merge(
 ) -> Result<Vec<u8>> {
     let p = checked(plan)?;
     let steps = Windows::new(&p)?.steps();
-    let intermediate = (out.matched as usize)
-        .saturating_mul(steps)
-        .saturating_mul(8);
-    ensure!(
-        intermediate <= p.max_samples
-            && out.charge as usize + 5 <= (p.max_samples - intermediate) * 16,
-        Unsupported
-    );
+    check_window_budget(&p, steps, out.matched, out.charge)?;
     let mut by_key = HashMap::<Vec<u8>, usize>::new();
     let mut groups: Vec<Group> = vec![];
     let mut projected = vec![];

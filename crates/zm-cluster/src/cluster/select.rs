@@ -51,23 +51,24 @@ struct Vector {
 }
 impl Drop for Vector {
     fn drop(&mut self) {
-        let net = self.gateway.client.net.clone();
         let hold = std::mem::take(&mut self.reservations);
-        let grant = self.gateway.context.grant;
-        {
-            self.gateway.runtime.spawn(async move {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                join_all(hold.into_iter().map(|(id, tickets)| {
-                    let net = &net;
-                    async move {
-                        let _ = net
-                            .call(id, &Call::CloseRead { grant, tickets }, deadline)
-                            .await;
-                    }
-                }))
-                .await;
-            });
+        if hold.is_empty() {
+            return;
         }
+        let net = self.gateway.client.net.clone();
+        let grant = self.gateway.context.grant;
+        self.gateway.runtime.spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            join_all(hold.into_iter().map(|(id, tickets)| {
+                let net = &net;
+                async move {
+                    let _ = net
+                        .call(id, &Call::CloseRead { grant, tickets }, deadline)
+                        .await;
+                }
+            }))
+            .await;
+        });
     }
 }
 impl Reader {
@@ -176,7 +177,17 @@ impl Reader {
             self.check_cancelled()?;
             let replies = match reply {
                 Ok(Reply::Batch(replies)) => replies,
-                Ok(_) => bail!("unexpected read-open reply from {node}"),
+                Ok(Reply::Quota) => {
+                    self.quota.store(true, Relaxed);
+                    return Err(crate::storage::object::ColdFailure::Quota.into());
+                }
+                Ok(_) => {
+                    failures.push(format!(
+                        "{}: unexpected read-open reply",
+                        client.cfg().node(node)?.id
+                    ));
+                    continue;
+                }
                 Err(e) => {
                     failures.push(format!("{}: {e}", client.cfg().node(node)?.id));
                     continue;
@@ -207,6 +218,9 @@ impl Reader {
                     );
                     coverage.add(shard);
                     vector.empty[shard as usize] += 1;
+                } else if matches!(item, Reply::Quota) {
+                    self.quota.store(true, Relaxed);
+                    return Err(crate::storage::object::ColdFailure::Quota.into());
                 } else if !reported {
                     let reason = if let Reply::Error(msg) = item {
                         msg
@@ -580,8 +594,8 @@ impl Reader {
                         r.column_points as u64
                     } else {
                         r.body
-                            .get(..4)
-                            .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as u64)
+                            .first_chunk::<4>()
+                            .map(|&v| u32::from_le_bytes(v) as u64)
                             .unwrap_or(0)
                     }
                 })

@@ -4,8 +4,10 @@ use super::{
     wire::{Chunk, Id},
 };
 use crate::model::{self, Batch, SampleRef};
+#[cfg(zero_native)]
+use crate::tenant::routing::encode;
 pub use crate::tenant::routing::{ROUTING_VERSION, group_shard, shard, shard_for_layout};
-use crate::tenant::{Ha, TenantId, routing::encode};
+use crate::tenant::{Ha, TenantId};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
@@ -143,15 +145,19 @@ fn same_key(batch: &Batch, key: model::Key, other: model::Key) -> bool {
     let (a, b) = (batch.key_bytes(key), batch.key_bytes(other));
     std::ptr::eq(a, b) || crate::kernel::key_equal(a, b)
 }
-fn put_key(data: &mut Vec<u8>, key: &[u8]) {
-    data.extend_from_slice(&(key.len() as u16).to_le_bytes());
+fn put_key(data: &mut Vec<u8>, key: &[u8]) -> Result<()> {
+    let len = u16::try_from(key.len()).context("series key exceeds u16 limit")?;
+    data.extend_from_slice(&len.to_le_bytes());
     data.extend_from_slice(key);
+    Ok(())
 }
-fn put_sample(data: &mut Vec<u8>, p: SampleRef<'_>) {
+fn put_sample(data: &mut Vec<u8>, p: SampleRef<'_>) -> Result<()> {
+    let len = u32::try_from(p.detail.len()).context("sample detail exceeds u32 limit")?;
     data.extend_from_slice(&p.ts.to_le_bytes());
     data.extend_from_slice(&p.bits.to_le_bytes());
-    data.extend_from_slice(&(p.detail.len() as u32).to_le_bytes());
+    data.extend_from_slice(&len.to_le_bytes());
     data.extend_from_slice(p.detail);
+    Ok(())
 }
 
 /// Size check the entire request before sending its first sub-batch. Bound
@@ -176,6 +182,7 @@ pub fn partition_for(
     limit: usize,
     ha: Option<&Ha>,
 ) -> Result<Vec<Chunk>> {
+    ensure!(count > 0 && count.is_power_of_two(), "invalid shard count");
     let mut shards = BTreeMap::<Shard, Builder>::new();
     let mut result = Vec::new();
     let mut summaries = batch.summaries.iter().peekable();
@@ -196,11 +203,12 @@ pub fn partition_for(
             .unwrap_or_else(|| group_shard(tenant, key, count, &mut buf, ha));
         #[cfg(not(zero_native))]
         let s = group_shard(tenant, key, count, &mut buf, ha);
-        let summary = summaries.peek().is_some_and(|r| r.start == i);
+        let summary = summaries.next_if(|r| r.start == i);
+        let is_summary = summary.is_some();
         let mut size = 8;
         let mut dense = false;
-        let end = if summary {
-            let end = summaries.next().unwrap().end;
+        let end = if let Some(range) = summary {
+            let end = range.end;
             ensure!(end > i + 1 && end <= batch.len(), "invalid Summary group");
             for member in &batch.points[i..end] {
                 let bytes = batch.key_bytes(member.key);
@@ -246,7 +254,7 @@ pub fn partition_for(
         let data = &mut b.bytes;
         let n = (end - i) as u32;
         let packed = dense && end - i >= crate::storage::Columns::MIN_POINTS;
-        let members = if summary {
+        let members = if is_summary {
             n
         } else if packed {
             RUN | COLUMN | n
@@ -258,21 +266,21 @@ pub fn partition_for(
         data.extend_from_slice(&(i as u32).to_le_bytes());
         data.extend_from_slice(&members.to_le_bytes());
         if packed {
-            put_key(data, key);
+            put_key(data, key)?;
             pairs.clear();
             pairs.extend(batch.points[i..end].iter().map(|p| [p.ts as u64, p.bits]));
             let offset = data.len();
             data.extend_from_slice(&[0; 4]);
             columns.pack(&pairs, data)?;
-            let len = (data.len() - offset - 4) as u32;
+            let len = u32::try_from(data.len() - offset - 4)?;
             data[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
         } else {
             data.reserve(size - 8);
             for (j, p) in batch.points[i..end].iter().enumerate() {
-                if j == 0 || summary {
-                    put_key(data, batch.key_bytes(p.key));
+                if j == 0 || is_summary {
+                    put_key(data, batch.key_bytes(p.key))?;
                 }
-                put_sample(data, batch.sample(p));
+                put_sample(data, batch.sample(p))?;
             }
         }
         i = end;
@@ -297,7 +305,12 @@ fn decode(chunk: &Chunk, count: Shard) -> Result<(Batch, Vec<u32>)> {
 pub fn decode_for(chunk: &Chunk, count: Shard, ha: Option<&Ha>) -> Result<(Batch, Vec<u32>)> {
     let mut data = chunk.payload.as_slice();
     ensure!(
-        !data.is_empty() && data.len() <= MAX_GROUP && chunk.shard < count,
+        count > 0
+            && count.is_power_of_two()
+            && !data.is_empty()
+            && data.len() <= MAX_GROUP
+            && (chunk.logical as usize) <= MAX_GROUP
+            && chunk.shard < count,
         "invalid sub-batch"
     );
     ensure!(authentic(chunk), "sub-batch digest mismatch");
@@ -344,6 +357,7 @@ pub fn decode_for(chunk: &Chunk, count: Shard, ha: Option<&Ha>) -> Result<(Batch
             crate::storage::Columns::unpack(bytes, n, &mut unpacked, |values| {
                 pairs.extend_from_slice(values)
             })?;
+            ensure!(pairs.len() == n, "packed column length mismatch");
             for &[ts, bits] in &pairs {
                 out.push(
                     key,
@@ -511,5 +525,95 @@ mod tests {
         }
         assert_eq!(cursor, input.len());
         assert!(partition("101".parse().unwrap(), 1, &input, 64, Id(1, 8), TARGET).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_decompression_bomb_bad_counts_and_malformed_frames() {
+        let tenant: TenantId = "101".parse().unwrap();
+        let mut batch = Batch::default();
+        let key = batch
+            .key(&mut [(model::NAME, "http_requests"), ("job", "api")])
+            .unwrap();
+        // Dense ascending float run triggers COLUMN compression.
+        for i in 0..32 {
+            batch
+                .push(key, SampleRef::float(1000 + i * 1000, i as f64 * 1.5))
+                .unwrap();
+        }
+        // Invalid shard counts (0 or non-power-of-two) must be rejected.
+        assert!(partition(tenant, 1, &batch, 0, Id(1, 1), MAX_GROUP).is_err());
+        assert!(partition(tenant, 1, &batch, 3, Id(1, 1), MAX_GROUP).is_err());
+
+        let frames = partition(tenant, 1, &batch, 64, Id(1, 2), MAX_GROUP).unwrap();
+        assert_eq!(frames.len(), 1);
+        let chunk = &frames[0];
+        let (decoded, ordinals) = decode(chunk, 64).unwrap();
+        assert_eq!(decoded.len(), 32);
+        assert_eq!(ordinals, (0..32u32).collect::<Vec<_>>());
+        assert!(decode(chunk, 0).is_err());
+        assert!(decode(chunk, 3).is_err());
+
+        // Oversized logical claim (decompression bomb) rejected immediately before unpacking.
+        let mut bomb = chunk.clone();
+        bomb.logical = u32::MAX;
+        assert!(decode(&bomb, 64).is_err());
+
+        // Craft malformed tags with valid digest to verify structural tag checks.
+        let sign = |mut c: Chunk| {
+            c.digest = digest(
+                c.tenant,
+                c.dictionary,
+                c.shard,
+                c.id,
+                c.sequence,
+                &c.payload,
+            );
+            c
+        };
+        for bad_tag in [
+            RUN,                        // RUN with 0 members
+            RUN | 1,                    // RUN with 1 member
+            COLUMN | 2,                 // COLUMN without RUN
+            RUN | (MAX_RUN as u32 + 1), // exceeds MAX_RUN
+        ] {
+            let mut bad = chunk.clone();
+            bad.payload[4..8].copy_from_slice(&bad_tag.to_le_bytes());
+            assert!(decode(&sign(bad), 64).is_err(), "tag {bad_tag:#x}");
+        }
+
+        // Truncated packed column payload must fail cleanly.
+        let mut trunc = chunk.clone();
+        trunc.payload.truncate(trunc.payload.len() - 4);
+        assert!(decode(&sign(trunc), 64).is_err());
+
+        // Empty payload must fail cleanly.
+        let mut empty = chunk.clone();
+        empty.payload.clear();
+        empty.logical = 0;
+        assert!(decode(&sign(empty), 64).is_err());
+
+        // Summary spanning different shards must be rejected at partition time.
+        let mut cross = Batch::default();
+        let mut s_first = None;
+        let mut buf = Vec::new();
+        for i in 0..256 {
+            let host = format!("h-{i}");
+            let k = cross
+                .key(&mut [(model::NAME, "span_metric"), ("host", &host)])
+                .unwrap();
+            let s = shard(tenant, cross.key_bytes(k), 64, &mut buf);
+            if let Some(first) = s_first {
+                if s != first {
+                    cross.push(k, SampleRef::float(1000, 2.0)).unwrap();
+                    break;
+                }
+            } else {
+                s_first = Some(s);
+                cross.push(k, SampleRef::float(1000, 1.0)).unwrap();
+            }
+        }
+        assert_eq!(cross.len(), 2);
+        cross.summaries.push(0..2);
+        assert!(partition(tenant, 1, &cross, 64, Id(2, 2), MAX_GROUP).is_err());
     }
 }

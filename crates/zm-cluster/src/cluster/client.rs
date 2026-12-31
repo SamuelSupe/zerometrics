@@ -114,8 +114,9 @@ impl Client {
         for slot in 0..self.cfg().shard_count {
             for &node in d.route.ring.owners(slot) {
                 let h = health.get(&node)?;
-                if h.revision != d.route.revision()
-                    && h.previous_revision != Some(d.route.revision())
+                if d.volumes.get(&node) != Some(&h.volume)
+                    || (h.revision != d.route.revision()
+                        && h.previous_revision != Some(d.route.revision()))
                 {
                     return None;
                 }

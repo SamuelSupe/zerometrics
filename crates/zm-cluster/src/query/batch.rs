@@ -16,6 +16,7 @@ mod distributed;
 mod fold;
 mod memo;
 mod windows;
+pub(crate) use distributed::check_window_sample_budget;
 pub(super) use distributed::push;
 pub use distributed::{plan_partial_fold_eligible, window_bounds};
 pub use fold::combine_partial;
@@ -128,31 +129,45 @@ struct Group {
 type BatchRow = (Vec<u8>, Vec<[u64; 2]>);
 
 /// Decode compact `[u32 count]([u32 klen][key][u32 n][n*16 pairs][u32 0])...` into rows.
-fn decode_bridge_rows(mut data: &[u8]) -> Result<Vec<BatchRow>> {
-    ensure!(data.len() >= 4, "short batch frame");
-    let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-    data = &data[4..];
-    let mut rows = Vec::with_capacity(count);
+pub(crate) fn decode_bridge_rows(mut data: &[u8]) -> Result<Vec<BatchRow>> {
+    let take_u32 = |d: &mut &[u8], msg: &'static str| -> Result<usize> {
+        let head = d.first_chunk::<4>().ok_or_else(|| anyhow::anyhow!(msg))?;
+        *d = &d[4..];
+        Ok(u32::from_le_bytes(*head) as usize)
+    };
+    let count = take_u32(&mut data, "short batch frame")?;
+    // Each row encodes at least klen(4) + n(4) + extra(4) = 12 bytes.
+    ensure!(count <= data.len() / 12, "truncated batch row count");
+    let mut rows = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        ensure!(data.len() >= 4, "short batch key len");
-        let klen = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-        data = &data[4..];
-        ensure!(data.len() >= klen + 4, "short batch key");
-        let key = data[..klen].to_vec();
-        data = &data[klen..];
-        let n = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-        data = &data[4..];
-        ensure!(data.len() >= n * 16 + 4, "short batch pairs");
+        let klen = take_u32(&mut data, "short batch key len")?;
+        ensure!(data.len() >= klen, "short batch key");
+        let (key_slice, rest) = data.split_at(klen);
+        let key = key_slice.to_vec();
+        data = rest;
+        let n = take_u32(&mut data, "short batch point count")?;
+        let pts_bytes = n
+            .checked_mul(16)
+            .ok_or_else(|| anyhow::anyhow!("batch points length overflow"))?;
+        let need = pts_bytes
+            .checked_add(4)
+            .ok_or_else(|| anyhow::anyhow!("batch row length overflow"))?;
+        ensure!(data.len() >= need, "short batch pairs");
+        let (raw_pts, rest) = data.split_at(pts_bytes);
         let mut pts = Vec::with_capacity(n);
-        for chunk in data[..n * 16].as_chunks::<16>().0 {
-            let ts = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let bits = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        for chunk in raw_pts.as_chunks::<16>().0 {
+            let ts = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let bits = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
             pts.push([ts, bits]);
         }
-        data = &data[n * 16..];
-        let extra = u32::from_le_bytes(data[..4].try_into().unwrap());
+        data = rest;
+        let extra = take_u32(&mut data, "short batch extra")?;
         ensure!(extra == 0, "unexpected detail in batch floats");
-        data = &data[4..];
         rows.push((key, pts));
     }
     ensure!(data.is_empty(), "trailing bytes in batch floats");
@@ -195,7 +210,11 @@ impl Context {
             |i, v| selector.matches(i, v),
             || self.check(),
         )?;
-        let low = p.start - p.window + 1;
+        let low = p
+            .start
+            .checked_sub(p.window)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("invalid window bounds"))?;
         let mut windows = Windows::new(&p)?;
         let steps = windows.steps();
         let intermediate = ids.len().saturating_mul(steps).saturating_mul(8);
@@ -508,7 +527,13 @@ impl Context {
         };
         match result {
             Ok((rows, used, count)) => {
-                self.bytes.fetch_add(used, Relaxed);
+                let limit = self.snapshot.config().query_memory_mib << 20;
+                let before = self.bytes.fetch_add(used, Relaxed);
+                if before.saturating_add(used) > limit {
+                    self.bytes.fetch_sub(used, Relaxed);
+                    stats.batch_fallbacks.fetch_add(1, Relaxed);
+                    return None;
+                }
                 self.plain_series.fetch_add(count, Relaxed);
                 self.read_through.fetch_max(plan.end, Relaxed);
                 self.selections.fetch_add(1, Relaxed);

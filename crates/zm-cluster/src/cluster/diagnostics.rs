@@ -167,7 +167,7 @@ impl Gateway {
             let _ = writeln!(
                 text,
                 "zerometrics_{metric} {}",
-                status[field].as_array().unwrap().len()
+                status[field].as_array().map_or(0, Vec::len)
             );
         }
         let s = &self.stats;

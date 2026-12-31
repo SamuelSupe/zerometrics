@@ -41,10 +41,16 @@ struct Entries {
 }
 
 impl Entries {
-    fn evict_oldest(&mut self) {
-        let oldest = self.order.pop_front().unwrap();
-        let old = self.results.remove(&oldest).unwrap();
-        self.bytes -= oldest.expression.len() + old.body.len();
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(old) = self.results.remove(&oldest) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(oldest.expression.len() + old.body.len());
+        }
+        true
     }
 }
 
@@ -74,9 +80,7 @@ impl RangeCache {
         let mut entries = self.entries.lock();
         let capacity = self.ceiling.min(share);
         self.capacity.store(capacity, Relaxed);
-        while entries.bytes > capacity {
-            entries.evict_oldest();
-        }
+        while entries.bytes > capacity && entries.evict_oldest() {}
     }
     pub fn usage(&self) -> (u64, usize, u64) {
         (
@@ -127,6 +131,51 @@ impl RangeCache {
         self.lookup(&entries, &key, snapshot.version())
     }
 
+    fn store_entry(&self, key: Key, version: u64, before: i64, eval: Evaluation) -> (u16, Bytes) {
+        let Evaluation {
+            status,
+            body,
+            through,
+            scan,
+        } = eval;
+        let bytes = body.len() + key.expression.len();
+        let cacheable = status == 200
+            && through != i64::MIN
+            && through < before
+            && bytes <= self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
+        let body = if cacheable {
+            // Trim spare capacity before charging the shared cache.
+            Bytes::from(body.into_boxed_slice())
+        } else {
+            Bytes::from(body)
+        };
+        if cacheable {
+            let mut entries = self.entries.lock();
+            let capacity = self.capacity.load(Relaxed);
+            if bytes <= capacity && !entries.results.contains_key(&key) {
+                // Keep the other panels of a dashboard warm when one new
+                // range crosses the byte or entry limit.
+                while (entries.results.len() >= 512
+                    || entries.bytes.saturating_add(bytes) > capacity)
+                    && entries.evict_oldest()
+                {}
+                entries.bytes = entries.bytes.saturating_add(bytes);
+                let scan = scan.filter(|_| through == key.params.end_ms);
+                let key = Arc::new(key);
+                entries.order.push_back(key.clone());
+                entries.results.insert(
+                    key,
+                    Entry {
+                        version,
+                        scan,
+                        body: body.clone(),
+                    },
+                );
+            }
+        }
+        (status, body)
+    }
+
     pub fn evaluate(
         &self,
         snapshot: Snapshot,
@@ -155,53 +204,14 @@ impl RangeCache {
         }
         // Ambiguous shapes, annotations, and uncertain resource use go
         // through the original engine for the entire range.
-        let Evaluation {
-            status,
-            body,
-            through,
-            scan,
-        } = match joined {
+        let eval = match joined {
             Some(result) => {
                 self.shifts.fetch_add(1, Relaxed);
                 result
             }
             None => execute(snapshot, q, cancelled)?,
         };
-        let bytes = body.len() + key.expression.len();
-        let cacheable = status == 200
-            && through != i64::MIN
-            && through < before
-            && bytes <= self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
-        let body = if cacheable {
-            // Trim spare capacity before charging the shared cache.
-            Bytes::from(body.into_boxed_slice())
-        } else {
-            Bytes::from(body)
-        };
-        if cacheable {
-            let mut entries = self.entries.lock();
-            let capacity = self.capacity.load(Relaxed);
-            if bytes <= capacity && !entries.results.contains_key(&key) {
-                // Keep the other panels of a dashboard warm when one new
-                // range crosses the byte or entry limit.
-                while entries.results.len() >= 512 || entries.bytes + bytes > capacity {
-                    entries.evict_oldest();
-                }
-                entries.bytes += bytes;
-                let scan = scan.filter(|_| through == key.params.end_ms);
-                let key = Arc::new(key);
-                entries.order.push_back(key.clone());
-                entries.results.insert(
-                    key,
-                    Entry {
-                        version,
-                        scan,
-                        body: body.clone(),
-                    },
-                );
-            }
-        }
-        Ok((status, body))
+        Ok(self.store_entry(key, version, before, eval))
     }
 
     /// Cluster-side `RangeCache` lookup using the safe cluster-wide watermark `(epoch, before)`.
@@ -249,14 +259,8 @@ impl RangeCache {
         q: &Query,
         eval: Evaluation,
     ) -> (u16, Bytes) {
-        let Evaluation {
-            status,
-            body,
-            through,
-            scan,
-        } = eval;
         if q.params.step_ns <= 0 || !q.stats.is_empty() || q.expr.len() > 4096 {
-            return (status, Bytes::from(body));
+            return (eval.status, Bytes::from(eval.body));
         }
         let key = Key {
             epoch,
@@ -266,37 +270,6 @@ impl RangeCache {
                 ..q.params
             },
         };
-        let bytes = body.len() + key.expression.len();
-        let cacheable = status == 200
-            && through != i64::MIN
-            && through < before
-            && bytes <= self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
-        let body = if cacheable {
-            Bytes::from(body.into_boxed_slice())
-        } else {
-            Bytes::from(body)
-        };
-        if cacheable {
-            let mut entries = self.entries.lock();
-            let capacity = self.capacity.load(Relaxed);
-            if bytes <= capacity && !entries.results.contains_key(&key) {
-                while entries.results.len() >= 512 || entries.bytes + bytes > capacity {
-                    entries.evict_oldest();
-                }
-                entries.bytes += bytes;
-                let scan = scan.filter(|_| through == key.params.end_ms);
-                let key = Arc::new(key);
-                entries.order.push_back(key.clone());
-                entries.results.insert(
-                    key,
-                    Entry {
-                        version: 0,
-                        scan,
-                        body: body.clone(),
-                    },
-                );
-            }
-        }
-        (status, body)
+        self.store_entry(key, 0, before, eval)
     }
 }

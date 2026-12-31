@@ -1,6 +1,6 @@
 use super::wire::sha256;
 use super::{
-    config::{Deployment, FRAME, MAX_RPC, NodeId, VERSION, valid_id},
+    config::{Deployment, FRAME, MAX_RPC, NodeId, valid_id},
     wire::{self, Call, Digest, Id, Reply},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -30,7 +30,9 @@ use tonic::{
 mod protocol {
     tonic::include_proto!("zerometrics.cluster.v1");
 }
+mod frame;
 pub(super) mod meter;
+use frame::{BLOCK, Decoder, Header, frames, receive};
 use protocol::{
     Frame,
     mesh_client::MeshClient,
@@ -157,220 +159,6 @@ pub struct Metrics {
     pub commits: AtomicU64,
     pub rollups_blocked: AtomicU64,
 }
-#[derive(Clone)]
-struct Header {
-    cluster: String,
-    layout: Bytes,
-    sender: String,
-    target: String,
-    id: Bytes,
-    millis: u64,
-}
-impl Header {
-    fn reverse(self) -> Self {
-        Self {
-            sender: self.target,
-            target: self.sender,
-            ..self
-        }
-    }
-    fn valid(&self, f: &Frame) -> bool {
-        f.version == VERSION
-            && self.cluster == f.cluster
-            && self.sender == f.sender
-            && self.target == f.target
-            && self.layout == f.layout
-            && self.id == f.request_id
-            && self.id.len() == 16
-            && self.millis == f.remaining_ms
-            && (1..=120000).contains(&self.millis)
-    }
-}
-
-const BLOCK: usize = 512 * 1024;
-fn frames(
-    h: Header,
-    bytes: Vec<u8>,
-    m: Arc<Metrics>,
-    scan: Option<bool>,
-    full_sha256: bool,
-    precompressed: bool,
-) -> impl Iterator<Item = Frame> + Send + 'static {
-    let src = Bytes::from(bytes);
-    let digest = if full_sha256 {
-        Some(Bytes::copy_from_slice(&sha256(&src)))
-    } else {
-        None
-    };
-    let count = src.len().div_ceil(BLOCK).max(1);
-    let mut running_crc = crc32fast::Hasher::new();
-    let mut try_compress = !precompressed;
-    (0..count).map(move |i| {
-        let last = i + 1 == count;
-        let part = src.slice(i * BLOCK..((i + 1) * BLOCK).min(src.len()));
-        let raw_size = part.len() as u32;
-        let checksum = crc32fast::hash(&part);
-        if !full_sha256 {
-            running_crc.update(&part);
-        }
-        let packed = if try_compress && part.len() >= 1024 {
-            Some(lz4_flex::block::compress(&part))
-        } else {
-            None
-        };
-        let compressed = packed.as_ref().is_some_and(|v| v.len() + 32 < part.len());
-        if !compressed && part.len() >= 1024 {
-            // Adaptive skip: if a 512 KiB chunk did not shrink, skip futile LZ4 trials on the remaining chunks.
-            try_compress = false;
-        }
-        let data = if compressed {
-            Bytes::from(packed.unwrap())
-        } else {
-            part
-        };
-        m.bytes.fetch_add(data.len() as u64, Relaxed);
-        if let Some(window) = scan {
-            let counter = if window {
-                &m.window_bytes
-            } else {
-                &m.raw_bytes
-            };
-            counter.fetch_add(data.len() as u64, Relaxed);
-        }
-        let terminal_digest = if last {
-            if let Some(d) = &digest {
-                d.clone()
-            } else {
-                Bytes::copy_from_slice(&running_crc.clone().finalize().to_le_bytes())
-            }
-        } else {
-            Bytes::new()
-        };
-        Frame {
-            version: VERSION,
-            cluster: h.cluster.clone(),
-            layout: h.layout.clone(),
-            sender: h.sender.clone(),
-            target: h.target.clone(),
-            request_id: h.id.clone(),
-            remaining_ms: h.millis,
-            sent_ms: if i == 0 { super::wall_ms() } else { 0 },
-            message_size: src.len() as u32,
-            sequence: i as u32,
-            raw_size,
-            data,
-            checksum,
-            last,
-            sha256: terminal_digest,
-            compressed,
-        }
-    })
-}
-
-struct Decoder {
-    h: Header,
-    data: Vec<u8>,
-    running_crc: crc32fast::Hasher,
-    require_sha256: bool,
-    next: u32,
-    complete: bool,
-    max: usize,
-}
-impl Decoder {
-    fn new(h: Header, max: usize, require_sha256: bool) -> Self {
-        Self {
-            h,
-            data: Vec::new(),
-            running_crc: crc32fast::Hasher::new(),
-            require_sha256,
-            next: 0,
-            complete: false,
-            max,
-        }
-    }
-    fn push(&mut self, f: Frame) -> Result<()> {
-        ensure!(
-            !self.complete && self.h.valid(&f) && self.next == f.sequence,
-            "wrong RPC identity, format or sequence"
-        );
-        let size = f.raw_size as usize;
-        ensure!(
-            size <= BLOCK
-                && (f.last || size == BLOCK)
-                && f.data.len() <= BLOCK
-                && self.data.len() + size <= self.max,
-            "RPC size limit"
-        );
-        ensure!(
-            f.message_size as usize <= self.max
-                && (self.next == 0 || f.message_size as usize == self.max),
-            "RPC declared size changed"
-        );
-        if self.next == 0 {
-            self.max = f.message_size as usize;
-            self.data.reserve_exact(self.max);
-        }
-        let start = self.data.len();
-        ensure!(
-            start + size <= self.max && f.last == (start + size == self.max),
-            "RPC length mismatch"
-        );
-        if f.compressed {
-            self.data.resize(start + size, 0);
-            ensure!(
-                lz4_flex::block::decompress_into(&f.data, &mut self.data[start..])? == size,
-                "wrong block length"
-            );
-        } else {
-            ensure!(size == f.data.len(), "short RPC frame");
-            self.data.extend_from_slice(&f.data);
-        }
-        let chunk = &self.data[start..];
-        ensure!(
-            crc32fast::hash(chunk) == f.checksum,
-            "RPC checksum mismatch"
-        );
-        self.running_crc.update(chunk);
-        self.next += 1;
-        if f.last {
-            if self.require_sha256 || f.sha256.len() == 32 {
-                ensure!(
-                    f.sha256.len() == 32 && f.sha256[..] == sha256(&self.data)[..],
-                    "RPC final digest mismatch"
-                );
-            } else {
-                ensure!(
-                    f.sha256.len() == 4
-                        && f.sha256[..] == self.running_crc.clone().finalize().to_le_bytes()[..],
-                    "RPC final CRC digest mismatch"
-                );
-            }
-            self.complete = true;
-        }
-        Ok(())
-    }
-    fn finish(self) -> Result<Vec<u8>> {
-        ensure!(self.complete, "missing terminal RPC frame");
-        Ok(self.data)
-    }
-}
-async fn receive(
-    mut stream: Streaming<Frame>,
-    h: Header,
-    first: Option<Frame>,
-    max: usize,
-    require_sha256: bool,
-) -> Result<Vec<u8>> {
-    let mut d = Decoder::new(h, max, require_sha256);
-    if let Some(frame) = first {
-        d.push(frame)?;
-    }
-    while let Some(frame) = stream.message().await? {
-        d.push(frame)?;
-    }
-    d.finish()
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Lane {
     Data,
@@ -996,5 +784,134 @@ mod tests {
             d.push(f).unwrap()
         }
         assert_eq!(d.finish().unwrap(), bytes);
+    }
+
+    #[test]
+    fn decoder_rejects_malformed_oom_lz4_crc_and_trailing_frames() {
+        let base_h = decoder().h;
+        // 1) Forged single frame advertising MAX_RPC (300 MiB) must not OOM before rejecting.
+        let mut d = decoder();
+        let forged = Frame {
+            version: super::super::config::VERSION,
+            cluster: base_h.cluster.clone(),
+            layout: base_h.layout.clone(),
+            sender: base_h.sender.clone(),
+            target: base_h.target.clone(),
+            request_id: base_h.id.clone(),
+            remaining_ms: base_h.millis,
+            sent_ms: 1,
+            message_size: MAX_RPC as u32,
+            sequence: 0,
+            raw_size: 16,
+            data: Bytes::from_static(&[0u8; 16]),
+            checksum: crc32fast::hash(&[0u8; 16]),
+            last: false,
+            sha256: Bytes::new(),
+            compressed: false,
+        };
+        // Non-last frame with raw_size < BLOCK is rejected immediately.
+        assert!(d.push(forged).is_err());
+
+        // Non-last frame with full BLOCK advertising MAX_RPC succeeds for frame 0 (capped reserve)
+        // and rejects on finish() without allocating MAX_RPC.
+        let mut d = decoder();
+        let block = vec![0xAB; BLOCK];
+        let huge_first = Frame {
+            version: super::super::config::VERSION,
+            cluster: base_h.cluster.clone(),
+            layout: base_h.layout.clone(),
+            sender: base_h.sender.clone(),
+            target: base_h.target.clone(),
+            request_id: base_h.id.clone(),
+            remaining_ms: base_h.millis,
+            sent_ms: 1,
+            message_size: MAX_RPC as u32,
+            sequence: 0,
+            raw_size: BLOCK as u32,
+            data: Bytes::from(block.clone()),
+            checksum: crc32fast::hash(&block),
+            last: false,
+            sha256: Bytes::new(),
+            compressed: false,
+        };
+        d.push(huge_first).unwrap();
+        assert!(d.finish().is_err());
+
+        // 2) Corrupt LZ4 compressed frame is rejected cleanly.
+        let mut d = decoder();
+        let bad_lz4 = Frame {
+            version: super::super::config::VERSION,
+            cluster: base_h.cluster.clone(),
+            layout: base_h.layout.clone(),
+            sender: base_h.sender.clone(),
+            target: base_h.target.clone(),
+            request_id: base_h.id.clone(),
+            remaining_ms: base_h.millis,
+            sent_ms: 1,
+            message_size: 2048,
+            sequence: 0,
+            raw_size: 2048,
+            data: Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF, 0x01]),
+            checksum: 0,
+            last: true,
+            sha256: Bytes::from(vec![0u8; 32]),
+            compressed: true,
+        };
+        assert!(d.push(bad_lz4).is_err());
+
+        // 3) CRC32 terminal mode (require_sha256 = false): valid, corrupt CRC, and extra trailing frame.
+        let payload: Vec<u8> = (0..(BLOCK + 123))
+            .map(|i| ((i * 31) ^ (i >> 3)) as u8)
+            .collect();
+        let crc_frames: Vec<_> = frames(
+            base_h.clone(),
+            payload.clone(),
+            Arc::default(),
+            Some(true),
+            false,
+            false,
+        )
+        .collect();
+        assert_eq!(crc_frames.len(), 2);
+        let mut d = Decoder::new(base_h.clone(), MAX_RPC, false);
+        for f in &crc_frames {
+            d.push(f.clone()).unwrap();
+        }
+        // Extra frame after terminal frame must fail.
+        assert!(d.push(crc_frames[1].clone()).is_err());
+        assert_eq!(d.finish().unwrap(), payload);
+
+        // Corrupt 4-byte CRC terminal digest must fail.
+        let mut d = Decoder::new(base_h.clone(), MAX_RPC, false);
+        d.push(crc_frames[0].clone()).unwrap();
+        let mut bad_crc = crc_frames[1].clone();
+        let mut digest = bad_crc.sha256.to_vec();
+        digest[0] ^= 0xFF;
+        bad_crc.sha256 = Bytes::from(digest);
+        assert!(d.push(bad_crc).is_err());
+
+        // 4) Invalid remaining_ms (0 or > 120_000) rejected by Header::valid.
+        let mut zero_ttl = crc_frames[0].clone();
+        zero_ttl.remaining_ms = 0;
+        assert!(!base_h.valid(&zero_ttl));
+        let mut huge_ttl = crc_frames[0].clone();
+        huge_ttl.remaining_ms = 120_001;
+        assert!(!base_h.valid(&huge_ttl));
+    }
+
+    #[test]
+    fn clock_rejects_zero_and_skewed_peers_and_anchors_healthy_peer() {
+        let clock = Clock::new(2_000);
+        assert!(!clock.valid());
+        assert!(!clock.sample(0));
+        assert!(!clock.valid());
+        let now = super::super::wall_ms();
+        assert!(!clock.sample(now + 10_000));
+        assert!(!clock.valid());
+        assert!(clock.sample(now));
+        assert!(clock.valid());
+        // A later skewed peer must not break an already healthy anchor.
+        assert!(!clock.sample(now - 10_000));
+        assert!(clock.valid());
     }
 }

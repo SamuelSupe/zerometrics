@@ -156,11 +156,15 @@ impl Cache {
         if entry.cost() > limit {
             return Ok(true);
         }
-        while self.bytes + entry.cost() > limit {
-            let victim = self.fifo.pop_front().unwrap();
-            self.bytes -= self.entries.remove(&victim).unwrap().cost();
+        while self.bytes.saturating_add(entry.cost()) > limit {
+            let Some(victim) = self.fifo.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(old.cost());
+            }
         }
-        self.bytes += entry.cost();
+        self.bytes = self.bytes.saturating_add(entry.cost());
         self.fifo.push_back(key);
         self.entries.insert(key, entry);
         Ok(true)
@@ -221,5 +225,49 @@ impl Cache {
         c.digest = digest;
         encoder.finish(c, sequential, timestamp);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::wire::Id;
+    use crate::model::{Batch, NAME, SampleRef};
+
+    #[test]
+    fn label_cache_eviction_and_tenant_clear_keep_byte_budget_exact() -> Result<()> {
+        let mut cat = Catalog::default();
+        let mut batch = Batch::default();
+        for i in 0..20 {
+            let key = batch.key(&mut [(NAME, "cpu"), ("host", &format!("h{i}"))])?;
+            cat.insert(key.hash, batch.key_bytes(key))?;
+            batch.push(key, SampleRef::float(1_000, i as f64))?;
+        }
+        let mut cache = Cache::default();
+        let mut encoder = Encoder::default();
+        let t1: TenantId = "101".parse().unwrap();
+        let t2: TenantId = "202".parse().unwrap();
+        // Tiny budget forces FIFO eviction as distinct tenant/instance shapes enter.
+        let entry_cost = 256 + 20 * size_of::<(u32, u32)>();
+        let limit = entry_cost * 2;
+        for (inst, tenant) in [(1, t1), (2, t1), (3, t2)] {
+            let mut chunk = routing::partition(tenant, 1, &batch, 1, Id(inst, 1), 65536)?
+                .pop()
+                .unwrap();
+            assert!(cache.encode(inst, &mut chunk, &cat, &mut encoder, limit)?);
+            assert!(cache.bytes <= limit);
+        }
+        // First entry was evicted when third arrived.
+        assert_eq!(cache.entries.len(), 2);
+        cache.clear(t1);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, entry_cost);
+        // Oversized entry (limit smaller than 1 entry) does not panic or insert.
+        let mut chunk = routing::partition(t1, 1, &batch, 1, Id(9, 1), 65536)?
+            .pop()
+            .unwrap();
+        assert!(cache.encode(9, &mut chunk, &cat, &mut encoder, 1)?);
+        assert_eq!(cache.entries.len(), 1);
+        Ok(())
     }
 }

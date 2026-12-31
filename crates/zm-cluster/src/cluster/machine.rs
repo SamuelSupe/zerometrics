@@ -121,6 +121,22 @@ pub struct Lease {
     _files: Arc<TempDir>,
 }
 impl Lease {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ticket: Ticket,
+        snapshot: Snapshot,
+        orders: Arc<RwLock<Orders>>,
+        files: Arc<TempDir>,
+    ) -> Self {
+        Self {
+            ticket,
+            snapshot,
+            orders,
+            valid: Arc::new(AtomicBool::new(true)),
+            closed: AtomicBool::new(false),
+            _files: files,
+        }
+    }
     pub fn close(&self) {
         // Only this snapshot is cancelled. The tenant-wide epoch remains valid.
         self.closed.store(true, Ordering::Release);
@@ -169,7 +185,7 @@ impl Machine {
         if self.work.is_none() {
             self.work = Some(Arc::new(TempDir::new_in(&self.work_root)?));
         }
-        Ok(self.work.as_ref().unwrap())
+        self.work.as_ref().context("missing slot work directory")
     }
     pub(super) fn encode_state(&mut self) -> Result<Vec<u8>> {
         // Serialize the bounded retry table once, while the cut is pinned.
@@ -230,7 +246,7 @@ impl Machine {
             .state
             .tenants
             .get_mut(&id)
-            .unwrap()
+            .context("unknown tenant")?
             .pending_metadata
             .take()
         {
@@ -299,7 +315,7 @@ impl Machine {
             _files: self
                 .work
                 .as_ref()
-                .expect("live tenant owns work dir")
+                .context("live tenant missing work directory")?
                 .clone(),
         }))
     }
@@ -355,8 +371,8 @@ impl Machine {
             return Ok(prior);
         }
         self.load(id)?;
-        let p = self.state.tenants.get_mut(&id).unwrap();
-        let live = self.live.get_mut(&id).unwrap();
+        let p = self.state.tenants.get_mut(&id).context("unknown tenant")?;
+        let live = self.live.get_mut(&id).context("missing live tenant")?;
         let db = &mut live.db;
         let protected = p
             .sealed_before
@@ -396,8 +412,10 @@ impl Machine {
             ensure!(orders.len() == db.series(), "dictionary order diverged");
         }
         let key = (w.grant.ingress, w.chunk.id, w.chunk.sequence);
-        if p.fifo.len() == DEDUP {
-            p.dedup.remove(&p.fifo.pop_front().unwrap());
+        if p.fifo.len() >= DEDUP
+            && let Some(old) = p.fifo.pop_front()
+        {
+            p.dedup.remove(&old);
         }
         p.fifo.push_back(key);
         p.dedup.insert(key, (w.chunk.digest, out.clone()));
@@ -469,11 +487,15 @@ impl Machine {
                 }
                 let mut batch = Batch::default();
                 batch.metadata.extend(metadata.as_ref().clone());
-                self.live.get_mut(&tenant).unwrap().db.commit(batch, 0)?;
+                self.live
+                    .get_mut(&tenant)
+                    .context("missing live tenant")?
+                    .db
+                    .commit(batch, 0)?;
                 self.state
                     .tenants
                     .get_mut(&tenant)
-                    .unwrap()
+                    .context("unknown tenant")?
                     .metadata_version = version;
             }
             Command::Maintenance {

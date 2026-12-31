@@ -49,11 +49,14 @@ impl Hub {
     pub(super) async fn prepare(&self, cfg: Arc<super::Deployment>) -> Result<Arc<Client>> {
         let old = self.client();
         let net = Network::with_metrics(cfg, self.name.clone(), old.net.metrics.clone())?;
-        let state = old.net.publication.get().expect("local publication guard");
+        let state = old
+            .net
+            .publication
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("missing local publication guard"))?;
         net.publication
             .set(state.clone())
-            .ok()
-            .expect("fresh client");
+            .map_err(|_| anyhow::anyhow!("duplicate publication guard on fresh client"))?;
         let client = Client::with_budget(net, old.budgets.clone());
         client.refresh().await;
         anyhow::ensure!(client.witnessed(), "cannot verify successor configuration");

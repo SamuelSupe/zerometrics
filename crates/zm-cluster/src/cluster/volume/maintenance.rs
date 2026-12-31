@@ -264,13 +264,12 @@ impl Volume {
                 self.handle.images.clear_cache(t)?;
             }
         }
-        self.wal.vacate(&self.cfg.records()?)?;
+        let records = self.cfg.records()?;
+        self.wal.vacate(&records)?;
         for c in &mut self.cells {
-            c.machine.state.tenants = self
-                .cfg
-                .records()?
-                .into_iter()
-                .map(|(t, r)| (t, Partition::new(r)))
+            c.machine.state.tenants = records
+                .iter()
+                .map(|(&t, r)| (t, Partition::new(r.clone())))
                 .collect();
             c.applied = 0;
             c.image = None;

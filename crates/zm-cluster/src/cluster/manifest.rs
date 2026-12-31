@@ -403,12 +403,11 @@ impl Signed {
     pub fn can_roll(&self, next: &Self) -> Result<bool> {
         let normalized = |doc: &Self| -> Result<Value> {
             let mut v = parse(&doc.data)?;
-            v.as_object_mut()
-                .context("invalid deployment")?
-                .remove("activation");
+            let doc = v.as_object_mut().context("invalid deployment")?;
+            doc.remove("activation");
             // Signing materializes empty history maps even on the first
             // renewal. Compare parsed tenants and grants below.
-            v.as_object_mut().unwrap().remove("tenants");
+            doc.remove("tenants");
             let c = v["cluster"].as_object_mut().context("invalid cluster")?;
             for key in [
                 "routing",
@@ -624,7 +623,9 @@ pub(super) fn sign(path: &Path, previous: Option<&Path>, key: &Ed25519KeyPair) -
         "invalid cluster deployment or routing section"
     );
     raw["api_version"] = json!(FORMAT);
-    raw.as_object_mut().unwrap().remove("activation");
+    raw.as_object_mut()
+        .context("invalid deployment")?
+        .remove("activation");
     if let Some(p) = &parent {
         ensure!(p.completed, "unpublished parent configuration");
     }
@@ -681,15 +682,14 @@ pub(super) fn sign(path: &Path, previous: Option<&Path>, key: &Ed25519KeyPair) -
             .unwrap_or_default()
     );
     cluster["issued_at"] = json!(now);
-    let ttl = cluster
-        .as_object_mut()
-        .unwrap()
+    let cluster_obj = cluster.as_object_mut().context("invalid cluster")?;
+    let ttl = cluster_obj
         .remove("lease_seconds")
         .map_or(Ok(86400), |x| x.as_i64().context("invalid lease"))?;
     ensure!((1..=604800).contains(&ttl), "invalid lease_seconds");
-    cluster["valid_until"] = json!(now + ttl);
+    cluster_obj.insert("valid_until".into(), json!(now + ttl));
     for name in ["configuration_digest", "signature", "coverage_digest"] {
-        cluster.as_object_mut().unwrap().remove(name);
+        cluster_obj.remove(name);
     }
 
     for n in cluster["storage_nodes"]

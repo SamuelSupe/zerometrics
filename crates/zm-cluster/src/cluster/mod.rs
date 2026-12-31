@@ -61,7 +61,10 @@ fn wall_ms() -> i64 {
     let now = crate::storage::now_ms();
     #[cfg(feature = "fault-injection")]
     if let Ok(delta) = std::env::var("ZM_TEST_CLOCK_MS") {
-        return now.saturating_add(delta.parse().expect("clock offset"));
+        match delta.parse::<i64>() {
+            Ok(offset) => return now.saturating_add(offset),
+            Err(error) => tracing::warn!(%delta, %error, "ignoring invalid ZM_TEST_CLOCK_MS"),
+        }
     }
     now
 }
@@ -130,21 +133,33 @@ impl Gateway {
         if let Some(pref) = prefix {
             let mut tail = q.clone();
             tail.params.start_ms = pref.next_ms;
-            if let Ok(eval) = self
+            match self
                 .execute_remote(tail, until, signal.clone(), permit.clone())
                 .await
-                && let Some(joined) = pref.join_with_limits(
-                    eval,
-                    self.config.query_memory_mib * 1024 * 1024,
-                    self.config.query_max_series,
-                    q.params.end_ms,
-                )
             {
-                self.range_cache.record_shift();
-                if let Some((epoch, before)) = watermark {
-                    return Ok(self.range_cache.store_cluster(epoch, before, &q, joined));
+                Ok(eval) => {
+                    if let Some(joined) = pref.join_with_limits(
+                        eval,
+                        self.config.query_memory_mib * 1024 * 1024,
+                        self.config.query_max_series,
+                        q.params.end_ms,
+                    ) {
+                        self.range_cache.record_shift();
+                        if let Some((epoch, before)) = watermark {
+                            return Ok(self.range_cache.store_cluster(epoch, before, &q, joined));
+                        }
+                        return Ok((joined.status, joined.body.into()));
+                    }
                 }
-                return Ok((joined.status, joined.body.into()));
+                Err(e)
+                    if e.is::<crate::storage::SelectionLimit>()
+                        || e.is::<crate::storage::object::ColdFailure>()
+                        || signal.load(Relaxed)
+                        || Instant::now() >= until =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
             }
         }
         let eval = self

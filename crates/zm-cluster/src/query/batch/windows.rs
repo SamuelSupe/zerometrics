@@ -1,10 +1,12 @@
 //! Reuse a time grid across series with the same regular sampling interval.
 //! The first point in every window is strictly after the lower endpoint.
+mod stats;
 use super::{Aggregate, Group, Plan, Slot, SlotExt, add};
 use crate::kernel::packed::Stat;
 use crate::storage::floats::Span;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
+use stats::{QuantileScratch, SlidingStats, linreg_float, var_float};
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -27,16 +29,6 @@ pub(super) enum Function {
     StddevOverTime,
     StdvarOverTime,
     QuantileOverTime,
-}
-
-#[inline]
-fn cmp_f64(a: &f64, b: &f64) -> std::cmp::Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => a.total_cmp(b),
-    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -67,10 +59,7 @@ pub(super) struct Windows {
     bins: Vec<f64>,
     row: Vec<f64>,
     extrema: Vec<(usize, f64)>,
-    sorted: Vec<f64>,
-    sorted_next: Vec<f64>,
-    out_buf: Vec<f64>,
-    in_buf: Vec<f64>,
+    quantile: QuantileScratch,
 }
 
 impl Windows {
@@ -81,6 +70,29 @@ impl Windows {
             (p.end - p.start) / p.step + 1
         };
         ensure!((1..=11001).contains(&steps), "invalid batch range");
+        ensure!(
+            p.start
+                .checked_sub(p.window)
+                .and_then(|v| v.checked_add(1))
+                .is_some(),
+            "invalid window bounds"
+        );
+        match p.function {
+            Function::QuantileOverTime => {
+                ensure!(
+                    p.param
+                        .is_some_and(|q| q.is_finite() && (0.0..=1.0).contains(&q)),
+                    crate::storage::floats::Unsupported
+                );
+            }
+            Function::PredictLinear => {
+                ensure!(
+                    p.param.is_some_and(f64::is_finite),
+                    crate::storage::floats::Unsupported
+                );
+            }
+            _ => {}
+        }
         // Go time.Duration.Seconds splits out the integer seconds first.
         let seconds = (p.window / 1000) as f64 + ((p.window % 1000) * 1_000_000) as f64 / 1e9;
         Ok(Self {
@@ -101,10 +113,7 @@ impl Windows {
             bins: vec![],
             row: vec![],
             extrema: vec![],
-            sorted: vec![],
-            sorted_next: vec![],
-            out_buf: vec![],
-            in_buf: vec![],
+            quantile: QuantileScratch::default(),
         })
     }
     pub fn steps(&self) -> usize {
@@ -123,6 +132,16 @@ impl Windows {
 
     fn prepare(&mut self, s: &Span) {
         let n = s.len();
+        if n == 0 {
+            self.grid = None;
+            self.dense = false;
+            self.bin_width = None;
+            for b in &mut self.bounds {
+                b.lo = 0;
+                b.hi = 0;
+            }
+            return;
+        }
         let grid = (s.time(0), s.stride(), n);
         if self.grid == Some(grid) {
             return;
@@ -144,7 +163,7 @@ impl Windows {
         let (mut lo, mut hi) = (0, 0);
         for (i, b) in self.bounds.iter_mut().enumerate() {
             let t = self.start + i as i64 * self.step;
-            let start = t - self.window;
+            let start = t.saturating_sub(self.window);
             while lo < n && s.time(lo) <= start {
                 lo += 1;
             }
@@ -279,13 +298,15 @@ impl Windows {
                 || matches!(op, MinOverTime | MaxOverTime))
             && let Some((c, offset)) = s.packed()
         {
-            if let Some(width) = self.bin_width {
+            if let Some(width) = self.bin_width
+                && let Some(last) = self.bounds.last()
+            {
                 let stat = match op {
                     MinOverTime => Stat::Min,
                     MaxOverTime => Stat::Max,
                     _ => Stat::Sum,
                 };
-                let range = offset + self.bounds[0].lo..offset + self.bounds.last().unwrap().hi;
+                let range = offset + self.bounds[0].lo..offset + last.hi;
                 c.bins(range, width, stat, &mut self.bins);
                 bin_width = Some(width);
             } else {
@@ -342,10 +363,10 @@ impl Windows {
         self.extrema.clear();
         let (mut front, mut next, mut cut) = (0, 0, 0);
         let (mut prev_lo, mut prev_hi, mut running) = (0, 0, 0.);
-        let (mut run_sum_i, mut run_aux_i, mut run_d_i, mut run_d2_i) =
-            (0i128, 0i128, 0i128, 0i128);
+        let mut sliding = SlidingStats::default();
         let reg_stride_dt = (reg_stride as f64) / 1000.0;
         let mut sorted_valid = false;
+        let multi_step = self.bounds.len() >= 2;
         for (i, (slot, b)) in group.slots.iter_mut().zip(&self.bounds).enumerate() {
             if i > 0 && i % 256 == 0 {
                 check()?;
@@ -491,265 +512,56 @@ impl Windows {
                     if hi - lo < 2 {
                         continue;
                     }
-                    if prev_hi == 0 || lo >= prev_hi || lo < prev_lo || hi < prev_hi {
-                        run_sum_i = 0;
-                        run_aux_i = 0;
-                        for (j, &word) in bits[lo..hi].iter().enumerate() {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i += y;
-                            run_aux_i += (j as i128) * y;
-                        }
-                    } else {
-                        for (j, &word) in bits[prev_lo..lo].iter().enumerate() {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i -= y;
-                            run_aux_i -= (j as i128) * y;
-                        }
-                        let shift = (lo - prev_lo) as i128;
-                        if shift > 0 {
-                            run_aux_i -= shift * run_sum_i;
-                        }
-                        let base = (prev_hi - lo) as i128;
-                        for (j, &word) in bits[prev_hi..hi].iter().enumerate() {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i += y;
-                            run_aux_i += (base + j as i128) * y;
-                        }
-                    }
-                    (prev_lo, prev_hi) = (lo, hi);
-                    let w = (hi - lo) as i128;
-                    let num = 2 * run_aux_i - (w - 1) * run_sum_i;
-                    let den = (w * (w * w - 1)) as f64;
-                    let slope = (6.0 * (num as f64)) / (reg_stride_dt * den);
-                    if op == PredictLinear {
+                    let predict_t = if op == PredictLinear {
                         let t_secs = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                        let intercept = (run_sum_i as f64) / (w as f64)
-                            - slope * reg_stride_dt * ((w - 1) as f64) / 2.0;
-                        let eval_ts = self.start + i as i64 * self.step;
-                        let dt = ((eval_ts - s.time(lo)) as f64) / 1000.0;
-                        slope * (t_secs + dt) + intercept
+                        Some((t_secs, self.start + i as i64 * self.step, s.time(lo)))
                     } else {
-                        slope
-                    }
+                        None
+                    };
+                    sliding.linreg_regular(bits, lo, hi, reg_stride_dt, predict_t)?
                 }
                 Deriv | PredictLinear if fast_int_linreg => {
                     if hi - lo < 2 {
                         continue;
                     }
-                    if prev_hi == 0 || lo >= prev_hi || lo < prev_lo || hi < prev_hi {
-                        run_sum_i = 0;
-                        run_aux_i = 0;
-                        run_d_i = 0;
-                        run_d2_i = 0;
-                        for (k, &word) in (lo..hi).zip(&bits[lo..hi]) {
-                            let d = s.time(k) as i128 - origin_ts as i128;
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_d_i += d;
-                            run_d2_i += d * d;
-                            run_sum_i += y;
-                            run_aux_i += d * y;
-                        }
-                    } else {
-                        for (k, &word) in (prev_lo..lo).zip(&bits[prev_lo..lo]) {
-                            let d = s.time(k) as i128 - origin_ts as i128;
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_d_i -= d;
-                            run_d2_i -= d * d;
-                            run_sum_i -= y;
-                            run_aux_i -= d * y;
-                        }
-                        for (k, &word) in (prev_hi..hi).zip(&bits[prev_hi..hi]) {
-                            let d = s.time(k) as i128 - origin_ts as i128;
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_d_i += d;
-                            run_d2_i += d * d;
-                            run_sum_i += y;
-                            run_aux_i += d * y;
-                        }
-                    }
-                    (prev_lo, prev_hi) = (lo, hi);
-                    let w = (hi - lo) as i128;
-                    let num = w * run_aux_i - run_d_i * run_sum_i;
-                    let den = w * run_d2_i - run_d_i * run_d_i;
-                    ensure!(den != 0, crate::storage::floats::Unsupported);
-                    let slope = (1000.0 * (num as f64)) / (den as f64);
-                    if op == PredictLinear {
+                    let predict_t = if op == PredictLinear {
                         let t_secs = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                        let wf = w as f64;
-                        let eval_ts = self.start + i as i64 * self.step;
-                        let eval_d = (eval_ts as i128 - origin_ts as i128) as f64;
-                        let mean_d = (run_d_i as f64) / wf;
-                        let dt = (eval_d - mean_d) / 1000.0;
-                        (run_sum_i as f64) / wf + slope * (t_secs + dt)
+                        Some((t_secs, self.start + i as i64 * self.step))
                     } else {
-                        slope
-                    }
+                        None
+                    };
+                    sliding.linreg_int(s, bits, lo, hi, origin_ts, predict_t)?
                 }
                 Deriv | PredictLinear => {
                     if hi - lo < 2 {
                         continue;
                     }
-                    let slice = &self.pts[lo - pts_base..hi - pts_base];
-                    let intercept_time = slice[0].ts;
-                    let n = slice.len() as f64;
-                    let init_y = slice[0].val;
-                    let const_val = slice[1..].iter().all(|p| p.val == init_y);
-                    let (sum_x, sum_y, sum_xy, sum_x2) = if const_val {
-                        (0.0, init_y * n, 0.0, 0.0)
-                    } else {
-                        zm_core::kernel::promql::linear_regression(slice, intercept_time)
-                    };
-                    let cov_xy = sum_xy - sum_x * sum_y / n;
-                    let var_x = sum_x2 - sum_x * sum_x / n;
-                    let slope = if const_val { 0.0 } else { cov_xy / var_x };
-                    if op == PredictLinear {
+                    let predict_t = if op == PredictLinear {
                         let t_secs = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                        let intercept = if const_val {
-                            init_y
-                        } else {
-                            sum_y / n - slope * sum_x / n
-                        };
-                        let eval_ts = self.start + i as i64 * self.step;
-                        let dt = ((eval_ts - intercept_time) as f64) / 1000.0;
-                        slope * (t_secs + dt) + intercept
+                        Some((t_secs, self.start + i as i64 * self.step))
                     } else {
-                        slope
-                    }
+                        None
+                    };
+                    linreg_float(&self.pts[lo - pts_base..hi - pts_base], predict_t)
                 }
                 StddevOverTime | StdvarOverTime if fast_int_var => {
-                    if prev_hi == 0 || lo >= prev_hi || lo < prev_lo || hi < prev_hi {
-                        run_sum_i = 0;
-                        run_aux_i = 0;
-                        for &word in &bits[lo..hi] {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i += y;
-                            run_aux_i += y * y;
-                        }
-                    } else {
-                        for &word in &bits[prev_lo..lo] {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i -= y;
-                            run_aux_i -= y * y;
-                        }
-                        for &word in &bits[prev_hi..hi] {
-                            let y = f64::from_bits(word) as i64 as i128;
-                            run_sum_i += y;
-                            run_aux_i += y * y;
-                        }
-                    }
-                    (prev_lo, prev_hi) = (lo, hi);
-                    let w = (hi - lo) as i128;
-                    let num = (w * run_aux_i - run_sum_i * run_sum_i).max(0);
-                    let wf = w as f64;
-                    let var = (num as f64) / (wf * wf);
-                    if op == StddevOverTime {
-                        var.sqrt()
-                    } else {
-                        var
-                    }
+                    sliding.var_int(bits, lo, hi, op == StddevOverTime)
                 }
-                StddevOverTime | StdvarOverTime => {
-                    let mut mean = f64::from_bits(bits[lo]);
-                    let mut c_mean = 0.0;
-                    let mut aux = 0.0;
-                    let mut c_aux = 0.0;
-                    ensure!(mean.is_finite(), crate::storage::floats::Unsupported);
-                    for (idx, &word) in bits[lo + 1..hi].iter().enumerate() {
-                        let x = f64::from_bits(word);
-                        ensure!(x.is_finite(), crate::storage::floats::Unsupported);
-                        let n = (idx + 2) as f64;
-                        let d1 = x - (mean + c_mean);
-                        add(&mut mean, &mut c_mean, d1 / n);
-                        let d2 = x - (mean + c_mean);
-                        add(&mut aux, &mut c_aux, d1 * d2);
-                    }
-                    let var = ((aux + c_aux) / ((hi - lo) as f64)).max(0.0);
-                    if op == StddevOverTime {
-                        var.sqrt()
-                    } else {
-                        var
-                    }
-                }
+                StddevOverTime | StdvarOverTime => var_float(bits, lo, hi, op == StddevOverTime)?,
                 QuantileOverTime => {
                     let q = self.param.ok_or(crate::storage::floats::Unsupported)?;
-                    let w = hi - lo;
-                    let rank = q * ((w - 1) as f64);
-                    let lower_idx = (rank.floor() as usize).min(w - 1);
-                    let upper_idx = (rank.ceil() as usize).min(w - 1);
-                    // Use O(W) quickselect when there is only one step or windows barely overlap;
-                    // otherwise maintain a sorted window via a single O(W + d log d) linear merge.
-                    let can_slide = sorted_valid
-                        && self.bounds.len() >= 2
-                        && lo >= prev_lo
-                        && hi >= prev_hi
-                        && lo < prev_hi
-                        && (lo - prev_lo) + (hi - prev_hi) < w / 2;
-                    let (lo_v, hi_v) = if self.bounds.len() == 1
-                        || (!can_slide && self.bounds.get(i + 1).is_none_or(|nb| nb.lo >= hi))
-                    {
-                        self.sorted.clear();
-                        self.sorted
-                            .extend(bits[lo..hi].iter().map(|&word| f64::from_bits(word)));
-                        let (_, lv, right) = self.sorted.select_nth_unstable_by(lower_idx, cmp_f64);
-                        let lv = *lv;
-                        let hv = if lower_idx == upper_idx {
-                            lv
-                        } else {
-                            *right.iter().min_by(|a, b| cmp_f64(a, b)).unwrap_or(&lv)
-                        };
-                        sorted_valid = false;
-                        (lv, hv)
-                    } else {
-                        if can_slide {
-                            self.out_buf.clear();
-                            self.out_buf
-                                .extend(bits[prev_lo..lo].iter().map(|&word| f64::from_bits(word)));
-                            self.out_buf.sort_unstable_by(cmp_f64);
-                            self.in_buf.clear();
-                            self.in_buf
-                                .extend(bits[prev_hi..hi].iter().map(|&word| f64::from_bits(word)));
-                            self.in_buf.sort_unstable_by(cmp_f64);
-                            self.sorted_next.clear();
-                            self.sorted_next.reserve(w);
-                            let (mut si, mut oi, mut ii) = (0usize, 0usize, 0usize);
-                            while si < self.sorted.len() {
-                                let cur = self.sorted[si];
-                                if oi < self.out_buf.len()
-                                    && cmp_f64(&cur, &self.out_buf[oi]) == std::cmp::Ordering::Equal
-                                {
-                                    si += 1;
-                                    oi += 1;
-                                    continue;
-                                }
-                                while ii < self.in_buf.len()
-                                    && cmp_f64(&self.in_buf[ii], &cur)
-                                        != std::cmp::Ordering::Greater
-                                {
-                                    self.sorted_next.push(self.in_buf[ii]);
-                                    ii += 1;
-                                }
-                                self.sorted_next.push(cur);
-                                si += 1;
-                            }
-                            debug_assert_eq!(oi, self.out_buf.len());
-                            self.sorted_next.extend_from_slice(&self.in_buf[ii..]);
-                            std::mem::swap(&mut self.sorted, &mut self.sorted_next);
-                        } else {
-                            self.sorted.clear();
-                            self.sorted
-                                .extend(bits[lo..hi].iter().map(|&word| f64::from_bits(word)));
-                            self.sorted.sort_unstable_by(cmp_f64);
-                        }
-                        sorted_valid = true;
-                        (self.sorted[lower_idx], self.sorted[upper_idx])
-                    };
-                    (prev_lo, prev_hi) = (lo, hi);
-                    if lower_idx == upper_idx {
-                        lo_v
-                    } else {
-                        let weight = rank - (lower_idx as f64);
-                        lo_v * (1.0 - weight) + hi_v * weight
-                    }
+                    let next_disjoint = self.bounds.get(i + 1).is_none_or(|nb| nb.lo >= hi);
+                    self.quantile.eval(
+                        bits,
+                        lo,
+                        hi,
+                        q,
+                        multi_step,
+                        next_disjoint,
+                        &mut prev_lo,
+                        &mut prev_hi,
+                        &mut sorted_valid,
+                    )
                 }
             };
             ensure!(f.is_finite(), crate::storage::floats::Unsupported);

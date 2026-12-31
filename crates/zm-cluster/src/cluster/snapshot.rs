@@ -313,9 +313,9 @@ impl Images {
         match fs::hard_link(src, &dst) {
             Ok(()) => {
                 // Ensure the underlying file data is synced before referencing it.
-                if let Ok(f) = File::open(&dst) {
-                    let _ = f.sync_all();
-                }
+                File::open(&dst)
+                    .and_then(|f| f.sync_all())
+                    .with_context(|| format!("syncing CAS blob {}", dst.display()))?;
                 return Ok((digest, len, true));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -383,7 +383,7 @@ impl Images {
         let mut h = cut.header;
         #[cfg(feature = "fault-injection")]
         super::pause_before(
-            self.dir.parent().unwrap(),
+            self.dir.parent().unwrap_or(Path::new(".")),
             &format!("DATA_IMAGE_{}", h.shard),
             h.index,
         )?;
@@ -445,7 +445,7 @@ impl Images {
                     let end = (start + 8192).min(count as usize);
                     let orders = cut.parts[&tenant].orders.read().block(start..end);
                     let b = lz4_flex::block::compress(&wire::encode(&orders)?);
-                    writer.write_all(&(b.len() as u32).to_le_bytes())?;
+                    writer.write_all(&u32::try_from(b.len())?.to_le_bytes())?;
                     writer.write_all(&b)?;
                 }
             }
@@ -525,7 +525,8 @@ impl Images {
                     && series <= self.cfg.policy.max_series_per_shard as u64,
                 "unknown tenant or oversized dictionary"
             );
-            fs::create_dir_all(tenant_path(work.as_ref().unwrap().path(), id))?;
+            let work_dir = work.as_ref().context("missing snapshot work directory")?;
+            fs::create_dir_all(tenant_path(work_dir.path(), id))?;
             let mut orders = Orders::with_capacity((series as usize).min(1 << 20));
             while orders.len() < series as usize {
                 read_bytes(&mut input, &mut bytes, 1 << 20)?;
@@ -604,64 +605,10 @@ impl Images {
     /// Only called while no cut is being published. Every committed WAL
     /// reference is protected until its replacement is durable.
     pub fn reclaim(&self, protected: Vec<Digest>) -> Result<()> {
-        let keep = protected.iter().map(name).collect::<HashSet<_>>();
-        let mut removed = 0;
-        let mut bytes = 0_u64;
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let file = entry.file_name();
-            let Some(file) = file.to_str() else { continue };
-            let base = file.strip_suffix(".partial").unwrap_or(file);
-            if base.len() != 64
-                || !base.bytes().all(|v| v.is_ascii_hexdigit())
-                || keep.contains(base)
-            {
-                continue;
-            }
-            let metadata = entry.metadata()?;
-            fs::remove_file(entry.path())?;
-            removed += 1;
-            bytes += metadata.len();
-        }
-        if removed != 0 {
-            sync_dir(&self.dir)?;
-        }
-
-        // Sweep unreferenced CAS blobs across all surviving manifests.
-        let mut live_blobs = HashSet::<String>::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let file = entry.file_name();
-            let Some(file) = file.to_str() else { continue };
-            if file.len() != 64 || !file.bytes().all(|v| v.is_ascii_hexdigit()) {
-                continue;
-            }
-            if let Ok(h) = read_header(&entry.path()) {
-                for b in h.blobs {
-                    live_blobs.insert(name(&b.digest));
-                }
-            }
-        }
-        let mut blobs_removed = 0;
-        let mut blob_bytes = 0_u64;
-        for entry in fs::read_dir(&self.blobs)? {
-            let entry = entry?;
-            let file = entry.file_name();
-            let Some(file) = file.to_str() else { continue };
-            if file.len() != 64
-                || !file.bytes().all(|v| v.is_ascii_hexdigit())
-                || live_blobs.contains(file)
-            {
-                continue;
-            }
-            let metadata = entry.metadata()?;
-            fs::remove_file(entry.path())?;
-            blobs_removed += 1;
-            blob_bytes += metadata.len();
-        }
+        let (removed, bytes, blobs_removed, blob_bytes) =
+            reclaim_dirs(&self.dir, &self.blobs, &protected)?;
         if blobs_removed != 0 {
             self.blob_hashes.lock().clear();
-            sync_dir(&self.blobs)?;
         }
         if removed != 0 || blobs_removed != 0 {
             tracing::debug!(
@@ -694,6 +641,70 @@ impl Images {
     }
 }
 
+fn reclaim_dirs(
+    dir: &Path,
+    blobs: &Path,
+    protected: &[Digest],
+) -> Result<(usize, u64, usize, u64)> {
+    let keep = protected.iter().map(name).collect::<HashSet<_>>();
+    let mut removed = 0;
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let base = file.strip_suffix(".partial").unwrap_or(file);
+        if base.len() != 64 || !base.bytes().all(|v| v.is_ascii_hexdigit()) || keep.contains(base) {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        fs::remove_file(entry.path())?;
+        removed += 1;
+        bytes += metadata.len();
+    }
+    if removed != 0 {
+        sync_dir(dir)?;
+    }
+
+    // Sweep unreferenced CAS blobs across all surviving manifests.
+    // Never skip an unreadable protected manifest, or live blobs could be deleted.
+    let mut live_blobs = HashSet::<String>::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if file.len() != 64 || !file.bytes().all(|v| v.is_ascii_hexdigit()) {
+            continue;
+        }
+        let h = read_header(&entry.path())
+            .with_context(|| format!("reading surviving snapshot manifest {file}"))?;
+        for b in h.blobs {
+            live_blobs.insert(name(&b.digest));
+        }
+    }
+    let mut blobs_removed = 0;
+    let mut blob_bytes = 0_u64;
+    for entry in fs::read_dir(blobs)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if file.len() != 64
+            || !file.bytes().all(|v| v.is_ascii_hexdigit())
+            || live_blobs.contains(file)
+        {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        fs::remove_file(entry.path())?;
+        blobs_removed += 1;
+        blob_bytes += metadata.len();
+    }
+    if blobs_removed != 0 {
+        sync_dir(blobs)?;
+    }
+    Ok((removed, bytes, blobs_removed, blob_bytes))
+}
+
 fn read_header(path: &Path) -> Result<Header> {
     let mut input = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 8];
@@ -709,7 +720,84 @@ fn read_bytes(input: &mut impl Read, buf: &mut Vec<u8>, max: usize) -> Result<()
     input.read_exact(&mut raw)?;
     let n = u32::from_le_bytes(raw) as usize;
     ensure!(n <= max, "oversized snapshot block");
-    buf.resize(n, 0);
-    input.read_exact(buf)?;
+    // Stream through `take` so a corrupt length prefix in a short file cannot
+    // trigger an upfront multi-hundred-MiB allocation before hitting EOF.
+    buf.clear();
+    buf.reserve(n.min(1 << 20));
+    let read = input.take(n as u64).read_to_end(buf)?;
+    ensure!(read == n, "truncated snapshot block");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bytes_rejects_huge_truncated_prefix_without_oom() {
+        // 8-byte buffer claiming a 200 MiB block must fail cleanly with truncation error.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(200u32 << 20).to_le_bytes());
+        raw.extend_from_slice(b"tiny");
+        let mut cursor = std::io::Cursor::new(raw);
+        let mut buf = Vec::new();
+        assert!(read_bytes(&mut cursor, &mut buf, 256 << 20).is_err());
+        assert!(buf.capacity() <= (1 << 20));
+    }
+
+    #[test]
+    fn reclaim_aborts_instead_of_deleting_blobs_when_surviving_manifest_is_corrupt() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("snapshots");
+        let blobs = tmp.path().join("blobs");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&blobs)?;
+
+        // Write one protected manifest that is corrupted/unreadable, and one live CAS blob.
+        let manifest_digest = [0xABu8; 32];
+        let blob_digest = [0xCDu8; 32];
+        let stale_blob = [0xEFu8; 32];
+        fs::write(dir.join(name(&manifest_digest)), b"corrupt-manifest")?;
+        let blob_path = blobs.join(name(&blob_digest));
+        let stale_path = blobs.join(name(&stale_blob));
+        fs::write(&blob_path, b"live-blob-bytes")?;
+        fs::write(&stale_path, b"stale-blob-bytes")?;
+
+        // Reclaim MUST return Err and leave all blobs intact when a protected manifest is unreadable.
+        assert!(reclaim_dirs(&dir, &blobs, &[manifest_digest]).is_err());
+        assert!(blob_path.exists());
+        assert!(stale_path.exists());
+
+        // Now write a valid protected manifest referencing only `blob_digest` and verify reclaim
+        // keeps `blob_digest` while removing `stale_blob`.
+        let valid_header = Header {
+            version: VERSION,
+            layout: [1u8; 32],
+            shard: 0,
+            index: 1,
+            state: Vec::new(),
+            series: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+            blobs: vec![BlobRef {
+                tenant: "101".parse().unwrap(),
+                name: "0001.zms".into(),
+                digest: blob_digest,
+                len: 15,
+            }],
+        };
+        let encoded = wire::encode(&valid_header)?;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC_V6);
+        raw.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&encoded);
+        let good_digest = wire::sha256(&raw);
+        fs::write(dir.join(name(&good_digest)), &raw)?;
+
+        let (removed, _, blobs_removed, _) = reclaim_dirs(&dir, &blobs, &[good_digest])?;
+        assert_eq!(removed, 1);
+        assert_eq!(blobs_removed, 1);
+        assert!(blob_path.exists());
+        assert!(!stale_path.exists());
+        Ok(())
+    }
 }

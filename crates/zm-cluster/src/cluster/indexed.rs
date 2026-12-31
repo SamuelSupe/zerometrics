@@ -164,7 +164,7 @@ pub fn decode(chunk: &Chunk, series: usize, out: &mut Batch) -> Result<()> {
         }
         SCATTER => {
             let (points, tail) = data[1..].as_chunks::<20>();
-            let id = |p: &[u8; 20]| u32::from_le_bytes(p[..4].try_into().unwrap());
+            let id = |p: &[u8; 20]| u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
             ensure!(
                 tail.is_empty()
                     && valid(points.len())
@@ -174,8 +174,8 @@ pub fn decode(chunk: &Chunk, series: usize, out: &mut Batch) -> Result<()> {
             out.replace_resolved(points.iter().map(|p| {
                 (
                     id(p),
-                    i64::from_le_bytes(p[4..12].try_into().unwrap()),
-                    u64::from_le_bytes(p[12..].try_into().unwrap()),
+                    i64::from_le_bytes([p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]),
+                    u64::from_le_bytes([p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19]]),
                 )
             }));
         }

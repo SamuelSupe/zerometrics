@@ -270,10 +270,10 @@ async fn generation(
     let http = web.local_addr()?;
     tracing::info!(%id,cluster=%cfg.cluster_id,?mode,%http,zerolang=crate::kernel::enabled(),"starting cluster role");
     if let Role::Storage(number) = role {
-        let root = opts
-            .root
-            .clone()
-            .unwrap_or_else(|| cfg.named(&id).unwrap().data_dir.clone());
+        let root = match &opts.root {
+            Some(path) => path.clone(),
+            None => cfg.named(&id)?.data_dir.clone(),
+        };
         // WAL replay can materialize a sealed counter from an already
         // offloaded predecessor. Its synchronous OpenDAL bridge must run in
         // the blocking pool, just like normal volume application.
@@ -282,7 +282,10 @@ async fn generation(
             tokio::task::spawn_blocking(move || Volume::open(&root, &replay, number, init))
                 .await??;
         let local = volume.handle();
-        net.publication.get().unwrap().storage(local.clone())?;
+        net.publication
+            .get()
+            .context("missing local publication guard")?
+            .storage(local.clone())?;
         let service = Arc::new(Service {
             net: net.clone(),
             local: local.clone(),
@@ -318,7 +321,10 @@ async fn generation(
         return result;
     }
     let hub = Hub::new(net.clone(), opts.batch);
-    net.publication.get().unwrap().gateway(&hub)?;
+    net.publication
+        .get()
+        .context("missing local publication guard")?
+        .gateway(&hub)?;
     let grpc = (role == Role::Insert).then_some(opts.grpc.unwrap_or(cfg.ingest.grpc_addr));
     http_bridge
         .serve_gateway(hub, web, grpc, Box::pin(shutdown))

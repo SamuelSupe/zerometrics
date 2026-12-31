@@ -68,8 +68,26 @@ impl Gateway {
         let until = self.client.deadline();
         let grant = self.context.grant;
         let id = Id(
-            u64::from_le_bytes(grant.request[..8].try_into().unwrap()),
-            u64::from_le_bytes(grant.request[8..].try_into().unwrap()),
+            u64::from_le_bytes([
+                grant.request[0],
+                grant.request[1],
+                grant.request[2],
+                grant.request[3],
+                grant.request[4],
+                grant.request[5],
+                grant.request[6],
+                grant.request[7],
+            ]),
+            u64::from_le_bytes([
+                grant.request[8],
+                grant.request[9],
+                grant.request[10],
+                grant.request[11],
+                grant.request[12],
+                grant.request[13],
+                grant.request[14],
+                grant.request[15],
+            ]),
         );
         let parts = routing::partition_for(
             grant.tenant,
@@ -422,13 +440,11 @@ async fn deliver(
         let mut jobs = vec![];
         let mut ids = vec![];
         let mut bytes = 0;
-        while let Some((i, _)) = items.peek() {
+        while let Some((i, w)) = items.next_if(|(i, _)| {
             let cost = original[*i].payload.len() + 256;
-            if !jobs.is_empty() && (bytes + cost > 8 << 20 || jobs.len() == 4096) {
-                break;
-            }
-            bytes += cost;
-            let (i, w) = items.next().unwrap();
+            jobs.is_empty() || (bytes + cost <= 8 << 20 && jobs.len() < 4096)
+        }) {
+            bytes += original[i].payload.len() + 256;
             ids.push(i);
             jobs.push(w);
         }
@@ -466,4 +482,96 @@ async fn deliver(
         out.extend(ids.into_iter().zip(replies));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::ring::{Range, Ring, Route, Spare, Transition};
+    use std::collections::BTreeSet;
+
+    fn ok_outcome(inserted: usize, rejected: usize) -> Outcome {
+        Outcome {
+            inserted,
+            rejected,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn confirmed_requires_agreement_across_dual_rings_and_spares() {
+        let old_ring = Ring {
+            version: 1,
+            slots: 4,
+            ranges: vec![Range {
+                start: 0,
+                end: 4,
+                owners: vec![1, 2, 3],
+                spares: vec![Spare {
+                    node: 4,
+                    replaces: vec![1],
+                }],
+            }],
+            active: BTreeSet::from([1, 2, 3, 4]),
+        };
+        let steady = Route {
+            ring: old_ring.clone(),
+            pending: None,
+        };
+
+        // Split outcomes on two replicas must NOT reach quorum (need = 2).
+        let split = vec![(1, ok_outcome(5, 0)), (2, ok_outcome(4, 1))];
+        assert!(confirmed(&split, &steady, 0, 2).is_none());
+
+        // Inserted + duplicate equivalence counts as agreement (idempotent retry).
+        let retry_match = vec![
+            (1, ok_outcome(5, 0)),
+            (
+                2,
+                Outcome {
+                    inserted: 2,
+                    duplicate: 3,
+                    ..Default::default()
+                },
+            ),
+        ];
+        assert!(confirmed(&retry_match, &steady, 0, 2).is_some());
+
+        // W3 with primary 1 missing and spare 4 agreeing satisfies need = 3.
+        let handoff_ok = vec![
+            (2, ok_outcome(5, 0)),
+            (3, ok_outcome(5, 0)),
+            (4, ok_outcome(5, 0)),
+        ];
+        assert!(confirmed(&handoff_ok, &steady, 0, 3).is_some());
+
+        // During dual-ring cutover, BOTH old and pending rings must achieve quorum.
+        let dual = Route {
+            ring: old_ring,
+            pending: Some(Transition {
+                id: "move".into(),
+                next: Ring {
+                    version: 2,
+                    slots: 4,
+                    ranges: vec![Range {
+                        start: 0,
+                        end: 4,
+                        owners: vec![2, 5, 6],
+                        spares: vec![],
+                    }],
+                    active: BTreeSet::from([2, 5, 6]),
+                },
+            }),
+        };
+        // Nodes 1 and 2 satisfy old ring (2/3) but only 1/3 on new ring -> not confirmed!
+        let only_old = vec![(1, ok_outcome(5, 0)), (2, ok_outcome(5, 0))];
+        assert!(confirmed(&only_old, &dual, 0, 2).is_none());
+        // Adding node 5 satisfies both rings -> confirmed!
+        let both = vec![
+            (1, ok_outcome(5, 0)),
+            (2, ok_outcome(5, 0)),
+            (5, ok_outcome(5, 0)),
+        ];
+        assert!(confirmed(&both, &dual, 0, 2).is_some());
+    }
 }

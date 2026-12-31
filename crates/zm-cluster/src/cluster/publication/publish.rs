@@ -46,8 +46,11 @@ impl Participant<'_> {
         let probe = Call::Publish(Change::Probe);
         let first = self.send(self.current, &probe, end).await;
         let response = match first {
-            Err(first) if resume && self.target.is_some() => {
-                match self.send(self.target.unwrap(), &probe, end).await {
+            Err(first) if resume => {
+                let Some(target) = self.target else {
+                    return Err(first);
+                };
+                match self.send(target, &probe, end).await {
                     Ok(reply) => reply,
                     Err(other) if offline(&first) => return Err(other),
                     Err(_) => return Err(first),
@@ -148,7 +151,11 @@ async fn stage(
     step(std::slice::from_ref(first), None, stage.clone(), end).await?;
     step(participants, None, stage, end).await?;
     #[cfg(feature = "fault-injection")]
-    crate::cluster::pause_before(_output.parent().unwrap(), "STAGED", next.cfg.generation)?;
+    crate::cluster::pause_before(
+        _output.parent().unwrap_or(Path::new(".")),
+        "STAGED",
+        next.cfg.generation,
+    )?;
     if !rolling {
         // An incompatible policy change invalidates grants. Drain
         // outstanding evaluations and writes before revoking them.
@@ -167,7 +174,11 @@ async fn stage(
         )
         .await?;
         #[cfg(feature = "fault-injection")]
-        crate::cluster::pause_before(_output.parent().unwrap(), "FENCED", next.cfg.generation)?;
+        crate::cluster::pause_before(
+            _output.parent().unwrap_or(Path::new(".")),
+            "FENCED",
+            next.cfg.generation,
+        )?;
     } else {
         // A removed standby has no active slots. It cannot accept
         // the successor, so fence just that retiring identity.
@@ -423,7 +434,7 @@ async fn activate(
     }
     #[cfg(feature = "fault-injection")]
     crate::cluster::pause_before(
-        _output.parent().unwrap(),
+        _output.parent().unwrap_or(Path::new(".")),
         "GATEWAYS",
         receipt.cfg.generation,
     )?;
@@ -449,7 +460,11 @@ async fn activate(
         storage_barrier(participants, Change::OpenWriters(receipt.cfg.digest), end).await?;
     }
     #[cfg(feature = "fault-injection")]
-    crate::cluster::pause_before(_output.parent().unwrap(), "WRITERS", receipt.cfg.generation)?;
+    crate::cluster::pause_before(
+        _output.parent().unwrap_or(Path::new(".")),
+        "WRITERS",
+        receipt.cfg.generation,
+    )?;
     for result in join_all(
         participants
             .iter()
@@ -486,7 +501,10 @@ async fn storage_barrier(participants: &[Participant<'_>], op: Change, end: Inst
         participants
             .iter()
             .filter(|p| p.storage)
-            .map(|p| p.send(p.target.expect("successor"), call, end)),
+            .map(|p| async move {
+                let target = p.target.context("missing successor network")?;
+                p.send(target, call, end).await
+            }),
     )
     .await;
     for vote in votes {

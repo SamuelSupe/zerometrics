@@ -247,7 +247,11 @@ impl Transfers {
                 part.verify(path)?;
             }
             #[cfg(feature = "fault-injection")]
-            crate::cluster::pause_before(self.root.parent().unwrap(), "REPAIR_ACK", n)?;
+            crate::cluster::pause_before(
+                self.root.parent().unwrap_or(Path::new(".")),
+                "REPAIR_ACK",
+                n,
+            )?;
         }
         Ok(Reply::Offset(n))
     }
@@ -557,7 +561,11 @@ impl Volume {
                         Some((_, path)) => install(path)?,
                         None => session.with_local(t, part, install)?,
                     };
-                    let p = next.state.tenants.get_mut(&t).unwrap();
+                    let p = next
+                        .state
+                        .tenants
+                        .get_mut(&t)
+                        .context("unknown replacement tenant")?;
                     p.pending_metadata = None;
                     p.sealed_before = data.sealed;
                     next.open_one(t, data.orders)?;

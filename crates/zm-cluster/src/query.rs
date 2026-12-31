@@ -19,6 +19,7 @@ use zm_promql::{
 };
 
 mod batch;
+pub(crate) use batch::check_window_sample_budget;
 pub use batch::{WindowCache, combine_partial, plan_partial_fold_eligible, window_bounds};
 mod cache;
 pub mod distributed;
@@ -185,7 +186,10 @@ impl Context {
                     .saturating_sub(self.bytes.load(Relaxed));
                 let req = serde_json::to_vec(&selector.matchers)?;
                 let (data, charge) = distributed::select(reader, &req, lo, hi, remaining)?;
-                let series = decode_bridge_series(&data[1..])?;
+                let body = data
+                    .get(1..)
+                    .ok_or_else(|| anyhow::anyhow!("empty distributed selection"))?;
+                let series = decode_bridge_series(body)?;
                 self.profile
                     .selected_series
                     .fetch_add(series.len(), Relaxed);
@@ -401,10 +405,11 @@ fn detailed_to_series(
 /// Decode the compact internal bridge wire format produced by cluster `distributed::select`.
 pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries>> {
     let take_u32 = |d: &mut &[u8]| -> Result<usize> {
-        ensure!(d.len() >= 4, "truncated bridge u32");
-        let n = u32::from_le_bytes(d[..4].try_into().unwrap()) as usize;
+        let head = d
+            .first_chunk::<4>()
+            .ok_or_else(|| anyhow::anyhow!("truncated bridge u32"))?;
         *d = &d[4..];
-        Ok(n)
+        Ok(u32::from_le_bytes(*head) as usize)
     };
     fn take_bytes<'a>(d: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         ensure!(d.len() >= n, "truncated bridge slice");
@@ -413,19 +418,29 @@ pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries
         Ok(head)
     }
     let count = take_u32(&mut data)?;
-    let mut rows = Vec::with_capacity(count);
+    // Each series encodes at least klen(4) + n(4) + extra(4) = 12 bytes.
+    ensure!(count <= data.len() / 12, "truncated bridge series count");
+    let mut rows = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         let klen = take_u32(&mut data)?;
         let key = take_bytes(&mut data, klen)?;
         let metric = Labels::from_canonical_key(key)?;
         let n = take_u32(&mut data)?;
-        let raw_pts = take_bytes(&mut data, n * 16)?;
+        let pts_bytes = n
+            .checked_mul(16)
+            .ok_or_else(|| anyhow::anyhow!("bridge points length overflow"))?;
+        let raw_pts = take_bytes(&mut data, pts_bytes)?;
         let extra = take_u32(&mut data)?;
         if extra == 0 {
             let mut floats = Vec::with_capacity(n);
             for chunk in raw_pts.as_chunks::<16>().0 {
-                let ts = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                let bits = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                let ts = i64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let bits = u64::from_le_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
                 floats.push(FPoint {
                     ts,
                     val: f64::from_bits(bits),
@@ -441,6 +456,8 @@ pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries
         }
         let prior_len = take_u32(&mut data)?;
         let prior_bytes = take_bytes(&mut data, prior_len)?;
+        // Each extra entry encodes at least idx(4) + start(8) + hlen(4) = 16 bytes.
+        ensure!(extra <= data.len() / 16, "truncated bridge extra entries");
         let mut prev_hist: Option<(FloatHistogram, bool)> = (!prior_bytes.is_empty())
             .then(|| FloatHistogram::from_proto_bytes(prior_bytes))
             .transpose()?;
@@ -450,7 +467,7 @@ pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries
         for _ in 0..extra {
             let idx = take_u32(&mut data)?;
             let start_bytes = take_bytes(&mut data, 8)?;
-            let st = i64::from_le_bytes(start_bytes.try_into().unwrap());
+            let st = i64::from_le_bytes(start_bytes.try_into()?);
             if idx < n {
                 starts[idx] = st;
             }
@@ -485,8 +502,13 @@ pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries
         let mut floats = Vec::new();
         let mut histograms = Vec::new();
         for (i, chunk) in raw_pts.as_chunks::<16>().0.iter().enumerate() {
-            let ts = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let bits = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let ts = i64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let bits = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
             if let Some((h, reset_from_prior)) = hists[i].take() {
                 histograms.push(HPoint {
                     ts,
@@ -772,5 +794,50 @@ mod tests {
                 "{response}"
             );
         }
+    }
+
+    #[test]
+    fn bridge_decoders_reject_oom_counts_overflows_and_truncation() {
+        // 4-byte forged payload advertising ~2B series/rows must fail immediately without OOM.
+        let oom_count = u32::MAX.to_le_bytes();
+        assert!(decode_bridge_series(&oom_count).is_err());
+        assert!(batch::decode_bridge_rows(&oom_count).is_err());
+
+        // Single series claiming u32::MAX points must fail without overflowing or OOM.
+        let mut key = Vec::new();
+        crate::model::encode_key(&mut [(NAME, "m")], &mut key).unwrap();
+        let mut huge_pts = Vec::new();
+        huge_pts.extend_from_slice(&1u32.to_le_bytes());
+        huge_pts.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        huge_pts.extend_from_slice(&key);
+        huge_pts.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge_pts.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_bridge_series(&huge_pts).is_err());
+        assert!(batch::decode_bridge_rows(&huge_pts).is_err());
+
+        // Non-zero extra detail in batch floats must be rejected.
+        let mut bad_extra = Vec::new();
+        bad_extra.extend_from_slice(&1u32.to_le_bytes());
+        bad_extra.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        bad_extra.extend_from_slice(&key);
+        bad_extra.extend_from_slice(&1u32.to_le_bytes());
+        bad_extra.extend_from_slice(&1000i64.to_le_bytes());
+        bad_extra.extend_from_slice(&1.0f64.to_bits().to_le_bytes());
+        bad_extra.extend_from_slice(&1u32.to_le_bytes());
+        assert!(batch::decode_bridge_rows(&bad_extra).is_err());
+
+        // Valid 1-row batch frame decodes cleanly, and trailing bytes are rejected.
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&1u32.to_le_bytes());
+        append_pairs(&mut valid, &key, &[[1000, 42.5f64.to_bits()]]);
+        let rows = batch::decode_bridge_rows(&valid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, vec![[1000, 42.5f64.to_bits()]]);
+        let series = decode_bridge_series(&valid).unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].floats[0].val, 42.5);
+        valid.push(0);
+        assert!(batch::decode_bridge_rows(&valid).is_err());
+        assert!(decode_bridge_series(&valid).is_err());
     }
 }

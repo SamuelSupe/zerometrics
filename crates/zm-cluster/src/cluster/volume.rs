@@ -270,6 +270,31 @@ impl Drop for WalWorker {
     }
 }
 
+fn partition_cells(cells: &mut [Cell], group_count: usize) -> Vec<Vec<(Shard, &mut Cell)>> {
+    let mut buckets: Vec<Vec<(Shard, &mut Cell)>> = (0..group_count).map(|_| Vec::new()).collect();
+    for (slot, cell) in cells.iter_mut().enumerate() {
+        buckets[slot % group_count].push((slot as Shard, cell));
+    }
+    buckets
+}
+
+fn apply_sample_entry(c: &mut Cell, e: Entry, metrics: &Metrics) -> Result<Reply> {
+    let handoff = matches!(
+        &e.command,
+        Command::Write { write, .. } | Command::Indexed { write, .. } if write.handoff.is_some()
+    );
+    let r = c.machine.apply(e.command)?;
+    if let Reply::Written(v) = &r {
+        c.writes += v.inserted as u64;
+        if handoff && v.inserted + v.duplicate > 0 {
+            metrics.handoff_committed.fetch_add(1, Relaxed);
+        }
+    }
+    c.applied = e.index;
+    c.bytes += e.bytes;
+    Ok(r)
+}
+
 fn shard_groups(shard_count: Shard) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
@@ -761,8 +786,7 @@ impl Volume {
             .iter()
             .all(|e| matches!(&e.command, Command::Write { .. } | Command::Indexed { .. }))
         {
-            self.wal.append(&mut entries)?;
-            return Ok(entries);
+            return self.wal.append(entries);
         }
         let first_gid = self.wal.group_of(entries[0].slot);
         if entries
@@ -805,7 +829,9 @@ impl Volume {
                 out[idx] = Some(e);
             }
         }
-        Ok(out.into_iter().map(Option::unwrap).collect())
+        out.into_iter()
+            .collect::<Option<Vec<_>>>()
+            .context("missing persisted WAL entry")
     }
     fn journal_group<T: Send + 'static>(
         &mut self,
@@ -876,11 +902,7 @@ impl Volume {
             for (idx, e) in entries.into_iter().enumerate() {
                 by_group[self.wal.group_of(e.slot)].push((idx, e));
             }
-            let mut cell_buckets: Vec<Vec<(Shard, &mut Cell)>> =
-                (0..group_count).map(|_| Vec::new()).collect();
-            for (slot, cell) in self.cells.iter_mut().enumerate() {
-                cell_buckets[slot % group_count].push((slot as Shard, cell));
-            }
+            let cell_buckets = partition_cells(&mut self.cells, group_count);
             let metrics = &self.wal.metrics;
             let results: Vec<Result<Vec<(usize, Reply)>>> = std::thread::scope(|scope| {
                 let mut threads = Vec::new();
@@ -893,21 +915,10 @@ impl Volume {
                             bucket.into_iter().collect();
                         let mut local_out = Vec::with_capacity(work.len());
                         for (idx, e) in work {
-                            let c = map.get_mut(&e.slot).expect("slot in group");
-                            let handoff = matches!(
-                                &e.command,
-                                Command::Write { write, .. } | Command::Indexed { write, .. }
-                                    if write.handoff.is_some()
-                            );
-                            let r = c.machine.apply(e.command)?;
-                            if let Reply::Written(v) = &r {
-                                c.writes += v.inserted as u64;
-                                if handoff && v.inserted + v.duplicate > 0 {
-                                    metrics.handoff_committed.fetch_add(1, Relaxed);
-                                }
-                            }
-                            c.applied = e.index;
-                            c.bytes += e.bytes;
+                            let c = map
+                                .get_mut(&e.slot)
+                                .context("ShardGroup missing assigned slot")?;
+                            let r = apply_sample_entry(c, e, metrics)?;
                             local_out.push((idx, r));
                         }
                         Ok(local_out)
@@ -927,7 +938,10 @@ impl Volume {
                     merged[idx] = Some(r);
                 }
             }
-            merged.into_iter().map(Option::unwrap).collect()
+            merged
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .context("missing applied reply")?
         } else {
             let mut out = Vec::with_capacity(entries.len());
             for e in entries {
@@ -948,24 +962,13 @@ impl Volume {
                     Command::Maintenance { tenant, .. } => Some(*tenant),
                     _ => None,
                 };
-                let handoff = matches!(&e.command,
-                    Command::Write { write, .. } | Command::Indexed { write, .. }
-                        if write.handoff.is_some());
-                let r = c.machine.apply(e.command)?;
+                let r = apply_sample_entry(c, e, &self.wal.metrics)?;
                 if let Some(id) = maintenance
                     && c.machine.state.tenants.get(&id).is_some_and(|t| t.blocked)
                 {
                     self.wal.metrics.rollups_blocked.fetch_add(1, Relaxed);
                 }
-                if let Reply::Written(v) = &r {
-                    c.writes += v.inserted as u64;
-                    if handoff && v.inserted + v.duplicate > 0 {
-                        self.wal.metrics.handoff_committed.fetch_add(1, Relaxed);
-                    }
-                }
                 out.push(r);
-                c.applied = e.index;
-                c.bytes += e.bytes;
             }
             out
         };
@@ -1030,11 +1033,7 @@ impl Volume {
                 }
                 slots_per_req.push((reply, (0..len).map(|_| None).collect::<Vec<_>>(), permit));
             }
-            let mut cell_buckets: Vec<Vec<(Shard, &mut Cell)>> =
-                (0..group_count).map(|_| Vec::new()).collect();
-            for (slot, cell) in self.cells.iter_mut().enumerate() {
-                cell_buckets[slot % group_count].push((slot as Shard, cell));
-            }
+            let cell_buckets = partition_cells(&mut self.cells, group_count);
             let cfg = &*self.cfg;
             let node = self.node;
             let route = &self.route;
@@ -1043,7 +1042,7 @@ impl Volume {
             type PrepResult = std::result::Result<Command, Box<Reply>>;
             type PrepRow = (usize, usize, Shard, PrepResult);
             type OrderedRow = Option<(Shard, PrepResult)>;
-            let prepared: Vec<Vec<PrepRow>> = std::thread::scope(|scope| {
+            let prepared: Result<Vec<Vec<PrepRow>>> = std::thread::scope(|scope| {
                 let mut threads = Vec::new();
                 for (((bucket, encoder), labels), work) in cell_buckets
                     .into_iter()
@@ -1075,21 +1074,24 @@ impl Volume {
                 }
                 threads
                     .into_iter()
-                    .map(|t| t.join().expect("ShardGroup prepare panicked"))
+                    .map(|t| {
+                        t.join()
+                            .map_err(|_| anyhow::anyhow!("ShardGroup prepare panicked"))
+                    })
                     .collect()
             });
             let mut ordered: Vec<Vec<OrderedRow>> = slots_per_req
                 .iter()
                 .map(|(_, r, _)| (0..r.len()).map(|_| None).collect())
                 .collect();
-            for group_res in prepared {
+            for group_res in prepared? {
                 for (r_idx, i_idx, s, res) in group_res {
                     ordered[r_idx][i_idx] = Some((s, res));
                 }
             }
             for ((reply, mut replies, permit), items) in slots_per_req.into_iter().zip(ordered) {
                 for (i_idx, item) in items.into_iter().enumerate() {
-                    let (s, res) = item.unwrap();
+                    let (s, res) = item.context("missing prepared write")?;
                     match res {
                         Ok(cmd) => commands.push((s, cmd)),
                         Err(r) => replies[i_idx] = Some(*r),
@@ -1134,8 +1136,11 @@ impl Volume {
         for (sender, results, _permit) in results {
             let reply = results
                 .into_iter()
-                .map(|v| v.unwrap_or_else(|| applied.next().unwrap()))
-                .collect();
+                .map(|v| match v {
+                    Some(reply) => Ok(reply),
+                    None => applied.next().context("missing committed write reply"),
+                })
+                .collect::<Result<Vec<_>>>()?;
             let _ = sender.send(Ok(Reply::Batch(reply)));
         }
         Ok(())
@@ -1260,11 +1265,14 @@ impl Volume {
                 }
             }
         }
-        self.wal.flush_pending()?;
-        while self.cells.iter().any(|c| c.cutting) {
-            let result = self.results.recv()?;
-            self.finish(result)?;
-        }
+        let drain = (|| -> Result<()> {
+            self.wal.flush_pending()?;
+            while self.cells.iter().any(|c| c.cutting) {
+                let result = self.results.recv()?;
+                self.finish(result)?;
+            }
+            Ok(())
+        })();
         for c in &self.cells {
             for l in c.machine.live.values() {
                 l.db.revoke_archive();
@@ -1273,7 +1281,7 @@ impl Volume {
         for lease in self.handle.view.leases.lock().values() {
             lease.close();
         }
-        Ok(())
+        drain
     }
 }
 
@@ -1328,7 +1336,11 @@ pub(super) fn restore(
                     net.cfg.indexed_log,
                     Some((&backup.manifest.source, metadata)),
                 )?;
-                let partition = machine.state.tenants.get_mut(&t).unwrap();
+                let partition = machine
+                    .state
+                    .tenants
+                    .get_mut(&t)
+                    .context("unknown restored tenant")?;
                 partition.sealed_before = data.sealed;
                 partition.pending_metadata = None;
                 machine.open_one(t, data.orders)?;

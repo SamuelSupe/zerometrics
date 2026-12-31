@@ -243,10 +243,14 @@ pub(super) async fn backup(
     );
     let result = collect(c, d, &stamp, tmp.path(), end).await;
     let close = Instant::now() + Duration::from_secs(4);
-    if result.is_err() {
-        let _ = ingress(c, Barrier::Release(id), close).await;
+    if result.is_err()
+        && let Err(e) = ingress(c, Barrier::Release(id), close).await
+    {
+        tracing::warn!(error = %e, "failed to release backup write barrier during cleanup");
     }
-    let _ = all(c, d, Call::DropCapture { id }, close).await;
+    if let Err(e) = all(c, d, Call::DropCapture { id }, close).await {
+        tracing::warn!(error = %e, "failed to drop backup capture during cleanup");
+    }
     let manifest = result?;
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     let digest = snapshot::name(&wire::sha256(&bytes));

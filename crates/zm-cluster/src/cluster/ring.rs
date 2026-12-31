@@ -385,3 +385,93 @@ fn placement(
     bail!("RF3 requires three different hosts and zones")
 }
 pub type Loads = BTreeMap<NodeId, super::wire::Health>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_modes_enforce_quorum_intersection_and_spare_handoff_votes() {
+        for mode in [
+            WriteMode::Fast,
+            WriteMode::Quorum,
+            WriteMode::All,
+            WriteMode::Async,
+        ] {
+            assert_eq!(mode.acks() + mode.reads(), 4);
+            assert_eq!(mode.asynchronous(), mode == WriteMode::Async);
+        }
+
+        let range = Range {
+            start: 0,
+            end: 4,
+            owners: vec![1, 2, 3],
+            spares: vec![
+                Spare {
+                    node: 4,
+                    replaces: vec![1, 2],
+                },
+                Spare {
+                    node: 5,
+                    replaces: vec![3],
+                },
+            ],
+        };
+        // Spares increase read requirement by 1 to maintain intersection under W3 handoff.
+        assert_eq!(range.reads(WriteMode::All), 2);
+        assert_eq!(range.reads(WriteMode::Quorum), 3);
+
+        // 3 primaries present: spare never inflates vote count above 3.
+        assert_eq!(range.votes(|n| matches!(n, 1..=5)), 3);
+        // Primary 1 missing, spare 4 replaces 1 -> 3 votes.
+        assert_eq!(range.votes(|n| matches!(n, 2..=4)), 3);
+        // Primary 3 missing, spare 4 only replaces {1,2} -> must NOT count spare 4!
+        assert_eq!(range.votes(|n| matches!(n, 1 | 2 | 4)), 2);
+        // Primary 3 missing, spare 5 replaces 3 -> 3 votes.
+        assert_eq!(range.votes(|n| matches!(n, 1 | 2 | 5)), 3);
+        // Two primaries missing (1 and 3) with BOTH spares 4 and 5 alive -> at most ONE spare counted!
+        assert_eq!(range.votes(|n| matches!(n, 2 | 4 | 5)), 2);
+
+        let ring = Ring {
+            version: 2,
+            slots: 4,
+            ranges: vec![range.clone()],
+            active: BTreeSet::from([1, 2, 3, 4, 5]),
+        };
+        let next = Ring {
+            version: 3,
+            slots: 4,
+            ranges: vec![Range {
+                start: 0,
+                end: 4,
+                owners: vec![2, 3, 4],
+                spares: vec![],
+            }],
+            active: BTreeSet::from([2, 3, 4]),
+        };
+        let steady = Route {
+            ring: ring.clone(),
+            pending: None,
+        };
+        assert_eq!(steady.revision(), 4);
+        assert_eq!(steady.protected_slots(), 4);
+        assert!(steady.primary(0, 1));
+        assert!(!steady.hint(0, 1));
+        assert!(steady.hint(0, 4));
+        assert_eq!(steady.origins(0), vec![1, 2, 3]);
+
+        let moving = Route {
+            ring,
+            pending: Some(Transition {
+                id: "t".into(),
+                next,
+            }),
+        };
+        assert_eq!(moving.revision(), 5);
+        // Node 4 is primary on `next` so it is no longer hint-only during dual routing.
+        assert!(moving.primary(0, 4));
+        assert!(!moving.hint(0, 4));
+        assert!(moving.hint(0, 5));
+        assert_eq!(moving.origins(0), vec![1, 2, 3, 4]);
+    }
+}

@@ -13,7 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use crate::history::{history, points};
 
 fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
-    let order = inputs.iter().map(|s| s.order).min().unwrap();
+    let order = inputs
+        .iter()
+        .map(|s| s.order)
+        .min()
+        .context("empty source set")?;
     let identical = inputs.iter().skip(1).all(|other| {
         let a = &inputs[0];
         a.count == other.count
@@ -27,7 +31,7 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
     }
     let key = std::mem::take(&mut inputs[0].key);
     if inputs.len() == 1 && inputs[0].count != 0 {
-        let one = inputs.pop().unwrap();
+        let one = inputs.pop().context("empty source set")?;
         return Ok(Some(Row {
             key,
             order,
@@ -35,7 +39,11 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
             column_points: one.count,
         }));
     }
-    let floor = inputs.iter().map(|s| s.floor).max().unwrap();
+    let floor = inputs
+        .iter()
+        .map(|s| s.floor)
+        .max()
+        .context("empty source set")?;
     let mut anchors = vec![];
     let mut samples = vec![];
     let mut scratch = vec![];
@@ -120,7 +128,7 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
     }))
 }
 
-pub(super) fn combine(
+pub(crate) fn combine(
     parts: Vec<ScanResult>,
     spec: &Scan,
     bytes: usize,
@@ -254,15 +262,15 @@ pub(super) fn combine(
         result.matched = costs
             .values()
             .map(|c| c.0)
-            .sum::<u64>()
+            .fold(0u64, u64::saturating_add)
             .max(result.rows.len() as u64);
-        result.charge = costs.values().map(|c| c.1).sum();
+        result.charge = costs.values().map(|c| c.1).fold(0u64, u64::saturating_add);
         result.charge = result.charge.max(
             result
                 .rows
                 .iter()
                 .map(|r| (r.body.len() + r.key.len() + 12) as u64)
-                .sum(),
+                .fold(0u64, u64::saturating_add),
         );
     } else {
         let inputs = if let Some(ha) = ha {
@@ -325,15 +333,21 @@ pub(super) fn combine(
             .rows
             .iter()
             .map(|r| {
-                4 + r.key.len() as u64
-                    + if r.column_points > 0 {
-                        8 + 16 * u64::from(r.column_points)
+                4u64.saturating_add(r.key.len() as u64)
+                    .saturating_add(if r.column_points > 0 {
+                        8u64.saturating_add(16u64.saturating_mul(u64::from(r.column_points)))
                     } else {
                         r.body.len() as u64
-                    }
+                    })
             })
-            .sum::<u64>()
-            + result.archives.iter().map(|v| v.len() as u64).sum::<u64>();
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(
+                result
+                    .archives
+                    .iter()
+                    .map(|v| v.len() as u64)
+                    .fold(0u64, u64::saturating_add),
+            );
     }
     ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
     ensure!(
@@ -446,5 +460,267 @@ mod tests {
         absent.rows.clear();
         absent.proofs.clear();
         assert!(merge(vec![window(1, 7, &body), absent]).fallback);
+    }
+
+    fn partial_ticket(shard: u32, source: u64) -> Ticket {
+        Ticket {
+            grant: Grant {
+                ingress: 1,
+                actor: [0; 32],
+                delegate: None,
+                tenant: "101".parse().unwrap(),
+                auth_epoch: 1,
+                policy_version: 1,
+                dictionary: 1,
+                request: [0; 16],
+                until: 1,
+                action: Action::Read,
+            },
+            shard,
+            epoch: 1,
+            policy: 1,
+            applied: 1,
+            id: Id(shard as u64 + 1, source),
+        }
+    }
+
+    fn bridge_one(key: &[u8], ts: u64, val: f64) -> Vec<u8> {
+        let mut out = 1u32.to_le_bytes().to_vec();
+        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        out.extend_from_slice(key);
+        crate::query::pairs_body(&mut out, &[[ts, val.to_bits()]]);
+        out
+    }
+
+    #[test]
+    fn partial_fold_merges_disjoint_slots_and_detects_faults_and_cancellation() {
+        let mut key = Vec::new();
+        crate::model::encode_key(&mut [(crate::model::NAME, "m"), ("job", "a")], &mut key).unwrap();
+        let plan = serde_json::to_vec(&serde_json::json!({
+            "Matchers": [],
+            "Function": "selector",
+            "Aggregate": "count",
+            "Grouping": ["job"],
+            "Without": false,
+            "Start": 1000,
+            "End": 1000,
+            "Step": 0,
+            "Window": 300_000,
+            "MaxSamples": 50_000_000
+        }))
+        .unwrap();
+        let spec = Scan::Window {
+            version: WINDOW_VERSION,
+            plan,
+        };
+        let make_part = |node: u64, slots: &[(u32, u8, u64, u64)], data: Vec<u8>| ScanResult {
+            coverage: slots
+                .iter()
+                .map(|&(s, _, _, _)| partial_ticket(s, node))
+                .collect(),
+            proofs: slots.iter().map(|&(s, d, _, _)| (s, [d; 32])).collect(),
+            window_costs: slots.iter().map(|&(s, _, m, b)| (s, m, b)).collect(),
+            matched: slots.iter().map(|&(_, _, m, _)| m).sum(),
+            charge: slots.iter().map(|&(_, _, _, b)| b).sum(),
+            fold: Some(Box::new(crate::cluster::wire::Fold {
+                digest: [0; 32],
+                rows: slots.len() as u64,
+                data,
+            })),
+            ..Default::default()
+        };
+
+        // 4-node style disjoint eval (slot 0 on node 1, slot 1 on node 2) + cross-replica votes.
+        let n1_eval = || make_part(1, &[(0, 11, 2, 128)], bridge_one(&key, 1000, 2.0));
+        let n1_vote = || make_part(1, &[(1, 22, 3, 256)], Vec::new());
+        let n2_eval = || make_part(2, &[(1, 22, 3, 256)], bridge_one(&key, 1000, 3.0));
+        let n2_vote = || make_part(2, &[(0, 11, 2, 128)], Vec::new());
+        let ok = combine(
+            vec![n1_eval(), n1_vote(), n2_eval(), n2_vote()],
+            &spec,
+            1 << 20,
+            100,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!ok.fallback);
+        assert_eq!((ok.matched, ok.charge), (5, 384));
+        let fold = ok.fold.unwrap();
+        assert_eq!(fold.rows, 2);
+        let decoded = crate::query::decode_bridge_series(&fold.data).unwrap();
+        assert_eq!(decoded[0].floats[0].val, 5.0);
+
+        // Duplicate evaluation of slot 0 must force fallback (would double-count!).
+        let dup_eval = make_part(3, &[(0, 11, 2, 128)], bridge_one(&key, 1000, 2.0));
+        assert!(
+            combine(
+                vec![n1_eval(), dup_eval, n2_eval()],
+                &spec,
+                1 << 20,
+                100,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .fallback
+        );
+
+        // Mismatched per-slot proof digest forces fallback.
+        let bad_digest = make_part(2, &[(0, 99, 2, 128)], Vec::new());
+        assert!(
+            combine(
+                vec![n1_eval(), n1_vote(), n2_eval(), bad_digest],
+                &spec,
+                1 << 20,
+                100,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .fallback
+        );
+
+        // Duplicate proof slot hiding an unverified slot forces fallback.
+        let mut forged_proofs = n1_vote();
+        forged_proofs.coverage = vec![partial_ticket(0, 1), partial_ticket(1, 1)];
+        forged_proofs.window_costs = vec![(0, 2, 128), (1, 3, 256)];
+        forged_proofs.matched = 5;
+        forged_proofs.charge = 384;
+        forged_proofs.proofs = vec![(0, [11; 32]), (0, [11; 32])];
+        assert!(
+            combine(
+                vec![n1_eval(), n2_eval(), forged_proofs],
+                &spec,
+                1 << 20,
+                100,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .fallback
+        );
+
+        // Missing evaluator for slot 1 forces fallback.
+        assert!(
+            combine(
+                vec![n1_eval(), n1_vote(), n2_vote()],
+                &spec,
+                1 << 20,
+                100,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .fallback
+        );
+
+        // Global 50M intermediate sample budget exceeded across slots forces fallback.
+        let huge_a = make_part(1, &[(0, 11, 4_000_000, 128)], bridge_one(&key, 1000, 2.0));
+        let huge_b = make_part(2, &[(1, 22, 4_000_000, 128)], bridge_one(&key, 1000, 3.0));
+        assert!(
+            combine(
+                vec![huge_a, huge_b],
+                &spec,
+                1 << 20,
+                10_000_000,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .fallback
+        );
+
+        // Cancellation from check() must return Err, not be swallowed as fallback.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = combine(
+            vec![n1_eval(), n1_vote(), n2_eval(), n2_vote()],
+            &spec,
+            1 << 20,
+            100,
+            None,
+            || {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(())
+            },
+        );
+        assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn raw_merge_resolves_conflicts_enforces_floor_and_rejects_divergent_rollups() {
+        let mut key = Vec::new();
+        crate::model::encode_key(&mut [(crate::model::NAME, "temp")], &mut key).unwrap();
+        let spec = Scan::Raw {
+            matchers: Vec::new(),
+            lo: 0,
+            hi: 10_000,
+        };
+        let src = |order_ms, floor, pts: &[(i64, f64)]| Source {
+            key: key.clone(),
+            order: Order {
+                received: order_ms,
+                ..Default::default()
+            },
+            prefix: None,
+            points: pts
+                .iter()
+                .map(|&(ts, v)| Point {
+                    ts,
+                    bits: v.to_bits(),
+                    detail: Box::default(),
+                })
+                .collect(),
+            floor,
+            count: 0,
+            packed: Vec::new(),
+        };
+        // Replica 1 and Replica 2 agree on ts=2000; replica 3 had stale floor=1500.
+        // Max floor across replicas (1500) must filter out ts=1000.
+        let p1 = ScanResult {
+            sources: vec![src(10, 0, &[(1000, 1.0), (2000, 2.0)])],
+            ..Default::default()
+        };
+        let p2 = ScanResult {
+            sources: vec![src(20, 1500, &[(2000, 2.0), (3000, 3.0)])],
+            ..Default::default()
+        };
+        let merged = combine(vec![p1, p2], &spec, 1 << 20, 10, None, || Ok(())).unwrap();
+        assert_eq!(merged.rows.len(), 1);
+        assert_eq!(merged.rows[0].order.received, 10);
+        let mut wire = 1u32.to_le_bytes().to_vec();
+        wire.extend_from_slice(&(merged.rows[0].key.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&merged.rows[0].key);
+        wire.extend_from_slice(&merged.rows[0].body);
+        let series = crate::query::decode_bridge_series(&wire).unwrap();
+        let ts: Vec<i64> = series[0].floats.iter().map(|p| p.ts).collect();
+        assert_eq!(ts, vec![2000, 3000]);
+
+        // Divergent scalar rollup windows on the same timestamp must return error.
+        let w1 = ScanResult {
+            windows: vec![(
+                key.clone(),
+                vec![Point {
+                    ts: 60_000,
+                    bits: 10.0f64.to_bits(),
+                    detail: Box::default(),
+                }],
+            )],
+            ..Default::default()
+        };
+        let w2 = ScanResult {
+            windows: vec![(
+                key,
+                vec![Point {
+                    ts: 60_000,
+                    bits: 11.0f64.to_bits(),
+                    detail: Box::default(),
+                }],
+            )],
+            ..Default::default()
+        };
+        assert!(combine(vec![w1, w2], &spec, 1 << 20, 10, None, || Ok(())).is_err());
     }
 }

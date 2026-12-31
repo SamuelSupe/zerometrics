@@ -327,7 +327,7 @@ impl Deployment {
                 self.write_mode,
                 &self.policy,
             ))
-            .unwrap(),
+            .expect("canonical layout serialization"),
         )
     }
     pub fn endpoints(&self) -> impl Iterator<Item = &Node> {

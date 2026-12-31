@@ -131,3 +131,110 @@ async fn new_steps_cannot_bypass_the_full_selection_memory_limit() {
     assert_eq!(check("10", "40"), 200);
     assert_eq!(check("24", "54"), 422);
 }
+
+#[test]
+fn cluster_range_cache_isolates_epochs_handles_zero_resize_and_concurrency() {
+    use crate::query::Evaluation;
+    use std::sync::atomic::AtomicBool;
+
+    let cache = Arc::new(RangeCache::new(1));
+    let cancel = AtomicBool::new(false);
+    let opts = [("start", "10"), ("end", "20"), ("step", "1")].into();
+    let q = Query::from_http("up", &opts, true, 60_000, "").unwrap();
+    let make_eval = |body: &str, through: i64| Evaluation {
+        status: 200,
+        body: body.as_bytes().to_vec(),
+        through,
+        scan: None,
+    };
+
+    // Uncacheable if `through >= before` (touches mutable/unsealed tail).
+    let (status, _) =
+        cache.store_cluster(1, 20_000, &q, make_eval("{\"status\":\"success\"}", 20_000));
+    assert_eq!(status, 200);
+    assert!(
+        cache
+            .lookup_cluster(1, 25_000, &q, true, &cancel)
+            .0
+            .is_none()
+    );
+
+    // Cacheable when `through < before`; isolated by epoch.
+    cache.store_cluster(1, 25_000, &q, make_eval("{\"v\":1}", 20_000));
+    cache.store_cluster(2, 25_000, &q, make_eval("{\"v\":2}", 20_000));
+    assert_eq!(
+        cache
+            .lookup_cluster(1, 25_000, &q, true, &cancel)
+            .0
+            .as_deref(),
+        Some(&b"{\"v\":1}"[..])
+    );
+    assert_eq!(
+        cache
+            .lookup_cluster(2, 25_000, &q, true, &cancel)
+            .0
+            .as_deref(),
+        Some(&b"{\"v\":2}"[..])
+    );
+    assert!(
+        cache
+            .lookup_cluster(3, 25_000, &q, true, &cancel)
+            .0
+            .is_none()
+    );
+    // Disabled cache or cancelled query never hits.
+    assert!(
+        cache
+            .lookup_cluster(1, 25_000, &q, false, &cancel)
+            .0
+            .is_none()
+    );
+    let cancelled = AtomicBool::new(true);
+    assert!(
+        cache
+            .lookup_cluster(1, 25_000, &q, true, &cancelled)
+            .0
+            .is_none()
+    );
+
+    // Resizing to 0 evicts everything cleanly without panicking.
+    cache.resize(0);
+    assert_eq!(cache.usage().1, 0);
+    assert!(
+        cache
+            .lookup_cluster(1, 25_000, &q, true, &cancel)
+            .0
+            .is_none()
+    );
+
+    // Concurrent reads/writes/resizes across threads remain race-free and bounded.
+    cache.resize(4096);
+    std::thread::scope(|s| {
+        for t in 0..8u64 {
+            let c = cache.clone();
+            let q = q.clone();
+            s.spawn(move || {
+                let flag = AtomicBool::new(false);
+                for i in 0..64u64 {
+                    let epoch = t * 100 + i;
+                    c.store_cluster(
+                        epoch,
+                        30_000,
+                        &q,
+                        Evaluation {
+                            status: 200,
+                            body: vec![b'x'; 256],
+                            through: 20_000,
+                            scan: None,
+                        },
+                    );
+                    let _ = c.lookup_cluster(epoch, 30_000, &q, true, &flag);
+                    if i % 16 == 0 {
+                        c.resize(2048);
+                    }
+                }
+            });
+        }
+    });
+    assert!(cache.usage().1 <= 4096);
+}

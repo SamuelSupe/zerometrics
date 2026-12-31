@@ -158,4 +158,39 @@ mod tests {
         assert_eq!(metrics.async_failed_requests.load(Relaxed), 1);
         assert_eq!(metrics.async_pending.load(Relaxed), 0);
     }
+
+    #[tokio::test]
+    async fn concurrent_async_buffer_respects_caps_and_drains_without_leaks() {
+        let queue = Arc::new(Buffer::new(200));
+        let metrics = Arc::new(Metrics::default());
+        let mut tasks = Vec::new();
+        for i in 0..32u64 {
+            let q = queue.clone();
+            let m = metrics.clone();
+            tasks.push(tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let res = q.reserve(25, deadline).await.unwrap();
+                let mut pending = res.accept(m, 4);
+                let _worker = q.worker().await;
+                tokio::task::yield_now().await;
+                if i % 4 != 0 {
+                    pending.record(&Outcome {
+                        inserted: 3,
+                        duplicate: 1,
+                        ..Outcome::default()
+                    });
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        queue.drain().await;
+        assert_eq!(metrics.async_pending.load(Relaxed), 0);
+        assert_eq!(metrics.async_pending_requests.load(Relaxed), 0);
+        assert_eq!(metrics.async_accepted.load(Relaxed), 32 * 4);
+        assert_eq!(metrics.async_applied.load(Relaxed), 24 * 4);
+        assert_eq!(metrics.async_failed.load(Relaxed), 8 * 4);
+        assert_eq!(metrics.async_failed_requests.load(Relaxed), 8);
+    }
 }

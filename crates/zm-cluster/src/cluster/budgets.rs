@@ -34,8 +34,10 @@ fn local(cfg: &Deployment, who: &str, mut q: Quotas) -> Result<Quotas> {
         .iter()
         .filter(|s| s.starts_with(prefix));
     let count = ids.clone().count() as u32;
-    let index = ids.into_iter().position(|s| s == who);
-    ensure!(index.is_some(), "gateway has no assigned budget");
+    let index = ids
+        .into_iter()
+        .position(|s| s == who)
+        .ok_or_else(|| anyhow::anyhow!("gateway has no assigned budget"))? as u32;
     let shares: &mut [&mut Option<u64>] = if insert {
         &mut [
             &mut q.samples_per_second,
@@ -50,15 +52,7 @@ fn local(cfg: &Deployment, who: &str, mut q: Quotas) -> Result<Quotas> {
         ]
     };
     for limit in shares {
-        **limit = limit.map(|v| {
-            allot(
-                v,
-                index.unwrap() as u32,
-                count,
-                cfg.quota_strategy,
-                cfg.burst_percent,
-            )
-        });
+        **limit = limit.map(|v| allot(v, index, count, cfg.quota_strategy, cfg.burst_percent));
     }
     Ok(q)
 }

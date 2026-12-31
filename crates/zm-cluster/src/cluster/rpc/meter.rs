@@ -73,6 +73,7 @@ impl Client {
         let ttl = until
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(120));
+        ensure!(!ttl.is_zero(), "cluster credit stream expired");
         let h = Header {
             cluster: net.cfg.cluster_id.clone(),
             layout: net.layout.clone(),

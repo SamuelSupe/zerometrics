@@ -172,13 +172,124 @@ impl WindowCache {
         if !views.iter().all(|v| v.valid()) || e.items.contains_key(&key) {
             return;
         }
-        while e.bytes + size > self.capacity {
-            let front = e.fifo.pop_front().unwrap();
-            e.bytes -= e.items.remove(&front).unwrap().size;
+        while e.bytes.saturating_add(size) > self.capacity {
+            let Some(front) = e.fifo.pop_front() else {
+                break;
+            };
+            if let Some(old) = e.items.remove(&front) {
+                e.bytes = e.bytes.saturating_sub(old.size);
+            }
         }
         let key = Arc::new(key);
-        e.bytes += size;
+        e.bytes = e.bytes.saturating_add(size);
         e.fifo.push_back(key.clone());
         e.items.insert(key, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{
+        Orders,
+        machine::Lease,
+        wire::{Id, Ticket},
+    };
+    use crate::config::Config;
+    use crate::storage::replica::{Replica, Shared};
+    use crate::tenant::auth::{Action, Grant};
+
+    fn test_lease(tmp: &tempfile::TempDir, tenant: TenantId, shard: u32) -> Arc<Lease> {
+        let cfg = Config {
+            data_dir: tmp.path().into(),
+            expected_series: 4,
+            ..Default::default()
+        };
+        let shared = Shared::new(
+            1,
+            crate::storage::object::Pool::new(&cfg.platform, "test", tmp.path()),
+            Arc::new(crate::storage::replica::NoopWindows),
+        );
+        let dir = tmp.path().join(format!("t-{tenant}-{shard}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Replica::open(cfg, &shared, &dir, true).unwrap();
+        let snap = db.snapshot(60_000);
+        let ticket = Ticket {
+            grant: Grant {
+                ingress: 1,
+                actor: [0; 32],
+                delegate: None,
+                tenant,
+                auth_epoch: 1,
+                policy_version: 1,
+                dictionary: 1,
+                request: [0; 16],
+                until: crate::storage::now_ms() + 60_000,
+                action: Action::Read,
+            },
+            shard,
+            epoch: 2,
+            policy: 1,
+            applied: 1,
+            id: Id(shard as u64 + 1, 1),
+        };
+        let work = tempfile::tempdir_in(tmp.path()).unwrap();
+        Arc::new(Lease::for_test(
+            ticket,
+            snap,
+            Arc::new(parking_lot::RwLock::new(Orders::default())),
+            Arc::new(work),
+        ))
+    }
+
+    #[test]
+    fn window_cache_evicts_clears_by_tenant_and_rejects_revoked_leases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t1: TenantId = "101".parse().unwrap();
+        let t2: TenantId = "202".parse().unwrap();
+        let l1 = test_lease(&tmp, t1, 0);
+        let l2 = test_lease(&tmp, t2, 0);
+
+        let cache = WindowCache::new(4096);
+        let make_key = |tenant: TenantId, shard: u32, tag: u8| Key {
+            tenant,
+            epoch: 1,
+            policy: 1,
+            dictionary: 1,
+            slices: vec![(shard, 1, 1, 1)],
+            plan: vec![tag].into_boxed_slice(),
+            version: 1,
+            bytes: 1024,
+            series: 10,
+        };
+        let sample_res = ScanResult {
+            matched: 3,
+            charge: 64,
+            ..Default::default()
+        };
+
+        // Valid lease inserts and hits.
+        let k1 = make_key(t1, 0, 1);
+        cache.put(k1, &sample_res, std::slice::from_ref(&l1));
+        let mut dst = ScanResult::default();
+        assert!(cache.fill(&make_key(t1, 0, 1), &mut dst));
+        assert_eq!((dst.matched, dst.charge), (3, 64));
+
+        // Second tenant entry coexists and survives clearing tenant 1.
+        cache.put(make_key(t2, 0, 2), &sample_res, std::slice::from_ref(&l2));
+        cache.clear(t1);
+        assert!(!cache.fill(&make_key(t1, 0, 1), &mut ScanResult::default()));
+        assert!(cache.fill(&make_key(t2, 0, 2), &mut ScanResult::default()));
+
+        // Closed/revoked lease must never populate the cache.
+        l1.close();
+        cache.put(make_key(t1, 0, 3), &sample_res, std::slice::from_ref(&l1));
+        assert!(!cache.fill(&make_key(t1, 0, 3), &mut ScanResult::default()));
+
+        // FIFO eviction under repeated distinct keys never exceeds capacity or panics.
+        for i in 10..40u8 {
+            cache.put(make_key(t2, 0, i), &sample_res, std::slice::from_ref(&l2));
+            assert!(cache.usage().0 <= 4096);
+        }
     }
 }

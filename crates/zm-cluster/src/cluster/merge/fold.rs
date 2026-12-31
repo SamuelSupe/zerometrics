@@ -99,14 +99,26 @@ pub(super) fn combine_partial(
                     .iter()
                     .map(|c| c.0)
                     .eq(part.coverage.iter().map(|t| t.shard))
-                && part.matched == part.window_costs.iter().map(|c| c.1).sum::<u64>()
-                && part.charge >= part.window_costs.iter().map(|c| c.2).sum::<u64>()
+                && part
+                    .window_costs
+                    .iter()
+                    .try_fold(0u64, |acc, c| acc.checked_add(c.1))
+                    == Some(part.matched)
+                && part
+                    .window_costs
+                    .iter()
+                    .try_fold(0u64, |acc, c| acc.checked_add(c.2))
+                    .is_some_and(|sum| part.charge >= sum)
                 && vote.rows <= part.matched,
             "invalid partial-window accounting"
         );
         result.fallback |= part.fallback;
         let is_eval = !vote.data.is_empty();
+        let mut part_slots: BTreeSet<Shard> = BTreeSet::new();
         for &(slot, matched, cost_bytes) in &part.window_costs {
+            if !part_slots.insert(slot) {
+                result.fallback = true;
+            }
             all_slots.insert(slot);
             if let Some(&prev) = slot_costs.get(&slot) {
                 if prev != (matched, cost_bytes) {
@@ -120,10 +132,11 @@ pub(super) fn combine_partial(
                 result.fallback = true;
             }
         }
-        if part.proofs.len() != part.window_costs.len() {
-            result.fallback = true;
-        }
+        let mut proof_slots: BTreeSet<Shard> = BTreeSet::new();
         for (slot, digest) in part.proofs {
+            if !proof_slots.insert(slot) {
+                result.fallback = true;
+            }
             if let Some(&prev) = slot_digests.get(&slot) {
                 if prev != digest {
                     result.fallback = true;
@@ -132,8 +145,11 @@ pub(super) fn combine_partial(
                 slot_digests.insert(slot, digest);
             }
         }
+        if proof_slots != part_slots {
+            result.fallback = true;
+        }
         if is_eval {
-            total_rows += vote.rows;
+            total_rows = total_rows.saturating_add(vote.rows);
             partials.push(vote.data);
         }
         result.coverage.append(&mut part.coverage);
@@ -141,24 +157,37 @@ pub(super) fn combine_partial(
     if evaluated_slots != all_slots || all_slots.is_empty() {
         result.fallback = true;
     }
-    result.matched = slot_costs.values().map(|c| c.0).sum();
-    result.charge = slot_costs.values().map(|c| c.1).sum();
+    result.matched = slot_costs
+        .values()
+        .map(|c| c.0)
+        .fold(0u64, u64::saturating_add);
+    result.charge = slot_costs
+        .values()
+        .map(|c| c.1)
+        .fold(0u64, u64::saturating_add);
     ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
     ensure!(
         result.matched <= series as u64,
         SelectionLimit::Series(series)
     );
     if !result.fallback {
-        match crate::query::combine_partial(plan, &partials, bytes, &check) {
-            Ok(data) => {
-                result.fold = Some(Box::new(Fold {
-                    digest: [0u8; 32],
-                    rows: total_rows,
-                    data,
-                }));
-            }
-            Err(_) => {
-                result.fallback = true;
+        // Enforce the global PromQL 50M intermediate sample budget across all
+        // evaluators before accepting the combined partial-fold payload.
+        if crate::query::check_window_sample_budget(plan, result.matched, result.charge).is_err() {
+            result.fallback = true;
+        } else {
+            match crate::query::combine_partial(plan, &partials, bytes, &check) {
+                Ok(data) => {
+                    result.fold = Some(Box::new(Fold {
+                        digest: [0u8; 32],
+                        rows: total_rows,
+                        data,
+                    }));
+                }
+                Err(_) => {
+                    check()?;
+                    result.fallback = true;
+                }
             }
         }
     }
