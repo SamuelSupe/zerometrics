@@ -474,8 +474,7 @@ impl Journal {
             wal_header,
             wal_data,
         ) {
-            let _ = defs.file.set_len(defs.length);
-            let _ = wal.file.set_len(wal.length);
+            rollback_pair(defs, wal);
             return Err(err.into());
         }
         defs.length += (defs_data.len() + defs_header.len()) as u64;
@@ -547,6 +546,22 @@ impl Journal {
     }
     pub fn sync_handle(&self) -> Result<File> {
         Ok(self.file.try_clone()?)
+    }
+}
+
+fn rollback_pair(defs: &Journal, wal: &Journal) {
+    // Always roll back `wal` first. Only roll back `defs` when `wal` never grew
+    // beyond `wal.length`; if `wal` already received bytes (e.g. `FSYNC(wal)` failed
+    // after `defs` was durably synced), keeping `defs` intact guarantees `wal` can
+    // never reference truncated series definitions even across a power cut.
+    let wal_grew = wal
+        .file
+        .metadata()
+        .map(|m| m.len() != wal.length)
+        .unwrap_or(true);
+    let _ = wal.file.set_len(wal.length);
+    if !wal_grew {
+        let _ = defs.file.set_len(defs.length);
     }
 }
 
@@ -698,6 +713,73 @@ mod tests {
                 b"frame-1".to_vec(),
                 b"frame-2".to_vec()
             ]
+        );
+    }
+
+    #[test]
+    fn append_pair_synced_rollback_never_truncates_synced_defs_when_wal_grew() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. If `defs` fails (read-only fd), IOSQE_IO_LINK cancels `wal` untouched.
+        let mut defs_ok = Journal::new(dir.path(), "defs1.log", SERIES).unwrap();
+        defs_ok.append(b"d0").unwrap();
+        defs_ok.sync().unwrap();
+        let defs1_safe = defs_ok.length;
+        drop(defs_ok);
+        let mut defs_ro = Journal {
+            file: File::open(dir.path().join("defs1.log")).unwrap(),
+            magic: SERIES,
+            length: defs1_safe,
+            frames: 1,
+            domain: Vec::new(),
+        };
+        let mut wal1 = Journal::new(dir.path(), "wal1.log", WAL).unwrap();
+        assert!(Journal::append_pair_synced(&mut defs_ro, b"d1", &mut wal1, b"w0").is_err());
+        assert_eq!(wal1.file.metadata().unwrap().len(), 0);
+        assert_eq!(wal1.length, 0);
+
+        // 2. If `defs` succeeds and `wal` fails without growing (read-only fd), `defs` rolls back.
+        let mut defs2 = Journal::new(dir.path(), "defs2.log", SERIES).unwrap();
+        defs2.append(b"d0").unwrap();
+        defs2.sync().unwrap();
+        let defs2_safe = defs2.length;
+        let wal2_init = Journal::new(dir.path(), "wal2.log", WAL).unwrap();
+        drop(wal2_init);
+        let mut wal2_ro = Journal {
+            file: File::open(dir.path().join("wal2.log")).unwrap(),
+            magic: WAL,
+            length: 0,
+            frames: 0,
+            domain: Vec::new(),
+        };
+        assert!(Journal::append_pair_synced(&mut defs2, b"d1", &mut wal2_ro, b"w0").is_err());
+        assert_eq!(defs2.file.metadata().unwrap().len(), defs2_safe);
+        assert_eq!(defs2.length, defs2_safe);
+
+        // 3. If `defs` was synced and `wal` ALREADY grew past `wal.length` (e.g. FSYNC(wal) EIO),
+        //    `rollback_pair` truncates `wal` first and leaves `defs` intact so `wal` can never
+        //    reference truncated definitions.
+        let mut defs3 = Journal::new(dir.path(), "defs3.log", SERIES).unwrap();
+        let wal3 = Journal::new(dir.path(), "wal3.log", WAL).unwrap();
+        defs3.append(b"d0").unwrap();
+        defs3.sync().unwrap();
+        let defs3_base = defs3.length;
+        // Simulate writes that landed on disk before `FSYNC(wal)` returned EIO (lengths not yet bumped).
+        let mut defs3_writer = defs3.file.try_clone().unwrap();
+        defs3_writer.write_all(b"synced-defs-frame").unwrap();
+        defs3_writer.sync_data().unwrap();
+        let defs3_after_write = defs3.file.metadata().unwrap().len();
+        assert!(defs3_after_write > defs3_base);
+        let mut wal3_writer = wal3.file.try_clone().unwrap();
+        wal3_writer.write_all(b"partial-wal-frame").unwrap();
+        assert!(wal3.file.metadata().unwrap().len() > wal3.length);
+
+        rollback_pair(&defs3, &wal3);
+        assert_eq!(wal3.file.metadata().unwrap().len(), wal3.length);
+        assert_eq!(
+            defs3.file.metadata().unwrap().len(),
+            defs3_after_write,
+            "defs must stay intact when wal grew before error"
         );
     }
 }
