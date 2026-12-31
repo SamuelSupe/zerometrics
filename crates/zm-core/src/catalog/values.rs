@@ -208,36 +208,25 @@ impl LazyMmapLabel {
         }
     }
 
+    /// Strictly sequential hydration: called from `LabelIndex::push(&mut self)` under
+    /// `catalog.write()`, so it must NEVER invoke Rayon (preventing AB-BA pool-starvation
+    /// deadlocks when Rayon workers wait on `catalog.read()`).
     fn hydrate_entries(&self) -> Vec<LabelValueEntry> {
         let data = self.backing.as_slice();
-        let decode_one = |sh: &LazyShardRef| -> Vec<LabelValueEntry> {
-            let mut out = Vec::with_capacity(sh.value_count);
+        let mut all = Vec::with_capacity(self.total_values);
+        for sh in &self.shards {
             for local in 0..sh.value_count {
                 let vid = sh.val_id(data, local);
                 let (first, many) =
                     decode_shard_entry(data, sh, local).expect("validated mmap shard entry");
-                out.push(LabelValueEntry {
+                all.push(LabelValueEntry {
                     val_id: vid,
                     first,
                     many: many.map(Box::new),
                 });
             }
-            out
-        };
-        if self.shards.len() >= 2 && self.total_values >= 4_096 {
-            let parts: Vec<Vec<LabelValueEntry>> = self.shards.par_iter().map(decode_one).collect();
-            let mut all = Vec::with_capacity(self.total_values);
-            for part in parts {
-                all.extend(part);
-            }
-            all
-        } else {
-            let mut all = Vec::with_capacity(self.total_values);
-            for sh in &self.shards {
-                all.extend(decode_one(sh));
-            }
-            all
         }
+        all
     }
 }
 

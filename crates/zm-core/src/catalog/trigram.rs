@@ -128,6 +128,9 @@ impl MmapTrigram {
         }
         let mut slice = &sec[start..end];
         let mut bmp = RoaringBitmap::deserialize_from(&mut slice).ok()?;
+        if !slice.is_empty() || bmp.max().is_some_and(|m| m as usize >= self.indexed_len) {
+            return None;
+        }
         // Avoid `IntervalStore` bit-by-bit intersections in roaring 0.11.
         bmp.remove_run_compression();
         Some(bmp)

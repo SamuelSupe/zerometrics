@@ -2297,4 +2297,33 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn snapshot_string_pool_rejects_split_utf8_and_duplicates() -> Result<()> {
+        // Split 2-byte UTF-8 sequence 'é' ([0xC3, 0xA9]) across two adjacent 1-byte spans:
+        // whole-page from_utf8 would pass, so per-string char-boundary check must reject it.
+        let split_lens = [1u16.to_le_bytes(), 1u16.to_le_bytes()].concat();
+        let split_raw = [0xC3u8, 0xA9u8];
+        assert!(
+            StringPool::from_snapshot_bytes(&split_lens, &split_raw).is_err(),
+            "split UTF-8 codepoint across snapshot spans must be rejected"
+        );
+
+        // Duplicate strings in snapshot must be rejected cleanly.
+        let dup_lens = [3u16.to_le_bytes(), 3u16.to_le_bytes()].concat();
+        let dup_raw = b"foofoo";
+        assert!(
+            StringPool::from_snapshot_bytes(&dup_lens, dup_raw).is_err(),
+            "duplicate snapshot strings must be rejected"
+        );
+
+        // Valid multi-byte UTF-8 strings on proper boundaries succeed.
+        let ok_raw = "é主机";
+        let ok_lens = [2u16.to_le_bytes(), 6u16.to_le_bytes()].concat();
+        let pool = StringPool::from_snapshot_bytes(&ok_lens, ok_raw.as_bytes())?;
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.get_str(0), "é");
+        assert_eq!(pool.get_str(1), "主机");
+        Ok(())
+    }
 }

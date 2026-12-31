@@ -4,8 +4,8 @@
 //! upon insertion (or in parallel across aligned chunks during snapshot reload).
 //! Read paths return `&str` without repeating `std::str::from_utf8` validation
 //! across millions of label values.
-use anyhow::{Result, ensure};
-use hashbrown::HashTable;
+use anyhow::{Result, bail, ensure};
+use hashbrown::{HashTable, hash_table::Entry};
 use rayon::prelude::*;
 use std::hash::BuildHasher;
 
@@ -172,6 +172,7 @@ impl StringPool {
             "odd snapshot length table"
         );
         let count = lens_bytes.len() / 2;
+        ensure!(count <= u32::MAX as usize, "snapshot string count overflow");
         let mut pages: Vec<Vec<u8>> = Vec::new();
         let mut spans: Vec<u64> = Vec::with_capacity(count);
         let mut page_ranges: Vec<(usize, usize)> = Vec::new();
@@ -180,13 +181,21 @@ impl StringPool {
         let mut page_len = 0usize;
 
         // Pass 1: Partition `raw` into `ARENA_PAGE`-bounded ranges without splitting any string,
-        // and compute exact `spans` in one linear scan.
+        // verify every non-empty string starts on a UTF-8 char boundary (non-continuation byte),
+        // and compute exact `spans` in one linear scan. Together with Pass 2's per-page
+        // `std::str::from_utf8`, this proves every individual span is valid UTF-8.
         for chunk in lens_bytes.as_chunks::<2>().0 {
             let len = u16::from_le_bytes(*chunk) as usize;
             let next_pos = raw_pos
                 .checked_add(len)
                 .ok_or_else(|| anyhow::anyhow!("snapshot string offset overflow"))?;
             ensure!(next_pos <= raw.len(), "snapshot string extends past raw");
+            if len > 0 {
+                ensure!(
+                    (raw[raw_pos] & 0xC0) != 0x80,
+                    "snapshot string starts mid-UTF-8 codepoint"
+                );
+            }
             if page_len > 0 && page_len + len > ARENA_PAGE {
                 page_ranges.push((page_start, raw_pos));
                 page_start = raw_pos;
@@ -230,20 +239,38 @@ impl StringPool {
         let hasher = foldhash::fast::RandomState::default();
         let mut table = HashTable::with_capacity(count);
         if count >= 4_096 {
-            // Parallel hash computation across all CPU cores, then fast pre-sized insertion.
+            // Parallel hash computation across all CPU cores, then duplicate-checked insertion.
             let hashes: Vec<u64> = (0..count)
                 .into_par_iter()
                 .map(|i| hasher.hash_one(arena.get_bytes(spans[i])))
                 .collect();
             for (i, &h) in hashes.iter().enumerate() {
-                table.insert_unique(h, i as u32, |&e| hashes[e as usize]);
+                let bytes = arena.get_bytes(spans[i]);
+                match table.entry(
+                    h,
+                    |&e| arena.get_bytes(spans[e as usize]) == bytes,
+                    |&e| hashes[e as usize],
+                ) {
+                    Entry::Occupied(_) => bail!("duplicate string in snapshot"),
+                    Entry::Vacant(slot) => {
+                        slot.insert(i as u32);
+                    }
+                }
             }
         } else {
             for (i, &sp) in spans.iter().enumerate() {
-                let h = hasher.hash_one(arena.get_bytes(sp));
-                table.insert_unique(h, i as u32, |&e| {
-                    hasher.hash_one(arena.get_bytes(spans[e as usize]))
-                });
+                let bytes = arena.get_bytes(sp);
+                let h = hasher.hash_one(bytes);
+                match table.entry(
+                    h,
+                    |&e| arena.get_bytes(spans[e as usize]) == bytes,
+                    |&e| hasher.hash_one(arena.get_bytes(spans[e as usize])),
+                ) {
+                    Entry::Occupied(_) => bail!("duplicate string in snapshot"),
+                    Entry::Vacant(slot) => {
+                        slot.insert(i as u32);
+                    }
+                }
             }
         }
         Ok(Self {

@@ -698,6 +698,7 @@ impl IndexImage {
             RoaringBitmap,
             Option<MmapTrigram>,
         )> = Vec::new();
+        let mut lazy_shards_to_validate: Vec<LazyShardRef> = Vec::new();
 
         for (((idx, lh), bmp), trigram_mmap) in dir
             .labels
@@ -709,6 +710,7 @@ impl IndexImage {
             let nid = label_nids[idx];
             let mut base_slot = 0usize;
             let mut shard_refs = Vec::with_capacity(lh.num_shards);
+            let mut prev_shard_last_vid: Option<ValueId> = None;
             for s in &dir.shards[lh.first_shard..lh.first_shard + lh.num_shards] {
                 let sh = LazyShardRef {
                     offset: s.offset,
@@ -727,6 +729,13 @@ impl IndexImage {
                     (first_vid as usize) < values.len() && (last_vid as usize) < values.len(),
                     "shard value id out of bounds"
                 );
+                if let Some(prev_last) = prev_shard_last_vid {
+                    ensure!(
+                        values.get_bytes(prev_last) < values.get_bytes(first_vid),
+                        "unsorted or duplicate lazy shards"
+                    );
+                }
+                prev_shard_last_vid = Some(last_vid);
                 // Spot-check authoritative dictionary key on first entry of each shard.
                 let (first_sid, _) = decode_shard_entry(data, &sh, 0)?;
                 ensure!(
@@ -740,6 +749,7 @@ impl IndexImage {
             if lh.total_values <= LAZY_LABEL_THRESHOLD {
                 eager_jobs.push((nid, shard_refs, bmp, trigram_mmap));
             } else {
+                lazy_shards_to_validate.extend_from_slice(&shard_refs);
                 // High-cardinality labels remain lazily mmap-backed (0 ms startup decode!).
                 let lazy = LazyMmapLabel {
                     backing: backing.clone(),
@@ -748,6 +758,42 @@ impl IndexImage {
                     trigram_mmap,
                 };
                 postings[nid as usize] = LabelIndex::from_lazy_mmap(lazy, bmp);
+            }
+        }
+
+        // Validate every lazy shard's `val_id` bounds, strict ascending lex order, inline
+        // singleton `< through`, and non-singleton blob entries in parallel (pages are already
+        // hot in cache from `IndexImage::open`'s CRC32 pass, so this takes < 1-2ms and guarantees
+        // no valid-CRC malformed shard can ever OOB-panic on lazy query or hydration).
+        let validate_lazy_shard = |sh: &LazyShardRef| -> Result<()> {
+            let mut prev_bytes: Option<&[u8]> = None;
+            for local in 0..sh.value_count {
+                let vid = sh.val_id(data, local);
+                ensure!(
+                    (vid as usize) < values.len(),
+                    "shard value id out of bounds"
+                );
+                let cur_bytes = values.get_bytes(vid);
+                if let Some(prev) = prev_bytes {
+                    ensure!(prev < cur_bytes, "unsorted or duplicate lazy shard value");
+                }
+                prev_bytes = Some(cur_bytes);
+                let meta = sh.posting_meta(data, local);
+                if (meta & NON_SINGLETON_FLAG) == 0 {
+                    ensure!((meta as usize) < sh.through, "invalid singleton posting");
+                } else {
+                    let _ = decode_shard_entry(data, sh, local)?;
+                }
+            }
+            Ok(())
+        };
+        if lazy_shards_to_validate.len() >= 2 {
+            lazy_shards_to_validate
+                .par_iter()
+                .try_for_each(validate_lazy_shard)?;
+        } else {
+            for sh in &lazy_shards_to_validate {
+                validate_lazy_shard(sh)?;
             }
         }
 
