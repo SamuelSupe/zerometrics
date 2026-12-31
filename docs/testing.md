@@ -1,4 +1,4 @@
-# ZeroMetrics 0.5 构建与验证
+# ZeroMetrics 0.6 构建与验证
 
 所有构建、运行、测试和演练均在本地 OrbStack Linux 内执行。示例中的 `ZMBASE` 与 `CARGO_TARGET_DIR` 应位于 Linux 本地盘，避免把大量编译文件写回挂载目录。使用同一套路径进行构建和验证。
 
@@ -16,12 +16,12 @@ make verify-05
 
 | 命令 | 检查范围 |
 | --- | --- |
-| `make lint` | 格式、带告警门禁的 Clippy、gofmt 和 Go vet，Prometheus 迭代器按上游要求使用 `Seek` 签名 |
-| `make unit` | 原生内核和 Rust 回退、存储恢复、编码、租户、求值及 Go 与 Python 工具 |
-| `make leaves` | ARM64、x86_64 各 43 个 Zerolang 内核，逐一验证、lint 和打包。独立 C 程序用保护页、非对齐数据、边界值与标量结果检查 ABI |
-| `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对验证后的内核，生成 `$ZMBASE/reports/linked.json` |
+| `make lint` | 格式（`cargo fmt`）、带告警门禁的 Clippy（`bench,fault-injection,profile-kernels`）、gofmt 和 `bench/` Go vet |
+| `make unit` | 全工作区 Rust 单元测试（含原生内核与 Rust 回退、存储恢复、编码、租户、`zm-promql` 求值与 HTTP v1 接口）及 Go 与 Python 工具 |
+| `make leaves` | ARM64、x86_64 各 61 个（共 122 个）Zerolang 内核，逐一验证、lint 和打包。7×2 个独立 C 宿主程序（`leaves.c`、`runs.c`、`replicas.c`、`leaves_v6.c`、`leaves_v7_promql.c`、`leaves_v7_codec.c`、`leaves_v7_index.c`）用保护页、非对齐数据、边界值与标量/0-ULP 结果检查双架构 ABI |
+| `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对全部 61/61 验证后的内核，生成 `$ZMBASE/reports/linked.json` |
 | `make api faults` | 单机 Prometheus、SDK、Collector、列压缩、批量求值、崩溃恢复、写入短缺和故障注入 |
-| `make compat` | 单机语法、函数、操作符、警告与错误对照，执行上游合规语料 |
+| `make compat` | 单机 Prometheus 3.17.0 2,977 项官方差分语料（`compare.py`）、660 项上游合规 0 跳过（`compliance.sh`）与 681 项实时差分（`differential.py`，覆盖上游解析器语料、深度嵌套 DoS 防护、核心求值与 Start Timestamps） |
 | `make cluster-check` | 独立引导、协议、签名投票与恢复、四种确认模式、隔离与多代追赶、动态替补、持续读写扩缩容、检查点、修复、备份与分层 |
 | `make cluster-compat` | 三个独立工作进程遍历 Prometheus 3.17.0 测试语料，随后分别用原生下推、原始扫描和 Rust 回退执行上游合规测试 |
 | `make cluster-compat-async` | 分组日志、索引日志和异步入口下重复完整差分与三条合规路径，待三份应用完成后读回样本 |
@@ -29,9 +29,17 @@ make verify-05
 | `make tenancy-check` | 多租户、mTLS、授权版本、静态份额、冷读计量、慢查与取消、双采集端、Remote Read |
 | `make object-check tenant-faults` | OpenDAL FS、冷查询、本地淘汰、对象损坏与修复、备份、清理和恢复中断 |
 | `make minio-check` | 本机临时 MinIO 服务，验证 S3 兼容路径、范围读、拷贝、缓存、版本清理和恢复。在 MinIO 暂停时验证下载合并、取消和租户冻结。需要 OrbStack Linux 内可以使用 Docker，缺省镜像为 `bitnamilegacy/minio:2025.7.23` |
-| `make migration-check upgrade-check` | 样本分窗导入导出、v5 原生备份重放置、兼容构建间的滚动替换和回退 |
+| `make migration-check upgrade-check` | 样本分窗导入导出、v6 原生备份重放置、0.6.x 兼容构建间的滚动替换和回退 |
 
-`make verify` 覆盖基础门禁与单机。`make verify-05` 顺序执行全部门禁。测试占用临时目录、回环端口和测试用 Docker 容器。`cluster-test` 构建启用故障注入和内核计数，仅用于验证。发布构建须重新执行 `make build` 并核对 ELF。
+`make verify` 覆盖基础门禁与单机。`make verify-05` 顺序执行全部 18 项门禁。测试占用临时目录、回环端口和测试用 Docker 容器。`cluster-test` 构建启用故障注入和内核计数，仅用于验证。发布构建须重新执行 `make build` 并核对 ELF。
+
+禁用 Zerolang 原生叶内核（`--no-default-features`）的纯 Rust 回退路径须单独核验与默认构建的等价性：
+
+```bash
+cargo clippy --workspace --locked --all-targets --no-default-features --features bench,fault-injection -- -D warnings
+cargo test --workspace --locked --lib --no-default-features --features bench
+cargo build --locked --bins --no-default-features
+```
 
 ## 三项可用性回归
 
@@ -63,7 +71,7 @@ make cluster-compat-async
 make cluster-compat-handoff
 ```
 
-`$ZMBASE/reports/cluster`、`cluster-async` 和 `cluster-handoff` 分别保存同步多数、异步、单机故障下三份同步的结果。每组包含 Prometheus 3.17.0 测试语料及补充函数、窗口和特性用例。必须得到 2,559 次结果一致和 418 次预期错误一致，任何额外分类都应调查。每个合规运行首先比对实际抓取输入，再检查 660 个查询和 0 跳过。只看到进程退出成功不能判定语料完整。
+`$ZMBASE/reports/cluster`、`cluster-async` 和 `cluster-handoff` 分别保存同步多数、异步、单机故障下三份同步的结果。每组包含 Prometheus 3.17.0 测试语料及补充函数、窗口和特性用例。必须得到 2,559 次结果一致和 418 次预期错误一致，任何额外分类都应调查。每个合规运行首先比对实际抓取输入，再检查 660 个查询和 0 跳过。`make compat` 还会执行 `tests/compat/differential.py`，对照实时运行的 Prometheus 3.17.0 进程完成 681 项实时差分（含上游解析器测试集、深度嵌套防栈溢出探测、严格浮点字符串比对、原生直方图以及 `--enable-feature=st-storage` + `X-Prometheus-Use-Start-Timestamps: true` Start Timestamps 校验），要求 0 失败。只看到进程退出成功不能判定语料完整。
 
 `verify-05` 最后用 `tests/compat/inputs.go` 对照单机和三组集群导出的语料。独立导出会打乱时序排列及符号表编号。比较前只对齐这两项，保留每条时序的写入顺序、浮点位与直方图内容。
 
@@ -91,9 +99,10 @@ ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 "$py" tests/cluster/checkpoint.py --binary "$t
 
 ```bash
 make package
-bash tests/package.sh "out/zerometrics-0.5.0-linux-$(uname -m).tar.gz"
+bash tests/package.sh "out/zerometrics-0.6.0-linux-$(uname -m).tar.gz"
 make cross-package TARGET=x86_64-unknown-linux-gnu
-bash tests/package.sh out/zerometrics-0.5.0-linux-x86_64.tar.gz
+python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zerometrics" > "$ZMBASE/reports/linked-x86_64.json"
+bash tests/package.sh out/zerometrics-0.6.0-linux-x86_64.tar.gz
 ```
 
 交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.md) 的 `--smoke` 演练验证包内启动和重启。
@@ -115,4 +124,4 @@ done
 
 ## 保存与复查证据
 
-记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。当前功能验收见[0.5 验证记录](validation-0.5.md)。0.4 的历史性能记录只适用于其原有架构。
+记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。0.6.0 的 61×2 内核性能门控评估与三路端到端对比见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)，历史功能验收见[0.5 验证记录](validation-0.5.md)。0.4 的历史性能记录只适用于其原有架构。

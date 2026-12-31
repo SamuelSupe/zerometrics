@@ -16,14 +16,14 @@ ZeroMetrics 在单机和 Shared Nothing 集群中使用同一套多租户接口�
 | 创建租户、配额、授权、备份、删除 | [租户与冷热分层运维](docs/tenancy.md) · [S3 / MinIO 配置](examples/object-storage.yaml) |
 | 部署、故障恢复和扩缩容 | [架构与一致性](docs/cluster-design.md) · [集群运维](docs/cluster.md) · [故障隔离与在线变更](docs/cluster-publication.md) · [64 范围示例](examples/cluster.yaml) · [六节点三故障域](examples/cluster-indexed.yaml) |
 | 运维工具 | [数据导入导出](docs/migration.md) · [滚动升级与回退](docs/upgrade.md) · [慢查询、取消和资源治理](docs/queries.md) |
-| 实现和验收 | [存储与 Zerolang](docs/architecture.md) · [构建与测试](docs/testing.md) · [0.5 功能验证](docs/validation-0.5.md) |
+| 实现和验收 | [存储与 Zerolang](docs/architecture.md) · [构建与测试](docs/testing.md) · [Zerolang 优化与性能对比报告 (PDF)](docs/zerolang-optimization-report.pdf) · [0.5 功能验证](docs/validation-0.5.md) |
 
 ## 启动单机
 
 以下命令均在本地 OrbStack Linux 内执行。使用发行包时，在包含压缩包和校验文件的目录执行
 
 ```bash
-pkg="zerometrics-0.5.0-linux-$(uname -m)"
+pkg="zerometrics-0.6.0-linux-$(uname -m)"
 sha256sum --check "$pkg.tar.gz.sha256"
 tar xzf "$pkg.tar.gz"
 cd "$pkg"
@@ -84,10 +84,10 @@ bash scripts/cluster-dev.sh
 | Prometheus Remote Write | `POST /api/v1/write`，v1/v2 普通模式和 Snappy block。[配置](examples/prometheus.yaml)分别使用写入令牌和平台监控令牌 |
 | OTLP Metrics | HTTP `POST /v1/metrics` 或 gRPC `MetricsService/Export`，二进制 Protobuf，支持 gzip 和 Delta、Cumulative。[Collector](examples/collector.yaml) 读取 `ZM_WRITE_TOKEN` |
 | Prometheus Remote Read | `POST /api/v1/read`，支持 Snappy `SAMPLES` 与带 CRC32C 的 `STREAMED_XOR_CHUNKS` |
-| PromQL | `GET` 或 `POST /api/v1/query` 和 `/api/v1/query_range`。另有标签、时序及元信息接口 |
+| PromQL | `GET` 或 `POST /api/v1/query`、`/api/v1/query_range`、`/api/v1/format_query` 和 `/api/v1/parse_query`，支持 Prometheus 3.x `U__` UTF-8 标签解码与 Start Timestamps（`X-Prometheus-Use-Start-Timestamps`），100% 兼容 Prometheus 3.17.0 默认标准 PromQL（2,977 官方语料 + 660 合规 0 跳过 + 681 实时差异 0 失败）。另有标签、时序及元信息接口 |
 | Grafana | [Prometheus 数据源](examples/grafana/datasource.yaml) 读取 `ZM_READ_TOKEN`。每租户单独配置一个数据源，集群指向查询入口 |
 
-Rust 管理持久化、租户目录、权限、路由版本、OpenDAL 与完整的 Prometheus 3.17.0 兼容 PromQL / Remote Read 引擎（`crates/zm-promql`，零 Go 运行时与 CGO 符号）。工作区采用严格无环 6-crate 分层（`zm-promql`、`zm-core`、`zm-storage`、`zm-cluster`、`zm-http`、`zerometrics`），提供统一二进制 `zerometrics` 与四个专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。Linux ARM64 与 x86_64 各有 43 个原生内核。批量哈希、加权放置、Remote Write 解码、副本归并、Delta 区间筛选、直方图累加、覆盖核验、修复块比较、归档过滤和列压缩使用 [zerolang](https://github.com/vercel-labs/zerolang) 内核。运行时无需独立 Prometheus 服务、Go 工具链或 JVM。当前未提供内置控制台、规则执行或 exemplar 存储。
+Rust 管理持久化、租户目录、权限、路由版本、OpenDAL 与完整的 Prometheus 3.17.0 兼容 PromQL / Remote Read 引擎（`crates/zm-promql`，零 Go 运行时与 CGO 符号）。工作区采用严格无环 6-crate 分层（`zm-promql`、`zm-core`、`zm-storage`、`zm-cluster`、`zm-http`、`zerometrics`），提供统一二进制 `zerometrics` 与四个专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。Linux ARM64 与 x86_64 各有 **61 个**原生内核（双架构共 122 个静态验证 [zerolang](https://github.com/vercel-labs/zerolang) 叶函数）。批量哈希、加权放置、Remote Write v1/v2 解码、副本归并、Delta 区间筛选、原生直方图累加与缩放（`hist_scale`）、覆盖核验、修复块比较、归档过滤、倒排集合运算（`postings_union`/`postings_diff`）、ASCII/JSON 扫描（`ascii_scan`/`json_safe`）、列压缩与变长编解码（`ts_delta_decode`/`sample_ts_delta`），以及 0-ULP PromQL 向量求值（4 路 `kahan_sum`/`welford_var4`、零拷贝 `point24_*` 与线性回归）均由经严格性能门控筛选的原生内核加速（详测见 [Zerolang 优化与性能对比报告 (PDF)](docs/zerolang-optimization-report.pdf)）。运行时无需独立 Prometheus 服务、Go 工具链或 JVM。当前未提供内置控制台、规则执行或 exemplar 存储。
 
 ## 功能验收
 
@@ -101,7 +101,7 @@ make package
 
 0.4.0 的 1,000 万活跃时序对照使用 `async`、三副本、两个租户和真实对象存储。入口确认、三份复制、磁盘进度和重启校验分别计量，见[Shared Nothing 混合读写与 VictoriaMetrics 对照](docs/cluster-performance-0.4.md)。`grouped_log` 默认关闭，启用前请阅读[卷格式说明](docs/upgrade.md#分组日志)。
 
-历史性能数据不用于判断 0.5.0。0.3 的测试结果见[集群混合读写](docs/cluster-performance-0.3.md)和[同步落盘复测](docs/cluster-stability-0.3.md)。
+历史性能数据不用于判断 0.6.0。0.3 的测试结果见[集群混合读写](docs/cluster-performance-0.3.md)和[同步落盘复测](docs/cluster-stability-0.3.md)。
 
 ## 历史集群结果
 

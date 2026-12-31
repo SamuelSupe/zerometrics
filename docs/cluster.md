@@ -1,6 +1,6 @@
-# ZeroMetrics 0.5.0 集群运维
+# ZeroMetrics 0.6.0 集群运维
 
-**新建 v5 集群需使用新身份、签名配置和空卷。** 默认的[四节点配置](../examples/cluster.yaml)演示三份同步落盘、动态替补和双入口。要直接操作隔离、续发、扩缩容或故障成员追赶，见[在线变更手册](cluster-publication.md)。读写保证和可见性边界见[架构说明](cluster-design.md)。
+**新建 v6 集群（`zerometrics/v6`，路由域保持 `ROUTING_VERSION = 5`）需使用新身份、签名配置和空卷。** 默认的[四节点配置](../examples/cluster.yaml)演示三份同步落盘、动态替补和双入口。要直接操作隔离、续发、扩缩容或故障成员追赶，见[在线变更手册](cluster-publication.md)。读写保证和可见性边界见[架构说明](cluster-design.md)。
 
 ## 本地演练
 
@@ -68,7 +68,7 @@ curl -fsSG -H "@$root/auth/101.read.headers" http://127.0.0.1:8429/api/v1/query 
 
 首版配置自动创建集群内的卷编号。后续必须带上已完成的 `--previous-config`，签名得到的后继只是提案。`--config-public-key` 默认取配置路径换为 `.pub` 扩展名。不要随待验证的配置一起任意替换信任锚。
 
-分别部署各实例，例如在相应主机使用以下命令。启动前可逐条加 `--check-config` 验证签名和本机材料。`--bootstrap` 仅用于初代、首次建卷。普通重启去掉该参数。
+分别部署各实例，例如在相应主机使用以下命令（除统一二进制 `zerometrics --role ...` 外，也可直接使用源码构建的专用角色二进制 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。启动前可逐条加 `--check-config` 验证签名和本机材料。`--bootstrap` 仅用于初代、首次建卷。普通重启去掉该参数。
 
 ```bash
 "$bin" --config deployment.yaml --role zm-storage --node-id store-a --http-addr 127.0.0.1:9430 --bootstrap

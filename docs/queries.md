@@ -1,12 +1,12 @@
 # 查询分析、取消与资源治理
 
-单机和集群查询入口都支持 PromQL 即时、范围查询以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。查询使用 `read`，诊断与取消需要同一租户的 `operate`。集群可以在另一台 `zm-select` 上查看和取消。
+单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`。集群可以在另一台 `zm-select` 上查看和取消。
 
 ## 找出慢查询
 
 ```bash
 base=http://127.0.0.1:8429
-auth=run/cluster/auth/101.operate.headers
+auth=run/v05/cluster/auth/101.operate.headers
 curl -fsS -H @"$auth" "$base/api/v1/status/queries"
 curl -fsS -H @"$auth" "$base/api/v1/status/usage"
 ```

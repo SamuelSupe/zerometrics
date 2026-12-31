@@ -7,13 +7,13 @@ ZeroMetrics 0.6.0 采用严格无环 6-crate Cargo Workspace，既可打包为�
 | Crate / 模块 | 依赖边界 | 状态与职责 |
 | --- | --- | --- |
 | `crates/zm-promql` | 纯叶 crate（无内部依赖） | 纯 Rust Prometheus 3.17.0 兼容 PromQL 解析/求值、原生直方图与 Remote Read 编解码（零 Go / 零 CGO） |
-| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、SHA-256/bincode 编解码、43×2 Zerolang 原生叶内核 |
+| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、SHA-256/bincode 编解码、61×2 Zerolang 原生叶内核（共 122 个双架构静态验证叶函数） |
 | `crates/zm-storage` | 仅依赖 `zm-core` | 稀疏二级分页 `Head`（`LINK_PAGE = 4096`）、单机分层目录（`TENANTS` + `AUDIT.log` + 分片 `LEDGER.log`/`LEDGER.snap`）、WAL、不可变分段、降采样、OpenDAL 冷层、租户隔离与写入协议解码 |
 | `crates/zm-cluster` | 依赖 `zm-core`、`zm-promql`、`zm-storage` | 签名配置、v6 控制/数据分离分段 WAL、多核 `ShardGroup` 并行管线、CAS Blob Pool + `ZMSN06CS` 轻量清单、惰性槽工作目录、安全水位集群 `RangeCache` 与 4+ 节点部分聚合下推 |
 | `crates/zm-http` | 依赖上述四个 crate | 统一 HTTP/gRPC 查询与元信息层、并发 mTLS 接入、OTLP Collector、单机与集群角色桥接 |
 | 根 crate `zerometrics` | Facade + 二进制入口 | 统一入口 `zerometrics` 与专用角色入口 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops` |
 
-PromQL 由纯 Rust crate `crates/zm-promql` 直接在进程内完成语法解析、静态类型检查、求值、原生直方图算术与 Remote Read 编码，完全移除了 Go 工具链与 CGO 静态库依赖（所有生产二进制含 0 个 Go 运行时符号），并通过了 Prometheus 3.17.0 全量 2,977 项差分语料与 661 项官方合规套件。独立的 Prometheus 进程仅用于测试对照或作为写入客户端。
+PromQL 由纯 Rust crate `crates/zm-promql` 直接在进程内完成语法解析、静态类型检查、求值、原生直方图算术、Start Timestamps、Prometheus 3.x `U__` UTF-8 标签解码、`/api/v1/format_query` 与 `/api/v1/parse_query` 以及 Remote Read 编码，完全移除了 Go 工具链与 CGO 静态库依赖（所有生产二进制含 0 个 Go 运行时符号），实现了 100% Prometheus 3.17.0 默认标准 PromQL 兼容（2,977 项官方差分语料 + 660 项上游合规 0 跳过 + 681 项实时差分 0 失败）。独立的 Prometheus 进程仅用于测试对照或作为写入客户端。
 
 ## 租户和版本边界
 
@@ -85,7 +85,7 @@ HTTP 查询先取得并发许可，再尝试获取匹配当前快照的完整响
 
 每个提交版本同时发布一个时间边界和缓存代号。同一代内，边界只会向后移。按本批最早写入时间减去五秒推进边界，给并发写入的时间差留出余量。只保存所有选择器实际读取的最大时间严格早于边界的结果。负 offset、@ 修饰符、子查询和 smoothed 等都按底层实际读取范围检查。若写入早于此前边界，或字典及元信息发生变化，在同一次提交中切换代号。旧查询晚完成也只能写回旧代号。持有旧快照的读者不会复用在其后产生的结果。
 
-当看板沿相同的步长向前移动，且新旧范围长度相同、重叠至少一半时，可以复用已计算的历史点。新增步通过正常求值流程执行，保留完整回看区间和跨界重置处理。适用范围限于单个明确命名的指标、一个固定窗口的纯浮点范围函数，以及可选的一层分组聚合。允许的语法由 `promql/engine.go` 检查。带有时间修饰、子查询、分辨率变化、结果条数限制或统计参数的请求不做拼接。
+当看板沿相同的步长向前移动，且新旧范围长度相同、重叠至少一半时，可以复用已计算的历史点。新增步通过正常求值流程执行，保留完整回看区间和跨界重置处理。适用范围限于单个明确命名的指标、一个固定窗口的纯浮点范围函数，以及可选的一层分组聚合。允许的语法由 `crates/zm-promql` 的 `can_slide` 检查。带有时间修饰、子查询、分辨率变化、结果条数限制或统计参数的请求不做拼接。
 
 复用前逐条核对结果标签、点数和时间网格。稀疏结果、直方图、警告、提示和组别变化均触发整段求值。原始选择的内存、时序数量及上游样本预算按新旧两次选择的合计上界检查，重合部分重复计入，无法确认在限制内就重新执行完整查询。结果拼接保留参考引擎产生的原始 JSON 时间戳与浮点字符串。`range_cache_hits_total` 仅统计完全命中，`range_cache_shift_hits_total` 单独统计复用重叠范围的请求。
 
@@ -105,7 +105,7 @@ Delta 原始起止时间保留纳秒细节。查询对当前可见区间按时�
 
 读取按时间裁剪。通用 PromQL 路径和降采样共用解码逻辑，纯浮点序列直接解码到时间戳和原始数值位组成的 16 字节对。需要原生直方图、起始时间或 Delta 信息时，仅提升相应序列的数据结构。Delta 只另读所选范围之前的区间和持久化锚点，一次累计同时生成窗口前驱和窗口内样本。
 
-桥接代码保留 Rust 缓冲区直到本次求值结束。超时或客户端取消会设置取消标志，引擎上下文和数据选择都检查标志。并发上限、返回点数、查询选择字节数和进程总内存是不同的约束。部署时要预留 Go 运行时与内存头部、合并、解压和操作系统页缓存。
+纯 Rust 求值引擎直接复用查询缓冲区直到本次求值结束，无跨语言拷贝与桥接开销。超时或客户端取消会设置取消标志，引擎上下文和数据选择都检查标志。并发上限、返回点数、查询选择字节数和进程总内存是不同的约束。部署时要为内存头部、合并、解压和操作系统页缓存预留空间。
 
 ## zerolang 的使用方式
 
@@ -142,7 +142,22 @@ Delta 原始起止时间保留纳秒细节。查询对当前可见区间按时�
 | packed_bins | ARM64、x86_64 等距窗口的分段聚合 | 确认每个窗口都由相同长度的完整区间组成后，直接从压缩列计算各区间的极值或精确整数和。缺口、不完整窗口和非整数求和保留原算法 |
 | events | ARM64、x86_64 浮点计数器及变化点 | 相邻数值按浮点相等或下降比较，按时间顺序枚举事件，重置补偿顺序不变 |
 | accumulate | ARM64、x86_64 分组 sum 和 avg | 每组更新两个独立时间步，各自保留 Neumaier 补偿和原序列顺序。遇到缺点时展开独立计数 |
+| route、rendezvous | ARM64、x86_64 写入口分槽与加权放置 | 批量 XXH3-64 路由哈希与跨架构确定性整数 Q32 得分计算，Rust 施加权重、故障域约束与主机去重 |
+| rw_samples、rw_v2_samples | ARM64、x86_64 Remote Write v1/v2 8 样本快路径 | 校验 protobuf 固定标签与 6 字节时间戳（v2 含 6 字节 Start Timestamp）；任意字段不符时丢弃暂存输出并回退通用解码器 |
+| zip_times、vote | ARM64、x86_64 多副本时间归并与逐位多数投票 | 按原始位型去重与表决，保留 `-0.0`、NaN 载荷与 StaleNaN；时间或编码冲突时交由通用合并处理 |
+| intervals、interval_coverage | ARM64、x86_64 Delta 区间筛选与副本覆盖核验 | 校验非重叠升序纳秒区间并生成选择掩码，以及批量判定各区间计数是否满足读覆盖阈值 |
+| timestamp_dedup、replica_compare | ARM64、x86_64 样本去重边界与副本比对 | 标记相邻时间戳变化并按原始位型校验双副本序列一致性，完整详情与直方图语义仍由 Rust 复核 |
+| histogram_merge、block_diff、archive_filter | ARM64、x86_64 集群直方图增量、修复块比较与冷索引过滤 | 带溢出保护的有符号桶增量累加、16 字节对齐修复块字节差分、以及归档倒排快筛跳过无关索引块 |
+| kahan_sum、linear_regression | ARM64、x86_64 0-ULP PromQL 补偿求和与线性回归 | 4 路锁步 `Point24` Neumaier 求和与 `predict_linear`/`deriv` 回归累积，遇非有限值回退标量处理 |
+| hist_decreased、hist_scale | ARM64、x86_64 原生直方图重置检测与 8 路桶缩放 | 检测对齐桶计数下降，以及乘/除缩放融合零桶检测（零桶未变时直接跳过 `compact()`） |
+| bucket_deltas | ARM64、x86_64 OTLP 稠密直方图桶差分 | 将无符号桶计数转为有符号相邻差分，拒绝任何超出 `i64::MAX` 的溢出计数 |
+| xor_delta_decode、ts_delta_encode | ARM64、x86_64 非规则列编解码 | 相邻变长 XOR 数值解码与不规则时间戳 LEB128 差分编码，尾部与短列由 Rust 处理 |
+| ts_delta_decode、sample_ts_delta | ARM64、x86_64 不规则时间戳前缀和解码与零拷贝编码 | `ts_delta_decode` 并行解码 LEB128 差分并校验单调性；`sample_ts_delta` 按 32 字节步幅直读 `SampleRef` 消除堆拷贝 |
+| welford_var4 | ARM64、x86_64 0-ULP 4 路锁步 Welford+Kahan 方差 | 为 `stdvar_over_time`/`stddev_over_time` 提供与 Prometheus 3.17.0 位级一致的 4 路方差累加 |
+| point24_extrema、point24_clamp、point24_div_scalar | ARM64、x86_64 零拷贝 `Point24` 范围向量算子 | 24 字节步幅直接执行单趟极值与特殊值检测、无分支 IEEE-754 区间夹逼（`clamp`/`clamp_min`/`clamp_max`）与双流水标量除法（`x/k` 与 `k/x`） |
+| postings_union、postings_diff | ARM64、x86_64 有序倒排表 SIMD 并集与差集 | 4×4 SIMD 双调归并与块跳过过滤，加速 `=~` 多值正则合并及 `!=`/`!~` 排除匹配 |
+| ascii_scan、json_safe | ARM64、x86_64 长字节串 ASCII 早退与 JSON 转义快路径 | `ascii_scan` 覆盖 193 字节及以上长输入（与 `ascii` 互补），`json_safe` 在 16 字节起快速判定免转义 JSON 字符串 |
 
-Linux ARM64 和 x86_64 的默认构建各包含 43 个内核。x86_64 在执行 `indexed_expand`、`pack`、`pack_wide`、`unpack`、`unpack_values`、`packed_flags`、`packed_reduce` 和 `packed_bins` 前检测 SSSE3。缺少 SSSE3 时，Rust 处理这 8 项，其余 28 项仍可使用。`--no-zerolang` 关闭全部内核。
+Linux ARM64 和 x86_64 的默认构建各包含 **61 个**静态验证内核（双架构共 122 个叶函数；ARM64 总机器码 12.68 KiB，x86_64 总机器码 14.98 KiB）。x86_64 在执行 `indexed_expand`、`pack`、`pack_wide`、`unpack`、`unpack_values`、`packed_flags`、`packed_reduce` 和 `packed_bins` 前检测 SSSE3；缺少 SSSE3 时，Rust 处理这 8 项，其余 53 项仅依赖基线 x86_64/SSE2 仍可使用。编译期 `--no-default-features` 与运行时 `--no-zerolang` 均会关闭全部内核并切回等价的纯 Rust 路径。
 
-每个输入或输出区最长 4,096 字节。等差检测跨块重叠两条记录。短输入和不在收益范围内的长度走 Rust。分组补偿累加从 64 个时间步起使用跨步处理。分段聚合要求至少 8 个时间步、每步新增 8 到 256 个采样点，且窗口宽度是该点数的整数倍。内核输出由独立 C 宿主和 Rust 行为测试比对。静态验证覆盖执行边界，语义正确性还需要独立样本、错误路径和端到端对照。新的 `route`、`rw_samples`、`zip_times`、`vote`、`intervals`、`intersect` 和既有内核的 ABI 与回退边界见[内核说明](../kernels/intent.md)。
+每个输入或输出区最长 4,096 字节。等差检测跨块重叠两条记录。短输入和不在收益范围内的长度走 Rust。分组补偿累加从 64 个时间步起使用跨步处理。分段聚合要求至少 8 个时间步、每步新增 8 到 256 个采样点，且窗口宽度是该点数的整数倍。内核输出由 7×2 个独立 C 保护页宿主程序和 Rust 行为测试比对。静态验证覆盖执行边界，语义正确性还需要独立样本、错误路径和端到端对照。内核 ABI 与回退边界见[内核说明](../kernels/intent.md)，全量 21 项候选的性能门控筛选矩阵与三路端到端基准实测见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)。

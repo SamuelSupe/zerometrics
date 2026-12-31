@@ -1,4 +1,4 @@
-# 0.5.0 租户与冷热分层运维
+# 0.6.0 租户与冷热分层运维
 
 单机使用一个 HTTP 入口。集群把 Remote Write 和 OTLP 发给 `zm-insert`，PromQL、Remote Read 和租户状态查询发给 `zm-select`。**集群的租户变更走签名发布**。以下单机管理 API 仅适用于单机，不能用来改写集群配置。
 
@@ -28,7 +28,7 @@ auth:
 | scope | 允许的操作 |
 | --- | --- |
 | `write` | Remote Write v1/v2，OTLP Metrics HTTP/gRPC |
-| `read` | 即时与范围查询、Remote Read、元信息、标签、序列和只读兼容探测 |
+| `read` | 即时与范围查询、`/api/v1/format_query` 与 `/api/v1/parse_query`、Remote Read、元信息、标签（含 `U__` UTF-8 解码）、序列和只读兼容探测 |
 | `temporary_read` | 仅在主体和临时授权有效期都匹配时查询 |
 | `operate` | 查看本租户目录、审计和用量，启用、只读、冻结，查看慢查询、取消查询和执行单机检查点 |
 | `platform` | 创建租户、完整更新租户配置、撤销凭据，访问平台指标和集群状态 |
@@ -161,7 +161,7 @@ python3 scripts/tenant_dev.py --dir "$auth" --tenant 404 --epoch 2
 curl -fsS -H @"$auth/404.operate.headers" "$base/api/v1/status/tenant"
 ```
 
-网关模式为源授权单独传入 `x-zm-source-subject`、`x-zm-source-scope`、`x-zm-source-auth-epoch` 和 `x-zm-source-expiry`。恢复目标的初次授权为代次 0。源与目标分别审计。无汇总层时支持在单机与集群之间迁移。含汇总层时仅支持相同部署类型，必须匹配源策略。0.3 租户备份的适用范围见[原生迁移](migration.md)。在同一授权目录下使用不同目标 ID。目标进入 `creating` 后仅按同一摘要与相同目标定义重试。所有目标分片完成字典、路由和对象校验后才开放读取，成功代次为 2。恢复中断时先检查 `data.record.restoring`、权限、空间、凭据和对象后端，再以相同参数重试。不要手工激活、改写目录或替换在线分片映像。
+网关模式为源授权单独传入 `x-zm-source-subject`、`x-zm-source-scope`、`x-zm-source-auth-epoch` 和 `x-zm-source-expiry`。恢复目标的初次授权为代次 0。源与目标分别审计。无汇总层时支持在单机与集群之间迁移。含汇总层时仅支持相同部署类型，必须匹配源策略。历史版本的迁移与兼容性边界见[数据迁移](migration.md)。在同一授权目录下使用不同目标 ID。目标进入 `creating` 后仅按同一摘要与相同目标定义重试。所有目标分片完成字典、路由和对象校验后才开放读取，成功代次为 2。恢复中断时先检查 `data.record.restoring`、权限、空间、凭据和对象后端，再以相同参数重试。不要手工激活、改写目录或替换在线分片映像。
 
 备份包含数据的独立副本。`independent: true` 表示内容独立于原对象，备份卷仍需部署在独立故障域。完整集群备份和隔离恢复见[集群运维](cluster.md#整集群备份与恢复)。
 

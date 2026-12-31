@@ -1,4 +1,4 @@
-# ZeroMetrics 0.5.0 单机运维手册
+# ZeroMetrics 0.6.0 单机运维手册
 
 首次部署使用空卷。鉴权、配额、OpenDAL、在线备份和删除步骤见[租户与冷热分层运维](tenancy.md)。
 
@@ -33,7 +33,7 @@ python3 scripts/tenant_dev.py --tenant 202
 | `query_block_cache_mib` | 2048 | 实例共享的浮点数据页预算，按需增长。长定宽列保留紧凑的 XOR 差值。设为 0 可关闭页复用。淘汰后仍被查询引用的列、哈希表和临时解码内存另计 |
 | `query_result_cache` | `true` | 允许在快照边界内复用完整或重叠的历史范围结果。用 `--no-query-cache` 临时关闭，仍可复用存储页 |
 | `batch_queries` | `true` | 允许在已通过 Prometheus 类型检查的表达式上批量计算浮点窗口。用 `--no-batch-queries` 临时关闭 |
-| `zerolang` | `true` | 支持的构建启用经过验证的内核。临时对照用 `--no-zerolang` |
+| `zerolang` | `true` | Linux ARM64 与 x86_64 默认启用 61 个静态验证内核。临时对照用 `--no-zerolang` |
 | `tenants[].policy.tiers` | `[]` | 按需启用，示例见 [tiers.yaml](../examples/tiers.yaml) |
 
 ### 确认、重试和过载
@@ -99,7 +99,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 - `status/tsdb` 返回字典规模、前 20 个高基数指标和标签、块、WAL、合并积压与存储错误。`status/tiers` 返回每层窗口、最早积压时间、当前任务、按需计算次数和最近失败。
 - `status/queries` 展示最多 100 条活跃查询和最近 100 条慢查询，阈值为 1 秒。支持配置阈值和历史长度，按租户列出脱敏表达式、排队和执行耗时、范围、响应大小与状态。详见[慢查询分析与取消](queries.md)。`status/config` 隐去目录。`status/buildinfo` 分开返回兼容版本和 ZeroMetrics 版本。
-- 检索接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values` 和 `/api/v1/metadata`。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 和 `/api/v1/query_exemplars` 时获得空集合。
+- 检索与辅助接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values`（支持 Prometheus 3.x `U__` UTF-8 编码标签解码）、`/api/v1/metadata`、`/api/v1/format_query` 和 `/api/v1/parse_query`；查询支持 `X-Prometheus-Use-Start-Timestamps: true` 启用 Start Timestamps 语义。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 和 `/api/v1/query_exemplars` 时获得空集合。
 - `POST /api/v1/admin/tsdb/checkpoint` 触发并等待检查点，返回最新检查点编号。仅供维护，不必随每个请求调用。
 
 下表省略指标前缀 `zerometrics_`。`_total` 是进程内计数器。进度值包含恢复的基数，重启后用同一进程的样本数比较。
@@ -117,7 +117,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 对照某条查询时，先在两个进程关闭范围结果缓存，使用同一检查点的独立副本，在其中一个进程加 `--no-batch-queries`。保持表达式、数据版本、时间戳与步长相同。只想测量机器码内核的作用时，保持批量求值开启，仅在一侧设置 `--no-zerolang`。这三个开关互相独立。
 
-0.1.2 新增的批量写入、检查点收集、压缩列分类和聚合、事件检测及跨步求和内核运行在 Linux ARM64。x86_64 沿用四个现有内核，其余使用 Rust 路径。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。0.1.2 沿用 0.1.1 的 WAL 和分段编码。
+0.6.0 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
 
 `batch_fallbacks_total` 只计入已尝试批量求值、随后转回上游引擎的请求。复杂表达式、显式统计请求等可以直接进入上游引擎。页命中按读取的页计数，每个查询可访问多页。小内存部署建议结合容器内存上限、写入尖峰和实际命中率调整页预算，重启后逐渐预热。缓存、并发查询工作区与写入占用应分别预留空间。
 
@@ -134,7 +134,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ## 停机备份与恢复
 
-0.5.0 只接受带租户身份的新卷。WAL 模式和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS` 持有权威租户记录，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
+0.6.0 只接受带租户身份的新卷。WAL 模式和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
 
 1. 暂停上游写入，确认队列排空。请求一次检查点。发送 SIGTERM，等待进程完全退出。
 2. 备份整个数据目录、配置及所用二进制的摘要。检查点、字典和 WAL 有共同的版本边界，仅复制其中一部分不能形成有效备份。保留独立副本。启用对象层时仅复制本地卷无法恢复已淘汰的原始块和汇总，必须保护该快照引用的全部远程对象、对应绑定、凭据与密钥，或另外生成独立租户备份。
