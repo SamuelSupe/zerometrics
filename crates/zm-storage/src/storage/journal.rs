@@ -8,8 +8,143 @@ use std::{
 
 const HEADER: usize = 20;
 pub(super) const MAX_FRAME: usize = 256 * 1024 * 1024;
+const RECOVER_PIPELINE_MIN: u64 = 256 * 1024;
+const RECOVER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const SERIES: [u8; 4] = *b"ZMS3";
 pub const WAL: [u8; 4] = *b"ZMW3";
+
+/// Returns `true` when fault-injection hooks targeting individual journal write/sync
+/// boundaries are armed, so fused multi-op `io_uring` chains fall back to the
+/// step-by-step path and every crash point fires at its exact original boundary.
+#[inline]
+pub(super) fn fault_injection_active() -> bool {
+    #[cfg(feature = "fault-injection")]
+    {
+        std::env::var_os("ZM_TEST_FAIL_SERIES_SYNC").is_some()
+            || matches!(
+                std::env::var("ZM_TEST_KILL_AT").as_deref(),
+                Ok("dictionary_before_sync" | "wal_header" | "wal_before_publish")
+            )
+    }
+    #[cfg(not(feature = "fault-injection"))]
+    {
+        false
+    }
+}
+
+struct PipelinedChunkReader<'a> {
+    file: &'a File,
+    size: u64,
+    next_offset: u64,
+    chunk_bytes: usize,
+    cur: Vec<u8>,
+    pos: usize,
+    in_flight: Option<zm_core::io_uring::PipelinedRead<'a>>,
+    spare: Vec<u8>,
+}
+
+impl<'a> PipelinedChunkReader<'a> {
+    fn new(file: &'a File, size: u64, chunk_bytes: usize) -> std::io::Result<Self> {
+        let mut reader = Self {
+            file,
+            size,
+            next_offset: 0,
+            chunk_bytes,
+            cur: Vec::new(),
+            pos: 0,
+            in_flight: None,
+            spare: Vec::new(),
+        };
+        if size > 0 {
+            let first_len = size.min(chunk_bytes as u64) as usize;
+            let plan = [zm_core::io_uring::OwnedReadPlan {
+                offset: 0,
+                len: first_len,
+            }];
+            let completed = zm_core::io_uring::submit_reads(file, &plan, Vec::new())?.finish()?;
+            reader.cur = completed.into_slab();
+            reader.next_offset = first_len as u64;
+            reader.submit_next()?;
+        }
+        Ok(reader)
+    }
+
+    fn submit_next(&mut self) -> std::io::Result<()> {
+        if self.next_offset >= self.size {
+            return Ok(());
+        }
+        let rem = (self.size - self.next_offset).min(self.chunk_bytes as u64) as usize;
+        let plan = [zm_core::io_uring::OwnedReadPlan {
+            offset: self.next_offset,
+            len: rem,
+        }];
+        let slab = std::mem::take(&mut self.spare);
+        self.in_flight = Some(zm_core::io_uring::submit_reads(self.file, &plan, slab)?);
+        self.next_offset += rem as u64;
+        Ok(())
+    }
+
+    fn refill(&mut self) -> std::io::Result<()> {
+        let prev = std::mem::take(&mut self.cur);
+        self.pos = 0;
+        if let Some(flight) = self.in_flight.take() {
+            let completed = flight.finish()?;
+            self.cur = completed.into_slab();
+            self.spare = prev;
+            self.submit_next()?;
+        } else {
+            self.spare = prev;
+        }
+        Ok(())
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> std::io::Result<()> {
+        while !dst.is_empty() {
+            if self.pos == self.cur.len() {
+                self.refill()?;
+                if self.cur.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading journal",
+                    ));
+                }
+            }
+            let avail = self.cur.len() - self.pos;
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.cur[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+}
+
+enum JournalReader<'a> {
+    Buffered(BufReader<&'a File>),
+    Pipelined(PipelinedChunkReader<'a>),
+}
+
+impl<'a> JournalReader<'a> {
+    fn open(file: &'a File, size: u64) -> std::io::Result<Self> {
+        if zm_core::io_uring::is_active() && size >= RECOVER_PIPELINE_MIN {
+            Ok(Self::Pipelined(PipelinedChunkReader::new(
+                file,
+                size,
+                RECOVER_CHUNK_BYTES,
+            )?))
+        } else {
+            Ok(Self::Buffered(BufReader::with_capacity(1024 * 1024, file)))
+        }
+    }
+
+    #[inline]
+    fn read_exact(&mut self, dst: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::Buffered(r) => r.read_exact(dst),
+            Self::Pipelined(r) => r.read_exact(dst),
+        }
+    }
+}
 
 pub struct RawFrame {
     pub offset: u64,
@@ -128,7 +263,7 @@ impl Journal {
             .open(path)
             .with_context(|| format!("open journal {}", path.display()))?;
         let size = file.metadata()?.len();
-        let mut r = BufReader::with_capacity(1024 * 1024, &file);
+        let mut r = JournalReader::open(&file, size)?;
         let mut length = 0u64;
         let mut frames = 0;
         let mut header = vec![0u8; HEADER + domain.len()];
@@ -197,7 +332,7 @@ impl Journal {
             .open(path)
             .with_context(|| format!("open journal {}", path.display()))?;
         let size = file.metadata()?.len();
-        let mut r = BufReader::with_capacity(1024 * 1024, &file);
+        let mut r = JournalReader::open(&file, size)?;
         let mut length = 0u64;
         let mut frames = 0;
         let mut header = vec![0u8; HEADER + domain.len()];
@@ -257,13 +392,13 @@ impl Journal {
             domain,
         })
     }
-    pub fn append(&mut self, data: &[u8]) -> Result<()> {
+
+    fn encode_header<'a>(&self, data: &[u8], buf: &'a mut [u8; HEADER + 20]) -> Result<&'a [u8]> {
         ensure!(data.len() <= MAX_FRAME, "frame is too large");
         ensure!(
             self.frames <= u32::MAX as u64,
             "journal frame sequence overflow"
         );
-        let mut buf = [0u8; HEADER + 20];
         let header = &mut buf[..HEADER + self.domain.len()];
         header[HEADER..].copy_from_slice(&self.domain);
         header[..4].copy_from_slice(&self.magic);
@@ -272,6 +407,12 @@ impl Journal {
         header[12..16].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
         let crc = checksum(header);
         header[16..20].copy_from_slice(&crc.to_le_bytes());
+        Ok(header)
+    }
+
+    pub fn append(&mut self, data: &[u8]) -> Result<()> {
+        let mut buf = [0u8; HEADER + 20];
+        let header = self.encode_header(data, &mut buf)?;
         #[cfg(feature = "fault-injection")]
         if self.magic == WAL && std::env::var("ZM_TEST_KILL_AT").as_deref() == Ok("wal_header") {
             self.file.write_all(header)?;
@@ -284,6 +425,74 @@ impl Journal {
         }
         self.length += (data.len() + header.len()) as u64;
         self.frames += 1;
+        Ok(())
+    }
+
+    /// Appends a single framed record and durably `fdatasync`s it in one `io_uring_enter`
+    /// (`IORING_OP_WRITEV` + `IOSQE_IO_LINK` -> `IORING_OP_FSYNC(DATASYNC)`).
+    pub fn append_and_sync(&mut self, data: &[u8]) -> Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if fault_injection_active() {
+            self.append(data)?;
+            return self.sync();
+        }
+        let mut buf = [0u8; HEADER + 20];
+        let header = self.encode_header(data, &mut buf)?;
+        if let Err(err) = zm_core::io_uring::writev_all_and_sync(&self.file, header, data, true) {
+            let _ = self.file.set_len(self.length);
+            return Err(err.into());
+        }
+        self.length += (data.len() + header.len()) as u64;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// Strictly ordered 4-op durable commit: appends and `fdatasync`s `defs` strictly before
+    /// appending and `fdatasync`ing `wal` in one `IOSQE_IO_LINK` `io_uring_enter` syscall.
+    pub fn append_pair_synced(
+        defs: &mut Journal,
+        defs_data: &[u8],
+        wal: &mut Journal,
+        wal_data: &[u8],
+    ) -> Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if fault_injection_active() {
+            defs.append(defs_data)?;
+            defs.sync()?;
+            wal.append(wal_data)?;
+            return wal.sync();
+        }
+        let mut defs_buf = [0u8; HEADER + 20];
+        let defs_header = defs.encode_header(defs_data, &mut defs_buf)?;
+        let mut wal_buf = [0u8; HEADER + 20];
+        let wal_header = wal.encode_header(wal_data, &mut wal_buf)?;
+        if let Err(err) = zm_core::io_uring::write_defs_then_wal_synced(
+            &defs.file,
+            defs_header,
+            defs_data,
+            &wal.file,
+            wal_header,
+            wal_data,
+        ) {
+            let _ = defs.file.set_len(defs.length);
+            let _ = wal.file.set_len(wal.length);
+            return Err(err.into());
+        }
+        defs.length += (defs_data.len() + defs_header.len()) as u64;
+        defs.frames += 1;
+        wal.length += (wal_data.len() + wal_header.len()) as u64;
+        wal.frames += 1;
+        Ok(())
+    }
+
+    /// Durably `fdatasync`s `self` strictly before `other` in one linked `io_uring_enter`.
+    pub(super) fn sync_pair_with(&self, other: &Journal) -> Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if fault_injection_active() {
+            self.sync()?;
+            return other.sync();
+        }
+        zm_core::io_uring::fdatasync_ordered_pair(&self.file, &other.file)?;
         Ok(())
     }
     pub(super) fn create_temp(

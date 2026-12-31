@@ -7,7 +7,8 @@
 //! exact shard byte accounting.
 use super::{
     Buffers, COALESCE_GAP, COALESCE_MAX, HitKsIter, Index, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD,
-    Segment, codec, for_each_matching_col, mark_present_raw_page, row, validate_raw_page,
+    PagePlanBuf, Segment, URING_SPAN_MAX, URING_WAVE_MAX_BYTES, URING_WAVE_MAX_SPANS, codec,
+    for_each_matching_col, mark_present_raw_page, row, validate_raw_page,
 };
 use crate::storage::{Stats, floats::Column};
 use anyhow::Result;
@@ -135,6 +136,32 @@ pub(in crate::storage) struct Blocks {
     shard_mask: usize,
     capacity: usize,
 }
+
+enum WaveItem {
+    Hit(Arc<CachedPage>),
+    Miss { read_idx: usize, in_span_off: usize },
+}
+
+#[derive(Default)]
+struct ColdWave {
+    start_plan_idx: usize,
+    end_plan_idx: usize,
+    items: Vec<WaveItem>,
+    read_plans: Vec<zm_core::io_uring::OwnedReadPlan>,
+    miss_count: usize,
+}
+
+impl ColdWave {
+    fn clear(&mut self) {
+        self.start_plan_idx = 0;
+        self.end_plan_idx = 0;
+        self.items.clear();
+        self.read_plans.clear();
+        self.miss_count = 0;
+    }
+}
+
+const MAX_SKIP_HITS_IN_WAVE: usize = 64;
 
 impl Blocks {
     pub(in crate::storage) fn new(mib: usize) -> Self {
@@ -332,6 +359,212 @@ impl Blocks {
         self.visit_pages_inner(seg, ids, lo, hi, buf, stats, check, false, on_page)
     }
 
+    /// Plan a wave of cold cache misses (and any interleaved cache hits in exact plan order)
+    /// starting at `start_idx`. Returns `true` if at least one cold miss was planned.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_cold_wave(
+        &self,
+        seg: &Segment,
+        plan: &PagePlanBuf,
+        start_idx: usize,
+        assume_first_miss: bool,
+        span_max: u64,
+        max_spans: usize,
+        wave_max_bytes: u64,
+        wave: &mut ColdWave,
+    ) -> bool {
+        wave.clear();
+        let total = plan.pages.len();
+        if start_idx >= total {
+            return false;
+        }
+        wave.start_plan_idx = start_idx;
+        let mut wave_bytes = 0u64;
+        // Active coalescing span: (read_idx, span_start, span_end)
+        let mut active_span: Option<(usize, u64, u64)> = None;
+        let mut last_miss_items_len = 0usize;
+        let mut consecutive_hits = 0usize;
+        let mut j = start_idx;
+
+        while j < total {
+            let hit_j = &plan.pages[j];
+            let idx_j = &seg.pages[hit_j.page_idx];
+            let page_len = idx_j.packed as u64;
+
+            // If we have an active span, check whether `j` could still coalesce into it.
+            if let Some((_, span_start, span_end)) = active_span {
+                let gap = idx_j.offset.saturating_sub(span_end);
+                let new_end = idx_j.offset + page_len;
+                let new_span_len = new_end - span_start;
+                if gap > COALESCE_GAP
+                    || new_span_len > span_max
+                    || wave_bytes + new_span_len > wave_max_bytes
+                {
+                    let len = (span_end - span_start) as usize;
+                    wave.read_plans.push(zm_core::io_uring::OwnedReadPlan {
+                        offset: span_start,
+                        len,
+                    });
+                    wave_bytes += len as u64;
+                    active_span = None;
+                    if wave.read_plans.len() >= max_spans || wave_bytes >= wave_max_bytes {
+                        break;
+                    }
+                }
+            }
+
+            let cached = if j == start_idx && assume_first_miss {
+                None
+            } else {
+                self.get((seg.cache_id, idx_j.offset))
+            };
+
+            if let Some(page) = cached {
+                if consecutive_hits >= MAX_SKIP_HITS_IN_WAVE {
+                    break;
+                }
+                consecutive_hits += 1;
+                wave.items.push(WaveItem::Hit(page));
+                j += 1;
+                continue;
+            }
+
+            consecutive_hits = 0;
+            if let Some((read_idx, span_start, ref mut span_end)) = active_span {
+                let in_span_off = (idx_j.offset - span_start) as usize;
+                *span_end = idx_j.offset + page_len;
+                wave.items.push(WaveItem::Miss {
+                    read_idx,
+                    in_span_off,
+                });
+                wave.miss_count += 1;
+                last_miss_items_len = wave.items.len();
+                j += 1;
+            } else {
+                // Start a new span if within wave limits (always accept the very first miss).
+                if !wave.read_plans.is_empty() && wave_bytes + page_len > wave_max_bytes {
+                    break;
+                }
+                let read_idx = wave.read_plans.len();
+                let span_start = idx_j.offset;
+                let span_end = span_start + page_len;
+                active_span = Some((read_idx, span_start, span_end));
+                wave.items.push(WaveItem::Miss {
+                    read_idx,
+                    in_span_off: 0,
+                });
+                wave.miss_count += 1;
+                last_miss_items_len = wave.items.len();
+                j += 1;
+            }
+        }
+
+        if let Some((_, span_start, span_end)) = active_span {
+            wave.read_plans.push(zm_core::io_uring::OwnedReadPlan {
+                offset: span_start,
+                len: (span_end - span_start) as usize,
+            });
+        }
+
+        if wave.miss_count == 0 {
+            wave.clear();
+            return false;
+        }
+        // Drop trailing cache hits after the last cold miss so they are served with `check()?`
+        // in the outer loop or next wave.
+        wave.items.truncate(last_miss_items_len);
+        wave.end_plan_idx = start_idx + last_miss_items_len;
+        true
+    }
+
+    /// Decompress (parallel Rayon outside shard locks when `allow_parallel`), install in cache,
+    /// and deliver every page in `wave` in exact plan order.
+    #[allow(clippy::too_many_arguments)]
+    fn process_wave<'s>(
+        &self,
+        seg: &Segment,
+        plan: &PagePlanBuf,
+        wave: &ColdWave,
+        span_bytes: impl Fn(usize) -> &'s [u8] + Sync,
+        stats: &Stats,
+        allow_parallel: bool,
+        on_page: &mut impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        let parallel_min = if seg.is_zstd() { 4 } else { 8 };
+        if allow_parallel && wave.miss_count >= parallel_min {
+            let miss_positions: Vec<(usize, usize, usize)> = wave
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(offset_idx, item)| match *item {
+                    WaveItem::Miss {
+                        read_idx,
+                        in_span_off,
+                    } => Some((offset_idx, read_idx, in_span_off)),
+                    WaveItem::Hit(_) => None,
+                })
+                .collect();
+            let decoded: Vec<(usize, Arc<CachedPage>)> = miss_positions
+                .into_par_iter()
+                .map(
+                    |(offset_idx, read_idx, in_span_off)| -> Result<(usize, Arc<CachedPage>)> {
+                        let hit_m = &plan.pages[wave.start_plan_idx + offset_idx];
+                        let idx_m = &seg.pages[hit_m.page_idx];
+                        let packed =
+                            &span_bytes(read_idx)[in_span_off..in_span_off + idx_m.packed as usize];
+                        let mut raw = Vec::new();
+                        seg.decompress_page(idx_m, packed, &mut raw)?;
+                        let page = Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
+                        Ok((offset_idx, page))
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+            let mut dec_iter = decoded.into_iter();
+            for (offset_idx, item) in wave.items.iter().enumerate() {
+                let hit_m = &plan.pages[wave.start_plan_idx + offset_idx];
+                let idx_m = &seg.pages[hit_m.page_idx];
+                let page = match item {
+                    WaveItem::Hit(hit) => {
+                        stats.query_block_hits.fetch_add(1, Relaxed);
+                        hit.clone()
+                    }
+                    WaveItem::Miss { .. } => {
+                        let (idx_check, p) = dec_iter.next().expect("decoded miss count");
+                        debug_assert_eq!(idx_check, offset_idx);
+                        stats.query_block_misses.fetch_add(1, Relaxed);
+                        self.insert_page((seg.cache_id, idx_m.offset), p)
+                    }
+                };
+                on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+            }
+        } else {
+            for (offset_idx, item) in wave.items.iter().enumerate() {
+                let hit_m = &plan.pages[wave.start_plan_idx + offset_idx];
+                let idx_m = &seg.pages[hit_m.page_idx];
+                let page = match item {
+                    WaveItem::Hit(hit) => {
+                        stats.query_block_hits.fetch_add(1, Relaxed);
+                        hit.clone()
+                    }
+                    WaveItem::Miss {
+                        read_idx,
+                        in_span_off,
+                    } => {
+                        let packed = &span_bytes(*read_idx)
+                            [*in_span_off..*in_span_off + idx_m.packed as usize];
+                        let mut raw = Vec::new();
+                        seg.decompress_page(idx_m, packed, &mut raw)?;
+                        let p = Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
+                        stats.query_block_misses.fetch_add(1, Relaxed);
+                        self.insert_page((seg.cache_id, idx_m.offset), p)
+                    }
+                };
+                on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit_pages_inner(
         &self,
@@ -352,8 +585,11 @@ impl Blocks {
             if total == 0 {
                 return Ok(());
             }
-            let local = seg.local();
+            let local_file = seg.local_file();
+            let uring_active = local_file.is_some() && zm_core::io_uring::is_active();
             let mut prefetched_through = 0usize;
+            let mut wave_cur = ColdWave::default();
+            let mut wave_next = ColdWave::default();
             let mut i = 0usize;
             while i < total {
                 check()?;
@@ -366,7 +602,7 @@ impl Blocks {
                     i += 1;
                     continue;
                 }
-                if !local {
+                let Some(file) = local_file else {
                     seg.read_remote_packed(
                         hit_i.page_idx,
                         idx_i,
@@ -381,113 +617,139 @@ impl Blocks {
                     on_page(&page, idx_i, plan.iter_ks(hit_i), plan.ks_len(hit_i))?;
                     i += 1;
                     continue;
+                };
+
+                // Local cache miss at `i`.
+                if uring_active {
+                    // Wave 0 caps at <= 2 MiB per span & total so large contiguous scans start
+                    // Rayon decompression after the first 2 MiB while Wave 1 (2–4 MiB) is in-flight.
+                    let planned = self.plan_cold_wave(
+                        seg,
+                        &plan,
+                        i,
+                        true,
+                        URING_SPAN_MAX,
+                        URING_WAVE_MAX_SPANS,
+                        URING_SPAN_MAX,
+                        &mut wave_cur,
+                    );
+                    debug_assert!(planned);
+                    if wave_cur.read_plans.len() >= 2 || wave_cur.end_plan_idx < total {
+                        let mut slab_a = std::mem::take(&mut buf.io_buf);
+                        let mut slab_b = std::mem::take(&mut buf.io_buf_next);
+                        let wave_res = (|| -> Result<usize> {
+                            let mut completed = zm_core::io_uring::submit_reads(
+                                file,
+                                &wave_cur.read_plans,
+                                std::mem::take(&mut slab_a),
+                            )?
+                            .finish()?;
+                            loop {
+                                let next_start = wave_cur.end_plan_idx;
+                                let has_next = if next_start < total {
+                                    self.plan_cold_wave(
+                                        seg,
+                                        &plan,
+                                        next_start,
+                                        false,
+                                        URING_SPAN_MAX,
+                                        URING_WAVE_MAX_SPANS,
+                                        URING_WAVE_MAX_BYTES,
+                                        &mut wave_next,
+                                    )
+                                } else {
+                                    false
+                                };
+                                let next_flight = if has_next {
+                                    let flight = zm_core::io_uring::submit_reads(
+                                        file,
+                                        &wave_next.read_plans,
+                                        std::mem::take(&mut slab_b),
+                                    )?;
+                                    // Issue batched fadvise only beyond the already-submitted wave.
+                                    if wave_next.end_plan_idx < total
+                                        && wave_next.end_plan_idx >= prefetched_through
+                                    {
+                                        prefetched_through = seg.prefetch_plan(
+                                            &plan,
+                                            wave_next.end_plan_idx,
+                                            COALESCE_MAX * 2,
+                                        );
+                                    }
+                                    Some(flight)
+                                } else {
+                                    None
+                                };
+
+                                self.process_wave(
+                                    seg,
+                                    &plan,
+                                    &wave_cur,
+                                    |span_idx| completed.slice(span_idx),
+                                    stats,
+                                    allow_parallel,
+                                    &mut on_page,
+                                )?;
+
+                                let recycled = completed.into_slab();
+                                let done_through = wave_cur.end_plan_idx;
+                                let Some(flight) = next_flight else {
+                                    slab_a = recycled;
+                                    return Ok(done_through);
+                                };
+
+                                if let Err(err) = check() {
+                                    slab_b = flight.take_slab();
+                                    slab_a = recycled;
+                                    return Err(err);
+                                }
+
+                                completed = flight.finish()?;
+                                slab_b = recycled;
+                                std::mem::swap(&mut wave_cur, &mut wave_next);
+                            }
+                        })();
+                        if slab_a.capacity() > buf.io_buf.capacity() {
+                            buf.io_buf = slab_a;
+                        }
+                        if slab_b.capacity() > buf.io_buf_next.capacity() {
+                            buf.io_buf_next = slab_b;
+                        }
+                        i = wave_res?;
+                        continue;
+                    }
+                } else {
+                    // POSIX path: coalesce single span (gap <= 64 KiB, span <= 4 MiB).
+                    let planned = self.plan_cold_wave(
+                        seg,
+                        &plan,
+                        i,
+                        true,
+                        COALESCE_MAX,
+                        1,
+                        COALESCE_MAX,
+                        &mut wave_cur,
+                    );
+                    debug_assert!(planned);
                 }
 
-                // Local cache miss at `i`: coalesce nearby cold pages (gap <= 64 KiB, span <= 4 MiB).
-                let span_start = idx_i.offset;
-                let mut span_end = span_start + idx_i.packed as u64;
-                buf.cached_scratch.clear();
-                buf.cached_scratch.push(None);
-                let mut miss_count = 1usize;
-                let mut j = i + 1;
-                let mut last_miss_j = j;
-                while j < total {
-                    let hit_j = &plan.pages[j];
-                    let idx_j = &seg.pages[hit_j.page_idx];
-                    let gap = idx_j.offset.saturating_sub(span_end);
-                    let new_end = idx_j.offset + idx_j.packed as u64;
-                    if gap > COALESCE_GAP || new_end - span_start > COALESCE_MAX {
-                        break;
-                    }
-                    if let Some(cached) = self.get((seg.cache_id, idx_j.offset)) {
-                        buf.cached_scratch.push(Some(cached));
-                    } else {
-                        buf.cached_scratch.push(None);
-                        miss_count += 1;
-                        span_end = new_end;
-                        last_miss_j = j + 1;
-                    }
-                    j += 1;
-                }
-                // Drop any trailing cache hits so they're handled cleanly on the next iteration.
-                buf.cached_scratch.truncate(last_miss_j - i);
-                j = last_miss_j;
-
-                // Issue advisory POSIX_FADV_WILLNEED ahead for upcoming cold spans.
+                let j = wave_cur.end_plan_idx;
                 if j < total && j >= prefetched_through {
-                    seg.prefetch_plan(&plan, j, COALESCE_MAX * 2);
-                    prefetched_through = (j + 16).min(total);
+                    prefetched_through = seg.prefetch_plan(&plan, j, COALESCE_MAX * 2);
                 }
-
-                let span_len = (span_end - span_start) as usize;
-                buf.io_buf.resize(span_len, 0);
-                seg.read_local_range(span_start, &mut buf.io_buf[..span_len])?;
-
-                // Decompress & CRC-verify multi-page cold spans in parallel outside all locks.
-                let mut cached_slots = std::mem::take(&mut buf.cached_scratch);
-                let iter_res = (|| -> Result<()> {
-                    let parallel_min = if seg.is_zstd() { 4 } else { 8 };
-                    if allow_parallel && miss_count >= parallel_min {
-                        let io_slice = &buf.io_buf[..span_len];
-                        let miss_indices: Vec<usize> = cached_slots
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(offset_idx, slot)| slot.is_none().then_some(offset_idx))
-                            .collect();
-                        let decoded: Vec<(usize, Arc<CachedPage>)> = miss_indices
-                            .into_par_iter()
-                            .map(|offset_idx| -> Result<(usize, Arc<CachedPage>)> {
-                                let hit_m = &plan.pages[i + offset_idx];
-                                let idx_m = &seg.pages[hit_m.page_idx];
-                                let off = (idx_m.offset - span_start) as usize;
-                                let packed = &io_slice[off..off + idx_m.packed as usize];
-                                let mut raw = Vec::new();
-                                seg.decompress_page(idx_m, packed, &mut raw)?;
-                                let page =
-                                    Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
-                                Ok((offset_idx, page))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        // Install newly decompressed pages into Blocks sequentially & deliver in order.
-                        let mut dec_iter = decoded.into_iter().peekable();
-                        for (offset_idx, slot) in cached_slots.iter_mut().enumerate() {
-                            let hit_m = &plan.pages[i + offset_idx];
-                            let idx_m = &seg.pages[hit_m.page_idx];
-                            let page = if let Some(hit) = slot.as_ref() {
-                                stats.query_block_hits.fetch_add(1, Relaxed);
-                                hit.clone()
-                            } else {
-                                let (idx_check, p) = dec_iter.next().expect("decoded miss count");
-                                debug_assert_eq!(idx_check, offset_idx);
-                                stats.query_block_misses.fetch_add(1, Relaxed);
-                                self.insert_page((seg.cache_id, idx_m.offset), p)
-                            };
-                            on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
-                        }
-                    } else {
-                        for (offset_idx, slot) in cached_slots.iter().enumerate() {
-                            let hit_m = &plan.pages[i + offset_idx];
-                            let idx_m = &seg.pages[hit_m.page_idx];
-                            let page = if let Some(hit) = slot {
-                                stats.query_block_hits.fetch_add(1, Relaxed);
-                                hit.clone()
-                            } else {
-                                let off = (idx_m.offset - span_start) as usize;
-                                let packed = &buf.io_buf[off..off + idx_m.packed as usize];
-                                let mut raw = Vec::new();
-                                seg.decompress_page(idx_m, packed, &mut raw)?;
-                                let p =
-                                    Arc::new(CachedPage::new(raw.into_boxed_slice(), idx_m.kind)?);
-                                stats.query_block_misses.fetch_add(1, Relaxed);
-                                self.insert_page((seg.cache_id, idx_m.offset), p)
-                            };
-                            on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
-                        }
-                    }
-                    Ok(())
-                })();
-                buf.cached_scratch = cached_slots;
-                iter_res?;
+                let span = wave_cur.read_plans[0];
+                buf.io_buf.resize(span.len, 0);
+                seg.read_local_range(span.offset, &mut buf.io_buf[..span.len])?;
+                let io_slice = &buf.io_buf[..span.len];
+                self.process_wave(
+                    seg,
+                    &plan,
+                    &wave_cur,
+                    |_| io_slice,
+                    stats,
+                    allow_parallel,
+                    &mut on_page,
+                )?;
                 i = j;
             }
             Ok(())

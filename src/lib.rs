@@ -8,7 +8,7 @@
 //! - `zm-http`: Unified HTTP/gRPC server, mTLS transport, OTLP collector, and cluster runtime bridge
 
 pub use zm_cluster::{cluster, query};
-pub use zm_core::{catalog, codec, delta, history, kernel, model, wire};
+pub use zm_core::{catalog, codec, delta, history, io_uring, kernel, model, wire};
 pub use zm_http::http;
 pub use zm_storage::{config, ingest, storage, tenant};
 
@@ -39,6 +39,32 @@ pub mod runtime {
         // Keep the same explicit provider as the tonic mesh.
         #[allow(deprecated)]
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    }
+
+    /// Configures the process-wide I/O engine with precedence:
+    /// CLI `--io-engine` > explicit YAML `io_engine` > `ZM_IO_ENGINE` env > default `auto`.
+    pub fn init_io_engine(
+        cli_override: Option<zm_core::io_uring::IoEngine>,
+        cfg_engine: Option<(zm_core::io_uring::IoEngine, bool)>,
+    ) -> anyhow::Result<zm_core::io_uring::IoEngine> {
+        if let Some(engine) = cli_override {
+            zm_core::io_uring::configure(engine).map_err(anyhow::Error::msg)?;
+            return Ok(engine);
+        }
+        if let Some((engine, explicit)) = cfg_engine
+            && (explicit || engine != zm_core::io_uring::IoEngine::Auto)
+        {
+            zm_core::io_uring::configure(engine).map_err(anyhow::Error::msg)?;
+            return Ok(engine);
+        }
+        let has_env = std::env::var_os("ZM_IO_ENGINE").is_some_and(|v| !v.is_empty());
+        if has_env {
+            let _ = zm_core::io_uring::is_active();
+            return Ok(zm_core::io_uring::mode());
+        }
+        zm_core::io_uring::configure(zm_core::io_uring::IoEngine::Auto)
+            .map_err(anyhow::Error::msg)?;
+        Ok(zm_core::io_uring::IoEngine::Auto)
     }
 
     pub async fn terminate() {

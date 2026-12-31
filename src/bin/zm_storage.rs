@@ -5,8 +5,28 @@ use std::{net::SocketAddr, path::PathBuf};
 use zerometrics::{
     cluster::{AdminArgs, Args, Mode, Options},
     config::WalMode,
-    http, kernel, runtime,
+    http,
+    io_uring::IoEngine,
+    kernel, runtime,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum IoEngineArg {
+    Auto,
+    #[value(alias = "io_uring", alias = "io-uring")]
+    Uring,
+    Posix,
+}
+
+impl From<IoEngineArg> for IoEngine {
+    fn from(arg: IoEngineArg) -> Self {
+        match arg {
+            IoEngineArg::Auto => IoEngine::Auto,
+            IoEngineArg::Uring => IoEngine::Uring,
+            IoEngineArg::Posix => IoEngine::Posix,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -30,6 +50,9 @@ struct Cli {
     /// Override WAL sync mode.
     #[arg(long, value_enum)]
     wal: Option<WalMode>,
+    /// Storage I/O engine (`auto`: Linux io_uring with POSIX fallback; `uring`: require io_uring; `posix`).
+    #[arg(long, value_enum)]
+    io_engine: Option<IoEngineArg>,
     /// Initialize a new, empty volume using the initial routing table.
     #[arg(long, conflicts_with = "join")]
     bootstrap: bool,
@@ -58,6 +81,9 @@ async fn main() -> Result<()> {
     runtime::init_default();
     let cli = Cli::parse();
     kernel::set_enabled(!cli.no_zerolang);
+    if !cli.check_config {
+        runtime::init_io_engine(cli.io_engine.map(Into::into), None)?;
+    }
     let mut operation = AdminArgs::default();
     operation.config_public_key = cli.config_public_key;
     let args = Args {

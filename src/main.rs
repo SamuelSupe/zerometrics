@@ -3,8 +3,28 @@ use clap::Parser;
 use std::{net::SocketAddr, path::PathBuf};
 use zerometrics::{
     config::{Config, SegmentCompression, VerifySegments, WalMode},
-    http, kernel, runtime,
+    http,
+    io_uring::IoEngine,
+    kernel, runtime,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum IoEngineArg {
+    Auto,
+    #[value(alias = "io_uring", alias = "io-uring")]
+    Uring,
+    Posix,
+}
+
+impl From<IoEngineArg> for IoEngine {
+    fn from(arg: IoEngineArg) -> Self {
+        match arg {
+            IoEngineArg::Auto => IoEngine::Auto,
+            IoEngineArg::Uring => IoEngine::Uring,
+            IoEngineArg::Posix => IoEngine::Posix,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -22,6 +42,9 @@ struct Cli {
     grpc_addr: Option<SocketAddr>,
     #[arg(long, value_enum)]
     wal: Option<WalMode>,
+    /// Storage I/O engine (`auto`: Linux io_uring with POSIX fallback; `uring`: require io_uring; `posix`).
+    #[arg(long, value_enum)]
+    io_engine: Option<IoEngineArg>,
     /// Segment startup verification depth (`full` checks all pages; `index` checks footers/indices and verifies pages on read).
     #[arg(long, value_enum)]
     verify_segments: Option<VerifySegments>,
@@ -56,6 +79,9 @@ async fn main() -> Result<()> {
             "use cluster policy and resources to configure all replicas together"
         );
         kernel::set_enabled(!cli.no_zerolang);
+        if !cli.check_config {
+            runtime::init_io_engine(cli.io_engine.map(Into::into), None)?;
+        }
         let opts = zerometrics::cluster::Options {
             wal: cli.wal,
             path: cli.config.unwrap_or_default(),
@@ -67,10 +93,10 @@ async fn main() -> Result<()> {
         };
         return http::run_cluster(cli.cluster, opts, runtime::terminate()).await;
     }
-    let mut cfg = if let Some(path) = cli.config {
-        Config::load(&path)?
+    let (mut cfg, io_engine_set) = if let Some(path) = cli.config {
+        Config::load_checked(&path)?
     } else {
-        Config::default()
+        (Config::default(), false)
     };
     if let Some(path) = cli.data_dir {
         cfg.data_dir = path;
@@ -83,6 +109,9 @@ async fn main() -> Result<()> {
     }
     if let Some(w) = cli.wal {
         cfg.wal = w;
+    }
+    if let Some(e) = cli.io_engine {
+        cfg.io_engine = e.into();
     }
     if let Some(v) = cli.verify_segments {
         cfg.verify_segments = v;
@@ -112,5 +141,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     kernel::set_enabled(cfg.zerolang);
+    cfg.io_engine = runtime::init_io_engine(
+        cli.io_engine.map(Into::into),
+        Some((cfg.io_engine, io_engine_set)),
+    )?;
     http::standalone(cfg, runtime::terminate()).await
 }

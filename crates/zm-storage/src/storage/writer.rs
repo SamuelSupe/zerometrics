@@ -151,15 +151,16 @@ fn record_sync(core: &Core, through: u64, start: Instant) {
 pub(super) fn flush_one(core: &Core, task: Flush, previous: &mut Instant) -> Result<()> {
     let start = Instant::now();
     if let Some(defs) = &task.defs {
-        defs.sync_data()
-            .map_err(|e| anyhow::Error::new(e).context("periodic dictionary sync failed"))?;
+        zm_core::io_uring::fdatasync_ordered_pair(defs, &task.file)
+            .map_err(|e| anyhow::Error::new(e).context("periodic dictionary/WAL sync failed"))?;
         core.stats
             .defs_durable
             .fetch_max(task.defs_through, Release);
+    } else {
+        task.file
+            .sync_data()
+            .map_err(|e| anyhow::Error::new(e).context("periodic WAL sync failed"))?;
     }
-    task.file
-        .sync_data()
-        .map_err(|e| anyhow::Error::new(e).context("periodic WAL sync failed"))?;
     record_sync(core, task.through, start);
     let gap = previous.elapsed().as_nanos() as u64;
     core.stats.wal_periodic_gap_ns.store(gap, Relaxed);
@@ -240,7 +241,22 @@ impl Writer {
     }
 
     pub(super) fn sync(&mut self) -> Result<()> {
-        if self.defs_synced < self.defs.length {
+        let need_defs = self.defs_synced < self.defs.length;
+        let need_wal = self.core.stats.durable.load(Relaxed) < self.submitted;
+        if need_defs && need_wal && !super::journal::fault_injection_active() {
+            let start = Instant::now();
+            self.defs.sync_pair_with(&self.wal)?;
+            self.core
+                .stats
+                .defs_durable
+                .fetch_max(self.defs.length, Release);
+            self.defs_synced = self.defs.length;
+            record_sync(&self.core, self.submitted, start);
+            self.synced = self.submitted;
+            self.last_sync = Instant::now();
+            return Ok(());
+        }
+        if need_defs {
             self.defs.sync()?;
             self.core
                 .stats
@@ -248,7 +264,7 @@ impl Writer {
                 .fetch_max(self.defs.length, Release);
             self.defs_synced = self.defs.length;
         }
-        if self.core.stats.durable.load(Relaxed) >= self.submitted {
+        if !need_wal {
             return Ok(());
         }
         let start = Instant::now();
@@ -806,42 +822,104 @@ impl Writer {
         } else {
             Vec::new()
         };
-        if !self.definitions.is_empty() {
-            // WAL rows are references. Write definitions to series.log strictly before
-            // WAL append. In wal: sync mode, fdatasync per batch; in wal: async mode,
-            // group-commit fdatasync(series.log) strictly before each periodic/rotation WAL flush.
-            dictionary::append(
-                &mut self.defs,
-                &self.definitions,
-                !REPLICATED || self.indexed,
-            )?;
-            #[cfg(feature = "fault-injection")]
-            super::crash_at("dictionary_before_sync");
-            if !REPLICATED && core.config.wal == WalMode::Sync {
-                self.defs.sync()?;
-                core.stats.defs_durable.fetch_max(self.defs.length, Release);
-                self.defs_synced = self.defs.length;
-            }
-        }
         let new_points = inserted != 0;
-        if REPLICATED {
-            // Application advances the visible count. Only the volume's
-            // WAL owner knows which prefix has reached durable storage.
-            self.submitted += inserted;
-        } else if new_points {
+        let fused_sync = !REPLICATED
+            && core.config.wal == WalMode::Sync
+            && !super::journal::fault_injection_active();
+        if fused_sync
+            && self.definitions.is_empty()
+            && new_points
+            && self.defs_synced == self.defs.length
+        {
+            // 99% steady-state sync commit: single linked WRITEV(wal) -> FSYNC_DATASYNC(wal).
             let frame = self.records.frame();
             let before = self.wal.length;
-            self.wal.append(frame)?;
+            let start = Instant::now();
+            self.wal.append_and_sync(frame)?;
             self.core
                 .stats
                 .wal_appended
                 .fetch_add(self.wal.length - before, Relaxed);
             self.submitted += inserted;
-            if core.config.wal == WalMode::Sync {
-                self.sync()?;
+            record_sync(&self.core, self.submitted, start);
+            self.synced = self.submitted;
+            self.last_sync = Instant::now();
+        } else if fused_sync
+            && !self.definitions.is_empty()
+            && let Some(defs_frame) = dictionary::encode_single_frame(&self.definitions, true)?
+        {
+            if new_points {
+                // Single 4-op IOSQE_IO_LINK chain:
+                // WRITEV(defs) -> FSYNC_DATASYNC(defs) -> WRITEV(wal) -> FSYNC_DATASYNC(wal).
+                let wal_frame = self.records.frame();
+                let wal_before = self.wal.length;
+                let start = Instant::now();
+                Journal::append_pair_synced(&mut self.defs, &defs_frame, &mut self.wal, wal_frame)?;
+                core.stats.defs_durable.fetch_max(self.defs.length, Release);
+                self.defs_synced = self.defs.length;
+                self.core
+                    .stats
+                    .wal_appended
+                    .fetch_add(self.wal.length - wal_before, Relaxed);
+                self.submitted += inserted;
+                record_sync(&self.core, self.submitted, start);
+                self.synced = self.submitted;
+                self.last_sync = Instant::now();
+            } else {
+                self.defs.append_and_sync(&defs_frame)?;
+                core.stats.defs_durable.fetch_max(self.defs.length, Release);
+                self.defs_synced = self.defs.length;
             }
-            #[cfg(feature = "fault-injection")]
-            super::crash_at("wal_before_publish");
+        } else {
+            if !self.definitions.is_empty() {
+                // WAL rows are references. Write definitions to series.log strictly before
+                // WAL append. In wal: sync mode, fdatasync per batch; in wal: async mode,
+                // group-commit fdatasync(series.log) strictly before each periodic/rotation WAL flush.
+                dictionary::append(
+                    &mut self.defs,
+                    &self.definitions,
+                    !REPLICATED || self.indexed,
+                )?;
+                #[cfg(feature = "fault-injection")]
+                super::crash_at("dictionary_before_sync");
+                if !REPLICATED && core.config.wal == WalMode::Sync {
+                    self.defs.sync()?;
+                    core.stats.defs_durable.fetch_max(self.defs.length, Release);
+                    self.defs_synced = self.defs.length;
+                }
+            }
+            if REPLICATED {
+                // Application advances the visible count. Only the volume's
+                // WAL owner knows which prefix has reached durable storage.
+                self.submitted += inserted;
+            } else if new_points {
+                let frame = self.records.frame();
+                let before = self.wal.length;
+                if fused_sync && self.defs_synced == self.defs.length {
+                    let start = Instant::now();
+                    self.wal.append_and_sync(frame)?;
+                    self.core
+                        .stats
+                        .wal_appended
+                        .fetch_add(self.wal.length - before, Relaxed);
+                    self.submitted += inserted;
+                    record_sync(&self.core, self.submitted, start);
+                    self.synced = self.submitted;
+                    self.last_sync = Instant::now();
+                } else {
+                    self.wal.append(frame)?;
+                    self.core
+                        .stats
+                        .wal_appended
+                        .fetch_add(self.wal.length - before, Relaxed);
+                    self.submitted += inserted;
+                    if core.config.wal == WalMode::Sync {
+                        self.sync()?;
+                    }
+                    #[cfg(feature = "fault-injection")]
+                    super::crash_at("wal_before_publish");
+                }
+            }
         }
         if new_points || !self.definitions.is_empty() {
             Self::publish_commit::<REPLICATED>(

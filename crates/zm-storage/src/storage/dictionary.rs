@@ -51,12 +51,28 @@ fn zstd_compress_frame(raw: &[u8], level: i32) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn append_chunk(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
+/// Encodes a single `<= MAX_PACKED_INPUT` dictionary payload into its on-disk journal frame
+/// (Zstd-1 compressed when `indexed` and smaller than `raw`). Returns `Ok(None)` when `indexed`
+/// and `raw.len() > MAX_PACKED_INPUT` so callers split across multiple frames.
+pub(super) fn encode_single_frame<'a>(
+    raw: &'a [u8],
+    indexed: bool,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    if indexed && raw.len() > MAX_PACKED_INPUT {
+        return Ok(None);
+    }
     if indexed && (256..=MAX_PACKED_INPUT).contains(&raw.len()) {
         let packed = zstd_compress_frame(raw, 1)?;
         if packed.len() < raw.len() {
-            return log.append(&packed);
+            return Ok(Some(std::borrow::Cow::Owned(packed)));
         }
+    }
+    Ok(Some(std::borrow::Cow::Borrowed(raw)))
+}
+
+fn append_chunk(log: &mut Journal, raw: &[u8], indexed: bool) -> Result<()> {
+    if let Some(frame) = encode_single_frame(raw, indexed)? {
+        return log.append(&frame);
     }
     log.append(raw)
 }

@@ -1125,3 +1125,587 @@ fn bench_zmps0003_highcard_cold_open_timing() {
         idx_bytes as f64 / 1048576.0,
     );
 }
+
+static IO_URING_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+struct RestoreIoEngine;
+impl Drop for RestoreIoEngine {
+    fn drop(&mut self) {
+        let _ = crate::io_uring::configure(crate::io_uring::IoEngine::Auto);
+    }
+}
+
+#[tokio::test]
+async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_parity() {
+    let _lock = IO_URING_TEST_LOCK.lock().await;
+    let _restore = RestoreIoEngine;
+    let uring_supported = crate::io_uring::configure(crate::io_uring::IoEngine::Uring).is_ok();
+    #[cfg(target_os = "linux")]
+    if uring_supported {
+        assert!(crate::io_uring::is_active());
+    }
+
+    // 1. Build a multi-wave > 4.5 MiB local segment (high-entropy values so pages stay ~128 KiB
+    //    even after LZ4 compression, yielding >= 36 pages spanning > 4.5 MiB on disk).
+    let dir = tempfile::tempdir().unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let total_series = 512u32;
+    let pts_per_series = 1400i64;
+    let part = segment::generate(dir.path(), "uring-multiwave.zms".into(), 0, |out| {
+        for sid in 0..total_series {
+            let pts: Vec<_> = (0..pts_per_series)
+                .map(|k| {
+                    let mut x = (sid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ (k as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x ^= x >> 30;
+                    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x ^= x >> 27;
+                    let val = f64::from_bits(0x3ff0_0000_0000_0000 | (x & 0x000f_ffff_ffff_ffff));
+                    SampleRef::float(base_ts + k * 15_000, val)
+                })
+                .collect();
+            out.add(sid, &pts)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let seg = segment::Segment::open(dir.path(), part).unwrap();
+    assert!(
+        seg.part.size > 4 * 1024 * 1024,
+        "segment must exceed 4 MiB to exercise multi-wave double buffering, got {}",
+        seg.part.size
+    );
+    assert!(
+        seg.pages.len() >= 24,
+        "expected >= 24 pages, got {}",
+        seg.pages.len()
+    );
+
+    let all_ids: Vec<u32> = (0..total_series).collect();
+    // Pick scattered series spanning >= 6 non-adjacent pages (gaps > 64 KiB) to test multi-span waves.
+    let scattered_ids: Vec<u32> = seg
+        .pages
+        .iter()
+        .step_by(3)
+        .map(|p| p.first)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(scattered_ids.len() >= 6);
+
+    // Helper that exercises Blocks::visit_pages (cold full scan, mixed warm/cold scattered scan,
+    // visit_pages_seq), Segment::walk_coalesced, and Segment::verify, returning digests & buffers.
+    let run_segment_suite = |seg: &segment::Segment| -> (
+        Vec<u64>,
+        Vec<u64>,
+        Vec<Vec<crate::model::Point>>,
+        usize,
+        usize,
+    ) {
+        let stats = Stats::default();
+        let blocks = segment::cache::Blocks::new(64);
+        let mut buf = segment::Buffers::default();
+
+        // A. Cold full scan via Blocks::visit_pages (> 4.5 MiB -> Wave 0 + Wave 1 + Wave 2+).
+        let mut full_order = Vec::new();
+        blocks
+            .visit_pages(
+                seg,
+                &all_ids,
+                i64::MIN,
+                i64::MAX,
+                &mut buf,
+                &stats,
+                &|| Ok(()),
+                |page, idx, _ks, ks_len| {
+                    full_order.push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let cap_a = buf.io_buf.capacity();
+        let cap_b = buf.io_buf_next.capacity();
+
+        // B. Mixed warm/cold scattered scan on a fresh cache where every 2nd scattered page is pre-warmed.
+        let mixed_blocks = segment::cache::Blocks::new(64);
+        let warm_ids: Vec<u32> = scattered_ids.iter().step_by(2).copied().collect();
+        mixed_blocks
+            .visit_pages(
+                seg,
+                &warm_ids,
+                i64::MIN,
+                i64::MAX,
+                &mut buf,
+                &stats,
+                &|| Ok(()),
+                |_page, _idx, _ks, _ks_len| Ok(()),
+            )
+            .unwrap();
+        let mut mixed_order = Vec::new();
+        mixed_blocks
+            .visit_pages(
+                seg,
+                &scattered_ids,
+                i64::MIN,
+                i64::MAX,
+                &mut buf,
+                &stats,
+                &|| Ok(()),
+                |page, idx, _ks, ks_len| {
+                    mixed_order
+                        .push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        // C. Strictly sequential visit_pages_seq parity on a cold cache.
+        let seq_blocks = segment::cache::Blocks::new(64);
+        let mut seq_order = Vec::new();
+        seq_blocks
+            .visit_pages_seq(
+                seg,
+                &all_ids,
+                i64::MIN,
+                i64::MAX,
+                &mut buf,
+                &stats,
+                &|| Ok(()),
+                |page, idx, _ks, ks_len| {
+                    seq_order.push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seq_order, full_order);
+
+        // D. Uncached double-buffered walk_coalesced (via collect) over full + scattered scans.
+        let mut rows = vec![Vec::new(); scattered_ids.len()];
+        seg.collect(&scattered_ids, i64::MIN, i64::MAX, &mut rows, &mut buf)
+            .unwrap();
+        let mut full_rows = vec![Vec::new(); all_ids.len()];
+        seg.collect(&all_ids, i64::MIN, i64::MAX, &mut full_rows, &mut buf)
+            .unwrap();
+        for (k, &sid) in scattered_ids.iter().enumerate() {
+            assert_eq!(rows[k], full_rows[sid as usize]);
+            assert_eq!(rows[k].len(), pts_per_series as usize);
+        }
+
+        // E. Segment::verify (pipelined io_uring + Rayon CRC32).
+        let mut vbuf = Vec::new();
+        seg.verify(&mut vbuf).unwrap();
+
+        (full_order, mixed_order, rows, cap_a, cap_b)
+    };
+
+    // 2. Run under Uring and verify live io_uring telemetry + cancellation safety + generate_windows.
+    let m_before = crate::io_uring::metrics();
+    let (uring_full, uring_mixed, uring_rows, cap_a, cap_b) = run_segment_suite(&seg);
+    let m_after_seg = crate::io_uring::metrics();
+    if uring_supported {
+        assert!(
+            cap_a > 0 && cap_b > 0,
+            "double-buffered slabs must be retained"
+        );
+        let reads = m_after_seg.read_ops - m_before.read_ops;
+        let read_bytes = m_after_seg.read_bytes - m_before.read_bytes;
+        let subs = m_after_seg.submissions - m_before.submissions;
+        let enters = m_after_seg.enters - m_before.enters;
+        assert!(reads > 0, "expected io_uring read_ops > 0, got {reads}");
+        assert!(
+            read_bytes >= seg.part.size,
+            "expected io_uring read_bytes >= {}, got {read_bytes}",
+            seg.part.size
+        );
+        assert!(
+            subs > enters,
+            "expected batched io_uring submissions ({subs}) > enters ({enters})"
+        );
+    }
+
+    // Verify early cancellation mid-wave safely drains in-flight PipelinedRead without leaking/panicking.
+    {
+        let cancel_blocks = segment::cache::Blocks::new(64);
+        let cancel_stats = Stats::default();
+        let mut cancel_buf = segment::Buffers::default();
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let err = cancel_blocks.visit_pages(
+            &seg,
+            &all_ids,
+            i64::MIN,
+            i64::MAX,
+            &mut cancel_buf,
+            &cancel_stats,
+            &|| {
+                if checks.fetch_add(1, Relaxed) >= 1 {
+                    anyhow::bail!("cancelled mid-wave");
+                }
+                Ok(())
+            },
+            |_page, _idx, _ks, _ks_len| Ok(()),
+        );
+        assert!(err.is_err());
+        // Subsequent full scan on the same thread & Buffers must still succeed cleanly.
+        let mut check_rows = vec![Vec::new(); scattered_ids.len()];
+        seg.collect(
+            &scattered_ids,
+            i64::MIN,
+            i64::MAX,
+            &mut check_rows,
+            &mut cancel_buf,
+        )
+        .unwrap();
+        assert_eq!(check_rows, uring_rows);
+    }
+
+    // 3. Test generate_windows concurrent fsync_batch across 4 non-empty window files.
+    {
+        let m0 = crate::io_uring::metrics();
+        let names: Vec<String> = (0..4).map(|i| format!("win-{i}.zms")).collect();
+        let pts = [
+            SampleRef::float(base_ts, 1.0),
+            SampleRef::float(base_ts + 1000, 2.0),
+        ];
+        let parts = segment::generate_windows(dir.path(), &names, 0, |builders| {
+            for (idx, b) in builders.iter_mut().enumerate() {
+                b.add(idx as u32, &pts)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parts.len(), 4);
+        let m1 = crate::io_uring::metrics();
+        if uring_supported {
+            let fsyncs = m1.fsync_ops - m0.fsync_ops;
+            let subs = m1.submissions - m0.submissions;
+            let enters = m1.enters - m0.enters;
+            assert!(fsyncs >= 4, "expected >= 4 batched fsync ops, got {fsyncs}");
+            assert!(
+                subs > enters,
+                "expected 4 window fsyncs batched into fewer enters: subs={subs}, enters={enters}"
+            );
+        }
+    }
+
+    // 4. Test Journal::recover_bound_batched & recover_bound (> 5 MiB file -> 4 MiB pipelined chunks)
+    //    with active-tail truncation parity between Uring and Posix.
+    let jpath = dir.path().join("pipelined.log");
+    let frame_count = 80usize;
+    let payload_len = 72 * 1024usize;
+    let expected_frames: Vec<Vec<u8>> = (0..frame_count)
+        .map(|i| {
+            let mut v = vec![0u8; payload_len];
+            for (pos, byte) in v.iter_mut().enumerate() {
+                *byte = ((i * 31 + pos * 17) & 0xff) as u8;
+            }
+            v
+        })
+        .collect();
+    {
+        let mut j = journal::Journal::new(dir.path(), "pipelined.log", journal::SERIES).unwrap();
+        for f in &expected_frames {
+            j.append(f).unwrap();
+        }
+        j.sync().unwrap();
+        assert!(
+            j.length > 5 * 1024 * 1024,
+            "journal must exceed 4 MiB chunk to test pipelined multi-chunk recovery"
+        );
+    }
+
+    let m_j0 = crate::io_uring::metrics();
+    let mut uring_batched = Vec::new();
+    let j_u = journal::Journal::recover_bound_batched(
+        &jpath,
+        journal::SERIES,
+        None,
+        false,
+        512 * 1024,
+        |batch| {
+            for frame in batch {
+                assert_eq!(crc32fast::hash(&frame.data), frame.crc);
+                uring_batched.push(frame.data);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let m_j1 = crate::io_uring::metrics();
+    assert_eq!(j_u.frames as usize, frame_count);
+    assert_eq!(uring_batched, expected_frames);
+    if uring_supported {
+        assert!(
+            m_j1.read_ops > m_j0.read_ops,
+            "expected io_uring pipelined reads during recover_bound_batched"
+        );
+    }
+    let mut uring_seq = Vec::new();
+    journal::Journal::recover_bound(&jpath, journal::SERIES, None, false, |d| {
+        uring_seq.push(d.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(uring_seq, expected_frames);
+
+    // Verify active-tail truncation under io_uring pipelined recovery (> 4 MiB file + torn tail).
+    let safe_len = j_u.length;
+    drop(j_u);
+    {
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jpath)
+            .unwrap();
+        // Write a partial valid-looking frame header/body tail that must be discarded when active=true.
+        let mut tail_j =
+            journal::Journal::recover_bound(&jpath, journal::SERIES, None, true, |_| Ok(()))
+                .unwrap();
+        tail_j.append(b"torn-active-tail-payload").unwrap();
+        let full_with_tail = tail_j.length;
+        drop(tail_j);
+        f.set_len(full_with_tail - 5).unwrap();
+    }
+    assert!(
+        journal::Journal::recover_bound_batched(
+            &jpath,
+            journal::SERIES,
+            None,
+            false,
+            512 * 1024,
+            |_| Ok(())
+        )
+        .is_err(),
+        "sealed recovery must reject torn tail"
+    );
+    let mut active_uring = Vec::new();
+    let j_trimmed = journal::Journal::recover_bound_batched(
+        &jpath,
+        journal::SERIES,
+        None,
+        true,
+        512 * 1024,
+        |batch| {
+            for frame in batch {
+                assert_eq!(crc32fast::hash(&frame.data), frame.crc);
+                active_uring.push(frame.data);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(j_trimmed.length, safe_len);
+    assert_eq!(active_uring, expected_frames);
+    drop(j_trimmed);
+
+    // 5. Switch to Posix and verify bit-exact parity across all read & recovery paths.
+    crate::io_uring::configure(crate::io_uring::IoEngine::Posix).unwrap();
+    assert!(!crate::io_uring::is_active());
+    let (posix_full, posix_mixed, posix_rows, _, _) = run_segment_suite(&seg);
+    let mut posix_batched = Vec::new();
+    journal::Journal::recover_bound_batched(
+        &jpath,
+        journal::SERIES,
+        None,
+        false,
+        512 * 1024,
+        |batch| {
+            for frame in batch {
+                assert_eq!(crc32fast::hash(&frame.data), frame.crc);
+                posix_batched.push(frame.data);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!crate::io_uring::is_active());
+    assert_eq!(uring_full, posix_full);
+    assert_eq!(uring_mixed, posix_mixed);
+    assert_eq!(uring_rows, posix_rows);
+    assert_eq!(uring_batched, posix_batched);
+}
+
+#[tokio::test]
+async fn io_uring_linked_sync_wal_defs_commits_and_async_flush_one() {
+    let _lock = IO_URING_TEST_LOCK.lock().await;
+    let _restore = RestoreIoEngine;
+    let uring_supported = crate::io_uring::configure(crate::io_uring::IoEngine::Uring).is_ok();
+    let base_ts = 1_700_000_000_000i64;
+
+    // 1. WalMode::Sync: linked 4-op (defs -> fdatasync -> wal -> fdatasync), steady-state 2-op
+    //    (wal -> fdatasync), and definitions-only (defs -> fdatasync) commits + exact reopen.
+    let sync_dir = tempfile::tempdir().unwrap();
+    let sync_cfg = Config {
+        data_dir: sync_dir.path().into(),
+        wal: WalMode::Sync,
+        expected_series: 128,
+        ..Default::default()
+    };
+    let series_count = 50u32;
+    let meta = crate::model::Metadata {
+        kind: crate::model::MetricKind::Counter,
+        help: "linked uring sync test".into(),
+        unit: "1".into(),
+    };
+    {
+        let db = Database::open(sync_cfg.clone()).unwrap();
+
+        // A. New series + points -> 4-op IOSQE_IO_LINK chain in ONE io_uring_enter.
+        let m0 = crate::io_uring::metrics();
+        let mut b0 = Batch::default();
+        for s in 0..series_count {
+            let host = format!("sync-host-{s:03}");
+            let k = b0
+                .key(&mut [(NAME, "uring_sync_total"), ("host", &host)])
+                .unwrap();
+            b0.push(k, SampleRef::float(base_ts, s as f64)).unwrap();
+        }
+        let out0 = db.write_at(b0, base_ts + 60_000).await.unwrap();
+        assert_eq!(out0.inserted, series_count as usize);
+        let m1 = crate::io_uring::metrics();
+        if uring_supported {
+            let writes = m1.write_ops - m0.write_ops;
+            let fsyncs = m1.fsync_ops - m0.fsync_ops;
+            let subs = m1.submissions - m0.submissions;
+            let enters = m1.enters - m0.enters;
+            assert!(
+                writes >= 2,
+                "expected >= 2 write ops (defs+wal), got {writes}"
+            );
+            assert!(
+                fsyncs >= 2,
+                "expected >= 2 fsync ops (defs+wal), got {fsyncs}"
+            );
+            assert!(
+                subs > enters,
+                "expected 4-op linked defs+wal chain in fewer enters: subs={subs}, enters={enters}"
+            );
+        }
+
+        // B. Steady-state WAL-only commits -> 2-op IOSQE_IO_LINK chain per commit.
+        let m2 = crate::io_uring::metrics();
+        for step in 1..=5i64 {
+            let mut b = Batch::default();
+            for s in 0..series_count {
+                let host = format!("sync-host-{s:03}");
+                let k = b
+                    .key(&mut [(NAME, "uring_sync_total"), ("host", &host)])
+                    .unwrap();
+                b.push(
+                    k,
+                    SampleRef::float(base_ts + step * 15_000, (s as f64) + (step as f64)),
+                )
+                .unwrap();
+            }
+            let out = db.write_at(b, base_ts + 120_000).await.unwrap();
+            assert_eq!(out.inserted, series_count as usize);
+        }
+        let m3 = crate::io_uring::metrics();
+        if uring_supported {
+            let writes = m3.write_ops - m2.write_ops;
+            let fsyncs = m3.fsync_ops - m2.fsync_ops;
+            let subs = m3.submissions - m2.submissions;
+            let enters = m3.enters - m2.enters;
+            assert!(writes >= 5, "expected >= 5 WAL write ops, got {writes}");
+            assert!(fsyncs >= 5, "expected >= 5 WAL fsync ops, got {fsyncs}");
+            assert!(
+                subs > enters,
+                "expected 2-op linked WAL write+fdatasync: subs={subs}, enters={enters}"
+            );
+        }
+
+        // C. Metadata-only commit (definitions present, zero points) -> defs.append_and_sync.
+        let mut bm = Batch::default();
+        bm.metadata.insert("uring_sync_total".into(), meta.clone());
+        let outm = db.write_at(bm, base_ts + 120_000).await.unwrap();
+        assert_eq!(outm.inserted, 0);
+    }
+
+    // Reopen under Posix AND Uring and verify exact recovery of all 50 series x 6 points + metadata.
+    for engine in [
+        crate::io_uring::IoEngine::Posix,
+        crate::io_uring::IoEngine::Auto,
+    ] {
+        crate::io_uring::configure(engine).unwrap();
+        let reopened = Database::open(sync_cfg.clone()).unwrap();
+        assert_eq!(reopened.snapshot().series_count(), series_count as usize);
+        assert_eq!(
+            reopened.snapshot().metadata().get("uring_sync_total"),
+            Some(&meta)
+        );
+        let ids: Vec<u32> = (0..series_count).collect();
+        let rows = reopened
+            .snapshot()
+            .raw(&ids, base_ts, base_ts + 120_000)
+            .unwrap();
+        for (s, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), 6);
+            for (step, p) in row.iter().enumerate() {
+                assert_eq!(p.ts, base_ts + (step as i64) * 15_000);
+                assert_eq!(p.value(), (s as f64) + (step as f64));
+            }
+        }
+    }
+
+    // 2. WalMode::Async periodic `flush_one`: ordered defs -> wal fdatasync pair in ONE enter.
+    if uring_supported {
+        crate::io_uring::configure(crate::io_uring::IoEngine::Uring).unwrap();
+    }
+    let async_dir = tempfile::tempdir().unwrap();
+    let async_cfg = Config {
+        data_dir: async_dir.path().into(),
+        wal: WalMode::Async,
+        flush_interval: Duration::from_millis(20),
+        expected_series: 64,
+        ..Default::default()
+    };
+    {
+        let db = Database::open(async_cfg.clone()).unwrap();
+        let m0 = crate::io_uring::metrics();
+        let mut b = Batch::default();
+        for s in 0..16u32 {
+            let host = format!("async-host-{s:02}");
+            let k = b
+                .key(&mut [(NAME, "uring_async_total"), ("host", &host)])
+                .unwrap();
+            b.push(k, SampleRef::float(base_ts, (s as f64) * 2.0))
+                .unwrap();
+        }
+        db.write_at(b, base_ts + 60_000).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if db.stats().durable.load(Relaxed) >= 16
+                    && db.stats().defs_durable.load(Relaxed) > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("periodic async flush timed out");
+        let m1 = crate::io_uring::metrics();
+        if uring_supported {
+            let fsyncs = m1.fsync_ops - m0.fsync_ops;
+            let subs = m1.submissions - m0.submissions;
+            let enters = m1.enters - m0.enters;
+            assert!(
+                fsyncs >= 2,
+                "expected periodic ordered pair fdatasync >= 2 ops, got {fsyncs}"
+            );
+            assert!(
+                subs > enters,
+                "expected ordered pair fdatasync in 1 enter: subs={subs}, enters={enters}"
+            );
+        }
+    }
+    let reopened_async = Database::open(async_cfg).unwrap();
+    assert_eq!(reopened_async.snapshot().series_count(), 16);
+    let rows = reopened_async
+        .snapshot()
+        .raw(&(0..16).collect::<Vec<_>>(), base_ts, base_ts + 60_000)
+        .unwrap();
+    for (s, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].value(), (s as f64) * 2.0);
+    }
+}

@@ -196,6 +196,7 @@ pub struct Config {
     pub http_addr: SocketAddr,
     pub grpc_addr: SocketAddr,
     pub wal: WalMode,
+    pub io_engine: zm_core::io_uring::IoEngine,
     pub verify_segments: VerifySegments,
     pub segment_compression: SegmentCompression,
     #[serde(with = "duration")]
@@ -244,6 +245,7 @@ impl Default for Config {
             http_addr: "127.0.0.1:8428".parse().unwrap(),
             grpc_addr: "127.0.0.1:4317".parse().unwrap(),
             wal: WalMode::Sync,
+            io_engine: zm_core::io_uring::IoEngine::Auto,
             verify_segments: VerifySegments::FooterAndIndex,
             segment_compression: SegmentCompression::Auto,
             flush_interval: Duration::from_secs(1),
@@ -270,6 +272,10 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_checked(path)?.0)
+    }
+    /// Loads a YAML configuration file and reports whether `io_engine` was explicitly specified.
+    pub fn load_checked(path: &Path) -> Result<(Self, bool)> {
         let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
         let config: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&data)?;
         ensure!(
@@ -278,7 +284,8 @@ impl Config {
                 .all(|key| config.get(*key).is_none()),
             "backfill_window, raw_retention, raw_storage and tiers belong under tenants[].policy"
         );
-        Ok(serde_yaml_ng::from_value(config)?)
+        let io_engine_set = config.get("io_engine").is_some();
+        Ok((serde_yaml_ng::from_value(config)?, io_engine_set))
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.shards > 0, "shards must be positive");
@@ -430,5 +437,22 @@ mod tests {
             ..Default::default()
         };
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn io_engine_defaults_to_auto_and_deserializes_yaml() {
+        use zm_core::io_uring::IoEngine;
+        let def: Config = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(def.io_engine, IoEngine::Auto);
+        for (yaml, want) in [
+            ("io_engine: auto", IoEngine::Auto),
+            ("io_engine: uring", IoEngine::Uring),
+            ("io_engine: io_uring", IoEngine::Uring),
+            ("io_engine: io-uring", IoEngine::Uring),
+            ("io_engine: posix", IoEngine::Posix),
+        ] {
+            let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(cfg.io_engine, want, "yaml={yaml}");
+        }
     }
 }

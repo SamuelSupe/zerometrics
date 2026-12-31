@@ -274,6 +274,37 @@ fn write_storage_and_query_metrics(text: &mut String, app: &App, o: &Overview, s
             );
         }
     }
+    let uring = zm_core::io_uring::metrics();
+    metric!(text, "io_uring_enabled", "gauge", u8::from(uring.enabled));
+    metric!(
+        text,
+        "io_uring_submissions_total",
+        "counter",
+        uring.submissions
+    );
+    metric!(text, "io_uring_enters_total", "counter", uring.enters);
+    metric!(text, "io_uring_read_ops_total", "counter", uring.read_ops);
+    metric!(
+        text,
+        "io_uring_read_bytes_total",
+        "counter",
+        uring.read_bytes
+    );
+    metric!(text, "io_uring_write_ops_total", "counter", uring.write_ops);
+    metric!(
+        text,
+        "io_uring_write_bytes_total",
+        "counter",
+        uring.write_bytes
+    );
+    metric!(text, "io_uring_fsync_ops_total", "counter", uring.fsync_ops);
+    metric!(
+        text,
+        "io_uring_fadvise_ops_total",
+        "counter",
+        uring.fadvise_ops
+    );
+    metric!(text, "io_uring_fallbacks_total", "counter", uring.fallbacks);
 }
 
 fn write_tier_metrics(text: &mut String, app: &App) {
@@ -313,7 +344,7 @@ fn write_tier_metrics(text: &mut String, app: &App) {
 pub(super) async fn metrics(State(app): State<App>) -> Response {
     let o = app.db.overview();
     let s = app.db.stats();
-    let mut text = String::with_capacity(2500);
+    let mut text = String::with_capacity(3500);
     metric!(text, "up", "gauge", u8::from(app.db.ready()));
     metric!(
         text,

@@ -53,6 +53,9 @@ const MERGE_CHUNK: usize = 4096;
 
 pub(super) const COALESCE_GAP: u64 = 64 * 1024;
 pub(super) const COALESCE_MAX: u64 = 4 * 1024 * 1024;
+pub(super) const URING_SPAN_MAX: u64 = 2 * 1024 * 1024;
+pub(super) const URING_WAVE_MAX_SPANS: usize = 16;
+pub(super) const URING_WAVE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const FADVISE_LOOKAHEAD_BYTES: u64 = 12 * 1024 * 1024;
 
 std::thread_local! {
@@ -206,10 +209,10 @@ pub struct Buffers {
     pub(super) packed: Vec<u8>,
     pub(super) raw: Vec<u8>,
     pub(super) io_buf: Vec<u8>,
+    pub(super) io_buf_next: Vec<u8>,
     pub(super) plan: PagePlanBuf,
     pub(super) words: Vec<u64>,
     pub(super) pairs: Vec<[u64; 2]>,
-    pub(super) cached_scratch: Vec<Option<Arc<cache::CachedPage>>>,
 }
 
 impl Buffers {
@@ -225,6 +228,14 @@ impl Segment {
     #[inline]
     pub(super) fn local(&self) -> bool {
         matches!(self.file, Source::Local(_))
+    }
+
+    #[inline]
+    pub(super) fn local_file(&self) -> Option<&File> {
+        match &self.file {
+            Source::Local(f) => Some(f),
+            Source::Object(_) => None,
+        }
     }
 
     #[inline]
@@ -703,27 +714,6 @@ impl Segment {
     }
 
     #[inline]
-    pub(super) fn fadvise_willneed(&self, offset: u64, len: u64) {
-        #[cfg(target_os = "linux")]
-        if let Source::Local(file) = &self.file
-            && len > 0
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: descriptor is borrowed for the syscall duration; advisory hint only.
-            unsafe {
-                libc::posix_fadvise(
-                    file.as_raw_fd(),
-                    offset as libc::off_t,
-                    len as libc::off_t,
-                    libc::POSIX_FADV_WILLNEED,
-                );
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, len);
-    }
-
-    #[inline]
     pub(super) fn read_local_range(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
         let Source::Local(file) = &self.file else {
             anyhow::bail!("read_local_range called on non-local segment");
@@ -788,7 +778,59 @@ impl Segment {
         self.decompress_page(idx, &buf.packed, &mut buf.raw)
     }
 
-    /// Visit all planned pages using coalesced `pread` + `posix_fadvise` prefetch (no page cache).
+    /// Plan a wave of coalesced byte spans for `walk_coalesced` starting at `start`.
+    fn plan_walk_wave(
+        &self,
+        plan: &PagePlanBuf,
+        start: usize,
+        max_bytes: u64,
+        spans: &mut Vec<(usize, usize, u64)>,
+        read_plans: &mut Vec<zm_core::io_uring::OwnedReadPlan>,
+    ) -> usize {
+        spans.clear();
+        read_plans.clear();
+        let total = plan.pages.len();
+        let mut i = start;
+        let mut wave_bytes = 0u64;
+        while i < total && spans.len() < URING_WAVE_MAX_SPANS {
+            let first_idx = &self.pages[plan.pages[i].page_idx];
+            let span_start = first_idx.offset;
+            let first_len = first_idx.packed as u64;
+            if !spans.is_empty() && wave_bytes + first_len > max_bytes {
+                break;
+            }
+            let mut span_end = span_start + first_len;
+            let mut j = i + 1;
+            while j < total {
+                let next_idx = &self.pages[plan.pages[j].page_idx];
+                let gap = next_idx.offset.saturating_sub(span_end);
+                let new_end = next_idx.offset + next_idx.packed as u64;
+                let new_span_len = new_end - span_start;
+                if gap <= COALESCE_GAP
+                    && new_span_len <= URING_SPAN_MAX
+                    && wave_bytes + new_span_len <= max_bytes
+                {
+                    span_end = new_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let span_len = span_end - span_start;
+            spans.push((i, j, span_start));
+            read_plans.push(zm_core::io_uring::OwnedReadPlan {
+                offset: span_start,
+                len: span_len as usize,
+            });
+            wave_bytes += span_len;
+            i = j;
+        }
+        i
+    }
+
+    /// Visit all planned pages using double-buffered `io_uring` pipelined waves on Linux
+    /// (overlapping disk I/O of wave K+1 with decompression + `visit` of wave K) or
+    /// coalesced `pread` + batched `fadvise` prefetch on POSIX.
     pub(super) fn walk_coalesced(
         &self,
         ids: &[u32],
@@ -804,16 +846,109 @@ impl Segment {
             if total == 0 {
                 return Ok(());
             }
-            if !self.local() {
+            let Some(file) = self.local_file() else {
                 for hit in &plan.pages {
                     let idx = &self.pages[hit.page_idx];
                     let count = self.read_page(hit.page_idx, idx, buf)?;
                     visit(idx, &buf.raw, count, plan.iter_ks(hit), plan.ks_len(hit))?;
                 }
                 return Ok(());
+            };
+
+            if zm_core::io_uring::is_active() {
+                let mut cur_spans = Vec::new();
+                let mut cur_plans = Vec::new();
+                let mut cur_end =
+                    self.plan_walk_wave(&plan, 0, URING_SPAN_MAX, &mut cur_spans, &mut cur_plans);
+                if cur_plans.len() >= 2 || cur_end < total {
+                    let mut next_spans = Vec::new();
+                    let mut next_plans = Vec::new();
+                    let mut prefetched_through = 0usize;
+                    let mut slab_a = std::mem::take(&mut buf.io_buf);
+                    let mut slab_b = std::mem::take(&mut buf.io_buf_next);
+                    let walk_res = (|| -> Result<()> {
+                        let mut completed = zm_core::io_uring::submit_reads(
+                            file,
+                            &cur_plans,
+                            std::mem::take(&mut slab_a),
+                        )?
+                        .finish()?;
+                        loop {
+                            let next_end = if cur_end < total {
+                                self.plan_walk_wave(
+                                    &plan,
+                                    cur_end,
+                                    URING_WAVE_MAX_BYTES,
+                                    &mut next_spans,
+                                    &mut next_plans,
+                                )
+                            } else {
+                                next_spans.clear();
+                                next_plans.clear();
+                                cur_end
+                            };
+                            let next_flight = if !next_plans.is_empty() {
+                                let flight = zm_core::io_uring::submit_reads(
+                                    file,
+                                    &next_plans,
+                                    std::mem::take(&mut slab_b),
+                                )?;
+                                // Skip redundant fadvise for spans already submitted into `next_flight`.
+                                if next_end < total && next_end >= prefetched_through {
+                                    prefetched_through = self.prefetch_plan(
+                                        &plan,
+                                        next_end,
+                                        FADVISE_LOOKAHEAD_BYTES,
+                                    );
+                                }
+                                Some(flight)
+                            } else {
+                                None
+                            };
+
+                            for (span_idx, &(start_i, end_i, span_start)) in
+                                cur_spans.iter().enumerate()
+                            {
+                                let slice = completed.slice(span_idx);
+                                for hit in &plan.pages[start_i..end_i] {
+                                    let idx = &self.pages[hit.page_idx];
+                                    let off = (idx.offset - span_start) as usize;
+                                    let packed = &slice[off..off + idx.packed as usize];
+                                    let count = self.decompress_page(idx, packed, &mut buf.raw)?;
+                                    visit(
+                                        idx,
+                                        &buf.raw,
+                                        count,
+                                        plan.iter_ks(hit),
+                                        plan.ks_len(hit),
+                                    )?;
+                                }
+                            }
+
+                            let recycled = completed.into_slab();
+                            let Some(flight) = next_flight else {
+                                slab_a = recycled;
+                                return Ok(());
+                            };
+                            completed = flight.finish()?;
+                            slab_b = recycled;
+                            std::mem::swap(&mut cur_spans, &mut next_spans);
+                            std::mem::swap(&mut cur_plans, &mut next_plans);
+                            cur_end = next_end;
+                        }
+                    })();
+                    if slab_a.capacity() > buf.io_buf.capacity() {
+                        buf.io_buf = slab_a;
+                    }
+                    if slab_b.capacity() > buf.io_buf_next.capacity() {
+                        buf.io_buf_next = slab_b;
+                    }
+                    return walk_res;
+                }
             }
-            // Prefetch coalesced cold spans ahead with posix_fadvise.
-            self.prefetch_plan(&plan, 0, FADVISE_LOOKAHEAD_BYTES);
+
+            // Single-span fast path or POSIX fallback with coalesced pread + batched fadvise.
+            let mut prefetched_through = self.prefetch_plan(&plan, 0, FADVISE_LOOKAHEAD_BYTES);
             let mut i = 0usize;
             while i < total {
                 let first_idx = &self.pages[plan.pages[i].page_idx];
@@ -831,8 +966,8 @@ impl Segment {
                         break;
                     }
                 }
-                if j < total {
-                    self.prefetch_plan(&plan, j, COALESCE_MAX);
+                if j < total && j >= prefetched_through {
+                    prefetched_through = self.prefetch_plan(&plan, j, COALESCE_MAX);
                 }
                 let span_len = (span_end - span_start) as usize;
                 buf.io_buf.resize(span_len, 0);
@@ -852,10 +987,16 @@ impl Segment {
         result
     }
 
-    pub(super) fn prefetch_plan(&self, plan: &PagePlanBuf, start: usize, max_bytes: u64) {
-        if !self.local() || start >= plan.pages.len() {
-            return;
+    /// Issue batched advisory `POSIX_FADV_WILLNEED` hints for coalesced spans starting at `start`
+    /// up to `max_bytes`, returning the ending plan index advised through.
+    pub(super) fn prefetch_plan(&self, plan: &PagePlanBuf, start: usize, max_bytes: u64) -> usize {
+        let Some(file) = self.local_file() else {
+            return start;
+        };
+        if start >= plan.pages.len() {
+            return start;
         }
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
         let mut advised = 0u64;
         let mut i = start;
         while i < plan.pages.len() && advised < max_bytes {
@@ -875,10 +1016,14 @@ impl Segment {
                 }
             }
             let len = span_end - span_start;
-            self.fadvise_willneed(span_start, len);
+            ranges.push((span_start, len));
             advised += len;
             i = j;
         }
+        if !ranges.is_empty() {
+            zm_core::io_uring::fadvise_willneed_batch(file, &ranges);
+        }
+        i
     }
 
     /// Mark `hits[k] = true` for every sorted ID `ids[k]` that has at least one sample in `[lo, hi]`.
@@ -898,12 +1043,19 @@ impl Segment {
         })
     }
 
-    /// Check sealed bytes on recovery. Uses parallel positional preads across
-    /// 4 MiB page groups for large segments while bounding peak memory.
+    /// Check sealed bytes on recovery. Uses double-buffered `io_uring` pipelined reads
+    /// overlapped with Rayon CRC32 verification on Linux, or parallel positional preads
+    /// across 4 MiB page groups on POSIX while bounding peak memory.
     pub(super) fn verify(&self, buf: &mut Vec<u8>) -> Result<()> {
         let file = match &self.file {
             Source::Local(file) => file,
             Source::Object(_) => return Ok(()),
+        };
+        let uring_active = zm_core::io_uring::is_active();
+        let chunk_max = if uring_active {
+            URING_SPAN_MAX
+        } else {
+            COALESCE_MAX
         };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut begin = 0;
@@ -911,14 +1063,111 @@ impl Segment {
             let offset = self.pages[begin].offset;
             let mut end = begin + 1;
             while end < self.pages.len()
-                && self.pages[end].offset - offset + (self.pages[end].packed as u64)
-                    <= 4 * 1024 * 1024
+                && self.pages[end].offset - offset + (self.pages[end].packed as u64) <= chunk_max
             {
                 end += 1;
             }
             ranges.push((begin, end));
             begin = end;
         }
+
+        if uring_active && ranges.len() >= 2 {
+            let build_wave =
+                |start: usize, max_bytes: u64| -> (usize, Vec<zm_core::io_uring::OwnedReadPlan>) {
+                    let mut plans = Vec::new();
+                    let mut bytes = 0u64;
+                    let mut idx = start;
+                    while idx < ranges.len() && plans.len() < URING_WAVE_MAX_SPANS {
+                        let (b, e) = ranges[idx];
+                        let off = self.pages[b].offset;
+                        let last = &self.pages[e - 1];
+                        let len = last.offset - off + last.packed as u64;
+                        if !plans.is_empty() && bytes + len > max_bytes {
+                            break;
+                        }
+                        plans.push(zm_core::io_uring::OwnedReadPlan {
+                            offset: off,
+                            len: len as usize,
+                        });
+                        bytes += len;
+                        idx += 1;
+                    }
+                    (idx, plans)
+                };
+
+            let mut slab_a = std::mem::take(buf);
+            let mut slab_b = Vec::new();
+            let mut w_start = 0usize;
+            let (mut w_end, plans0) = build_wave(0, URING_SPAN_MAX);
+            let verify_res = (|| -> Result<()> {
+                let mut completed =
+                    zm_core::io_uring::submit_reads(file, &plans0, std::mem::take(&mut slab_a))?
+                        .finish()?;
+                let mut jobs: Vec<(usize, usize)> = Vec::new();
+                loop {
+                    let (next_end, next_plans) = if w_end < ranges.len() {
+                        build_wave(w_end, URING_WAVE_MAX_BYTES)
+                    } else {
+                        (w_end, Vec::new())
+                    };
+                    let next_flight = if !next_plans.is_empty() {
+                        Some(zm_core::io_uring::submit_reads(
+                            file,
+                            &next_plans,
+                            std::mem::take(&mut slab_b),
+                        )?)
+                    } else {
+                        None
+                    };
+
+                    let wave_ranges = &ranges[w_start..w_end];
+                    jobs.clear();
+                    for (chunk_idx, &(b, e)) in wave_ranges.iter().enumerate() {
+                        for page_idx in b..e {
+                            jobs.push((chunk_idx, page_idx));
+                        }
+                    }
+                    let check_page = |&(chunk_idx, page_idx): &(usize, usize)| -> Result<()> {
+                        let (b, _) = wave_ranges[chunk_idx];
+                        let base_off = self.pages[b].offset;
+                        let page = &self.pages[page_idx];
+                        let pos = (page.offset - base_off) as usize;
+                        let packed = &completed.slice(chunk_idx)[pos..pos + page.packed as usize];
+                        ensure!(
+                            crc32fast::hash(packed) == page.crc,
+                            "corrupt page in {} at {}",
+                            self.part.file,
+                            page.offset
+                        );
+                        Ok(())
+                    };
+                    if jobs.len() >= 4 {
+                        jobs.par_iter().try_for_each(check_page)?;
+                    } else {
+                        for job in &jobs {
+                            check_page(job)?;
+                        }
+                    }
+
+                    let recycled = completed.into_slab();
+                    let Some(flight) = next_flight else {
+                        slab_a = recycled;
+                        return Ok(());
+                    };
+                    completed = flight.finish()?;
+                    slab_b = recycled;
+                    w_start = w_end;
+                    w_end = next_end;
+                }
+            })();
+            *buf = if slab_a.capacity() >= slab_b.capacity() {
+                slab_a
+            } else {
+                slab_b
+            };
+            return verify_res;
+        }
+
         let check_chunk = |(b, e): (usize, usize), scratch: &mut Vec<u8>| -> Result<()> {
             let offset = self.pages[b].offset;
             let last = &self.pages[e - 1];
@@ -1652,11 +1901,12 @@ pub(super) fn generate_windows(
             .zip(names)
             .map(|(b, name)| b.finish(name.clone(), 0))
             .collect::<Result<Vec<_>>>()?;
-        for (file, part) in files.iter().zip(&parts) {
-            if part.count > 0 {
-                file.sync_all()?;
-            }
-        }
+        let to_sync: Vec<&File> = files
+            .iter()
+            .zip(&parts)
+            .filter_map(|(file, part)| (part.count > 0).then_some(file))
+            .collect();
+        zm_core::io_uring::fsync_batch(&to_sync)?;
         super::journal::sync_dir(dir)?;
         Ok(parts)
     })();
