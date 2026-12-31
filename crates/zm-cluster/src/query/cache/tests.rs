@@ -1,0 +1,133 @@
+use crate::{
+    config::Config,
+    model::{Batch, NAME, SampleRef},
+    query::{Query, RangeCache, evaluate},
+    storage::{Database, Snapshot},
+};
+use std::sync::Arc;
+
+#[tokio::test]
+async fn shifted_ranges_match_full_evaluation_after_resets_and_backfills() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(Config {
+        data_dir: dir.path().into(),
+        expected_series: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut initial = Batch::default();
+    for host in ["a", "b"] {
+        let key = initial
+            .key(&mut [(NAME, "calls_total"), ("host", host)])
+            .unwrap();
+        for t in 1..=48 {
+            let v = (if host == "a" { t % 11 } else { 3 * t }) as f64;
+            initial.push(key, SampleRef::float(t * 1000, v)).unwrap();
+        }
+    }
+    // This series first appears in a later step of a shifted query.
+    let key = initial
+        .key(&mut [(NAME, "calls_total"), ("host", "c")])
+        .unwrap();
+    initial.push(key, SampleRef::float(34_000, 23.)).unwrap();
+    assert_eq!(db.write_at(initial, 90_000).await.unwrap().inserted, 97);
+    let append = async |t: i64, v: f64| {
+        let mut batch = Batch::default();
+        let key = batch
+            .key(&mut [(NAME, "calls_total"), ("host", "a")])
+            .unwrap();
+        batch.push(key, SampleRef::float(t, v)).unwrap();
+        assert_eq!(db.write_at(batch, 90_000).await.unwrap().inserted, 1);
+    };
+    append(80_000, 99.).await;
+    let cache = RangeCache::new(8);
+    let check = |s: Snapshot, expr: &str, first: i64, step: &str| {
+        let start = first.to_string();
+        let end = (first + 13).to_string();
+        let opts = [
+            ("start", start.as_str()),
+            ("end", end.as_str()),
+            ("step", step),
+        ]
+        .into();
+        let q = Query::from_http(expr, &opts, true, 90_000, "").unwrap();
+        let full = evaluate(s.clone(), q.clone(), Arc::default()).unwrap();
+        assert_eq!(full.0, 200, "{expr}: {}", String::from_utf8_lossy(&full.1));
+        let result = cache.evaluate(s, q, Arc::default()).unwrap();
+        assert_eq!(result.0, full.0, "{expr} at {first}");
+        assert_eq!(result.1, full.1, "{expr} at {first}");
+        result.1
+    };
+    let total = "sum(rate(calls_total[5s]))";
+    for expr in [
+        total,
+        "increase(calls_total[5s])",
+        "max by (host) (avg_over_time(calls_total[4s]))",
+    ] {
+        let prior = cache.usage().2;
+        for t in [7, 8, 10, 13] {
+            check(db.snapshot(), expr, t, "1");
+        }
+        assert_eq!(cache.usage().2, prior + 3, "{expr}");
+    }
+    let shifts = cache.usage().2;
+    for expr in [
+        "rate(calls_total[5s] @ end())",
+        "rate(calls_total[5s] offset 1s)",
+        "sum(rate(calls_total[5s])) + time()",
+    ] {
+        check(db.snapshot(), expr, 7, "1");
+        check(db.snapshot(), expr, 8, "1");
+    }
+    check(db.snapshot(), "last_over_time(calls_total[5s])", 20, "1");
+    check(db.snapshot(), "last_over_time(calls_total[5s])", 21, "1");
+    check(db.snapshot(), total, 14, "2");
+    assert_eq!(cache.usage().2, shifts);
+    let old = db.snapshot();
+    let before = check(old.clone(), total, 14, "1");
+    assert_eq!(cache.usage().2, shifts + 1);
+    append(20_500, 150.).await;
+    let after = check(db.snapshot(), total, 14, "1");
+    assert_ne!(before, after);
+    check(db.snapshot(), total, 15, "1");
+    assert_eq!(cache.usage().2, shifts + 1);
+    assert_eq!(check(old, total, 14, "1"), before);
+}
+
+#[tokio::test]
+async fn new_steps_cannot_bypass_the_full_selection_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(Config {
+        data_dir: dir.path().into(),
+        expected_series: 2,
+        query_memory_mib: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut batch = Batch::default();
+    for host in ["a", "b"] {
+        let key = batch.key(&mut [(NAME, "gauge"), ("host", host)]).unwrap();
+        // The first selection and the new steps each fit under one MiB.
+        // The full shifted query includes 70,000 samples and must fail.
+        for t in (0..17_000).step_by(1000).chain(17_000..=54_000) {
+            batch.push(key, SampleRef::float(t, t as f64)).unwrap();
+        }
+    }
+    db.write_at(batch, 90_000).await.unwrap();
+    let mut tick = Batch::default();
+    let key = tick.key(&mut [(NAME, "gauge"), ("host", "a")]).unwrap();
+    tick.push(key, SampleRef::float(80_000, 0.)).unwrap();
+    db.write_at(tick, 90_000).await.unwrap();
+    let cache = RangeCache::new(1);
+    let check = |start: &str, end: &str| {
+        let opts = [("start", start), ("end", end), ("step", "1")].into();
+        let q = Query::from_http("max_over_time(gauge[5s])", &opts, true, 90_000, "").unwrap();
+        let full = evaluate(db.snapshot(), q.clone(), Arc::default()).unwrap();
+        let cached = cache.evaluate(db.snapshot(), q, Arc::default()).unwrap();
+        assert_eq!(cached.0, full.0);
+        assert_eq!(cached.1, full.1);
+        full.0
+    };
+    assert_eq!(check("10", "40"), 200);
+    assert_eq!(check("24", "54"), 422);
+}

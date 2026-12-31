@@ -1,0 +1,29 @@
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: zerometrics
+    authorization:
+      credentials_file: ../run/local/auth/101.platform.token
+    http_headers:
+      X-Scope-OrgID:
+        values: ["101"]
+    static_configs:
+      - targets: ['127.0.0.1:8428']
+remote_write:
+  - url: http://127.0.0.1:8428/api/v1/write
+    authorization:
+      credentials_file: ../run/local/auth/101.write.token
+    headers:
+      X-Scope-OrgID: "101"
+    protobuf_message: prometheus.WriteRequest
+    # v2 改为 io.prometheus.write.v2.Request
+    send_exemplars: false
+# To query archived data from ZeroMetrics, enable on a separate reader.
+# For cluster deployments, use a zm-select endpoint (port 8429).
+# remote_read:
+#   - url: http://127.0.0.1:8428/api/v1/read
+#     authorization:
+#       credentials_file: ../run/local/auth/101.read.token
+#     headers:
+#       X-Scope-OrgID: "101"
+#     read_recent: true

@@ -1,0 +1,72 @@
+# Signing input for scripts/cluster-dev.sh. Relative paths assume the project root.
+api_version: zerometrics/v6
+cluster:
+  id: metrics-indexed-05
+  lease_seconds: 604800
+  replication_factor: 3
+  quota_strategy: strict_static
+  # Two native readers intersect every successful W3 including handoffs.
+  write_mode: all
+  routing: {algorithm: rendezvous, virtual_slots: 32, ranges: 8}
+  storage_nodes:
+    - {id: store-a, zone: a, address: "127.0.0.2:9400", data_dir: ./run/v05/cluster-indexed/store-a}
+    - {id: store-b, zone: b, address: "127.0.0.3:9400", data_dir: ./run/v05/cluster-indexed/store-b}
+    - {id: store-c, zone: c, address: "127.0.0.4:9400", data_dir: ./run/v05/cluster-indexed/store-c}
+    - {id: store-d, zone: a, address: "127.0.0.5:9400", data_dir: ./run/v05/cluster-indexed/store-d}
+    - {id: store-e, zone: b, address: "127.0.0.6:9400", data_dir: ./run/v05/cluster-indexed/store-e}
+    - {id: store-f, zone: c, address: "127.0.0.7:9400", data_dir: ./run/v05/cluster-indexed/store-f}
+placement: {distinct_hosts: true, distinct_zones: 3}
+indexed_log: true
+grouped_log: true
+ingest:
+  replicas: 2
+  http_addr: "127.0.0.1:8428"
+  grpc_addr: "127.0.0.1:4317"
+query:
+  replicas: 2
+  http_addr: "127.0.0.1:8429"
+  require_complete: true
+  max_samples: 50000000
+  query_memory_mib: 256
+  query_max_series: 1000000
+policy:
+  wal: sync
+auth:
+  mode: jwt
+  issuer: zm-dev
+  audience: zerometrics
+  key_ref: ./run/v05/cluster-indexed/auth/issuer.pub
+tenants:
+  - id: "101"
+    name: observability
+    policy:
+      backfill_window: 2h
+      raw_retention: 0s
+  - id: "202"
+    name: analytics
+    policy:
+      backfill_window: 6h
+      raw_retention: 7d
+transport:
+  mutual_tls: true
+  identity_dir: ./run/v05/cluster-indexed/identity
+  clients: [insert-a, insert-b, select-a, select-b, admin-a, repair-a, backup-a]
+  management:
+    insert-a: "127.0.0.1:9440"
+    insert-b: "127.0.0.1:9441"
+    select-a: "127.0.0.1:9442"
+    select-b: "127.0.0.1:9443"
+resources:
+  repair_interval_secs: 60
+  repair_mib_per_sec: 32
+  working_set_mib: 2048
+  block_cache_mib: 128
+  max_ingest_mib: 64
+  query_concurrency: 64
+  snapshot_entries: 65536
+  snapshot_bytes: 201326592
+  max_clock_skew_ms: 2000
+  request_timeout_ms: 18000
+  transfer_mib_per_sec: 48
+  checkpoint_mib_per_sec: 80
+  commit_batch_us: 4000

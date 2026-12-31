@@ -1,0 +1,14 @@
+# Isolated, local database for tests/grafana.py. Seeded with 24h of simulated data.
+cluster_id: grafana-fixture-03
+data_dir: ./run/local/grafana-node
+http_addr: 127.0.0.1:8428
+grpc_addr: 127.0.0.1:4317
+auth:
+  issuer: zm-dev
+  audience: zerometrics
+  key_ref: ./run/local/auth/issuer.key
+tenants:
+  - id: "101"
+    name: grafana-demo
+    policy:
+      backfill_window: 2d

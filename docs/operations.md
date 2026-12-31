@@ -1,0 +1,143 @@
+# ZeroMetrics 0.5.0 单机运维手册
+
+首次部署使用空卷。鉴权、配额、OpenDAL、在线备份和删除步骤见[租户与冷热分层运维](tenancy.md)。
+
+## 第一次部署
+
+在本地 OrbStack Linux 内解包。把数据库目录放在可持久化、支持排他文件锁、原子重命名、文件和目录同步的文件系统上。进程必须能在目录中创建、同步、重命名和删除文件。不要让不同进程打开同一份目录。启动时使用相同版本的二进制和配置。
+
+```bash
+python3 scripts/tenant_dev.py --init
+python3 scripts/tenant_dev.py --tenant 202
+./zerometrics --check-config -c examples/standalone.yaml
+./zerometrics -c examples/standalone.yaml --data-dir "$HOME/zerometrics-data"
+```
+
+配置校验检查字段、时长、上限和规则。数据文件、端口及已落盘的历史规则在真正启动时检查。未指定的字段继承默认值，未知字段会报错。命令行参数优先。`--init` 只用于新建本地演练密钥。节点配置与认证密钥通过重启加载。租户配置仅用于引导，已有卷的策略、配额和权限由持久目录及租户管理 API 控制。
+
+| 配置字段 | 默认值 | 如何调整 |
+| --- | --- | --- |
+| `data_dir` | `data` | 相对进程工作目录。建议部署时指定绝对路径 |
+| `http_addr`、`grpc_addr` | `127.0.0.1:8428`、`127.0.0.1:4317` | 分别是 Prometheus API 与 OTLP/HTTP、OTLP/gRPC 的监听地址 |
+| `wal` | `sync` | 可选 `async`，两种模式共用恢复格式 |
+| `flush_interval` | `1s` | 异步同步目标间隔。I/O 阻塞时可能超时 |
+| `tenants[].policy.backfill_window` | `2h` | 写入时间下界为接收时间减去该时长。恰好在下界的点可写，已经回收的区间无法重建 |
+| `tenants[].policy.raw_retention` | `0s` | 无自动过期。有限保留须大于补写窗口，且至少覆盖补写窗口加最长汇总间隔 |
+| `checkpoint_points`、`checkpoint_interval` | 30,000,000、`60s` | 有样本时达到任一条件或 WAL 达到 1 GiB 就触发轮转。检查发生在批次之间 |
+| `expected_series` | 65,536 | 字典初始容量估计。已知规模较大时可以提前分配 |
+| `max_series` | 20,000,000 | 控制准入。字典 ID 不复用，限额按目录中已登记的标签集计数 |
+| `max_request_mib` | 32 | HTTP 请求体与解压后大小、gRPC 解码消息大小。合法范围为 1–128 |
+| `max_ingest_mib` | 512 | 进入写队列的批次总内存预算。解码前的连接缓冲区另计 |
+| `query_concurrency` | 8 | 同时执行的查询和时序检索数。HTTP 排队计入 PromQL 超时 |
+| `query_memory_mib`、`query_max_series` | 256、1,000,000 | 单次查询传给引擎的样本与标签字节预算，以及选择器匹配时序上限。引擎工作区、返回结果和解压缓冲区另计 |
+| `query_block_cache_mib` | 2048 | 实例共享的浮点数据页预算，按需增长。长定宽列保留紧凑的 XOR 差值。设为 0 可关闭页复用。淘汰后仍被查询引用的列、哈希表和临时解码内存另计 |
+| `query_result_cache` | `true` | 允许在快照边界内复用完整或重叠的历史范围结果。用 `--no-query-cache` 临时关闭，仍可复用存储页 |
+| `batch_queries` | `true` | 允许在已通过 Prometheus 类型检查的表达式上批量计算浮点窗口。用 `--no-batch-queries` 临时关闭 |
+| `zerolang` | `true` | 支持的构建启用经过验证的内核。临时对照用 `--no-zerolang` |
+| `tenants[].policy.tiers` | `[]` | 按需启用，示例见 [tiers.yaml](../examples/tiers.yaml) |
+
+### 确认、重试和过载
+
+线上批量大小同时受请求体和日志帧限制。一个大请求可能在解析标签或转义元数据后膨胀。服务会在排队前估算最坏情况下的日志大小。超过 256 MiB 预算时，请把请求拆小后再发。Remote Write 对这种情况返回 HTTP 413，OTLP 返回参数错误。
+
+1. 同步模式先同步新字典定义，再追加并同步样本 WAL，发布查询可见版本，最后返回成功。并发写入可共享一次同步。已确认样本在底层同步语义成立和磁盘完好的前提下可恢复。
+2. 异步模式先追加 WAL、发布版本并确认，后台按目标间隔调用同步。轮转和正常停机也同步。进程被强杀后，页缓存里的记录可能依然存在。掉电、宿主机崩溃、卷故障会造成不同结果。监控同步间隔和已确认进度之间的差距，不能把 1 秒视为最大丢失窗口。
+3. 网络超时或连接中断时，用原标签、原时间戳和原值重发。同一时序在同一毫秒内仅保留一个点。值、类型、时间细节完全相同的重传幂等，同时间戳的不同点会报冲突。对已过补写期的重传也执行时间检查。
+4. HTTP 503 和 gRPC `UNAVAILABLE` 表示可重试的过载或存储故障。HTTP 响应包含 `Retry-After: 1`。检查 `/-/ready` 和写队列。使用带抖动的退避，避免无限增加并发。格式、冲突和区间错误应先修正数据。
+5. Remote Write 成功返回 204。合法请求中部分样本被拒时返回 400 和首个原因，其余有效样本可能已写入。v2 返回 `X-Prometheus-Remote-Write-{Samples,Histograms,Exemplars}-Written`，其中成功处理的幂等重试不会增加物理点数。OTLP 客户端需读取 `partial_success.rejected_data_points` 和错误信息，避免整批重发已经部分成功的请求。
+
+### 数据接入约定
+
+- 同名指标按完整标签集区分序列。标签按名称字节序排列，空值等同缺失，重复名称被拒绝。每组最多 256 个标签，规范编码最长 65,535 字节。名称和值支持 UTF‑8。包含特殊字符时使用 PromQL 的引号语法。
+- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy`。v2 追加 `proto=io.prometheus.write.v2.Request`。仅支持普通模式，不接受携带 exemplar 的时序。自定义桶原生直方图走 v2。
+- OTLP 使用原始指标名。资源中的 `service.name` 映射到 `job`，有命名空间时使用 `namespace/service`。`service.instance.id` 映射到 `instance`，其他资源属性加 `resource_`。保留作用域名称、版本、schema URL 和作用域属性。数据点属性使用原名，不能与生成的标签同名。
+- 支持 Gauge、Sum、显式桶和指数直方图、Summary。Summary 转为 count、sum 和 quantile 序列，整组冲突按一个输入点拒绝。OTLP 终点按毫秒对齐，另存起点和终点的纳秒细节。同一毫秒内的不同纳秒点会冲突。
+- Delta 必须有起点且起点早于终点。相邻区间连续累加，缺口、失效标识、直方图布局变化会重置累计基线。区间重叠会被拒绝。补上缺口后，新查询立即基于修复的时间顺序累加。一个标签集不能在 Delta 与 Cumulative 间切换。不同来源、单位或语义请使用可区分的指标名或标签。
+
+## 分级与降采样
+
+每层独立读取原始数据，按 UTC Unix 时间轴对齐。每个区间左闭右开，结果时间戳为右端点，当前未结束的窗口不返回。每层需唯一的 `name`、正数 `interval` 和至少覆盖一个窗口的 `retention`。各层无需满足倍数关系。
+
+规则的 `metric` 是完整匹配指标名的正则表达式，按配置顺序取第一条命中规则。省略 `group_by` 保留全部原始标签，显式 `[]` 合并为一个组。可用 `kind` 指定指标类型，尤其适用于没有元信息的 Remote Write v1。省略 `stats` 时按类型选择。
+
+| 类型 | 默认统计量 |
+| --- | --- |
+| gauge | min、max、sum、count、last、last_time |
+| counter | first、first_time、last、last_time、increase、resets、count |
+| histogram、gaugehistogram | histogram、count、sum |
+| 其他或未知 | min、max、sum、count、last |
+
+`first_time` 和 `last_time` 是 Unix 秒。计数器先对每条原始时序处理重置和窗口前的基线，再跨实例相加。`increase` 保存实测增量，不做 PromQL 的窗口外推。计数型直方图保存窗口增量分布，Gauge 直方图取最后一个分布。需要相同桶定义和零阈值才可直接合并。冲突时查询或维护任务返回错误，状态接口记录失败原因。生产中建议用不同标签或规则隔离不同布局。
+
+例如，使用 [tiers.yaml](../examples/tiers.yaml) 时可以查询
+
+```promql
+max_over_time(cpu_usage:zm:five:max[24h])
+sum by (service) (requests_total:zm:five:increase)
+histogram_quantile(0.95, latency_seconds:zm:five:histogram)
+```
+
+选择历史窗口时请考虑 PromQL 默认的 5 分钟回看。窗口比回看时间长时，应对齐查询步长与时间边界，或显式使用范围选择器。汇总序列通过指标名 `<原名>:zm:<层名>:<统计量>` 访问，请为派生指标预留这个命名空间。原始数据过期后不会自动用汇总点填充。
+
+补写会使可能受影响的窗口失效。已经开始的查询继续读旧版本，新查询按需重算。只有检查点覆盖来源数据、依赖的窗口已经物化后才允许回收。保留期控制查询可见性，实际删除可因排队或旧快照推迟。修改规则前先备份。已有层的规则、间隔和存储类型不可原地替换或删除。需要新语义时使用新层名，检查 `tier_since` 和 `incomplete_before_ms`。对象层在验证远程版本前会保留所需本地数据，[OpenDAL 示例](../examples/object-storage.yaml)给出了两个独立租户的配置。
+
+## 诊断与监控
+
+```bash
+base=http://127.0.0.1:8428
+curl -fsS "$base/-/healthy"
+curl -fsS "$base/-/ready"
+curl -fsS -H @run/local/auth/101.operate.headers "$base/api/v1/status/tsdb"
+curl -fsS -H @run/local/auth/101.operate.headers "$base/api/v1/status/tiers"
+curl -fsS -H @run/local/auth/101.operate.headers "$base/api/v1/status/queries"
+curl -fsS -H @run/local/auth/101.operate.headers "$base/api/v1/status/config"
+curl -fsS -H @run/local/auth/101.platform.headers "$base/metrics"
+curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
+```
+
+`/-/healthy` 表示进程存活。`/-/ready` 会检查存储和后台线程。启动恢复期间不接受正常请求。就绪失败时先停止向该实例分发新写入，保留日志和旧目录排查。
+
+- `status/tsdb` 返回字典规模、前 20 个高基数指标和标签、块、WAL、合并积压与存储错误。`status/tiers` 返回每层窗口、最早积压时间、当前任务、按需计算次数和最近失败。
+- `status/queries` 展示最多 100 条活跃查询和最近 100 条慢查询，阈值为 1 秒。支持配置阈值和历史长度，按租户列出脱敏表达式、排队和执行耗时、范围、响应大小与状态。详见[慢查询分析与取消](queries.md)。`status/config` 隐去目录。`status/buildinfo` 分开返回兼容版本和 ZeroMetrics 版本。
+- 检索接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values` 和 `/api/v1/metadata`。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 和 `/api/v1/query_exemplars` 时获得空集合。
+- `POST /api/v1/admin/tsdb/checkpoint` 触发并等待检查点，返回最新检查点编号。仅供维护，不必随每个请求调用。
+
+下表省略指标前缀 `zerometrics_`。`_total` 是进程内计数器。进度值包含恢复的基数，重启后用同一进程的样本数比较。
+
+| 用途 | 指标 |
+| --- | --- |
+| 服务 | up、uptime_seconds、recovery_seconds、index_recovered_series、zerolang_enabled、storage_errors_total |
+| 写入 | series、samples_inserted_total、samples_recovered、samples_durable、samples_rejected_total、samples_duplicate_total、samples_late_total |
+| 排队与提交 | queue_requests、queue_bytes、queue_rejections_total、group_wait_seconds_total、group_wait_max_seconds、commits_total、commit_seconds_total、commit_max_seconds |
+| WAL | wal_active_bytes、wal_appended_bytes_total、wal_syncs_total、wal_sync_seconds_total、wal_sync_max_seconds、wal_sync_duration_seconds（直方图）、wal_periodic_gap_seconds、wal_periodic_max_gap_seconds、wal_periodic_missed_total、rotation_max_seconds |
+| 检查点与合并 | checkpoint_pending、checkpoints_total、head_points、head_bytes、block_points、block_bytes、blocks、merges_total、merge_pending_bytes、merge_oldest_seconds |
+| 分级 | tier_bytes、tier_windows、tier_pending_windows、tier_eligible_windows、tier_oldest_seconds，按 tier 分组 |
+| 查询 | queries_total、queries_active、queries_slow_total、query_errors_total、query_seconds_total、range_cache_hits_total、range_cache_shift_hits_total、range_cache_bytes |
+| 批量求值 | batch_queries_total、batch_fallbacks_total、query_block_hits_total、query_block_misses_total、query_block_cache_bytes |
+
+对照某条查询时，先在两个进程关闭范围结果缓存，使用同一检查点的独立副本，在其中一个进程加 `--no-batch-queries`。保持表达式、数据版本、时间戳与步长相同。只想测量机器码内核的作用时，保持批量求值开启，仅在一侧设置 `--no-zerolang`。这三个开关互相独立。
+
+0.1.2 新增的批量写入、检查点收集、压缩列分类和聚合、事件检测及跨步求和内核运行在 Linux ARM64。x86_64 沿用四个现有内核，其余使用 Rust 路径。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。0.1.2 沿用 0.1.1 的 WAL 和分段编码。
+
+`batch_fallbacks_total` 只计入已尝试批量求值、随后转回上游引擎的请求。复杂表达式、显式统计请求等可以直接进入上游引擎。页命中按读取的页计数，每个查询可访问多页。小内存部署建议结合容器内存上限、写入尖峰和实际命中率调整页预算，重启后逐渐预热。缓存、并发查询工作区与写入占用应分别预留空间。
+
+排查延迟时先看客户端从计划发送到完整响应的分位数，再对应服务端同步等待、队列和合并年龄。下面的 PromQL 统计每个实例最近 5 分钟超过 100 ms 的 WAL 同步次数。一次同步可能涉及多个请求。
+
+```promql
+increase(zerometrics_wal_sync_duration_seconds_count[5m])
+  - ignoring(le) increase(zerometrics_wal_sync_duration_seconds_bucket{le="0.1"}[5m])
+```
+
+异步模式下，用 `samples_recovered + samples_inserted_total - samples_durable` 估算已发布但尚未确认同步的点数。轮转也会同步 WAL 并更新持久化进度。`wal_periodic_gap_seconds` 只记录后台周期同步完成之间的间隔，首次从线程启动算起，包含等待首批写入的空闲时间。相邻两次周期同步之间可能已有轮转同步。判断是否持续积压时，结合 `wal_periodic_missed_total`、持久化点数与同步耗时一起看。
+
+`tier_pending_windows` 包含尚未封存的窗口，`tier_eligible_windows` 只统计已具备持久化条件的窗口。若后者持续增长，查看 `lastError` 与磁盘、CPU 余量。
+
+## 停机备份与恢复
+
+0.5.0 只接受带租户身份的新卷。WAL 模式和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS` 持有权威租户记录，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
+
+1. 暂停上游写入，确认队列排空。请求一次检查点。发送 SIGTERM，等待进程完全退出。
+2. 备份整个数据目录、配置及所用二进制的摘要。检查点、字典和 WAL 有共同的版本边界，仅复制其中一部分不能形成有效备份。保留独立副本。启用对象层时仅复制本地卷无法恢复已淘汰的原始块和汇总，必须保护该快照引用的全部远程对象、对应绑定、凭据与密钥，或另外生成独立租户备份。
+3. 在新的空目录还原，使用相同版本和配置启动。核对 `/-/ready`、恢复点计数、近期与历史查询，再用单独的探针时序验证读写。切回上游前检查时钟偏差。
+4. 遇到异常退出，直接用原目录重启。服务校验清单、字典、页和日志，丢弃活动日志末尾不完整的追加。已完成记录或数据块的校验错误会阻止启动。先保留现场，从完整副本恢复，不要手工截短日志、删掉清单或拼接多个目录。
+5. 磁盘不足或写盘错误时，检查文件系统可用空间、权限、系统日志和最后一个检查点。保留当前目录并解决底层故障后重启。重试所有没有收到明确响应的批次，以样本时间和原始内容对账。

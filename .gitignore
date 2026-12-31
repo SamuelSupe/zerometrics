@@ -1,0 +1,8 @@
+/target/
+/data/
+/run/
+/out/
+*.profraw
+.DS_Store
+__pycache__/
+/bench/zmbench

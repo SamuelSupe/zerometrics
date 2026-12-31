@@ -1,0 +1,776 @@
+//! Pure-Rust Prometheus 3.17.0 compatible query engine adapter.
+//! Zero CGO, zero Go runtime, zero intermediate matcher JSON roundtrips.
+use crate::{
+    catalog::Matcher,
+    model::Point,
+    storage::{Selected, Snapshot},
+};
+use anyhow::{Result, ensure};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use zm_promql::{
+    CompiledSelector, CounterResetHint, EvalParams as Parameters, FPoint, FloatHistogram, HPoint,
+    Labels, Matcher as PromMatcher, Queryable, SelectedSeries,
+};
+
+mod batch;
+pub use batch::{WindowCache, combine_partial, plan_partial_fold_eligible, window_bounds};
+mod cache;
+pub mod distributed;
+pub mod remote;
+#[cfg(test)]
+mod rollup_tests;
+pub use cache::RangeCache;
+
+#[derive(Default)]
+pub struct Profile {
+    pub selected_bytes: AtomicUsize,
+    pub selected_series: AtomicUsize,
+    pub selectors: AtomicUsize,
+    pub cache_hit: AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct Query {
+    pub profile: Arc<Profile>,
+    pub expr: String,
+    pub(crate) params: Parameters,
+    stats: String,
+    pub timeout: Duration,
+}
+
+impl Query {
+    pub fn extent(&self) -> (u64, u64) {
+        let span = self.params.end_ms.abs_diff(self.params.start_ms);
+        let points = if self.params.step_ns > 0 {
+            (1u128 + u128::from(span) * 1_000_000 / (self.params.step_ns as u128))
+                .min(u128::from(u64::MAX)) as u64
+        } else {
+            1
+        };
+        (span, points)
+    }
+
+    pub fn instant(expr: &str, time: i64) -> Self {
+        Self {
+            profile: Default::default(),
+            expr: expr.to_owned(),
+            params: Parameters {
+                start_ms: time,
+                end_ms: time,
+                use_start: -1,
+                ..Default::default()
+            },
+            timeout: Duration::from_secs(120),
+            stats: String::new(),
+        }
+    }
+
+    pub fn from_http(
+        expr: &str,
+        options: &std::collections::BTreeMap<&str, &str>,
+        range: bool,
+        now: i64,
+        stats: &str,
+    ) -> Result<Self> {
+        let params = Parameters::parse_http(options, range, now)?;
+        ensure!(params.timeout_ns > 0, "invalid query parameters");
+        let timeout = Duration::from_nanos(params.timeout_ns as u64);
+        Ok(Self {
+            profile: Default::default(),
+            expr: expr.to_owned(),
+            params,
+            timeout,
+            stats: stats.into(),
+        })
+    }
+}
+
+enum Source {
+    Local(Snapshot),
+    Cluster(Box<crate::cluster::select::Reader>),
+}
+
+impl Source {
+    fn config(&self) -> &crate::config::Config {
+        match self {
+            Self::Local(s) => s.config(),
+            Self::Cluster(r) => &r.gateway.config,
+        }
+    }
+    fn query_stats(&self) -> &crate::storage::Stats {
+        match self {
+            Self::Local(s) => s.query_stats(),
+            Self::Cluster(r) => &r.gateway.stats,
+        }
+    }
+}
+
+struct Context {
+    profile: Arc<Profile>,
+    snapshot: Source,
+    until: Instant,
+    cancelled: Arc<AtomicBool>,
+    selections: AtomicUsize,
+    bytes: AtomicUsize,
+    plain_series: AtomicUsize,
+    read_through: AtomicI64,
+}
+
+impl Context {
+    fn new(
+        snapshot: Source,
+        until: Instant,
+        cancelled: Arc<AtomicBool>,
+        profile: Arc<Profile>,
+    ) -> Self {
+        Self {
+            profile,
+            snapshot,
+            until,
+            cancelled,
+            selections: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            plain_series: AtomicUsize::new(0),
+            read_through: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    fn check_result(&self) -> Result<()> {
+        match &self.snapshot {
+            Source::Local(s) => s.cold.result(),
+            Source::Cluster(reader) => reader.check(),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled.load(Relaxed), "query canceled");
+        ensure!(Instant::now() < self.until, "query timed out");
+        Ok(())
+    }
+
+    fn select_series(
+        &self,
+        lo: i64,
+        hi: i64,
+        selector: &CompiledSelector,
+    ) -> Result<Vec<SelectedSeries>> {
+        self.check()?;
+        self.selections.fetch_add(1, Relaxed);
+        self.profile.selectors.fetch_add(1, Relaxed);
+        #[cfg(feature = "fault-injection")]
+        if matches!(self.snapshot, Source::Local(_))
+            && let Some(path) = std::env::var_os("ZM_TEST_QUERY_GATE")
+        {
+            let gate = std::path::Path::new(&path);
+            if gate.exists() {
+                std::fs::write(gate.with_extension("started"), [])?;
+                while gate.exists() {
+                    self.check()?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.check()?;
+            }
+        }
+        self.read_through.fetch_max(hi, Relaxed);
+        let snapshot = match &self.snapshot {
+            Source::Local(s) => s,
+            Source::Cluster(reader) => {
+                let remaining = (reader.gateway.config.query_memory_mib << 20)
+                    .saturating_sub(self.bytes.load(Relaxed));
+                let req = serde_json::to_vec(&selector.matchers)?;
+                let (data, charge) = distributed::select(reader, &req, lo, hi, remaining)?;
+                let series = decode_bridge_series(&data[1..])?;
+                self.profile
+                    .selected_series
+                    .fetch_add(series.len(), Relaxed);
+                self.profile.selected_bytes.fetch_add(charge, Relaxed);
+                let before = self.bytes.fetch_add(charge, Relaxed);
+                ensure!(
+                    before + charge <= reader.gateway.config.query_memory_mib << 20,
+                    crate::storage::SelectionLimit::Memory
+                );
+                return Ok(series);
+            }
+        };
+
+        let matchers: Vec<Matcher> = selector
+            .matchers
+            .iter()
+            .map(|m| Matcher {
+                name: m.name.clone(),
+                op: m.op,
+                value: m.value.clone(),
+            })
+            .collect();
+        let config = snapshot.config();
+        let ids = snapshot.try_matching(
+            &matchers,
+            config.query_max_series,
+            |i, v| selector.matches(i, v),
+            || self.check(),
+        )?;
+        let budget =
+            (config.query_memory_mib * 1024 * 1024).saturating_sub(self.bytes.load(Relaxed));
+        let mut charged = 5usize;
+        let mut out = Vec::with_capacity(ids.len().min(1024));
+        let mut plain = true;
+
+        for batch in ids.chunks(1024) {
+            self.check()?;
+            let rows =
+                snapshot.query_rows(batch, lo, hi, budget.saturating_sub(charged), || {
+                    self.check()
+                })?;
+            let hist_ids: Vec<_> = batch
+                .iter()
+                .zip(&rows)
+                .filter_map(|(&id, row)| row.histogram().then_some(id))
+                .collect();
+            let mut previous = snapshot.histogram_previous(&hist_ids, lo)?.into_iter();
+            let keys = snapshot.keys(batch);
+            for (key, row) in keys.iter().zip(rows) {
+                let prior = if row.histogram() {
+                    previous.next().flatten()
+                } else {
+                    None
+                };
+                match row {
+                    Selected::Plain(points) if !points.is_empty() => {
+                        charged += 12 + key.len() + points.len() * 16;
+                        ensure!(charged <= budget, "query selection exceeds memory limit");
+                        let metric = Labels::from_canonical_key(key)?;
+                        let floats = points
+                            .into_iter()
+                            .map(|[ts, bits]| FPoint {
+                                ts: ts as i64,
+                                val: f64::from_bits(bits),
+                                st: 0,
+                            })
+                            .collect();
+                        out.push(SelectedSeries {
+                            metric,
+                            floats,
+                            histograms: Vec::new(),
+                        });
+                    }
+                    Selected::Detailed(points) if !points.is_empty() => {
+                        plain = false;
+                        charged += 12
+                            + key.len()
+                            + points.iter().map(|p| 16 + p.detail.len()).sum::<usize>();
+                        ensure!(charged <= budget, "query selection exceeds memory limit");
+                        let metric = Labels::from_canonical_key(key)?;
+                        out.push(detailed_to_series(metric, &points, prior.as_ref())?);
+                    }
+                    _ => continue,
+                }
+            }
+        }
+        let extra = snapshot.derived(
+            &matchers,
+            lo,
+            hi,
+            budget.saturating_sub(charged),
+            |i, v| selector.matches(i, v),
+            || self.check(),
+        )?;
+        ensure!(
+            out.len() + extra.len() <= config.query_max_series,
+            "query exceeds series limit"
+        );
+        if plain && extra.is_empty() {
+            self.plain_series.store(out.len(), Relaxed);
+        }
+        for (key, points) in extra {
+            charged += 12 + key.len() + points.iter().map(|p| 16 + p.detail.len()).sum::<usize>();
+            let metric = Labels::from_canonical_key(&key)?;
+            out.push(detailed_to_series(metric, &points, None)?);
+        }
+        self.profile.selected_series.fetch_add(out.len(), Relaxed);
+        self.profile.selected_bytes.fetch_add(charged, Relaxed);
+        ensure!(
+            self.bytes.fetch_add(charged, Relaxed) + charged
+                <= config.query_memory_mib * 1024 * 1024,
+            "query selection exceeds memory limit"
+        );
+        Ok(out)
+    }
+}
+
+impl Queryable for Context {
+    fn select(
+        &self,
+        lo_ms: i64,
+        hi_ms: i64,
+        selector: &CompiledSelector,
+    ) -> Result<Vec<SelectedSeries>> {
+        self.select_series(lo_ms, hi_ms, selector)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    fn try_batch(
+        &self,
+        plan: &zm_promql::BatchPlan,
+        selector: &CompiledSelector,
+    ) -> Option<Result<Vec<u8>>> {
+        self.try_batch_json(plan, selector)
+    }
+
+    fn try_batch_matrix(
+        &self,
+        plan: &zm_promql::BatchPlan,
+        selector: &CompiledSelector,
+    ) -> Option<Result<zm_promql::BatchMatrix>> {
+        self.try_batch_matrix(plan, selector)
+    }
+}
+
+fn detailed_to_series(
+    metric: Labels,
+    points: &[Point],
+    prior: Option<&Point>,
+) -> Result<SelectedSeries> {
+    let mut floats = Vec::new();
+    let mut histograms = Vec::new();
+    let mut prev_hist: Option<(FloatHistogram, bool)> = prior
+        .and_then(|p| p.as_ref().histogram())
+        .filter(|b| !b.is_empty())
+        .map(FloatHistogram::from_proto_bytes)
+        .transpose()?;
+    let mut last_hist_idx: isize = -1;
+
+    for (idx, p) in points.iter().enumerate() {
+        let s = p.as_ref();
+        let st = (s.start_ns() / 1_000_000) as i64;
+        if let Some(hbytes) = s.histogram()
+            && !hbytes.is_empty()
+        {
+            let (mut h, is_float) = FloatHistogram::from_proto_bytes(hbytes)?;
+            let mut reset_from_prior = false;
+            // Preserve Prometheus continuous counter non-reset hint semantics.
+            if h.counter_reset_hint != CounterResetHint::GaugeType {
+                let continuous = idx as isize == last_hist_idx + 1
+                    && prev_hist.as_ref().is_some_and(|(ph, pf)| {
+                        ph.counter_reset_hint != CounterResetHint::GaugeType
+                            && *pf == is_float
+                            && !ph.is_stale()
+                            && !h.is_stale()
+                    });
+                let explicit_reset = h.counter_reset_hint == CounterResetHint::CounterReset;
+                h.counter_reset_hint = CounterResetHint::Unknown;
+                if continuous && let Some((ph, _)) = &prev_hist {
+                    if !explicit_reset && !h.detect_reset(ph) {
+                        h.counter_reset_hint = CounterResetHint::NotCounterReset;
+                    } else {
+                        reset_from_prior = true;
+                    }
+                }
+            }
+            prev_hist = Some((h.clone(), is_float));
+            last_hist_idx = idx as isize;
+            histograms.push(HPoint {
+                ts: p.ts,
+                hist: h,
+                st,
+                reset_from_prior,
+            });
+        } else {
+            floats.push(FPoint {
+                ts: p.ts,
+                val: f64::from_bits(p.bits),
+                st,
+            });
+        }
+    }
+    Ok(SelectedSeries {
+        metric,
+        floats,
+        histograms,
+    })
+}
+
+/// Decode the compact internal bridge wire format produced by cluster `distributed::select`.
+pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries>> {
+    let take_u32 = |d: &mut &[u8]| -> Result<usize> {
+        ensure!(d.len() >= 4, "truncated bridge u32");
+        let n = u32::from_le_bytes(d[..4].try_into().unwrap()) as usize;
+        *d = &d[4..];
+        Ok(n)
+    };
+    fn take_bytes<'a>(d: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        ensure!(d.len() >= n, "truncated bridge slice");
+        let (head, tail) = d.split_at(n);
+        *d = tail;
+        Ok(head)
+    }
+    let count = take_u32(&mut data)?;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let klen = take_u32(&mut data)?;
+        let key = take_bytes(&mut data, klen)?;
+        let metric = Labels::from_canonical_key(key)?;
+        let n = take_u32(&mut data)?;
+        let raw_pts = take_bytes(&mut data, n * 16)?;
+        let extra = take_u32(&mut data)?;
+        if extra == 0 {
+            let mut floats = Vec::with_capacity(n);
+            for chunk in raw_pts.as_chunks::<16>().0 {
+                let ts = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                let bits = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                floats.push(FPoint {
+                    ts,
+                    val: f64::from_bits(bits),
+                    st: 0,
+                });
+            }
+            rows.push(SelectedSeries {
+                metric,
+                floats,
+                histograms: Vec::new(),
+            });
+            continue;
+        }
+        let prior_len = take_u32(&mut data)?;
+        let prior_bytes = take_bytes(&mut data, prior_len)?;
+        let mut prev_hist: Option<(FloatHistogram, bool)> = (!prior_bytes.is_empty())
+            .then(|| FloatHistogram::from_proto_bytes(prior_bytes))
+            .transpose()?;
+        let mut starts = vec![0i64; n];
+        let mut hists: Vec<Option<(FloatHistogram, bool)>> = vec![None; n];
+        let mut last_idx: isize = -1;
+        for _ in 0..extra {
+            let idx = take_u32(&mut data)?;
+            let start_bytes = take_bytes(&mut data, 8)?;
+            let st = i64::from_le_bytes(start_bytes.try_into().unwrap());
+            if idx < n {
+                starts[idx] = st;
+            }
+            let hlen = take_u32(&mut data)?;
+            let hbytes = take_bytes(&mut data, hlen)?;
+            if !hbytes.is_empty() && idx < n {
+                let (mut h, is_float) = FloatHistogram::from_proto_bytes(hbytes)?;
+                let mut reset_from_prior = false;
+                if h.counter_reset_hint != CounterResetHint::GaugeType {
+                    let continuous = idx as isize == last_idx + 1
+                        && prev_hist.as_ref().is_some_and(|(ph, pf)| {
+                            ph.counter_reset_hint != CounterResetHint::GaugeType
+                                && *pf == is_float
+                                && !ph.is_stale()
+                                && !h.is_stale()
+                        });
+                    let explicit_reset = h.counter_reset_hint == CounterResetHint::CounterReset;
+                    h.counter_reset_hint = CounterResetHint::Unknown;
+                    if continuous && let Some((ph, _)) = &prev_hist {
+                        if !explicit_reset && !h.detect_reset(ph) {
+                            h.counter_reset_hint = CounterResetHint::NotCounterReset;
+                        } else {
+                            reset_from_prior = true;
+                        }
+                    }
+                }
+                prev_hist = Some((h.clone(), is_float));
+                last_idx = idx as isize;
+                hists[idx] = Some((h, reset_from_prior));
+            }
+        }
+        let mut floats = Vec::new();
+        let mut histograms = Vec::new();
+        for (i, chunk) in raw_pts.as_chunks::<16>().0.iter().enumerate() {
+            let ts = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let bits = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if let Some((h, reset_from_prior)) = hists[i].take() {
+                histograms.push(HPoint {
+                    ts,
+                    hist: h,
+                    st: starts[i],
+                    reset_from_prior,
+                });
+            } else {
+                floats.push(FPoint {
+                    ts,
+                    val: f64::from_bits(bits),
+                    st: starts[i],
+                });
+            }
+        }
+        rows.push(SelectedSeries {
+            metric,
+            floats,
+            histograms,
+        });
+    }
+    ensure!(data.is_empty(), "trailing data in query result");
+    Ok(rows)
+}
+
+fn append_key(data: &mut Vec<u8>, key: &[u8]) {
+    data.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    data.extend_from_slice(key);
+}
+
+fn append_pairs(data: &mut Vec<u8>, key: &[u8], pairs: &[[u64; 2]]) {
+    data.reserve(12 + key.len() + pairs.len() * 16);
+    append_key(data, key);
+    pairs_body(data, pairs)
+}
+
+pub(crate) fn pairs_body(data: &mut Vec<u8>, pairs: &[[u64; 2]]) {
+    data.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    pair_values(data, pairs);
+    data.extend_from_slice(&0u32.to_le_bytes());
+}
+
+#[cfg(target_endian = "little")]
+fn pair_bytes(pairs: &[[u64; 2]]) -> &[u8] {
+    // SAFETY: two contiguous u64s have no padding and are initialized in LE order.
+    unsafe { std::slice::from_raw_parts(pairs.as_ptr().cast(), std::mem::size_of_val(pairs)) }
+}
+
+fn pair_values(data: &mut Vec<u8>, pairs: &[[u64; 2]]) {
+    #[cfg(target_endian = "little")]
+    data.extend_from_slice(pair_bytes(pairs));
+    #[cfg(target_endian = "big")]
+    for word in pairs.as_flattened() {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+pub(crate) fn row_body(data: &mut Vec<u8>, points: &[Point], prior: Option<&Point>) {
+    data.extend_from_slice(&(points.len() as u32).to_le_bytes());
+    let mut n = 0u32;
+    for p in points {
+        data.extend_from_slice(&p.ts.to_le_bytes());
+        data.extend_from_slice(&p.bits.to_le_bytes());
+        n += u32::from(!p.detail.is_empty());
+    }
+    data.extend_from_slice(&n.to_le_bytes());
+    if n > 0 {
+        let before = prior
+            .and_then(|p| p.as_ref().histogram())
+            .unwrap_or_default();
+        data.extend_from_slice(&(before.len() as u32).to_le_bytes());
+        data.extend_from_slice(before);
+        for (i, p) in points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.detail.is_empty())
+        {
+            let sample = p.as_ref();
+            let hist = sample.histogram().unwrap_or_default();
+            data.extend_from_slice(&(i as u32).to_le_bytes());
+            data.extend_from_slice(&(sample.start_ns() / 1_000_000).to_le_bytes());
+            data.extend_from_slice(&(hist.len() as u32).to_le_bytes());
+            data.extend_from_slice(hist);
+        }
+    }
+}
+
+pub fn validate_expr(expr: &str) -> Result<()> {
+    zm_promql::validate_expr(expr)
+}
+
+/// Pure-Rust RE2-compatible compiled selector (zero CGO, safe for both `zm-storage` and `zm-select`).
+pub struct Selector {
+    pub matchers: Vec<Matcher>,
+    compiled: CompiledSelector,
+}
+
+impl Selector {
+    pub(crate) fn remote(matchers: Vec<Matcher>) -> Result<Self> {
+        let prom_matchers: Vec<PromMatcher> = matchers
+            .iter()
+            .map(|m| PromMatcher {
+                name: m.name.clone(),
+                op: m.op,
+                value: m.value.clone(),
+            })
+            .collect();
+        let compiled = CompiledSelector::from_matchers(prom_matchers)?;
+        Ok(Self { matchers, compiled })
+    }
+
+    pub fn matches(&self, i: usize, v: &str) -> bool {
+        self.compiled.matches(i, v)
+    }
+}
+
+pub fn parse_selector(expr: &str) -> Result<Vec<Matcher>> {
+    Ok(compile_selector(expr)?.matchers)
+}
+
+pub fn compile_selector(expr: &str) -> Result<Selector> {
+    let compiled = zm_promql::parse_metric_selector(expr)?;
+    let matchers = compiled
+        .matchers
+        .iter()
+        .map(|m| Matcher {
+            name: m.name.clone(),
+            op: m.op,
+            value: m.value.clone(),
+        })
+        .collect();
+    Ok(Selector { matchers, compiled })
+}
+
+pub fn evaluate(
+    snapshot: Snapshot,
+    q: Query,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(u16, Vec<u8>)> {
+    execute(snapshot, q, cancelled).map(|r| (r.status, r.body))
+}
+
+pub struct Evaluation {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    pub(crate) through: i64,
+    pub(crate) scan: Option<cache::Scan>,
+}
+
+fn execute(snapshot: Snapshot, q: Query, cancelled: Arc<AtomicBool>) -> Result<Evaluation> {
+    run(Source::Local(snapshot), q, cancelled)
+}
+
+pub(crate) fn distributed_execute(
+    reader: crate::cluster::select::Reader,
+    q: Query,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Evaluation> {
+    run(Source::Cluster(Box::new(reader)), q, cancelled)
+}
+
+fn run(snapshot: Source, q: Query, cancelled: Arc<AtomicBool>) -> Result<Evaluation> {
+    let mut params = q.params;
+    ensure!(
+        params.start_ms <= params.end_ms && params.step_ns >= 0,
+        "invalid query range"
+    );
+    let timeout = q.timeout.min(Duration::from_secs(120));
+    params.timeout_ns = timeout.as_nanos() as i64;
+    let ctx = Context::new(
+        snapshot,
+        Instant::now() + timeout,
+        cancelled,
+        q.profile.clone(),
+    );
+    let eval_out = zm_promql::evaluate_http(&ctx, &q.expr, &params, &q.stats);
+    ctx.check_result()?;
+    let series = ctx.plain_series.load(Relaxed);
+    let scan = (eval_out.slide_limit > 0 && series > 0 && ctx.selections.load(Relaxed) == 1)
+        .then_some(cache::Scan {
+            bytes: ctx.bytes.load(Relaxed),
+            series,
+            sample_limit: eval_out.slide_limit,
+        });
+    Ok(Evaluation {
+        status: eval_out.status,
+        body: eval_out.body,
+        through: ctx.read_through.load(Relaxed),
+        scan,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        model::{Batch, NAME, SampleRef},
+        storage::Database,
+    };
+
+    #[tokio::test]
+    async fn cached_ranges_observe_late_writes_and_the_selector_time_not_the_http_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(Config {
+            data_dir: temp.path().into(),
+            expected_series: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let cache = RangeCache::new(8);
+        let put = async |t: i64| {
+            let mut b = Batch::default();
+            let key = b.key(&mut [(NAME, "temp")]).unwrap();
+            b.push(key, SampleRef::float(t * 1000, t as f64)).unwrap();
+            assert_eq!(db.write_at(b, 60_000).await.unwrap().inserted, 1);
+        };
+        let read = |s: Snapshot, expr: &str, at: &str| {
+            let opts = [("start", at), ("end", at), ("step", "1")].into();
+            let q = Query::from_http(expr, &opts, true, 60_000, "").unwrap();
+            let signal = Arc::default();
+            let (code, bytes) = match cache.try_hit(&s, &q, &signal) {
+                Some(body) => (200, body),
+                None => cache.evaluate(s, q, signal).unwrap(),
+            };
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(code, 200, "{doc}");
+            doc["data"]["result"][0]["values"][0][1]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        put(1).await;
+        put(20).await;
+        let older = db.snapshot();
+        assert_eq!(read(older.clone(), "temp", "10"), 1);
+        put(30).await;
+        put(27).await;
+        assert_eq!(read(db.snapshot(), "temp", "10"), 1);
+        assert_eq!(cache.usage().0, 1);
+        assert_eq!(read(db.snapshot(), "temp", "25"), 20);
+        assert_eq!(read(db.snapshot(), "temp offset -30s", "10"), 30);
+        put(40).await;
+        assert_eq!(read(db.snapshot(), "temp offset -30s", "10"), 40);
+        // A query waiting for a permit may still hold the old snapshot.
+        assert_eq!(read(older.clone(), "temp", "25"), 20);
+        assert_eq!(read(db.snapshot(), "temp @ 30", "10"), 30);
+        assert_eq!(read(older.clone(), "temp @ 30", "10"), 20);
+        put(10).await;
+        assert_eq!(read(db.snapshot(), "temp", "10"), 10);
+        assert_eq!(read(older, "temp", "10"), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_promql_reads_frozen_samples_and_respects_left_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(Config {
+            data_dir: temp.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut batch = Batch::default();
+        let key = batch
+            .key(&mut [(NAME, "requests_total"), ("job", "worker")])
+            .unwrap();
+        for (ts, v) in [(0, 100.), (15, 101.), (30, 101.), (45, 101.), (60, 101.)] {
+            batch.push(key, SampleRef::float(ts * 1000, v)).unwrap();
+        }
+        db.write_at(batch, 65_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+        for (expr, expected) in [
+            (r#"increase(requests_total{job=~"work.*"}[1m])"#, "0"),
+            ("sum(requests_total)", "101"),
+            ("count(requests_total)", "1"),
+        ] {
+            let (status, body) =
+                evaluate(db.snapshot(), Query::instant(expr, 65_000), Arc::default()).unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, 200, "{response}");
+            assert_eq!(
+                response["data"]["result"][0]["value"][1], expected,
+                "{response}"
+            );
+        }
+    }
+}

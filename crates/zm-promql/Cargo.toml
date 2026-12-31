@@ -1,0 +1,26 @@
+[package]
+name = "zm-promql"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Pure-Rust Prometheus 3.17.0 compatible PromQL engine and Remote Read codec"
+
+[features]
+default = ["zerolang"]
+zerolang = ["zm-core/zerolang"]
+profile-kernels = ["zm-core/profile-kernels"]
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+foldhash = "0.2"
+hashbrown = "0.17"
+itoa = "1"
+prost = "0.14"
+rayon = "1"
+regex = "1"
+ryu = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+zm-core = { path = "../zm-core", default-features = false }

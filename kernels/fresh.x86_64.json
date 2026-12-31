@@ -1,0 +1,111 @@
+{
+  "schema": "zerolang-contract-v2",
+  "id": "zerometrics/fresh",
+  "version": "0.3.0",
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-leaf-v1",
+  "verification_mode": "self_verified",
+  "code_sha256": "sha256:8db638077e352e52eaa3c0a6d5d9fbb82edee67cb94cad843d9f5f9d0f969b50",
+  "code_bytes": 46,
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "abi": {
+    "params": [
+      {
+        "name": "latest",
+        "reg": "rdi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "param",
+          "reg": "rsi"
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "bytes",
+        "reg": "rsi",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 4096
+      },
+      {
+        "name": "ts",
+        "reg": "rdx",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 16
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [
+      {
+        "reg": "rax",
+        "name": "result",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1
+      }
+    ],
+    "clobbers": [
+      "rax",
+      "rsi",
+      "rcx",
+      "rdx",
+      "flags"
+    ],
+    "preserves": [
+      "rbx",
+      "rbp",
+      "rsp",
+      "rdi",
+      "r8",
+      "r9",
+      "r10",
+      "r11",
+      "r12",
+      "r13",
+      "r14",
+      "r15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "pure",
+    "disjoint_pairs": [],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "rsi"
+    }
+  }
+}

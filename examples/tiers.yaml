@@ -1,0 +1,50 @@
+# 仅为示例。每层直接读取原始样本，两个窗口之间没有整除要求。
+cluster_id: metrics-tiers-03
+data_dir: ./run/local/tiered
+wal: sync
+auth:
+  mode: jwt
+  issuer: zm-dev
+  audience: zerometrics
+  key_ref: ./run/local/auth/issuer.key
+node_resources:
+  backup_dir: ./run/local/backups
+tenants:
+  - id: "101"
+    name: observability
+    policy:
+      backfill_window: 2h
+      raw_retention: 72h
+      tiers:
+        - name: five
+          interval: 5m
+          retention: 30d
+          rules:
+            - metric: cpu_usage
+              kind: gauge
+              stats: [min, max, sum, count, last, last_time]
+            - metric: '(http_)?requests_total'
+              kind: counter
+              group_by: [job, service]
+              stats: [increase, resets, count]
+            - metric: latency_seconds
+              kind: histogram
+              group_by: [service]
+              stats: [histogram, count, sum]
+        - name: twelve
+          interval: 12m
+          retention: 90d
+          rules:
+            - metric: cpu_usage
+              kind: gauge
+              group_by: [service, zone]
+              stats: [min, max, sum, count]
+            - metric: '(http_)?requests_total'
+              kind: counter
+              group_by: [service]
+        - name: hour
+          interval: 1h
+          retention: 365d
+          rules:
+            - metric: '.*'
+              group_by: [service]

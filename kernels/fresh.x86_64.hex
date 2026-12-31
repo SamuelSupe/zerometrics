@@ -1,0 +1,16 @@
+0000: 48 83 e6 c0 ; and rsi, -64
+0004: 31 c9 ; xor ecx, ecx
+0006: 48 8b 12 ; mov rdx, [rdx]
+0009: 48 39 f1 ; cmp rcx, rsi
+000c: 73 17 ; jae done
+000e: 48 39 14 0f ; loop: cmp [rdi+rcx], rdx
+0012: 7d 14 ; jge invalid
+0014: 48 83 7c 0f 08 00 ; cmp qword ptr [rdi+rcx+8], 0
+001a: 75 0c ; jne invalid
+001c: 48 83 c1 10 ; add rcx, 16
+0020: 48 39 f1 ; cmp rcx, rsi
+0023: 72 e9 ; jb loop
+0025: 31 c0 ; done: xor eax, eax
+0027: c3 ; ret
+0028: b8 01 00 00 00 ; invalid: mov eax, 1
+002d: c3 ; ret

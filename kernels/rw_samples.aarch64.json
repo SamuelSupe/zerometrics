@@ -1,0 +1,176 @@
+{
+  "schema": "zerolang-contract-v2",
+  "id": "zerometrics/rw_samples",
+  "version": "0.4.0",
+  "target": "linux-aarch64",
+  "isa_profile": "zerolang-neon-arm64-v1",
+  "verification_mode": "self_verified",
+  "code_sha256": "sha256:a761d0685616394407298070e75db0cc199a0cf329245cd338625b5c438854c3",
+  "code_bytes": 1044,
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "abi": {
+    "params": [
+      {
+        "name": "wire",
+        "reg": "x0",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack",
+          "buf",
+          "rodata"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 144
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "rows",
+        "reg": "x1",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 320
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "key",
+        "reg": "x2",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack",
+          "buf",
+          "rodata"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 16
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [
+      {
+        "reg": "x0",
+        "name": "result",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1
+      }
+    ],
+    "clobbers": [
+      "x0",
+      "x6",
+      "x7",
+      "x8",
+      "x9",
+      "x10",
+      "x11",
+      "x12",
+      "x13",
+      "flags"
+    ],
+    "preserves": [
+      "sp",
+      "v0",
+      "v1",
+      "v10",
+      "v11",
+      "v12",
+      "v13",
+      "v14",
+      "v15",
+      "v16",
+      "v17",
+      "v18",
+      "v19",
+      "v2",
+      "v20",
+      "v21",
+      "v22",
+      "v23",
+      "v24",
+      "v25",
+      "v26",
+      "v27",
+      "v28",
+      "v29",
+      "v3",
+      "v30",
+      "v31",
+      "v4",
+      "v5",
+      "v6",
+      "v7",
+      "v8",
+      "v9",
+      "x1",
+      "x14",
+      "x15",
+      "x16",
+      "x17",
+      "x18",
+      "x19",
+      "x2",
+      "x20",
+      "x21",
+      "x22",
+      "x23",
+      "x24",
+      "x25",
+      "x26",
+      "x27",
+      "x28",
+      "x29",
+      "x3",
+      "x30",
+      "x4",
+      "x5"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "x1",
+        "x0"
+      ],
+      [
+        "x2",
+        "x1"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "const",
+      "value": 1
+    }
+  }
+}

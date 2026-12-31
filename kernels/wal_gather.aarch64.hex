@@ -1,0 +1,52 @@
+0000: 27 e8 7b 92 ; and x7, x1, #-32
+0004: 06 00 80 d2 ; movz x6, #0
+0008: 70 44 40 ad ; ldp q16, q17, [x3]
+000c: 72 08 c0 3d ; ldr q18, [x3, #32]
+0010: 73 1e 33 6e ; eor v19.16b, v19.16b, v19.16b
+0014: 94 1e 34 6e ; eor v20.16b, v20.16b, v20.16b
+0018: 15 86 f1 4e ; add v21.2d, v16.2d, v17.2d
+001c: 31 86 f1 4e ; add v17.2d, v17.2d, v17.2d
+0020: df 00 07 eb ; cmp x6, x7
+0024: 82 04 00 54 ; b.hs done
+0028: 44 20 00 91 ; loop: add x4, x2, #8
+002c: 45 c0 00 91 ; add x5, x2, #48
+0030: 80 04 40 ad ; ldp q0, q1, [x4]
+0034: a2 0c 40 ad ; ldp q2, q3, [x5]
+0038: 84 94 42 ad ; ldp q4, q5, [x4, #80]
+003c: a6 9c 42 ad ; ldp q6, q7, [x5, #80]
+0040: 00 1c 30 6e ; eor v0.16b, v0.16b, v16.16b
+0044: 42 1c 35 6e ; eor v2.16b, v2.16b, v21.16b
+0048: 10 86 f1 4e ; add v16.2d, v16.2d, v17.2d
+004c: b5 86 f1 4e ; add v21.2d, v21.2d, v17.2d
+0050: 36 18 c3 4e ; uzp1 v22.2d, v1.2d, v3.2d
+0054: b7 18 c7 4e ; uzp1 v23.2d, v5.2d, v7.2d
+0058: 21 58 c3 4e ; uzp2 v1.2d, v1.2d, v3.2d
+005c: a5 58 c7 4e ; uzp2 v5.2d, v5.2d, v7.2d
+0060: 84 1c 30 6e ; eor v4.16b, v4.16b, v16.16b
+0064: c6 1c 35 6e ; eor v6.16b, v6.16b, v21.16b
+0068: 10 86 f1 4e ; add v16.2d, v16.2d, v17.2d
+006c: b5 86 f1 4e ; add v21.2d, v21.2d, v17.2d
+0070: 16 5c 00 ad ; stp q22, q23, [x0]
+0074: 21 1c a5 4e ; orr v1.16b, v1.16b, v5.16b
+0078: 00 1c a2 4e ; orr v0.16b, v0.16b, v2.16b
+007c: 84 1c a6 4e ; orr v4.16b, v4.16b, v6.16b
+0080: 21 04 60 6f ; ushr v1.2d, v1.2d, #32
+0084: d6 1e 32 6e ; eor v22.16b, v22.16b, v18.16b
+0088: f7 1e 32 6e ; eor v23.16b, v23.16b, v18.16b
+008c: 00 1c a4 4e ; orr v0.16b, v0.16b, v4.16b
+0090: 73 1e a1 4e ; orr v19.16b, v19.16b, v1.16b
+0094: d6 1e b7 4e ; orr v22.16b, v22.16b, v23.16b
+0098: 73 1e a0 4e ; orr v19.16b, v19.16b, v0.16b
+009c: 94 1e b6 4e ; orr v20.16b, v20.16b, v22.16b
+00a0: 00 80 00 91 ; add x0, x0, #32
+00a4: 42 80 02 91 ; add x2, x2, #160
+00a8: c6 80 00 91 ; add x6, x6, #32
+00ac: df 00 07 eb ; cmp x6, x7
+00b0: c3 fb ff 54 ; b.lo loop
+00b4: 74 0c 80 3d ; done: str q20, [x3, #48]
+00b8: 64 02 66 9e ; fmov x4, d19
+00bc: 65 3e 18 4e ; mov x5, v19.d[1]
+00c0: 80 00 05 aa ; orr x0, x4, x5
+00c4: 1f 00 00 f1 ; cmp x0, #0
+00c8: e0 07 9f 9a ; cset x0, ne
+00cc: c0 03 5f d6 ; ret

@@ -1,0 +1,17 @@
+apiVersion: 1
+datasources:
+  - name: ZeroMetrics
+    uid: zerometrics
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:8428
+    jsonData:
+      httpHeaderName1: X-Scope-OrgID
+      httpHeaderName2: Authorization
+      httpMethod: POST
+      timeInterval: 15s
+      prometheusType: Prometheus
+      prometheusVersion: 3.17.0
+    secureJsonData:
+      httpHeaderValue1: "101"
+      httpHeaderValue2: "Bearer ${ZM_READ_TOKEN}"

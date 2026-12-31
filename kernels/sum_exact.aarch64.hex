@@ -1,0 +1,26 @@
+0000: 22 e4 7a 92 ; and x2, x1, #-64
+0004: 03 00 80 d2 ; movz x3, #0
+0008: 10 1e 30 6e ; eor v16.16b, v16.16b, v16.16b
+000c: 7f 00 02 eb ; cmp x3, x2
+0010: 82 02 00 54 ; b.hs done
+0014: 10 44 40 ad ; ldp q16, q17, [x0]
+0018: 12 4c 41 ad ; ldp q18, q19, [x0, #32]
+001c: 03 08 80 d2 ; movz x3, #64
+0020: 7f 00 02 eb ; loop: cmp x3, x2
+0024: 42 01 00 54 ; b.hs finish
+0028: 07 00 03 8b ; add x7, x0, x3
+002c: e0 04 40 ad ; ldp q0, q1, [x7]
+0030: e2 0c 41 ad ; ldp q2, q3, [x7, #32]
+0034: 10 d6 60 4e ; fadd v16.2d, v16.2d, v0.2d
+0038: 31 d6 61 4e ; fadd v17.2d, v17.2d, v1.2d
+003c: 52 d6 62 4e ; fadd v18.2d, v18.2d, v2.2d
+0040: 73 d6 63 4e ; fadd v19.2d, v19.2d, v3.2d
+0044: 63 00 01 91 ; add x3, x3, #64
+0048: f6 ff ff 17 ; b loop
+004c: 10 d6 71 4e ; finish: fadd v16.2d, v16.2d, v17.2d
+0050: 52 d6 73 4e ; fadd v18.2d, v18.2d, v19.2d
+0054: 10 d6 72 4e ; fadd v16.2d, v16.2d, v18.2d
+0058: 00 42 10 6e ; ext v0.16b, v16.16b, v16.16b, #8
+005c: 10 d6 60 4e ; fadd v16.2d, v16.2d, v0.2d
+0060: 00 02 66 9e ; done: fmov x0, d16
+0064: c0 03 5f d6 ; ret

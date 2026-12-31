@@ -1,0 +1,91 @@
+0000: 4d 89 cb ; mov r11, r9
+0003: 49 c1 eb 08 ; shr r11, 8
+0007: 66 4d 0f 6e db ; movq xmm11, r11
+000c: 49 81 e1 ff 00 00 00 ; and r9, 255
+0013: 66 4d 0f 6e f8 ; movq xmm15, r8
+0018: 4d 89 c3 ; mov r11, r8
+001b: 45 31 c0 ; xor r8d, r8d
+001e: 45 31 d2 ; xor r10d, r10d
+0021: 31 c0 ; xor eax, eax
+0023: f3 44 0f 6f 21 ; movdqu xmm12, [rcx]
+0028: f3 44 0f 6f 69 10 ; movdqu xmm13, [rcx+16]
+002e: f3 44 0f 6f 71 20 ; movdqu xmm14, [rcx+32]
+0034: f2 0f 10 41 70 ; movsd xmm0, [rcx+112]
+0039: f2 0f 10 49 78 ; movsd xmm1, [rcx+120]
+003e: f2 0f 10 91 80 00 00 00 ; movsd xmm2, [rcx+128]
+0046: f2 0f 10 99 88 00 00 00 ; movsd xmm3, [rcx+136]
+004e: 66 0f ef e4 ; pxor xmm4, xmm4
+0052: 66 0f ef ed ; pxor xmm5, xmm5
+0056: 49 39 f0 ; cmp r8, rsi
+0059: 0f 83 47 01 00 00 ; jae done
+005f: 90 ; nop
+0060: 48 25 ff 0f 00 00 ; loop: and rax, 4095
+0066: 48 39 f0 ; cmp rax, rsi
+0069: 0f 83 37 01 00 00 ; jae done
+006f: f3 0f 6f 34 07 ; movdqu xmm6, [rdi+rax]
+0074: 66 0f 6f fe ; movdqa xmm7, xmm6
+0078: 49 83 eb 01 ; sub r11, 1
+007c: 74 1b ; jz tail
+007e: 66 41 0f 38 00 f4 ; pshufb xmm6, xmm12
+0084: 66 41 0f 38 00 fd ; pshufb xmm7, xmm13
+008a: 66 41 0f ef f6 ; pxor xmm6, xmm14
+008f: 66 41 0f ef fe ; pxor xmm7, xmm14
+0094: 4c 01 c8 ; add rax, r9
+0097: eb 43 ; jmp merge
+0099: f3 44 0f 6f 41 30 ; tail: movdqu xmm8, [rcx+48]
+009f: f3 44 0f 6f 49 40 ; movdqu xmm9, [rcx+64]
+00a5: 66 41 0f 38 00 f0 ; pshufb xmm6, xmm8
+00ab: 66 41 0f 38 00 f9 ; pshufb xmm7, xmm9
+00b1: f3 44 0f 6f 41 50 ; movdqu xmm8, [rcx+80]
+00b7: f3 44 0f 6f 49 60 ; movdqu xmm9, [rcx+96]
+00bd: 66 41 0f ef f0 ; pxor xmm6, xmm8
+00c2: 66 41 0f ef f9 ; pxor xmm7, xmm9
+00c7: 66 4d 0f 7e db ; movq r11, xmm11
+00cc: 49 83 fb 10 ; cmp r11, 16
+00d0: 0f 87 d0 00 00 00 ; ja done
+00d6: 4c 01 d8 ; add rax, r11
+00d9: 45 31 db ; xor r11d, r11d
+00dc: 66 44 0f 6f c6 ; merge: movdqa xmm8, xmm6
+00e1: 66 44 0f 6f cf ; movdqa xmm9, xmm7
+00e6: 66 41 0f 73 d8 08 ; psrldq xmm8, 8
+00ec: 66 41 0f 73 d9 08 ; psrldq xmm9, 8
+00f2: 66 44 0f 6f d6 ; movdqa xmm10, xmm6
+00f7: f2 44 0f 5d d7 ; minsd xmm10, xmm7
+00fc: f2 41 0f 5d c2 ; minsd xmm0, xmm10
+0101: 66 44 0f 6f d6 ; movdqa xmm10, xmm6
+0106: f2 44 0f 5f d7 ; maxsd xmm10, xmm7
+010b: f2 41 0f 5f d2 ; maxsd xmm2, xmm10
+0110: f2 0f 58 f7 ; addsd xmm6, xmm7
+0114: f2 0f 58 e6 ; addsd xmm4, xmm6
+0118: 66 45 0f 6f d0 ; movdqa xmm10, xmm8
+011d: f2 45 0f 5d d1 ; minsd xmm10, xmm9
+0122: f2 41 0f 5d ca ; minsd xmm1, xmm10
+0127: 66 45 0f 6f d0 ; movdqa xmm10, xmm8
+012c: f2 45 0f 5f d1 ; maxsd xmm10, xmm9
+0131: f2 41 0f 5f da ; maxsd xmm3, xmm10
+0136: f2 45 0f 58 c1 ; addsd xmm8, xmm9
+013b: f2 41 0f 58 e8 ; addsd xmm5, xmm8
+0140: 4d 85 db ; test r11, r11
+0143: 75 54 ; jne more
+0145: 49 81 fa e0 07 00 00 ; cmp r10, 2016
+014c: 73 58 ; jae done
+014e: 66 0f 6c c1 ; punpcklqdq xmm0, xmm1
+0152: 66 0f 6c d3 ; punpcklqdq xmm2, xmm3
+0156: 66 0f 6c e5 ; punpcklqdq xmm4, xmm5
+015a: f3 42 0f 7f 04 12 ; movdqu [rdx+r10], xmm0
+0160: f3 42 0f 7f 54 12 10 ; movdqu [rdx+r10+16], xmm2
+0167: f3 42 0f 7f 64 12 20 ; movdqu [rdx+r10+32], xmm4
+016e: 49 83 c2 30 ; add r10, 48
+0172: 66 4d 0f 7e fb ; movq r11, xmm15
+0177: f2 0f 10 41 70 ; movsd xmm0, [rcx+112]
+017c: f2 0f 10 49 78 ; movsd xmm1, [rcx+120]
+0181: f2 0f 10 91 80 00 00 00 ; movsd xmm2, [rcx+128]
+0189: f2 0f 10 99 88 00 00 00 ; movsd xmm3, [rcx+136]
+0191: 66 0f ef e4 ; pxor xmm4, xmm4
+0195: 66 0f ef ed ; pxor xmm5, xmm5
+0199: 49 83 c0 01 ; more: add r8, 1
+019d: 49 39 f0 ; cmp r8, rsi
+01a0: 0f 82 ba fe ff ff ; jb loop
+01a6: 4c 89 d0 ; done: mov rax, r10
+01a9: 25 ff 0f 00 00 ; and eax, 4095
+01ae: c3 ; ret

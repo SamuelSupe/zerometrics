@@ -1,0 +1,54 @@
+0000: 48 83 e6 f0 ; and rsi, -16
+0004: 31 c0 ; xor eax, eax
+0006: 45 31 c0 ; xor r8d, r8d
+0009: f3 44 0f 6f 22 ; movdqu xmm12, [rdx]
+000e: f3 44 0f 6f 6a 10 ; movdqu xmm13, [rdx+16]
+0014: f3 44 0f 6f 72 20 ; movdqu xmm14, [rdx+32]
+001a: f2 0f 10 42 30 ; movsd xmm0, [rdx+48]
+001f: f2 0f 10 4a 38 ; movsd xmm1, [rdx+56]
+0024: f2 0f 10 52 40 ; movsd xmm2, [rdx+64]
+0029: f2 0f 10 5a 48 ; movsd xmm3, [rdx+72]
+002e: f2 0f 10 62 50 ; movsd xmm4, [rdx+80]
+0033: f2 0f 10 6a 58 ; movsd xmm5, [rdx+88]
+0038: 39 f0 ; cmp eax, esi
+003a: 0f 83 a4 00 00 00 ; jae done
+0040: 49 81 e0 ff 0f 00 00 ; loop: and r8, 4095
+0047: 49 39 f0 ; cmp r8, rsi
+004a: 0f 83 94 00 00 00 ; jae done
+0050: f3 42 0f 6f 34 07 ; movdqu xmm6, [rdi+r8]
+0056: 66 0f 6f fe ; movdqa xmm7, xmm6
+005a: 66 41 0f 38 00 f4 ; pshufb xmm6, xmm12
+0060: 66 41 0f 38 00 fd ; pshufb xmm7, xmm13
+0066: 66 41 0f ef f6 ; pxor xmm6, xmm14
+006b: 66 41 0f ef fe ; pxor xmm7, xmm14
+0070: 66 44 0f 6f c6 ; movdqa xmm8, xmm6
+0075: 66 44 0f 6f cf ; movdqa xmm9, xmm7
+007a: 66 41 0f 73 d8 08 ; psrldq xmm8, 8
+0080: 66 41 0f 73 d9 08 ; psrldq xmm9, 8
+0086: 66 44 0f 6f d6 ; movdqa xmm10, xmm6
+008b: f2 44 0f 5d d7 ; minsd xmm10, xmm7
+0090: f2 41 0f 5d c2 ; minsd xmm0, xmm10
+0095: 66 44 0f 6f d6 ; movdqa xmm10, xmm6
+009a: f2 44 0f 5f d7 ; maxsd xmm10, xmm7
+009f: f2 41 0f 5f d2 ; maxsd xmm2, xmm10
+00a4: f2 0f 58 f7 ; addsd xmm6, xmm7
+00a8: f2 0f 58 e6 ; addsd xmm4, xmm6
+00ac: 66 45 0f 6f d8 ; movdqa xmm11, xmm8
+00b1: f2 45 0f 5d d9 ; minsd xmm11, xmm9
+00b6: f2 41 0f 5d cb ; minsd xmm1, xmm11
+00bb: 66 45 0f 6f d8 ; movdqa xmm11, xmm8
+00c0: f2 45 0f 5f d9 ; maxsd xmm11, xmm9
+00c5: f2 41 0f 5f db ; maxsd xmm3, xmm11
+00ca: f2 45 0f 58 c1 ; addsd xmm8, xmm9
+00cf: f2 41 0f 58 e8 ; addsd xmm5, xmm8
+00d4: 49 01 c8 ; add r8, rcx
+00d7: 48 83 c0 10 ; add rax, 16
+00db: 48 39 f0 ; cmp rax, rsi
+00de: 0f 82 5c ff ff ff ; jb loop
+00e4: 66 0f 6c c1 ; done: punpcklqdq xmm0, xmm1
+00e8: 66 0f 6c d3 ; punpcklqdq xmm2, xmm3
+00ec: 66 0f 6c e5 ; punpcklqdq xmm4, xmm5
+00f0: f3 0f 7f 42 30 ; movdqu [rdx+48], xmm0
+00f5: f3 0f 7f 52 40 ; movdqu [rdx+64], xmm2
+00fa: f3 0f 7f 62 50 ; movdqu [rdx+80], xmm4
+00ff: c3 ; ret

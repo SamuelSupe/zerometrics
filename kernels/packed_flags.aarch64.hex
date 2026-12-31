@@ -1,0 +1,58 @@
+0000: 2a ec 7c 92 ; and x10, x1, #-16
+0004: 06 00 80 d2 ; movz x6, #0
+0008: 07 00 80 d2 ; movz x7, #0
+000c: 40 04 40 ad ; ldp q0, q1, [x2]
+0010: 42 0c 41 ad ; ldp q2, q3, [x2, #32]
+0014: 44 14 42 ad ; ldp q4, q5, [x2, #64]
+0018: 46 1c 43 ad ; ldp q6, q7, [x2, #96]
+001c: 04 fc ff d2 ; movz x4, #0xffe0, lsl #48
+0020: 98 0c 08 4e ; dup v24.2d, x4
+0024: 05 f8 ff d2 ; movz x5, #0xffc0, lsl #48
+0028: a5 04 00 d1 ; sub x5, x5, #1
+002c: b9 0c 08 4e ; dup v25.2d, x5
+0030: df 00 0a eb ; cmp x6, x10
+0034: 22 05 00 54 ; b.hs done
+0038: e7 2c 40 92 ; loop: and x7, x7, #4095
+003c: ff 00 01 eb ; cmp x7, x1
+0040: c2 04 00 54 ; b.hs done
+0044: 1a 68 e7 3c ; ldr q26, [x0, x7]
+0048: 50 03 00 4e ; tbl v16.16b, {v26.16b}, v0.16b
+004c: 51 03 01 4e ; tbl v17.16b, {v26.16b}, v1.16b
+0050: 10 1e 22 6e ; eor v16.16b, v16.16b, v2.16b
+0054: 31 1e 22 6e ; eor v17.16b, v17.16b, v2.16b
+0058: 72 40 10 6e ; ext v18.16b, v3.16b, v16.16b, #8
+005c: 13 42 11 6e ; ext v19.16b, v16.16b, v17.16b, #8
+0060: 23 1e b1 4e ; orr v3.16b, v17.16b, v17.16b
+0064: 14 ba e1 4e ; fcvtzs v20.2d, v16.2d
+0068: 35 ba e1 4e ; fcvtzs v21.2d, v17.2d
+006c: 52 36 f0 6e ; cmhi v18.2d, v18.2d, v16.2d
+0070: 73 36 f1 6e ; cmhi v19.2d, v19.2d, v17.2d
+0074: 16 86 f0 4e ; add v22.2d, v16.2d, v16.2d
+0078: 37 86 f1 4e ; add v23.2d, v17.2d, v17.2d
+007c: 94 da 61 4e ; scvtf v20.2d, v20.2d
+0080: b5 da 61 4e ; scvtf v21.2d, v21.2d
+0084: 52 1e b3 4e ; orr v18.16b, v18.16b, v19.16b
+0088: d2 1c b2 4e ; orr v18.16b, v6.16b, v18.16b
+008c: 46 1e b2 4e ; orr v6.16b, v18.16b, v18.16b
+0090: d2 36 e4 6e ; cmhi v18.2d, v22.2d, v4.2d
+0094: f3 36 e4 6e ; cmhi v19.2d, v23.2d, v4.2d
+0098: d6 86 f8 4e ; add v22.2d, v22.2d, v24.2d
+009c: f7 86 f8 4e ; add v23.2d, v23.2d, v24.2d
+00a0: 94 1e 30 6e ; eor v20.16b, v20.16b, v16.16b
+00a4: b5 1e 31 6e ; eor v21.16b, v21.16b, v17.16b
+00a8: d6 36 f9 6e ; cmhi v22.2d, v22.2d, v25.2d
+00ac: f7 36 f9 6e ; cmhi v23.2d, v23.2d, v25.2d
+00b0: 52 1e b3 4e ; orr v18.16b, v18.16b, v19.16b
+00b4: 94 1e b5 4e ; orr v20.16b, v20.16b, v21.16b
+00b8: d6 1e b7 4e ; orr v22.16b, v22.16b, v23.16b
+00bc: 52 1e b4 4e ; orr v18.16b, v18.16b, v20.16b
+00c0: a5 1c b6 4e ; orr v5.16b, v5.16b, v22.16b
+00c4: e7 1c b2 4e ; orr v7.16b, v7.16b, v18.16b
+00c8: e7 00 03 8b ; add x7, x7, x3
+00cc: c6 40 00 91 ; add x6, x6, #16
+00d0: df 00 0a eb ; cmp x6, x10
+00d4: 23 fb ff 54 ; b.lo loop
+00d8: 43 0c 80 3d ; done: str q3, [x2, #48]
+00dc: 45 98 02 ad ; stp q5, q6, [x2, #80]
+00e0: 47 1c 80 3d ; str q7, [x2, #112]
+00e4: c0 03 5f d6 ; ret

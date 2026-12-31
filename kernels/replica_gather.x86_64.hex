@@ -1,0 +1,68 @@
+0000: 48 83 e6 e0 ; and rsi, -32
+0004: 45 31 c9 ; xor r9d, r9d
+0007: f3 0f 6f 01 ; movdqu xmm0, [rcx]
+000b: f3 0f 6f 49 10 ; movdqu xmm1, [rcx+16]
+0010: 4c 8b 59 08 ; mov r11, [rcx+8]
+0014: b9 01 00 00 00 ; mov ecx, 1
+0019: 31 c0 ; xor eax, eax
+001b: 66 0f ef d2 ; pxor xmm2, xmm2
+001f: 49 39 f1 ; cmp r9, rsi
+0022: 0f 83 d3 00 00 00 ; jae done
+0028: f3 0f 6f 5a 08 ; loop: movdqu xmm3, [rdx+8]
+002d: 4c 8b 52 18 ; mov r10, [rdx+24]
+0031: 66 0f ef d8 ; pxor xmm3, xmm0
+0035: 66 0f d4 c1 ; paddq xmm0, xmm1
+0039: 4c 89 17 ; mov [rdi+0], r10
+003c: 44 8b 52 24 ; mov r10d, [rdx+36]
+0040: 66 0f eb d3 ; por xmm2, xmm3
+0044: 49 0b 40 08 ; or rax, [r8+8]
+0048: 4c 09 d0 ; or rax, r10
+004b: 4d 39 18 ; cmp [r8+0], r11
+004e: 48 0f 4d c1 ; cmovge rax, rcx
+0052: f3 0f 6f 5a 30 ; movdqu xmm3, [rdx+48]
+0057: 4c 8b 52 40 ; mov r10, [rdx+64]
+005b: 66 0f ef d8 ; pxor xmm3, xmm0
+005f: 66 0f d4 c1 ; paddq xmm0, xmm1
+0063: 4c 89 57 08 ; mov [rdi+8], r10
+0067: 44 8b 52 4c ; mov r10d, [rdx+76]
+006b: 66 0f eb d3 ; por xmm2, xmm3
+006f: 49 0b 40 18 ; or rax, [r8+24]
+0073: 4c 09 d0 ; or rax, r10
+0076: 4d 39 58 10 ; cmp [r8+16], r11
+007a: 48 0f 4d c1 ; cmovge rax, rcx
+007e: f3 0f 6f 5a 58 ; movdqu xmm3, [rdx+88]
+0083: 4c 8b 52 68 ; mov r10, [rdx+104]
+0087: 66 0f ef d8 ; pxor xmm3, xmm0
+008b: 66 0f d4 c1 ; paddq xmm0, xmm1
+008f: 4c 89 57 10 ; mov [rdi+16], r10
+0093: 44 8b 52 74 ; mov r10d, [rdx+116]
+0097: 66 0f eb d3 ; por xmm2, xmm3
+009b: 49 0b 40 28 ; or rax, [r8+40]
+009f: 4c 09 d0 ; or rax, r10
+00a2: 4d 39 58 20 ; cmp [r8+32], r11
+00a6: 48 0f 4d c1 ; cmovge rax, rcx
+00aa: f3 0f 6f 9a 80 00 00 00 ; movdqu xmm3, [rdx+128]
+00b2: 4c 8b 92 90 00 00 00 ; mov r10, [rdx+144]
+00b9: 66 0f ef d8 ; pxor xmm3, xmm0
+00bd: 66 0f d4 c1 ; paddq xmm0, xmm1
+00c1: 4c 89 57 18 ; mov [rdi+24], r10
+00c5: 44 8b 92 9c 00 00 00 ; mov r10d, [rdx+156]
+00cc: 66 0f eb d3 ; por xmm2, xmm3
+00d0: 49 0b 40 38 ; or rax, [r8+56]
+00d4: 4c 09 d0 ; or rax, r10
+00d7: 4d 39 58 30 ; cmp [r8+48], r11
+00db: 48 0f 4d c1 ; cmovge rax, rcx
+00df: 48 83 c7 20 ; add rdi, 32
+00e3: 48 81 c2 a0 00 00 00 ; add rdx, 160
+00ea: 49 83 c0 40 ; add r8, 64
+00ee: 49 83 c1 20 ; add r9, 32
+00f2: 49 39 f1 ; cmp r9, rsi
+00f5: 0f 82 2d ff ff ff ; jb loop
+00fb: 66 49 0f 7e d2 ; done: movq r10, xmm2
+0100: 66 0f 73 da 08 ; psrldq xmm2, 8
+0105: 66 49 0f 7e d3 ; movq r11, xmm2
+010a: 4c 09 d0 ; or rax, r10
+010d: 4c 09 d8 ; or rax, r11
+0110: 0f 95 c0 ; setne al
+0113: 83 e0 01 ; and eax, 1
+0116: c3 ; ret

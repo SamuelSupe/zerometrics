@@ -1,0 +1,162 @@
+{
+  "schema": "zerolang-contract-v2",
+  "version": "0.6.0",
+  "verification_mode": "self_verified",
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "id": "zerometrics/xor_delta_decode",
+  "abi": {
+    "params": [
+      {
+        "name": "src",
+        "reg": "rdi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 2320
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "src_safe_end",
+        "reg": "rsi",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 2312
+      },
+      {
+        "name": "init_bits",
+        "reg": "rdx",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 8
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "out_bytes",
+        "reg": "rcx",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 2048
+      },
+      {
+        "name": "dst",
+        "reg": "r8",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 2048
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [
+      {
+        "name": "packed",
+        "reg": "rax",
+        "kind": "int",
+        "width": 64,
+        "signed": true,
+        "min": -1,
+        "max": 9007199254740991
+      }
+    ],
+    "clobbers": [
+      "rax",
+      "rcx",
+      "r9",
+      "r10",
+      "r11",
+      "xmm1",
+      "xmm2",
+      "xmm3",
+      "xmm4",
+      "flags"
+    ],
+    "preserves": [
+      "rbx",
+      "rdx",
+      "rsi",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r8",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm0",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "xmm13",
+      "xmm14",
+      "xmm15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdi",
+        "r8"
+      ],
+      [
+        "rdx",
+        "r8"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "const",
+      "value": 2048
+    }
+  },
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "code_sha256": "sha256:025e410a45446097874f81a2ee0d0268f421ea3d9172f96e19ed2c142e9884ec",
+  "code_bytes": 204
+}

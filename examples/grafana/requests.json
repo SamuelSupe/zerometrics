@@ -1,0 +1,196 @@
+{
+  "title": "ZeroMetrics · 请求速率",
+  "uid": "zm-requests",
+  "schemaVersion": 39,
+  "description": "上图查看全局速率，下图按 job 和 instance 筛选。运行 tests/grafana.py 可在独立测试库写入 24 小时模拟数据。",
+  "tags": [
+    "zerometrics"
+  ],
+  "timezone": "browser",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "zerometrics"
+        },
+        "name": "job",
+        "label": "job",
+        "definition": "label_values(requests_total, job)",
+        "query": {
+          "query": "label_values(requests_total, job)",
+          "refId": "var-job"
+        },
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false,
+        "current": {
+          "text": "api",
+          "value": "api"
+        },
+        "options": [],
+        "sort": 1,
+        "regex": "",
+        "hide": 0,
+        "skipUrlSync": false
+      },
+      {
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "zerometrics"
+        },
+        "name": "instance",
+        "label": "instance",
+        "definition": "label_values(requests_total{job=~\"$job\"}, instance)",
+        "query": {
+          "query": "label_values(requests_total{job=~\"$job\"}, instance)",
+          "refId": "var-instance"
+        },
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": false,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "options": [],
+        "sort": 1,
+        "regex": "",
+        "hide": 0,
+        "skipUrlSync": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "各服务每秒请求数",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zerometrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "h": 10,
+        "w": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "decimals": 1,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(requests_total[5m]))",
+          "legendFormat": "{{service}}",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "zerometrics"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "实例请求速率 · $job",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zerometrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "h": 9,
+        "w": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "decimals": 1,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(requests_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}}",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "zerometrics"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+0000: 21 ec 7c 92 ; and x1, x1, #0xfffffffffffffff0
+0004: 02 00 80 d2 ; movz x2, #0x0
+0008: 5f 00 01 eb ; cmp x2, x1
+000c: a2 02 00 54 ; b.hs 0x60
+0010: 04 68 62 f8 ; ldr x4, [x0, x2]
+0014: 05 00 80 d2 ; movz x5, #0x0
+0018: 08 04 80 d2 ; movz x8, #0x20
+001c: 86 7c c4 9b ; umulh x6, x4, x4
+0020: 84 7c 04 9b ; mul x4, x4, x4
+0024: 84 fc 7f d3 ; lsr x4, x4, #63
+0028: 84 04 06 aa ; orr x4, x4, x6, lsl #1
+002c: c7 fc 7f d3 ; lsr x7, x6, #63
+0030: e5 04 05 aa ; orr x5, x7, x5, lsl #1
+0034: ff 00 00 f1 ; cmp x7, #0x0
+0038: c4 10 84 9a ; csel x4, x6, x4, ne
+003c: 08 05 00 f1 ; subs x8, x8, #0x1
+0040: e1 fe ff 54 ; b.ne 0x1c
+0044: 03 00 02 8b ; add x3, x0, x2
+0048: 64 04 40 f9 ; ldr x4, [x3, #0x8]
+004c: 84 00 05 cb ; sub x4, x4, x5
+0050: 04 68 22 f8 ; str x4, [x0, x2]
+0054: 42 40 00 91 ; add x2, x2, #0x10
+0058: 5f 00 01 eb ; cmp x2, x1
+005c: a3 fd ff 54 ; b.lo 0x10
+0060: c0 03 5f d6 ; ret

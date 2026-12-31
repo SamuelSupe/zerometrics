@@ -1,0 +1,39 @@
+# 默认不删除历史。生产使用前结合磁盘预算设置 raw_retention。
+cluster_id: metrics-local-03
+data_dir: ./run/local/node
+http_addr: 127.0.0.1:8428
+grpc_addr: 127.0.0.1:4317
+wal: sync
+flush_interval: 1s
+checkpoint_points: 30000000
+checkpoint_interval: 60s
+expected_series: 65536
+max_series: 20000000
+query_concurrency: 8
+query_memory_mib: 256
+query_max_series: 1000000
+# 按需缓存不可变的浮点数据页。设为 0 可禁用页复用。
+query_block_cache_mib: 2048
+query_result_cache: true
+batch_queries: true
+max_request_mib: 32
+max_ingest_mib: 512
+zerolang: true
+auth:
+  mode: jwt
+  issuer: zm-dev
+  audience: zerometrics
+  key_ref: ./run/local/auth/issuer.key
+node_resources:
+  backup_dir: ./run/local/backups
+tenants:
+  - id: "101"
+    name: observability
+    policy:
+      backfill_window: 2h
+      raw_retention: 0s
+  - id: "202"
+    name: analytics
+    policy:
+      backfill_window: 6h
+      raw_retention: 7d

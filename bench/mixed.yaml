@@ -1,0 +1,39 @@
+# Acceptance fixture only. There are no implicit tiers in the product.
+wal: sync
+flush_interval: 1s
+checkpoint_points: 30000000
+checkpoint_interval: 60s
+query_concurrency: 8
+cluster_id: bench-03
+auth:
+  issuer: test-issuer
+  audience: zerometrics
+  key_ref: ./run/benchmark/test.issuer
+tenants:
+  - id: "101"
+    name: benchmark
+    policy:
+      backfill_window: 2h
+      raw_retention: 12h
+      tiers:
+        - name: five
+          interval: 5m
+          retention: 7d
+          rules:
+            - metric: 'zm_(v1|v2|otel|delta)_total'
+              kind: counter
+              group_by: [pool, service]
+              stats: [increase, resets, count]
+            - metric: zm_latency
+              kind: histogram
+              group_by: [pool, service]
+        - name: hour
+          interval: 1h
+          retention: 30d
+          rules:
+            - metric: 'zm_(v1|v2|otel|delta)_total'
+              kind: counter
+              group_by: [service]
+            - metric: zm_latency
+              kind: histogram
+              # Retain all instance labels for long-term distribution inspection.

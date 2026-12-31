@@ -1,0 +1,118 @@
+# ZeroMetrics 0.5 构建与验证
+
+所有构建、运行、测试和演练均在本地 OrbStack Linux 内执行。示例中的 `ZMBASE` 与 `CARGO_TARGET_DIR` 应位于 Linux 本地盘，避免把大量编译文件写回挂载目录。使用同一套路径进行构建和验证。
+
+```bash
+export ZMBASE="${ZMBASE:-$HOME/.cache/zerometrics}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ZMBASE/target}"
+export PATH="$ZMBASE/bin:$CARGO_TARGET_DIR/release:$PATH"
+make cluster-setup
+make verify-05
+```
+
+基础环境需要 Rust、Go、GNU C、Make、curl、Python 3.11+、OpenSSL、flock、protoc、GNU binutils、相应的 Linux 交叉编译器和目标执行支持。`scripts/tools.py` 准备固定版本的 Zerolang、Prometheus、OTLP Collector、SDK 和测试语料。依赖已缓存时可设置 `CARGO_NET_OFFLINE=true`。`verify-05` 不运行吞吐压测和性能对比。检查失败先保留日志，按下面目标独立复验。
+
+## 验收目标
+
+| 命令 | 检查范围 |
+| --- | --- |
+| `make lint` | 格式、带告警门禁的 Clippy、gofmt 和 Go vet，Prometheus 迭代器按上游要求使用 `Seek` 签名 |
+| `make unit` | 原生内核和 Rust 回退、存储恢复、编码、租户、求值及 Go 与 Python 工具 |
+| `make leaves` | ARM64、x86_64 各 43 个 Zerolang 内核，逐一验证、lint 和打包。独立 C 程序用保护页、非对齐数据、边界值与标量结果检查 ABI |
+| `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对验证后的内核，生成 `$ZMBASE/reports/linked.json` |
+| `make api faults` | 单机 Prometheus、SDK、Collector、列压缩、批量求值、崩溃恢复、写入短缺和故障注入 |
+| `make compat` | 单机语法、函数、操作符、警告与错误对照，执行上游合规语料 |
+| `make cluster-check` | 独立引导、协议、签名投票与恢复、四种确认模式、隔离与多代追赶、动态替补、持续读写扩缩容、检查点、修复、备份与分层 |
+| `make cluster-compat` | 三个独立工作进程遍历 Prometheus 3.17.0 测试语料，随后分别用原生下推、原始扫描和 Rust 回退执行上游合规测试 |
+| `make cluster-compat-async` | 分组日志、索引日志和异步入口下重复完整差分与三条合规路径，待三份应用完成后读回样本 |
+| `make cluster-compat-handoff` | 四个参与放置的存储中一台全程离线。使用 `all`，实测替补写入，复跑完整差分与三条合规路径 |
+| `make tenancy-check` | 多租户、mTLS、授权版本、静态份额、冷读计量、慢查与取消、双采集端、Remote Read |
+| `make object-check tenant-faults` | OpenDAL FS、冷查询、本地淘汰、对象损坏与修复、备份、清理和恢复中断 |
+| `make minio-check` | 本机临时 MinIO 服务，验证 S3 兼容路径、范围读、拷贝、缓存、版本清理和恢复。在 MinIO 暂停时验证下载合并、取消和租户冻结。需要 OrbStack Linux 内可以使用 Docker，缺省镜像为 `bitnamilegacy/minio:2025.7.23` |
+| `make migration-check upgrade-check` | 样本分窗导入导出、v5 原生备份重放置、兼容构建间的滚动替换和回退 |
+
+`make verify` 覆盖基础门禁与单机。`make verify-05` 顺序执行全部门禁。测试占用临时目录、回环端口和测试用 Docker 容器。`cluster-test` 构建启用故障注入和内核计数，仅用于验证。发布构建须重新执行 `make build` 并核对 ELF。
+
+## 三项可用性回归
+
+```bash
+make tenant-bin
+testbin="$CARGO_TARGET_DIR/cluster-test/zerometrics"
+py="$ZMBASE/py/bin/python"
+"$py" tests/cluster/publication.py --binary "$testbin"
+"$py" tests/cluster/availability.py --binary "$testbin"
+"$py" tests/cluster/handoff.py --binary "$testbin"
+"$py" tests/cluster/defaults.py --binary "$testbin"
+"$py" tests/cluster/placement.py --binary "$testbin"
+for mode in all quorum fast async; do
+    "$py" tests/cluster/generations.py --mode "$mode" --binary "$testbin"
+    "$py" tests/cluster/availability.py --only online --mode "$mode" --binary "$testbin"
+done
+```
+
+1. **离线成员隔离**。验证缺少多数时拒绝签发、活成员拒绝时停止、发布者中断和恢复、投票后失联、旧配置不能读写或执行纯标量查询。在存储多数尚未重启时恢复未完成的回执，检查等待期间签名文件不变。另将存活卷全部暂停在打开前超过 4 秒，恢复后只允许隔离真正离线的一台。检查暂停进程恢复后过期帧不能让其重新就绪，凭已完成回执追赶后再验证业务。过期的中间回执只允许推进管理状态，必须到达有效的最新代次且重新取得见证后才可服务。
+2. **在线扩缩容**。在存储已接受两代路由、旧查询持有读视图、新查询入口已切换但写入仍按旧代双写等边界，暂停或强杀管理进程。沿用同一端口和 PID 发起真实请求，逐次核对累计值与固定查询结果。历史覆盖不足时必须留在双写态。默认 16,384 槽测试另外核对空槽证明。
+3. **动态替补**。在第四台存储的同步提交之前暂停，断言原写入仍未确认。随后验证两个入口观察到不同失效节点、所有进程重启、Delta、原生直方图和指标元数据。模拟两台原生节点同时失效、区域约束与单候选计票。回填后有新写入必须重新等待，重复的同值元数据不能阻止回收。
+
+## PromQL 正确性
+
+```bash
+make compat
+make cluster-compat
+make cluster-compat-async
+make cluster-compat-handoff
+```
+
+`$ZMBASE/reports/cluster`、`cluster-async` 和 `cluster-handoff` 分别保存同步多数、异步、单机故障下三份同步的结果。每组包含 Prometheus 3.17.0 测试语料及补充函数、窗口和特性用例。必须得到 2,559 次结果一致和 418 次预期错误一致，任何额外分类都应调查。每个合规运行首先比对实际抓取输入，再检查 660 个查询和 0 跳过。只看到进程退出成功不能判定语料完整。
+
+`verify-05` 最后用 `tests/compat/inputs.go` 对照单机和三组集群导出的语料。独立导出会打乱时序排列及符号表编号。比较前只对齐这两项，保留每条时序的写入顺序、浮点位与直方图内容。
+
+存在差异时保留 `worker-*.log`、`results-*.jsonl`、`diff.jsonl` 和 `compliance-*.log`，先核对两边的时间戳、值、标签和输入完整性，再定位执行路径。异步写入要确认后台应用数、失败数和三份刷盘进度。备用场景检查 `handoffs` 及合规日志中的替补提交计数。
+
+## 其他定向检查
+
+```bash
+ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 "$py" tests/cluster/checkpoint.py --binary "$testbin"
+"$py" tests/cluster/ledger.py --binary "$testbin"
+"$py" tests/cluster/read_quorum.py --binary "$testbin"
+"$py" tests/cluster/rollup_repair.py --binary "$testbin"
+"$py" tests/cluster/disaster.py --binary "$testbin"
+"$py" tests/governance.py --binary "$testbin"
+"$py" tests/raw_archive.py --binary "$testbin" --minio
+```
+
+`tests/cluster/tiers.py` 在迟到修正前确认所有物理副本已发布测试输入，等待原始保留期结束后再核实汇总和拒写。
+
+`tests/cluster/rollup_repair.py` 在第二次过期提交前强杀一台存储，观察三份副本的原始样本计数分别为 0、0、2。随后比较修复前后的 Delta 和原生直方图，在独立的新集群上恢复修复前的备份并续写。`tests/restore_recovery.py` 暂停一台存储的检查点，确认另外两台已经装入数据，新租户依旧不能对外服务，最后检查 WAL 后缀恢复。
+
+`tests/cluster/windows.py` 比较 Prometheus、分布式下推、禁止下推和 Rust 回退的结果。每种写入模式的差分报告要求 2,977 条完整记录，预期 2,559 条成功结果和 418 条等价错误。要同时核验时间戳、浮点位、直方图和错误类别。测试中的暂时性存储错误不得作为匹配成功。上游合规套件有时会跳过不支持的查询。每条路径必须完成一次数据准备和 660 个查询用例，跳过任何一项均判定失败。
+
+## 打包与交叉编译
+
+```bash
+make package
+bash tests/package.sh "out/zerometrics-0.5.0-linux-$(uname -m).tar.gz"
+make cross-package TARGET=x86_64-unknown-linux-gnu
+bash tests/package.sh out/zerometrics-0.5.0-linux-x86_64.tar.gz
+```
+
+交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.md) 的 `--smoke` 演练验证包内启动和重启。
+
+在 ARM64 OrbStack 中，还可以把两种架构的发行程序放进同一个集群。该用例轮流停止三台存储并重复提交，两个查询入口分别核对普通样本、`increase()`、Delta、原生直方图与元数据。修复并生成检查点后，强杀所有进程，让各角色改用另一架构的程序打开原卷，再核对查询、修复清单和存储出站 RPC 计数。
+
+`mixed_membership.py` 在同样的混合集群中强杀一台存储，保持两个租户读写，同时把放置节点数从 4 调到 5 再调回 4，并切换范围数。它会检查隔离回执、原配置拒绝就绪、逐代追赶、修复及架构互换后的查询。另一组独立数据卷用 OpenDAL 文件后端验证冷数据替补提升和互换后的读回。
+
+```bash
+for indexed in 0 1; do
+  for test in mixed_release mixed_membership; do
+    ZM_INDEXED_LOG="$indexed" ZM_GROUPED_LOG="$indexed" \
+      "$ZMBASE/py/bin/python" "tests/cluster/$test.py" \
+      --arm "$CARGO_TARGET_DIR/release/zerometrics" \
+      --x86 "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zerometrics"
+  done
+done
+```
+
+## 保存与复查证据
+
+记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。当前功能验收见[0.5 验证记录](validation-0.5.md)。0.4 的历史性能记录只适用于其原有架构。

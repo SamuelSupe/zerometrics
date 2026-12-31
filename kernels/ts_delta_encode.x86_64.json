@@ -1,0 +1,137 @@
+{
+  "schema": "zerolang-contract-v2",
+  "version": "0.6.0",
+  "verification_mode": "self_verified",
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "id": "zerometrics/ts_delta_encode",
+  "abi": {
+    "params": [
+      {
+        "name": "ts",
+        "reg": "rdi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "add",
+          "a": {
+            "op": "param",
+            "reg": "rsi"
+          },
+          "b": {
+            "op": "const",
+            "value": 8
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "bytes",
+        "reg": "rsi",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 2048
+      },
+      {
+        "name": "dst",
+        "reg": "rdx",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 2576
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [
+      {
+        "name": "written",
+        "reg": "rax",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 2576
+      }
+    ],
+    "clobbers": [
+      "rax",
+      "rcx",
+      "rsi",
+      "r8",
+      "r9",
+      "r10",
+      "r11",
+      "flags"
+    ],
+    "preserves": [
+      "rbx",
+      "rdx",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm0",
+      "xmm1",
+      "xmm2",
+      "xmm3",
+      "xmm4",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "xmm13",
+      "xmm14",
+      "xmm15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdi",
+        "rdx"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "rsi"
+    }
+  },
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "code_sha256": "sha256:7dc5a708e04a100080e4a72f7f4458ac219355915b3660f86827de80d09e9fba",
+  "code_bytes": 561
+}

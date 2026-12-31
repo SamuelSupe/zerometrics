@@ -1,0 +1,22 @@
+# 通过不同的本地端口接入 SDK，防止与数据库监听的 4317 冲突。
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:14317
+      http:
+        endpoint: 127.0.0.1:14318
+exporters:
+  otlp_grpc/zerometrics:
+    endpoint: 127.0.0.1:4317
+    tls:
+      insecure: true
+    compression: gzip
+    headers:
+      x-scope-orgid: "101"
+      authorization: "Bearer ${env:ZM_WRITE_TOKEN}"
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp_grpc/zerometrics]

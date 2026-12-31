@@ -1,0 +1,17 @@
+0000: 48 83 fe 20 ; cmp rsi, 32
+0004: 72 2c ; jb done
+0006: 48 83 e6 f0 ; and rsi, -16
+000a: f3 0f 6f 07 ; movdqu xmm0, [rdi]
+000e: f3 0f 6f 4f 10 ; movdqu xmm1, [rdi+16]
+0013: b9 10 00 00 00 ; mov ecx, 16
+0018: 66 0f d4 c1 ; paddq xmm0, xmm1
+001c: 90 ; nop
+001d: 90 ; nop
+001e: 90 ; nop
+001f: 90 ; nop
+0020: f3 0f 7f 04 0f ; loop: movdqu [rdi+rcx], xmm0
+0025: 66 0f d4 c1 ; paddq xmm0, xmm1
+0029: 48 83 c1 10 ; add rcx, 16
+002d: 48 39 f1 ; cmp rcx, rsi
+0030: 72 ee ; jb loop
+0032: c3 ; done: ret

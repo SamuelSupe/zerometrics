@@ -1,0 +1,32 @@
+0000: 48 83 ee 40 ; sub rsi, 64
+0004: f3 0f 6f 07 ; movdqu xmm0, [rdi+0]
+0008: f3 0f 6f 24 37 ; movdqu xmm4, [rdi+rsi+0]
+000d: f3 0f 6f 4f 10 ; movdqu xmm1, [rdi+16]
+0012: f3 0f 6f 6c 37 10 ; movdqu xmm5, [rdi+rsi+16]
+0018: f3 0f 6f 57 20 ; movdqu xmm2, [rdi+32]
+001d: f3 0f 6f 74 37 20 ; movdqu xmm6, [rdi+rsi+32]
+0023: f3 0f 6f 5f 30 ; movdqu xmm3, [rdi+48]
+0028: f3 0f 6f 7c 37 30 ; movdqu xmm7, [rdi+rsi+48]
+002e: 66 0f eb c4 ; por xmm0, xmm4
+0032: 66 0f eb cd ; por xmm1, xmm5
+0036: 66 0f eb d6 ; por xmm2, xmm6
+003a: 66 0f eb df ; por xmm3, xmm7
+003e: 48 83 fe 40 ; cmp rsi, 64
+0042: 72 24 ; jb fold
+0044: f3 0f 6f 67 40 ; movdqu xmm4, [rdi+64]
+0049: f3 0f 6f 6f 50 ; movdqu xmm5, [rdi+80]
+004e: f3 0f 6f 77 60 ; movdqu xmm6, [rdi+96]
+0053: f3 0f 6f 7f 70 ; movdqu xmm7, [rdi+112]
+0058: 66 0f eb c4 ; por xmm0, xmm4
+005c: 66 0f eb cd ; por xmm1, xmm5
+0060: 66 0f eb d6 ; por xmm2, xmm6
+0064: 66 0f eb df ; por xmm3, xmm7
+0068: 66 0f eb c1 ; fold: por xmm0, xmm1
+006c: 66 0f eb d3 ; por xmm2, xmm3
+0070: 66 0f eb c2 ; por xmm0, xmm2
+0074: 66 0f d7 c0 ; pmovmskb eax, xmm0
+0078: 85 c0 ; test eax, eax
+007a: 0f 95 c0 ; setne al
+007d: c1 e0 07 ; shl eax, 7
+0080: 25 80 00 00 00 ; and eax, 128
+0085: c3 ; ret

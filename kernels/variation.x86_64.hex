@@ -1,0 +1,15 @@
+0000: 31 c0 ; xor eax, eax
+0002: 48 c7 c2 ff ff ff ff ; mov rdx, -1
+0009: 31 c9 ; xor ecx, ecx
+000b: 48 83 e6 f8 ; and rsi, -8
+000f: 90 ; nop
+0010: 48 39 f1 ; scan: cmp rcx, rsi
+0013: 73 10 ; jae done
+0015: 4c 8b 04 0f ; mov r8, [rdi+rcx]
+0019: 4c 09 c0 ; or rax, r8
+001c: 4c 21 c2 ; and rdx, r8
+001f: 48 83 c1 08 ; add rcx, 8
+0023: eb eb ; jmp scan
+0025: 48 f7 d2 ; done: not rdx
+0028: 48 21 d0 ; and rax, rdx
+002b: c3 ; ret

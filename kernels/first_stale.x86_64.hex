@@ -1,0 +1,10 @@
+0000: 48 ba 02 00 00 00 00 00 f0 7f ; mov rdx, 0x7ff0000000000002
+000a: 31 c0 ; xor eax, eax
+000c: 48 83 e6 f8 ; and rsi, -8
+0010: 48 39 f0 ; scan: cmp rax, rsi
+0013: 73 0c ; jae done
+0015: 48 39 14 07 ; cmp [rdi+rax], rdx
+0019: 74 06 ; je done
+001b: 48 83 c0 08 ; add rax, 8
+001f: eb ef ; jmp scan
+0021: c3 ; done: ret

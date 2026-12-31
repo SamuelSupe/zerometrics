@@ -1,0 +1,26 @@
+0000: 48 83 e6 c0 ; and rsi, -64
+0004: 31 c9 ; xor ecx, ecx
+0006: 48 39 f1 ; cmp rcx, rsi
+0009: 73 36 ; jae done
+000b: 45 31 c0 ; xor r8d, r8d
+000e: 90 ; nop
+000f: 90 ; nop
+0010: 4c 8b 4c 0f 08 ; loop: mov r9, [rdi+rcx+8]
+0015: 4d 39 c8 ; cmp r8, r9
+0018: 77 2a ; ja bad
+001a: 4c 8b 44 0f 18 ; mov r8, [rdi+rcx+24]
+001f: 4d 39 c1 ; cmp r9, r8
+0022: 77 20 ; ja bad
+0024: 4c 8b 4c 0f 28 ; mov r9, [rdi+rcx+40]
+0029: 4d 39 c8 ; cmp r8, r9
+002c: 77 16 ; ja bad
+002e: 4c 8b 44 0f 38 ; mov r8, [rdi+rcx+56]
+0033: 4d 39 c1 ; cmp r9, r8
+0036: 77 0c ; ja bad
+0038: 48 83 c1 40 ; add rcx, 64
+003c: 48 39 f1 ; cmp rcx, rsi
+003f: 72 cf ; jb loop
+0041: 31 c0 ; done: xor eax, eax
+0043: c3 ; ret
+0044: 48 c7 c0 ff ff ff ff ; bad: mov rax, -1
+004b: c3 ; ret

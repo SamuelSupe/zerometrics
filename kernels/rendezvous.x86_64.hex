@@ -1,0 +1,28 @@
+0000: 48 83 e6 f0    ; and rsi,-0x10
+0004: 31 c9          ; xor ecx,ecx
+0006: 48 39 f1       ; cmp rcx,rsi
+0009: 73 4e          ; jae 0x59
+000b: 48 8b 04 0f    ; mov rax,qword ptr [rdi+rcx*1]
+000f: 45 31 c0       ; xor r8d,r8d
+0012: 45 31 db       ; xor r11d,r11d
+0015: 48 f7 e0       ; mul rax
+0018: 49 89 d1       ; mov r9,rdx
+001b: 48 c1 e8 3f    ; shr rax,0x3f
+001f: 48 01 d2       ; add rdx,rdx
+0022: 48 09 d0       ; or rax,rdx
+0025: 4d 89 ca       ; mov r10,r9
+0028: 49 c1 ea 3f    ; shr r10,0x3f
+002c: 4d 01 c0       ; add r8,r8
+002f: 4d 09 d0       ; or r8,r10
+0032: 49 83 f9 00    ; cmp r9,0x0
+0036: 49 0f 4c c1    ; cmovl rax,r9
+003a: 49 83 c3 01    ; add r11,0x1
+003e: 49 83 fb 20    ; cmp r11,0x20
+0042: 72 d1          ; jb 0x15
+0044: 48 8b 44 0f 08 ; mov rax,qword ptr [rdi+rcx*1+0x8]
+0049: 4c 29 c0       ; sub rax,r8
+004c: 48 89 04 0f    ; mov qword ptr [rdi+rcx*1],rax
+0050: 48 83 c1 10    ; add rcx,0x10
+0054: 48 39 f1       ; cmp rcx,rsi
+0057: 72 b2          ; jb 0xb
+0059: c3             ; ret

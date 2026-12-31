@@ -1,0 +1,24 @@
+0000: 22 00 01 d1 ; sub x2, x1, #64
+0004: 03 00 02 8b ; add x3, x0, x2
+0008: 00 04 40 ad ; ldp q0, q1, [x0]
+000c: 02 0c 41 ad ; ldp q2, q3, [x0, #32]
+0010: 64 14 40 ad ; ldp q4, q5, [x3]
+0014: 66 1c 41 ad ; ldp q6, q7, [x3, #32]
+0018: 00 1c a1 4e ; orr v0.16b, v0.16b, v1.16b
+001c: 42 1c a3 4e ; orr v2.16b, v2.16b, v3.16b
+0020: 84 1c a5 4e ; orr v4.16b, v4.16b, v5.16b
+0024: c6 1c a7 4e ; orr v6.16b, v6.16b, v7.16b
+0028: 3f 00 02 f1 ; cmp x1, #128
+002c: e3 00 00 54 ; b.lo fold
+0030: 10 44 42 ad ; ldp q16, q17, [x0, #64]
+0034: 12 4c 43 ad ; ldp q18, q19, [x0, #96]
+0038: 10 1e b1 4e ; orr v16.16b, v16.16b, v17.16b
+003c: 52 1e b3 4e ; orr v18.16b, v18.16b, v19.16b
+0040: 00 1c b0 4e ; orr v0.16b, v0.16b, v16.16b
+0044: 42 1c b2 4e ; orr v2.16b, v2.16b, v18.16b
+0048: 00 1c a2 4e ; fold: orr v0.16b, v0.16b, v2.16b
+004c: 84 1c a6 4e ; orr v4.16b, v4.16b, v6.16b
+0050: 00 1c a4 4e ; orr v0.16b, v0.16b, v4.16b
+0054: 00 a8 30 6e ; umaxv b0, v0.16b
+0058: 00 3c 01 0e ; umov w0, v0.b[0]
+005c: c0 03 5f d6 ; ret

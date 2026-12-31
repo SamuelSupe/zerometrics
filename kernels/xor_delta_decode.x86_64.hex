@@ -1,0 +1,55 @@
+0000: 48 83 e1 f8          ; and rcx,-0x8
+0004: 66 48 0f 6e e1       ; movq xmm4,rcx
+0009: 45 31 c9             ; xor r9d,r9d
+000c: 45 31 d2             ; xor r10d,r10d
+000f: 49 39 c9             ; cmp r9,rcx
+0012: 0f 83 a1 00 00 00    ; jae 0xb9
+0018: 4c 8b 1a             ; mov r11,qword ptr [rdx]
+001b: 49 39 f2             ; cmp r10,rsi
+001e: 0f 83 95 00 00 00    ; jae 0xb9
+0024: 49 81 f9 f8 07 00 00 ; cmp r9,0x7f8
+002b: 0f 87 88 00 00 00    ; ja 0xb9
+0031: 42 0f b6 04 17       ; movzx eax,byte ptr [rdi+r10*1]
+0036: 85 c0                ; test eax,eax
+0038: 75 0a                ; jne 0x44
+003a: 4f 89 1c 08          ; mov qword ptr [r8+r9*1],r11
+003e: 49 83 c2 01          ; add r10,0x1
+0042: eb 63                ; jmp 0xa7
+0044: 89 c1                ; mov ecx,eax
+0046: 83 e1 0f             ; and ecx,0xf
+0049: 85 c9                ; test ecx,ecx
+004b: 74 77                ; je 0xc4
+004d: c1 e8 04             ; shr eax,0x4
+0050: 66 48 0f 6e c8       ; movq xmm1,rax
+0055: 01 c8                ; add eax,ecx
+0057: 83 f8 08             ; cmp eax,0x8
+005a: 77 68                ; ja 0xc4
+005c: 4a 8b 44 17 01       ; mov rax,qword ptr [rdi+r10*1+0x1]
+0061: 66 48 0f 6e d1       ; movq xmm2,rcx
+0066: c1 e1 03             ; shl ecx,0x3
+0069: 66 48 0f 6e d8       ; movq xmm3,rax
+006e: b8 40 00 00 00       ; mov eax,0x40
+0073: 29 c8                ; sub eax,ecx
+0075: 89 c1                ; mov ecx,eax
+0077: 48 c7 c0 ff ff ff ff ; mov rax,-0x1
+007e: 48 d3 e8             ; shr rax,cl
+0081: 66 48 0f 7e d9       ; movq rcx,xmm3
+0086: 48 21 c8             ; and rax,rcx
+0089: 66 48 0f 7e c9       ; movq rcx,xmm1
+008e: c1 e1 03             ; shl ecx,0x3
+0091: 48 d3 e0             ; shl rax,cl
+0094: 49 31 c3             ; xor r11,rax
+0097: 4f 89 1c 08          ; mov qword ptr [r8+r9*1],r11
+009b: 66 48 0f 7e d0       ; movq rax,xmm2
+00a0: 49 83 c2 01          ; add r10,0x1
+00a4: 49 01 c2             ; add r10,rax
+00a7: 49 83 c1 08          ; add r9,0x8
+00ab: 66 48 0f 7e e1       ; movq rcx,xmm4
+00b0: 49 39 c9             ; cmp r9,rcx
+00b3: 0f 82 62 ff ff ff    ; jb 0x1b
+00b9: 4c 89 d0             ; mov rax,r10
+00bc: 48 c1 e0 20          ; shl rax,0x20
+00c0: 4c 09 c8             ; or rax,r9
+00c3: c3                   ; ret
+00c4: 48 c7 c0 ff ff ff ff ; mov rax,-0x1
+00cb: c3                   ; ret

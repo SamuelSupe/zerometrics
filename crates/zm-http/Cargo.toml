@@ -1,0 +1,47 @@
+[package]
+name = "zm-http"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.95"
+description = "ZeroMetrics unified HTTP/gRPC server, mTLS transport, OTLP collector, and standalone/cluster role runtime"
+
+[features]
+default = ["zerolang"]
+zerolang = ["zm-core/zerolang", "zm-promql/zerolang", "zm-storage/zerolang", "zm-cluster/zerolang"]
+profile-kernels = ["zm-core/profile-kernels", "zm-promql/profile-kernels", "zm-storage/profile-kernels", "zm-cluster/profile-kernels"]
+bench = ["zm-core/bench", "zm-storage/bench", "zm-cluster/bench"]
+fault-injection = ["zm-storage/fault-injection", "zm-cluster/fault-injection"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+flate2 = "1"
+form_urlencoded = "1"
+futures-util = "0.3"
+hashbrown = "0.17"
+humantime = "2"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "metrics"] }
+parking_lot = "0.12"
+prost = "0.14"
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
+snap = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "signal", "macros", "sync", "net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["gzip", "transport", "tls-ring"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zm-cluster = { path = "../zm-cluster", default-features = false }
+zm-core = { path = "../zm-core", default-features = false }
+zm-promql = { path = "../zm-promql", default-features = false }
+zm-storage = { path = "../zm-storage", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

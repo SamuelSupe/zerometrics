@@ -1,0 +1,50 @@
+0000: 48 83 e6 f0 ; and rsi, -16
+0004: 31 c9 ; xor ecx, ecx
+0006: 48 39 f1 ; cmp rcx, rsi
+0009: 0f 83 bf 00 00 00 ; jae done
+000f: 66 0f 76 f6 ; pcmpeqd xmm6, xmm6
+0013: 66 0f 73 d6 01 ; psrlq xmm6, 1
+0018: 0f 1f 84 00 00 00 00 00 ; nop
+0020: f2 0f 10 07 ; loop: movsd xmm0, [rdi+0]
+0024: f2 0f 10 0c 0a ; movsd xmm1, [rdx+rcx+0]
+0029: f2 0f 10 5f 08 ; movsd xmm3, [rdi+8]
+002e: 66 0f 6f d0 ; movdqa xmm2, xmm0
+0032: f2 0f 58 d1 ; addsd xmm2, xmm1
+0036: 66 0f 6f e0 ; movdqa xmm4, xmm0
+003a: 66 0f 6f e9 ; movdqa xmm5, xmm1
+003e: 66 0f db e6 ; pand xmm4, xmm6
+0042: 66 0f db ee ; pand xmm5, xmm6
+0046: 66 0f 2e e5 ; ucomisd xmm4, xmm5
+004a: 73 0c ; jae ordered0
+004c: 66 0f 6f e1 ; movdqa xmm4, xmm1
+0050: 66 0f 6f c8 ; movdqa xmm1, xmm0
+0054: 66 0f 6f c4 ; movdqa xmm0, xmm4
+0058: f2 0f 5c c2 ; ordered0: subsd xmm0, xmm2
+005c: f2 0f 58 c1 ; addsd xmm0, xmm1
+0060: f2 0f 58 d8 ; addsd xmm3, xmm0
+0064: f2 0f 11 17 ; movsd [rdi+0], xmm2
+0068: f2 0f 11 5f 08 ; movsd [rdi+8], xmm3
+006d: f2 0f 10 47 10 ; movsd xmm0, [rdi+16]
+0072: f2 0f 10 4c 0a 08 ; movsd xmm1, [rdx+rcx+8]
+0078: f2 0f 10 5f 18 ; movsd xmm3, [rdi+24]
+007d: 66 0f 6f d0 ; movdqa xmm2, xmm0
+0081: f2 0f 58 d1 ; addsd xmm2, xmm1
+0085: 66 0f 6f e0 ; movdqa xmm4, xmm0
+0089: 66 0f 6f e9 ; movdqa xmm5, xmm1
+008d: 66 0f db e6 ; pand xmm4, xmm6
+0091: 66 0f db ee ; pand xmm5, xmm6
+0095: 66 0f 2e e5 ; ucomisd xmm4, xmm5
+0099: 73 0c ; jae ordered1
+009b: 66 0f 6f e1 ; movdqa xmm4, xmm1
+009f: 66 0f 6f c8 ; movdqa xmm1, xmm0
+00a3: 66 0f 6f c4 ; movdqa xmm0, xmm4
+00a7: f2 0f 5c c2 ; ordered1: subsd xmm0, xmm2
+00ab: f2 0f 58 c1 ; addsd xmm0, xmm1
+00af: f2 0f 58 d8 ; addsd xmm3, xmm0
+00b3: f2 0f 11 57 10 ; movsd [rdi+16], xmm2
+00b8: f2 0f 11 5f 18 ; movsd [rdi+24], xmm3
+00bd: 48 83 c7 20 ; add rdi, 32
+00c1: 48 83 c1 10 ; add rcx, 16
+00c5: 48 39 f1 ; cmp rcx, rsi
+00c8: 0f 82 52 ff ff ff ; jb loop
+00ce: c3 ; done: ret

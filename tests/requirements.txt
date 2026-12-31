@@ -1,0 +1,5 @@
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-grpc==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+cryptography==46.0.5
+PyYAML==6.0.3

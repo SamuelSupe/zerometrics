@@ -1,0 +1,107 @@
+[workspace]
+members = [
+    ".",
+    "crates/zm-promql",
+    "crates/zm-core",
+    "crates/zm-storage",
+    "crates/zm-cluster",
+    "crates/zm-http",
+]
+resolver = "3"
+
+[package]
+name = "zerometrics"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.95"
+default-run = "zerometrics"
+description = "Standalone and replicated time series storage with pure-Rust PromQL"
+
+[[bin]]
+name = "zerometrics"
+path = "src/main.rs"
+
+[[bin]]
+name = "zm-storage"
+path = "src/bin/zm_storage.rs"
+
+[[bin]]
+name = "zm-insert"
+path = "src/bin/zm_insert.rs"
+
+[[bin]]
+name = "zm-select"
+path = "src/bin/zm_select.rs"
+
+[[bin]]
+name = "zm-ops"
+path = "src/bin/zm_ops.rs"
+
+[[bin]]
+name = "zmfixture"
+path = "bench/fixture.rs"
+required-features = ["bench"]
+
+[[bin]]
+name = "zmleaves"
+path = "bench/leaves.rs"
+required-features = ["bench"]
+
+[features]
+default = ["zerolang"]
+zerolang = [
+    "zm-core/zerolang",
+    "zm-promql/zerolang",
+    "zm-storage/zerolang",
+    "zm-cluster/zerolang",
+    "zm-http/zerolang",
+]
+profile-kernels = [
+    "zerolang",
+    "zm-core/profile-kernels",
+    "zm-promql/profile-kernels",
+    "zm-storage/profile-kernels",
+    "zm-cluster/profile-kernels",
+    "zm-http/profile-kernels",
+]
+bench = [
+    "zm-core/bench",
+    "zm-storage/bench",
+    "zm-cluster/bench",
+    "zm-http/bench",
+]
+fault-injection = [
+    "zm-storage/fault-injection",
+    "zm-cluster/fault-injection",
+    "zm-http/fault-injection",
+]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "signal", "macros", "sync", "net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zm-cluster = { path = "crates/zm-cluster", default-features = false }
+zm-core = { path = "crates/zm-core", default-features = false }
+zm-http = { path = "crates/zm-http", default-features = false }
+zm-promql = { path = "crates/zm-promql", default-features = false }
+zm-storage = { path = "crates/zm-storage", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+debug = 1
+codegen-units = 8
+
+[profile.dev]
+debug = 1
+
+# Keep crash-injection binaries out of target/release and the packages.
+[profile.cluster-test]
+inherits = "release"
+debug = 0

@@ -1,0 +1,25 @@
+0000: 31 c0 ; xor eax, eax
+0002: 48 83 fe 40 ; cmp rsi, 64
+0006: 72 4e ; jb small
+0008: 48 83 e6 e0 ; and rsi, -32
+000c: f3 0f 6f 07 ; movdqu xmm0, [rdi]
+0010: f3 0f 6f 57 20 ; movdqu xmm2, [rdi+32]
+0015: 66 0f fb d0 ; psubq xmm2, xmm0
+0019: 66 0f ef db ; pxor xmm3, xmm3
+001d: 31 c9 ; xor ecx, ecx
+001f: 90 ; nop
+0020: 48 83 c1 20 ; loop: add rcx, 32
+0024: 48 39 f1 ; cmp rcx, rsi
+0027: 73 1b ; jae done
+0029: f3 0f 6f 0c 0f ; movdqu xmm1, [rdi+rcx]
+002e: 66 0f 6f e1 ; movdqa xmm4, xmm1
+0032: 66 0f fb e0 ; psubq xmm4, xmm0
+0036: 66 0f ef e2 ; pxor xmm4, xmm2
+003a: 66 0f eb dc ; por xmm3, xmm4
+003e: 66 0f 6f c1 ; movdqa xmm0, xmm1
+0042: eb dc ; jmp loop
+0044: 66 48 0f 7e d8 ; done: movq rax, xmm3
+0049: 66 0f 73 db 08 ; psrldq xmm3, 8
+004e: 66 48 0f 7e da ; movq rdx, xmm3
+0053: 48 09 d0 ; or rax, rdx
+0056: c3 ; small: ret

@@ -1,0 +1,87 @@
+0000: 48 83 e6 80 ; and rsi, -128
+0004: 45 31 c0 ; xor r8d, r8d
+0007: 49 89 d1 ; mov r9, rdx
+000a: 4d 89 c2 ; mov r10, r8
+000d: 49 c1 ea 04 ; shr r10, 4
+0011: 49 81 e2 f8 00 00 00 ; and r10, 248
+0018: 4a 83 3c 17 11 ; cmp qword ptr [rdi + r10], 17
+001d: 0f 82 30 01 00 00 ; jb 0x153
+0023: 4a 81 3c 17 80 00 00 00 ; cmp qword ptr [rdi + r10], 128
+002b: 0f 87 22 01 00 00 ; ja 0x153
+0031: 4c 8b 99 80 00 00 00 ; mov r11, qword ptr [rcx + 128]
+0038: 4e 0f af 1c 17 ; imul r11, qword ptr [rdi + r10]
+003d: 4b 8b 04 01 ; mov rax, qword ptr [r9 + r8]
+0041: 4b 8b 54 01 08 ; mov rdx, qword ptr [r9 + r8 + 8]
+0046: 48 33 01 ; xor rax, qword ptr [rcx]
+0049: 48 33 51 08 ; xor rdx, qword ptr [rcx + 8]
+004d: 48 f7 e2 ; mul rdx
+0050: 48 31 d0 ; xor rax, rdx
+0053: 49 01 c3 ; add r11, rax
+0056: 4b 8b 44 01 70 ; mov rax, qword ptr [r9 + r8 + 112]
+005b: 4b 8b 54 01 78 ; mov rdx, qword ptr [r9 + r8 + 120]
+0060: 48 33 41 10 ; xor rax, qword ptr [rcx + 16]
+0064: 48 33 51 18 ; xor rdx, qword ptr [rcx + 24]
+0068: 48 f7 e2 ; mul rdx
+006b: 48 31 d0 ; xor rax, rdx
+006e: 49 01 c3 ; add r11, rax
+0071: 4a 83 3c 17 20 ; cmp qword ptr [rdi + r10], 32
+0076: 0f 86 b0 00 00 00 ; jbe 0x12c
+007c: 4b 8b 44 01 10 ; mov rax, qword ptr [r9 + r8 + 16]
+0081: 4b 8b 54 01 18 ; mov rdx, qword ptr [r9 + r8 + 24]
+0086: 48 33 41 20 ; xor rax, qword ptr [rcx + 32]
+008a: 48 33 51 28 ; xor rdx, qword ptr [rcx + 40]
+008e: 48 f7 e2 ; mul rdx
+0091: 48 31 d0 ; xor rax, rdx
+0094: 49 01 c3 ; add r11, rax
+0097: 4b 8b 44 01 60 ; mov rax, qword ptr [r9 + r8 + 96]
+009c: 4b 8b 54 01 68 ; mov rdx, qword ptr [r9 + r8 + 104]
+00a1: 48 33 41 30 ; xor rax, qword ptr [rcx + 48]
+00a5: 48 33 51 38 ; xor rdx, qword ptr [rcx + 56]
+00a9: 48 f7 e2 ; mul rdx
+00ac: 48 31 d0 ; xor rax, rdx
+00af: 49 01 c3 ; add r11, rax
+00b2: 4a 83 3c 17 40 ; cmp qword ptr [rdi + r10], 64
+00b7: 76 73 ; jbe 0x12c
+00b9: 4b 8b 44 01 20 ; mov rax, qword ptr [r9 + r8 + 32]
+00be: 4b 8b 54 01 28 ; mov rdx, qword ptr [r9 + r8 + 40]
+00c3: 48 33 41 40 ; xor rax, qword ptr [rcx + 64]
+00c7: 48 33 51 48 ; xor rdx, qword ptr [rcx + 72]
+00cb: 48 f7 e2 ; mul rdx
+00ce: 48 31 d0 ; xor rax, rdx
+00d1: 49 01 c3 ; add r11, rax
+00d4: 4b 8b 44 01 50 ; mov rax, qword ptr [r9 + r8 + 80]
+00d9: 4b 8b 54 01 58 ; mov rdx, qword ptr [r9 + r8 + 88]
+00de: 48 33 41 50 ; xor rax, qword ptr [rcx + 80]
+00e2: 48 33 51 58 ; xor rdx, qword ptr [rcx + 88]
+00e6: 48 f7 e2 ; mul rdx
+00e9: 48 31 d0 ; xor rax, rdx
+00ec: 49 01 c3 ; add r11, rax
+00ef: 4a 83 3c 17 60 ; cmp qword ptr [rdi + r10], 96
+00f4: 76 36 ; jbe 0x12c
+00f6: 4b 8b 44 01 30 ; mov rax, qword ptr [r9 + r8 + 48]
+00fb: 4b 8b 54 01 38 ; mov rdx, qword ptr [r9 + r8 + 56]
+0100: 48 33 41 60 ; xor rax, qword ptr [rcx + 96]
+0104: 48 33 51 68 ; xor rdx, qword ptr [rcx + 104]
+0108: 48 f7 e2 ; mul rdx
+010b: 48 31 d0 ; xor rax, rdx
+010e: 49 01 c3 ; add r11, rax
+0111: 4b 8b 44 01 40 ; mov rax, qword ptr [r9 + r8 + 64]
+0116: 4b 8b 54 01 48 ; mov rdx, qword ptr [r9 + r8 + 72]
+011b: 48 33 41 70 ; xor rax, qword ptr [rcx + 112]
+011f: 48 33 51 78 ; xor rdx, qword ptr [rcx + 120]
+0123: 48 f7 e2 ; mul rdx
+0126: 48 31 d0 ; xor rax, rdx
+0129: 49 01 c3 ; add r11, rax
+012c: 4c 89 d8 ; mov rax, r11
+012f: 48 c1 e8 25 ; shr rax, 37
+0133: 49 31 c3 ; xor r11, rax
+0136: 4c 0f af 99 88 00 00 00 ; imul r11, qword ptr [rcx + 136]
+013e: 4c 89 d8 ; mov rax, r11
+0141: 48 c1 e8 20 ; shr rax, 32
+0145: 49 31 c3 ; xor r11, rax
+0148: 4c 23 99 90 00 00 00 ; and r11, qword ptr [rcx + 144]
+014f: 4e 89 1c 17 ; mov qword ptr [rdi + r10], r11
+0153: 49 81 c0 80 00 00 00 ; add r8, 128
+015a: 49 39 f0 ; cmp r8, rsi
+015d: 0f 86 a7 fe ff ff ; jbe 0xa
+0163: c3 ; ret

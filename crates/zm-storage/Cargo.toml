@@ -1,0 +1,59 @@
+[package]
+name = "zm-storage"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.95"
+description = "ZeroMetrics TSDB storage engine, sparse paged Head, rollup tiers, object cold tier, tenant isolation, and ingest codecs"
+
+[features]
+default = ["zerolang"]
+zerolang = ["zm-core/zerolang"]
+profile-kernels = ["zm-core/profile-kernels"]
+bench = ["zm-core/bench"]
+fault-injection = []
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bincode = "1.3"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1"
+crossbeam-channel = "0.5"
+flate2 = "1"
+foldhash = "0.2"
+fs2 = "0.4"
+futures-util = "0.3"
+hashbrown = "0.17"
+humantime = "2"
+jsonwebtoken = { version = "9.3.1", default-features = false }
+libc = "0.2"
+lz4_flex = "0.13"
+opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "services-fs", "executors-tokio"] }
+opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "metrics"] }
+parking_lot = "0.12"
+prost = "0.14"
+rayon = "1"
+redb = "3.1"
+regex = "1"
+ring = "0.17"
+roaring = "0.11"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
+smallvec = "1"
+snap = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "signal", "macros", "sync", "net"] }
+tonic = { version = "0.14", features = ["gzip", "transport", "tls-ring"] }
+tracing = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zm-core = { path = "../zm-core", default-features = false }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

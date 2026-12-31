@@ -1,0 +1,33 @@
+0000: 27 e4 7a 92 ; and x7, x1, #-64
+0004: 06 00 80 d2 ; movz x6, #0
+0008: df 00 07 eb ; cmp x6, x7
+000c: a2 03 00 54 ; b.hs done
+0010: 04 00 06 8b ; loop: add x4, x0, x6
+0014: 80 04 40 ad ; ldp q0, q1, [x4]
+0018: 82 0c 41 ad ; ldp q2, q3, [x4, #32]
+001c: 84 20 40 fd ; ldr d4, [x4, #64]
+0020: 10 40 01 6e ; ext v16.16b, v0.16b, v1.16b, #8
+0024: 31 40 02 6e ; ext v17.16b, v1.16b, v2.16b, #8
+0028: 52 40 03 6e ; ext v18.16b, v2.16b, v3.16b, #8
+002c: 73 40 04 6e ; ext v19.16b, v3.16b, v4.16b, #8
+0030: c3 00 00 b5 ; cbnz x3, equal
+0034: 00 e4 f0 6e ; fcmgt v0.2d, v0.2d, v16.2d
+0038: 21 e4 f1 6e ; fcmgt v1.2d, v1.2d, v17.2d
+003c: 42 e4 f2 6e ; fcmgt v2.2d, v2.2d, v18.2d
+0040: 63 e4 f3 6e ; fcmgt v3.2d, v3.2d, v19.2d
+0044: 05 00 00 14 ; b narrow
+0048: 00 e4 70 4e ; equal: fcmeq v0.2d, v0.2d, v16.2d
+004c: 21 e4 71 4e ; fcmeq v1.2d, v1.2d, v17.2d
+0050: 42 e4 72 4e ; fcmeq v2.2d, v2.2d, v18.2d
+0054: 63 e4 73 4e ; fcmeq v3.2d, v3.2d, v19.2d
+0058: 00 18 81 4e ; narrow: uzp1 v0.4s, v0.4s, v1.4s
+005c: 42 18 83 4e ; uzp1 v2.4s, v2.4s, v3.4s
+0060: 00 18 42 4e ; uzp1 v0.8h, v0.8h, v2.8h
+0064: 00 28 21 0e ; xtn v0.8b, v0.8h
+0068: c5 fc 43 d3 ; lsr x5, x6, #3
+006c: a5 10 7d 92 ; and x5, x5, #248
+0070: 40 68 25 fc ; str d0, [x2, x5]
+0074: c6 00 01 91 ; add x6, x6, #64
+0078: df 00 07 eb ; cmp x6, x7
+007c: a3 fc ff 54 ; b.lo loop
+0080: c0 03 5f d6 ; done: ret

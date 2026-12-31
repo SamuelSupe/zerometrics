@@ -1,0 +1,59 @@
+0000: 48 83 e6 e0 ; and rsi, -32
+0004: 31 c0 ; xor eax, eax
+0006: 4c 8b 41 08 ; mov r8, [rcx+8]
+000a: f3 0f 6f 61 10 ; movdqu xmm4, [rcx+16]
+000f: 41 bb 02 00 00 00 ; mov r11d, 2
+0015: 31 c9 ; xor ecx, ecx
+0017: 66 0f ef f6 ; pxor xmm6, xmm6
+001b: 48 39 f1 ; cmp rcx, rsi
+001e: 0f 83 a4 00 00 00 ; jae done
+0024: f3 0f 6f 02 ; loop: movdqu xmm0, [rdx+0]
+0028: f3 0f 6f 4a 10 ; movdqu xmm1, [rdx+16]
+002d: 66 0f 6f d0 ; movdqa xmm2, xmm0
+0031: 66 0f 6d d1 ; punpckhqdq xmm2, xmm1
+0035: 66 0f 6c c1 ; punpcklqdq xmm0, xmm1
+0039: f3 0f 7f 17 ; movdqu [rdi+0], xmm2
+003d: 66 49 0f 6e d8 ; movq xmm3, r8
+0042: 66 0f 6c d8 ; punpcklqdq xmm3, xmm0
+0046: 4c 8b 0a ; mov r9, [rdx+0]
+0049: 4c 8b 52 10 ; mov r10, [rdx+16]
+004d: 4d 39 c8 ; cmp r8, r9
+0050: 49 0f 4d c3 ; cmovge rax, r11
+0054: 4d 39 d1 ; cmp r9, r10
+0057: 49 0f 4d c3 ; cmovge rax, r11
+005b: 4d 89 d0 ; mov r8, r10
+005e: 66 0f fb c3 ; psubq xmm0, xmm3
+0062: 66 0f ef c4 ; pxor xmm0, xmm4
+0066: 66 0f eb f0 ; por xmm6, xmm0
+006a: f3 0f 6f 42 20 ; movdqu xmm0, [rdx+32]
+006f: f3 0f 6f 4a 30 ; movdqu xmm1, [rdx+48]
+0074: 66 0f 6f d0 ; movdqa xmm2, xmm0
+0078: 66 0f 6d d1 ; punpckhqdq xmm2, xmm1
+007c: 66 0f 6c c1 ; punpcklqdq xmm0, xmm1
+0080: f3 0f 7f 57 10 ; movdqu [rdi+16], xmm2
+0085: 66 49 0f 6e d8 ; movq xmm3, r8
+008a: 66 0f 6c d8 ; punpcklqdq xmm3, xmm0
+008e: 4c 8b 4a 20 ; mov r9, [rdx+32]
+0092: 4c 8b 52 30 ; mov r10, [rdx+48]
+0096: 4d 39 c8 ; cmp r8, r9
+0099: 49 0f 4d c3 ; cmovge rax, r11
+009d: 4d 39 d1 ; cmp r9, r10
+00a0: 49 0f 4d c3 ; cmovge rax, r11
+00a4: 4d 89 d0 ; mov r8, r10
+00a7: 66 0f fb c3 ; psubq xmm0, xmm3
+00ab: 66 0f ef c4 ; pxor xmm0, xmm4
+00af: 66 0f eb f0 ; por xmm6, xmm0
+00b3: 48 83 c7 20 ; add rdi, 32
+00b7: 48 83 c2 40 ; add rdx, 64
+00bb: 48 83 c1 20 ; add rcx, 32
+00bf: 48 39 f1 ; cmp rcx, rsi
+00c2: 0f 82 5c ff ff ff ; jb loop
+00c8: 66 49 0f 7e f2 ; done: movq r10, xmm6
+00cd: 66 0f 73 de 08 ; psrldq xmm6, 8
+00d2: 66 49 0f 7e f3 ; movq r11, xmm6
+00d7: 4d 09 da ; or r10, r11
+00da: 0f 95 c1 ; setne cl
+00dd: 0f b6 c9 ; movzx ecx, cl
+00e0: 09 c8 ; or eax, ecx
+00e2: 83 e0 03 ; and eax, 3
+00e5: c3 ; ret

@@ -1,0 +1,34 @@
+syntax = "proto3";
+package zerometrics.cluster.v1;
+
+// The first frame establishes the request. All others must carry the same
+// identity and deadline. The final frame authenticates the ordered payload.
+message Frame {
+  uint32 version = 1;
+  string cluster = 2;
+  string sender = 3;
+  string target = 4;
+  bytes request_id = 5;
+  uint64 remaining_ms = 6;
+  uint32 sequence = 7;
+  uint32 raw_size = 8;
+  bytes data = 9;
+  fixed32 checksum = 10;
+  bool last = 11;
+  bytes sha256 = 12;
+  bool compressed = 13;
+  bytes layout = 14;
+  uint32 message_size = 15;
+  // Wall time at the sender of frame zero, sampled after serialization.
+  int64 sent_ms = 16;
+}
+
+// All methods run over authenticated, long-lived HTTP/2 channels. Each stream
+// carries finite messages with explicit terminal frames in each direction.
+service Mesh {
+  rpc Exchange(stream Frame) returns (stream Frame);
+  rpc Ingest(stream Frame) returns (stream Frame);
+  rpc Transfer(stream Frame) returns (stream Frame);
+  // Select opens one reverse credit stream per metered snapshot vector.
+  rpc Meter(stream Frame) returns (stream Frame);
+}

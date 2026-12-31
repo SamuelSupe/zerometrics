@@ -1,0 +1,36 @@
+0000: b8 1f 1f 1f 1f ; mov eax, 0x1f1f1f1f
+0005: 66 0f 6e e8 ; movd xmm5, eax
+0009: 66 0f 70 ed 00 ; pshufd xmm5, xmm5, 0
+000e: b8 22 22 22 22 ; mov eax, 0x22222222
+0013: 66 0f 6e f0 ; movd xmm6, eax
+0017: 66 0f 70 f6 00 ; pshufd xmm6, xmm6, 0
+001c: b8 5c 5c 5c 5c ; mov eax, 0x5c5c5c5c
+0021: 66 0f 6e f8 ; movd xmm7, eax
+0025: 66 0f 70 ff 00 ; pshufd xmm7, xmm7, 0
+002a: 48 8d 56 f0 ; lea rdx, [rsi - 16]
+002e: f3 0f 6f 0c 17 ; movdqu xmm1, [rdi + rdx]
+0033: 66 0f 6f c1 ; movdqa xmm0, xmm1
+0037: 66 0f da c5 ; pminub xmm0, xmm5
+003b: 66 0f 74 c1 ; pcmpeqb xmm0, xmm1
+003f: 66 0f 6f d1 ; movdqa xmm2, xmm1
+0043: 66 0f 74 d6 ; pcmpeqb xmm2, xmm6
+0047: 66 0f eb c2 ; por xmm0, xmm2
+004b: 66 0f 74 cf ; pcmpeqb xmm1, xmm7
+004f: 66 0f eb c1 ; por xmm0, xmm1
+0053: 31 c9 ; xor ecx, ecx
+0055: 48 39 d1 ; loop: cmp rcx, rdx
+0058: 73 2f ; jae done
+005a: f3 0f 6f 0c 0f ; movdqu xmm1, [rdi + rcx]
+005f: 66 0f 6f d1 ; movdqa xmm2, xmm1
+0063: 66 0f da d5 ; pminub xmm2, xmm5
+0067: 66 0f 74 d1 ; pcmpeqb xmm2, xmm1
+006b: 66 0f eb c2 ; por xmm0, xmm2
+006f: 66 0f 6f d1 ; movdqa xmm2, xmm1
+0073: 66 0f 74 d6 ; pcmpeqb xmm2, xmm6
+0077: 66 0f eb c2 ; por xmm0, xmm2
+007b: 66 0f 74 cf ; pcmpeqb xmm1, xmm7
+007f: 66 0f eb c1 ; por xmm0, xmm1
+0083: 48 83 c1 10 ; add rcx, 16
+0087: eb cc ; jmp loop
+0089: 66 0f d7 c0 ; done: pmovmskb eax, xmm0
+008d: c3 ; ret

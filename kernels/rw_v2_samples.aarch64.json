@@ -1,0 +1,205 @@
+{
+  "schema": "zerolang-contract-v2",
+  "version": "0.6.0",
+  "verification_mode": "self_verified",
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "id": "zerometrics/rw_v2_samples",
+  "abi": {
+    "params": [
+      {
+        "name": "wire",
+        "reg": "x0",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 200
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "rows",
+        "reg": "x1",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 320
+        },
+        "align": 8,
+        "nullable": false
+      },
+      {
+        "name": "arena",
+        "reg": "x2",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 104
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "meta",
+        "reg": "x3",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 24
+        },
+        "align": 8,
+        "nullable": false
+      }
+    ],
+    "returns": [
+      {
+        "name": "status",
+        "reg": "x0",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1
+      }
+    ],
+    "clobbers": [
+      "x0",
+      "x3",
+      "x4",
+      "x5",
+      "x6",
+      "x7",
+      "x8",
+      "x9",
+      "x10",
+      "x11",
+      "x12",
+      "x13",
+      "x14",
+      "x15",
+      "x16",
+      "x17",
+      "flags"
+    ],
+    "preserves": [
+      "x1",
+      "x2",
+      "x18",
+      "x19",
+      "x20",
+      "x21",
+      "x22",
+      "x23",
+      "x24",
+      "x25",
+      "x26",
+      "x27",
+      "x28",
+      "x29",
+      "x30",
+      "sp",
+      "v0",
+      "v1",
+      "v2",
+      "v3",
+      "v4",
+      "v5",
+      "v6",
+      "v7",
+      "v8",
+      "v9",
+      "v10",
+      "v11",
+      "v12",
+      "v13",
+      "v14",
+      "v15",
+      "v16",
+      "v17",
+      "v18",
+      "v19",
+      "v20",
+      "v21",
+      "v22",
+      "v23",
+      "v24",
+      "v25",
+      "v26",
+      "v27",
+      "v28",
+      "v29",
+      "v30",
+      "v31"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "x0",
+        "x1"
+      ],
+      [
+        "x0",
+        "x2"
+      ],
+      [
+        "x1",
+        "x2"
+      ],
+      [
+        "x1",
+        "x3"
+      ],
+      [
+        "x2",
+        "x3"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "const",
+      "value": 8
+    }
+  },
+  "target": "linux-aarch64",
+  "isa_profile": "zerolang-neon-arm64-v1",
+  "code_sha256": "sha256:519d6e378ef17b6e28f9f3bd7394985103f3516aa4acf96af7f685a62d499461",
+  "code_bytes": 412
+}

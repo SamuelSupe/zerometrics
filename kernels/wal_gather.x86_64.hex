@@ -1,0 +1,58 @@
+0000: 48 83 e6 e0 ; and rsi, -32
+0004: 45 31 c0 ; xor r8d, r8d
+0007: f3 0f 6f 01 ; movdqu xmm0, [rcx]
+000b: f3 0f 6f 49 10 ; movdqu xmm1, [rcx+16]
+0010: f3 0f 6f 51 20 ; movdqu xmm2, [rcx+32]
+0015: 66 0f ef db ; pxor xmm3, xmm3
+0019: 66 0f ef e4 ; pxor xmm4, xmm4
+001d: 49 39 f0 ; cmp r8, rsi
+0020: 0f 83 b9 00 00 00 ; jae done
+0026: f3 0f 6f 7a 08 ; loop: movdqu xmm7, [rdx+8]
+002b: f3 0f 6f 6a 18 ; movdqu xmm5, [rdx+24]
+0030: 66 0f ef f8 ; pxor xmm7, xmm0
+0034: 66 0f d4 c1 ; paddq xmm0, xmm1
+0038: 66 0f eb df ; por xmm3, xmm7
+003c: f3 0f 6f 7a 30 ; movdqu xmm7, [rdx+48]
+0041: f3 0f 6f 72 40 ; movdqu xmm6, [rdx+64]
+0046: 66 0f ef f8 ; pxor xmm7, xmm0
+004a: 66 0f d4 c1 ; paddq xmm0, xmm1
+004e: 66 0f eb df ; por xmm3, xmm7
+0052: 66 0f 6f fd ; movdqa xmm7, xmm5
+0056: 66 0f 6c ee ; punpcklqdq xmm5, xmm6
+005a: 66 0f 6d fe ; punpckhqdq xmm7, xmm6
+005e: 66 0f 73 d7 20 ; psrlq xmm7, 32
+0063: 66 0f eb df ; por xmm3, xmm7
+0067: f3 0f 7f 2f ; movdqu [rdi+0], xmm5
+006b: 66 0f ef ea ; pxor xmm5, xmm2
+006f: 66 0f eb e5 ; por xmm4, xmm5
+0073: f3 0f 6f 7a 58 ; movdqu xmm7, [rdx+88]
+0078: f3 0f 6f 6a 68 ; movdqu xmm5, [rdx+104]
+007d: 66 0f ef f8 ; pxor xmm7, xmm0
+0081: 66 0f d4 c1 ; paddq xmm0, xmm1
+0085: 66 0f eb df ; por xmm3, xmm7
+0089: f3 0f 6f ba 80 00 00 00 ; movdqu xmm7, [rdx+128]
+0091: f3 0f 6f b2 90 00 00 00 ; movdqu xmm6, [rdx+144]
+0099: 66 0f ef f8 ; pxor xmm7, xmm0
+009d: 66 0f d4 c1 ; paddq xmm0, xmm1
+00a1: 66 0f eb df ; por xmm3, xmm7
+00a5: 66 0f 6f fd ; movdqa xmm7, xmm5
+00a9: 66 0f 6c ee ; punpcklqdq xmm5, xmm6
+00ad: 66 0f 6d fe ; punpckhqdq xmm7, xmm6
+00b1: 66 0f 73 d7 20 ; psrlq xmm7, 32
+00b6: 66 0f eb df ; por xmm3, xmm7
+00ba: f3 0f 7f 6f 10 ; movdqu [rdi+16], xmm5
+00bf: 66 0f ef ea ; pxor xmm5, xmm2
+00c3: 66 0f eb e5 ; por xmm4, xmm5
+00c7: 48 83 c7 20 ; add rdi, 32
+00cb: 48 81 c2 a0 00 00 00 ; add rdx, 160
+00d2: 49 83 c0 20 ; add r8, 32
+00d6: 49 39 f0 ; cmp r8, rsi
+00d9: 0f 82 47 ff ff ff ; jb loop
+00df: f3 0f 7f 61 30 ; done: movdqu [rcx+48], xmm4
+00e4: 66 48 0f 7e d8 ; movq rax, xmm3
+00e9: 66 0f 73 db 08 ; psrldq xmm3, 8
+00ee: 66 49 0f 7e d8 ; movq r8, xmm3
+00f3: 4c 09 c0 ; or rax, r8
+00f6: 0f 95 c0 ; setne al
+00f9: 83 e0 01 ; and eax, 1
+00fc: c3 ; ret

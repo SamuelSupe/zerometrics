@@ -1,0 +1,57 @@
+0000: 22 e4 7a 92 ; and x2, x1, #-64
+0004: 03 00 80 d2 ; movz x3, #0
+0008: 04 fc ff d2 ; movz x4, #0xffe0, lsl #48
+000c: 84 0c 08 4e ; dup v4.2d, x4
+0010: 05 f8 ff d2 ; movz x5, #0xffc0, lsl #48
+0014: a5 04 00 d1 ; sub x5, x5, #1
+0018: a5 0c 08 4e ; dup v5.2d, x5
+001c: c6 1c 26 6e ; eor v6.16b, v6.16b, v6.16b
+0020: e7 1c 27 6e ; eor v7.16b, v7.16b, v7.16b
+0024: 10 1e 30 6e ; eor v16.16b, v16.16b, v16.16b
+0028: 7f 00 02 eb ; cmp x3, x2
+002c: 82 04 00 54 ; b.hs done
+0030: 07 00 03 8b ; loop: add x7, x0, x3
+0034: e0 04 40 ad ; ldp q0, q1, [x7]
+0038: e2 0c 41 ad ; ldp q2, q3, [x7, #32]
+003c: f1 40 00 6e ; ext v17.16b, v7.16b, v0.16b, #8
+0040: 12 40 01 6e ; ext v18.16b, v0.16b, v1.16b, #8
+0044: 33 40 02 6e ; ext v19.16b, v1.16b, v2.16b, #8
+0048: 54 40 03 6e ; ext v20.16b, v2.16b, v3.16b, #8
+004c: 67 1c a3 4e ; orr v7.16b, v3.16b, v3.16b
+0050: 31 36 e0 6e ; cmhi v17.2d, v17.2d, v0.2d
+0054: 52 36 e1 6e ; cmhi v18.2d, v18.2d, v1.2d
+0058: 73 36 e2 6e ; cmhi v19.2d, v19.2d, v2.2d
+005c: 94 36 e3 6e ; cmhi v20.2d, v20.2d, v3.2d
+0060: 31 1e b2 4e ; orr v17.16b, v17.16b, v18.16b
+0064: 73 1e b4 4e ; orr v19.16b, v19.16b, v20.16b
+0068: 31 1e b3 4e ; orr v17.16b, v17.16b, v19.16b
+006c: 10 1e b1 4e ; orr v16.16b, v16.16b, v17.16b
+0070: 00 84 e0 4e ; add v0.2d, v0.2d, v0.2d
+0074: 21 84 e1 4e ; add v1.2d, v1.2d, v1.2d
+0078: 42 84 e2 4e ; add v2.2d, v2.2d, v2.2d
+007c: 63 84 e3 4e ; add v3.2d, v3.2d, v3.2d
+0080: 00 84 e4 4e ; add v0.2d, v0.2d, v4.2d
+0084: 21 84 e4 4e ; add v1.2d, v1.2d, v4.2d
+0088: 42 84 e4 4e ; add v2.2d, v2.2d, v4.2d
+008c: 63 84 e4 4e ; add v3.2d, v3.2d, v4.2d
+0090: 00 34 e5 6e ; cmhi v0.2d, v0.2d, v5.2d
+0094: 21 34 e5 6e ; cmhi v1.2d, v1.2d, v5.2d
+0098: 42 34 e5 6e ; cmhi v2.2d, v2.2d, v5.2d
+009c: 63 34 e5 6e ; cmhi v3.2d, v3.2d, v5.2d
+00a0: 00 1c a1 4e ; orr v0.16b, v0.16b, v1.16b
+00a4: 42 1c a3 4e ; orr v2.16b, v2.16b, v3.16b
+00a8: 00 1c a2 4e ; orr v0.16b, v0.16b, v2.16b
+00ac: c6 1c a0 4e ; orr v6.16b, v6.16b, v0.16b
+00b0: 63 00 01 91 ; add x3, x3, #64
+00b4: 7f 00 02 eb ; cmp x3, x2
+00b8: c3 fb ff 54 ; b.lo loop
+00bc: c3 00 66 9e ; done: fmov x3, d6
+00c0: c4 3c 18 4e ; mov x4, v6.d[1]
+00c4: 05 02 66 9e ; fmov x5, d16
+00c8: 06 3e 18 4e ; mov x6, v16.d[1]
+00cc: 63 00 04 aa ; orr x3, x3, x4
+00d0: a5 00 06 aa ; orr x5, x5, x6
+00d4: 63 00 40 92 ; and x3, x3, #1
+00d8: a5 00 7f 92 ; and x5, x5, #2
+00dc: 60 00 05 aa ; orr x0, x3, x5
+00e0: c0 03 5f d6 ; ret

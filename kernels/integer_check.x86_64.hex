@@ -1,0 +1,27 @@
+0000: 48 83 e6 c0 ; and rsi, -64
+0004: 45 31 c9 ; xor r9d, r9d
+0007: 48 8b 12 ; mov rdx, [rdx]
+000a: 49 39 f1 ; cmp r9, rsi
+000d: 73 37 ; jae done
+000f: 4e 8b 04 0f ; loop: mov r8, [rdi+r9]
+0013: 4d 01 c0 ; add r8, r8
+0016: 49 39 d0 ; cmp r8, rdx
+0019: 77 35 ; ja invalid
+001b: 4c 89 c1 ; mov rcx, r8
+001e: 48 c1 e9 35 ; shr rcx, 53
+0022: 81 f9 ff 03 00 00 ; cmp ecx, 1023
+0028: 72 1f ; jb tiny
+002a: 81 f9 33 04 00 00 ; cmp ecx, 1075
+0030: 73 0b ; jae next
+0032: 81 e9 f4 03 00 00 ; sub ecx, 1012
+0038: 49 d3 e0 ; shl r8, cl
+003b: 75 13 ; jnz invalid
+003d: 49 83 c1 08 ; next: add r9, 8
+0041: 49 39 f1 ; cmp r9, rsi
+0044: 72 c9 ; jb loop
+0046: 31 c0 ; done: xor eax, eax
+0048: c3 ; ret
+0049: 4a 83 3c 0f 00 ; tiny: cmp qword ptr [rdi+r9], 0
+004e: 74 ed ; jz next
+0050: b8 01 00 00 00 ; invalid: mov eax, 1
+0055: c3 ; ret

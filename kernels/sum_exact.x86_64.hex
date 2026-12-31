@@ -1,0 +1,25 @@
+0000: 48 83 e6 c0 ; and rsi, -64
+0004: 31 c9 ; xor ecx, ecx
+0006: 31 c0 ; xor eax, eax
+0008: 48 39 f1 ; cmp rcx, rsi
+000b: 73 59 ; jae done
+000d: 66 0f ef c0 ; pxor xmm0, xmm0
+0011: 66 0f ef c9 ; pxor xmm1, xmm1
+0015: 66 0f ef d2 ; pxor xmm2, xmm2
+0019: 66 0f ef db ; pxor xmm3, xmm3
+001d: f2 0f 58 04 0f ; loop: addsd xmm0, [rdi+rcx+0]
+0022: f2 0f 58 4c 0f 08 ; addsd xmm1, [rdi+rcx+8]
+0028: f2 0f 58 54 0f 10 ; addsd xmm2, [rdi+rcx+16]
+002e: f2 0f 58 5c 0f 18 ; addsd xmm3, [rdi+rcx+24]
+0034: f2 0f 58 44 0f 20 ; addsd xmm0, [rdi+rcx+32]
+003a: f2 0f 58 4c 0f 28 ; addsd xmm1, [rdi+rcx+40]
+0040: f2 0f 58 54 0f 30 ; addsd xmm2, [rdi+rcx+48]
+0046: f2 0f 58 5c 0f 38 ; addsd xmm3, [rdi+rcx+56]
+004c: 48 83 c1 40 ; add rcx, 64
+0050: 48 39 f1 ; cmp rcx, rsi
+0053: 72 c8 ; jb loop
+0055: f2 0f 58 c1 ; addsd xmm0, xmm1
+0059: f2 0f 58 d3 ; addsd xmm2, xmm3
+005d: f2 0f 58 c2 ; addsd xmm0, xmm2
+0061: 66 48 0f 7e c0 ; movq rax, xmm0
+0066: c3 ; done: ret

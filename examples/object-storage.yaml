@@ -1,0 +1,86 @@
+# 独立单机示例。先建立 zmarchive 桶，并按 docs/operations.md 配置凭据文件。
+cluster_id: metrics-tiered-03
+data_dir: ./run/local/object-node
+http_addr: 127.0.0.1:8428
+grpc_addr: 127.0.0.1:4317
+wal: sync
+zerolang: true
+auth:
+  mode: jwt
+  issuer: zm-dev
+  audience: zerometrics
+  key_ref: ./run/local/auth/issuer.key
+object_stores:
+  shared:
+    service: s3
+    version: 1
+    endpoint: http://127.0.0.1:9000
+    bucket: zmarchive
+    region: us-east-1
+    root: production
+    credential_ref: ./run/local/objects-write.json
+    read_credential_ref: ./run/local/objects-read.json
+    delete_credential_ref: ./run/local/objects-delete.json
+    allowed_tenants: ["101", "202"]
+node_resources:
+  archive_upload_concurrency: 4
+  cold_read_concurrency: 16
+  index_cache_mib: 256
+  archive_range_kib: 4096
+  disk_cache_gib: 10
+  disk_cache_dir: ./run/local/ssd
+  backup_dir: ./run/local/backups
+  gc_grace: 1h
+  deletion_grace: 24h
+tenants:
+  - id: "101"
+    name: observability
+    storage_binding: shared
+    storage_binding_version: 1
+    quotas:
+      samples_per_second: 800000
+      registered_series: 10000000
+      concurrent_queries: 12
+      query_queue_timeout_ms: 250
+      cold_read_mib_per_second: 100
+      cold_read_requests: 10000
+      archive_mib_per_second: 80
+      archive_concurrency: 2
+    policy:
+      backfill_window: 2h
+      raw_retention: 7d
+      raw_storage: {type: object, evict_after: 1d}
+      tiers:
+        - name: minute
+          interval: 1m
+          retention: 30d
+          storage: {type: local}
+          rules:
+            - {metric: cpu_usage, kind: gauge, stats: [min, max, sum, count]}
+        - name: five
+          interval: 5m
+          retention: 180d
+          storage: {type: object, evict_after: 7d}
+          rules:
+            - metric: cpu_usage
+              kind: gauge
+              group_by: [service, zone]
+              stats: [min, max, sum, count]
+            - metric: http_requests_total
+              kind: counter
+              group_by: [service, zone]
+              stats: [increase, resets, count]
+  - id: "202"
+    name: analytics
+    storage_binding: shared
+    storage_binding_version: 1
+    policy:
+      backfill_window: 6h
+      raw_retention: 30d
+      tiers:
+        - name: hour
+          interval: 1h
+          retention: 730d
+          storage: {type: object, evict_after: 14d}
+          rules:
+            - {metric: ".*", group_by: [service]}
