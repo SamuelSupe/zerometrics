@@ -14,7 +14,7 @@ pub fn parse_expr(input: &str) -> Result<Expr> {
     if p.at_eof() {
         bail!("unknown position: parse error: no expression found in input");
     }
-    let expr = p.parse_expr(0)?;
+    let mut expr = p.parse_expr(0)?;
     if !p.at_eof() {
         let (line, col) = line_col(input, p.peek().pos);
         bail!(
@@ -22,7 +22,7 @@ pub fn parse_expr(input: &str) -> Result<Expr> {
             p.peek().kind
         );
     }
-    check_ast(input, &expr)?;
+    check_ast(input, &mut expr)?;
     Ok(expr)
 }
 
@@ -1206,7 +1206,7 @@ fn is_valid_metric_ident(s: &str) -> bool {
 }
 
 /// Static AST validation & type-checking matching Prometheus 3.17.0 `parser.checkAST`.
-fn check_ast(input: &str, expr: &Expr) -> Result<()> {
+fn check_ast(input: &str, expr: &mut Expr) -> Result<()> {
     check_node(input, expr)?;
     Ok(())
 }
@@ -1215,7 +1215,7 @@ fn expr_start_pos(expr: &Expr) -> usize {
     expr.pos()
 }
 
-fn check_node(input: &str, expr: &Expr) -> Result<()> {
+fn check_node(input: &str, expr: &mut Expr) -> Result<()> {
     match expr {
         Expr::NumberLiteral(_, _) | Expr::StringLiteral(_, _, _) => Ok(()),
         Expr::VectorSelector(vs) => {
@@ -1235,7 +1235,7 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
             Ok(())
         }
         Expr::Subquery(sq) => {
-            check_node(input, &sq.expr)?;
+            check_node(input, &mut sq.expr)?;
             ensure!(
                 sq.expr.value_type() == ValueType::Vector,
                 "subquery requires instant vector"
@@ -1290,21 +1290,21 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
                     op.as_str()
                 );
             }
-            if lt == ValueType::Scalar && rt == ValueType::Scalar {
-                if let Some(m) = matching
-                    && !m.matching_labels.is_empty()
-                {
-                    bail!("vector matching only allowed between instant vectors");
+            if lt != ValueType::Vector || rt != ValueType::Vector {
+                if let Some(m) = matching {
+                    if !m.matching_labels.is_empty() {
+                        bail!("vector matching only allowed between instant vectors");
+                    }
+                    // Matches Prometheus `promql/parser/parse.go:836` (`n.VectorMatching = nil`).
+                    *matching = None;
                 }
-                if op.is_comparison() && !return_bool {
+                if lt == ValueType::Scalar
+                    && rt == ValueType::Scalar
+                    && op.is_comparison()
+                    && !*return_bool
+                {
                     bail!("comparisons between scalars must use BOOL modifier");
                 }
-            }
-            if (lt == ValueType::Scalar) ^ (rt == ValueType::Scalar)
-                && let Some(m) = matching
-                && !m.matching_labels.is_empty()
-            {
-                bail!("vector matching only allowed between instant vectors");
             }
             if let Some(m) = matching {
                 let mut seen = std::collections::HashSet::new();
@@ -1353,7 +1353,7 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
                 );
             }
             let mut seen = std::collections::HashSet::new();
-            for lbl in grouping {
+            for lbl in grouping.iter() {
                 ensure!(seen.insert(lbl), "duplicate grouping label {lbl:?}");
             }
             Ok(())
@@ -1385,7 +1385,7 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
                     args.len()
                 );
             }
-            for (i, arg) in args.iter().enumerate() {
+            for (i, arg) in args.iter_mut().enumerate() {
                 check_node(input, arg)?;
                 let expected = if i < nargs {
                     spec.arg_types[i]

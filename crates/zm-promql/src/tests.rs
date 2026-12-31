@@ -262,6 +262,27 @@ fn parser_precedence_modifiers_and_error_parity() {
 
     let sel = parse_metric_selector(r#"http_requests_total{job="api", code=~"5.."}"#).unwrap();
     assert_eq!(sel.matchers.len(), 3);
+
+    // Non-vector-vector binary expressions clear VectorMatching (matching parse.go:836).
+    for (src, expected_fmt) in [
+        ("1 + on() 2", "1 + 2"),
+        ("1 + ignoring() group_left 2", "1 + 2"),
+        ("a + on() 2", "a + 2"),
+        ("a + ignoring() group_left 2", "a + 2"),
+    ] {
+        let ast = parse_expr(src).unwrap_or_else(|e| panic!("failed to parse {src}: {e}"));
+        match &ast {
+            Expr::Binary { matching, .. } => {
+                assert!(
+                    matching.is_none(),
+                    "expected matching == None for {src}, got {matching:?}"
+                );
+            }
+            other => panic!("expected Binary for {src}, got {other:?}"),
+        }
+        assert_eq!(format_expr(&ast), expected_fmt);
+    }
+    assert_eq!(format_expr(&parse_expr("m offset 0s").unwrap()), "m");
 }
 
 #[test]
@@ -384,7 +405,28 @@ fn options_duration_timestamp_and_params_parsing() {
         parse_http_time_ns("1704067200.5").unwrap(),
         1_704_067_200_500_000_000
     );
+    assert_eq!(
+        parse_http_time_ns("-292273086-05-16T16:47:06Z").unwrap(),
+        -9_223_309_901_257_974_000_000_000
+    );
+    assert_eq!(
+        parse_http_time_ns("292277025-08-18T07:12:54.999999999Z").unwrap(),
+        9_223_309_901_257_974_999_999_999
+    );
     assert!(parse_http_time_ns("bad").is_err());
+
+    // Instant query with Prometheus MinTime / MaxTime boundary RFC3339Nano strings
+    for boundary in [
+        "-292273086-05-16T16:47:06Z",
+        "292277025-08-18T07:12:54.999999999Z",
+    ] {
+        let mut bm = BTreeMap::new();
+        bm.insert("time", boundary);
+        let parsed = EvalParams::parse_http(&bm, false, 0).unwrap();
+        let db = MemDb::new(Vec::new());
+        let out = evaluate_http(&db, "up", &parsed, "");
+        assert_eq!(out.status, 200);
+    }
 
     let mut map = BTreeMap::new();
     map.insert("start", "0");

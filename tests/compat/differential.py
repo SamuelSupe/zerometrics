@@ -534,6 +534,10 @@ def core_queries():
         'sum by (without) (m)',
         'm + group_left(g) m',
         '1 + ignoring() 2',
+        '1 + on() 2',
+        '1 + ignoring() group_left 2',
+        'm + on() 2',
+        'm + ignoring() group_left 2',
         'abs(m,)',
         'm[1m:step()]',
         'm[2m:min_of(30s, 1m)]',
@@ -710,6 +714,10 @@ def core_queries():
         'nh_cnt[2m] smoothed',
     ]:
         add(expr)
+
+    # --- Prometheus MinTime / MaxTime HTTP boundary timestamp strings ---
+    add('m', params={"time": "-292273086-05-16T16:47:06Z"}, label="query time=MinTime")
+    add('m', params={"time": "292277025-08-18T07:12:54.999999999Z"}, label="query time=MaxTime")
 
     return q
 

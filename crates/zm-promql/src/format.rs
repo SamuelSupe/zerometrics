@@ -796,11 +796,10 @@ fn write_at_and_offset(
     out: &mut String,
     timestamp_ms: Option<i64>,
     start_or_end: Option<crate::ast::StartOrEnd>,
-    has_offset: bool,
     offset_ms: i64,
     offset_expr: Option<&crate::ast::DurationExpr>,
 ) {
-    if has_offset {
+    if offset_ms != 0 || offset_expr.is_some() {
         out.push_str(" offset ");
         if let Some(crate::ast::DurationExpr::Dynamic(node)) = offset_expr {
             out.push('(');
@@ -859,7 +858,6 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
                 out,
                 vs.timestamp_ms,
                 vs.start_or_end,
-                vs.has_offset,
                 vs.offset_ms,
                 vs.offset_expr.as_ref(),
             );
@@ -879,7 +877,6 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
                 out,
                 ms.vector.timestamp_ms,
                 ms.vector.start_or_end,
-                ms.vector.has_offset,
                 ms.vector.offset_ms,
                 ms.vector.offset_expr.as_ref(),
             );
@@ -910,7 +907,6 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
                 out,
                 sq.timestamp_ms,
                 sq.start_or_end,
-                sq.has_offset,
                 sq.offset_ms,
                 sq.offset_expr.as_ref(),
             );

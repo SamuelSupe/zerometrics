@@ -8,6 +8,11 @@ pub const DEFAULT_LOOKBACK_MS: i64 = 5 * 60 * 1000;
 pub const DEFAULT_TIMEOUT_MS: i64 = 2 * 60 * 1000;
 pub const DEFAULT_SUBQUERY_STEP_MS: i64 = 60 * 1000;
 const MAX_RESOLUTION_POINTS: i64 = 11_000;
+/// Prometheus `web/api/v1/api.go` boundary RFC3339Nano timestamps (`MinTime` / `MaxTime`).
+const MIN_TIME_FORMATTED: &str = "-292273086-05-16T16:47:06Z";
+const MAX_TIME_FORMATTED: &str = "292277025-08-18T07:12:54.999999999Z";
+const MIN_TIME_NS: i128 = -9_223_309_901_257_974_000_000_000;
+const MAX_TIME_NS: i128 = 9_223_309_901_257_974_999_999_999;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct EvalParams {
@@ -129,11 +134,16 @@ pub fn parse_http_time_ns(s: &str) -> Result<i128> {
         let total_ns = (sec as i128) * 1_000_000_000 + ms_part * 1_000_000;
         return Ok(total_ns);
     }
-    let dt = DateTime::parse_from_rfc3339(s)
-        .map_err(|_| anyhow::anyhow!("cannot parse {s:?} to a valid timestamp"))?;
-    let secs = dt.timestamp() as i128;
-    let nanos = dt.timestamp_subsec_nanos() as i128;
-    Ok(secs * 1_000_000_000 + nanos)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        let secs = dt.timestamp() as i128;
+        let nanos = dt.timestamp_subsec_nanos() as i128;
+        return Ok(secs * 1_000_000_000 + nanos);
+    }
+    match s {
+        MIN_TIME_FORMATTED => Ok(MIN_TIME_NS),
+        MAX_TIME_FORMATTED => Ok(MAX_TIME_NS),
+        _ => bail!("cannot parse {s:?} to a valid timestamp"),
+    }
 }
 
 fn parse_go_bool(s: &str) -> Result<bool> {
