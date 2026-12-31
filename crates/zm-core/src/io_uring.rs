@@ -494,7 +494,13 @@ impl<'a> PipelinedRead<'a> {
                     STATS.read_ops.fetch_add(ops, Ordering::Relaxed);
                     STATS.read_bytes.fetch_add(bytes, Ordering::Relaxed);
                 }
-                wait_res?;
+                if let Err(err) = wait_res {
+                    // Drain failed before all `expected` CQEs were reaped; the kernel may still
+                    // hold in-flight pointers into `self.slab`, so leak the backing allocation
+                    // rather than risking a use-after-free on drop.
+                    std::mem::forget(std::mem::take(&mut self.slab));
+                    return Err(err);
+                }
                 if let Some(err) = first_err {
                     return Err(err);
                 }
@@ -551,7 +557,11 @@ impl<'a> PipelinedRead<'a> {
             let batch_id = self.batch_id;
             let expected = self.submitted_count;
             self.submitted_count = 0;
-            linux::drain_batch_on_drop(batch_id, expected);
+            if !linux::drain_batch_on_drop(batch_id, expected) {
+                // Draining failed (broken ring, busy TLS, or TLS teardown); leak the backing
+                // allocation so the kernel can never write into freed or reused slab memory.
+                std::mem::forget(std::mem::take(&mut self.slab));
+            }
         }
     }
 }
@@ -709,7 +719,7 @@ pub fn submit_reads<'a>(
                 }
                 debug_assert!(rollback > 0);
             }
-            Ok((batch_id, consumed))
+            Ok::<(u64, usize), linux::SubmitNowaitError>((batch_id, consumed))
         });
 
         match submit_outcome {
@@ -726,7 +736,14 @@ pub fn submit_reads<'a>(
                     _not_send: PhantomData,
                 });
             }
-            Some(Err(err)) => return Err(err),
+            Some(Err(submit_err)) => {
+                if !submit_err.drained {
+                    // Kernel consumed prefix SQEs and rollback drain failed; leak `slab` so the
+                    // kernel can never write into freed memory.
+                    std::mem::forget(slab);
+                }
+                return Err(submit_err.err);
+            }
             None => {
                 // Thread-local ring setup failed (e.g. RLIMIT_MEMLOCK); fall back cleanly to POSIX.
                 STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1500,6 +1517,11 @@ mod linux {
         Ok(off)
     }
 
+    pub(super) struct SubmitNowaitError {
+        pub err: io::Error,
+        pub drained: bool,
+    }
+
     pub(super) struct Ring {
         fd: RawFd,
         single_mmap: bool,
@@ -1574,6 +1596,8 @@ mod linux {
                     || !params.sq_entries.is_power_of_two()
                     || params.cq_entries == 0
                     || !params.cq_entries.is_power_of_two()
+                    || (params.sq_entries as usize) < MAX_BATCH
+                    || (params.cq_entries as usize) < MAX_BATCH
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1905,8 +1929,13 @@ mod linux {
         ///
         /// If `io_uring_enter` fails after consuming `0 <= consumed < k` SQEs, rolls back
         /// `sq_tail` to `sq_head` so NO unconsumed SQEs with dangling buffer pointers remain in the
-        /// SQ ring, and drains all `consumed` CQEs before returning `Err`.
-        pub(super) fn submit_batch_nowait(&mut self, batch_id: u64, k: usize) -> io::Result<usize> {
+        /// SQ ring, and drains all `consumed` CQEs before returning `Err` (reporting whether the
+        /// rollback drain succeeded so the caller can leak an owned buffer if draining failed).
+        pub(super) fn submit_batch_nowait(
+            &mut self,
+            batch_id: u64,
+            k: usize,
+        ) -> Result<usize, SubmitNowaitError> {
             debug_assert!(k > 0 && k <= self.sq_entries);
             let old_tail = self.sq_tail;
             let new_tail = old_tail.wrapping_add(k as u32);
@@ -1923,14 +1952,14 @@ mod linux {
                 // SAFETY: `self.fd` is a live io_uring fd and `pending` SQEs were published with Release.
                 let ret = unsafe { raw_io_uring_enter(self.fd, pending, 0, 0) };
                 if ret >= 0 {
-                    if ret == 0 {
-                        break;
-                    }
-                    continue;
+                    break;
                 }
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                    if self.load_sq_head() == old_tail {
+                        continue;
+                    }
+                    break;
                 }
                 // Roll back any unconsumed SQEs so they are never submitted by a future call.
                 let cur_head = self.load_sq_head();
@@ -1938,13 +1967,15 @@ mod linux {
                 self.sq_tail = cur_head;
                 self.store_sq_tail(cur_head);
                 self.in_flight += consumed;
-                if consumed > 0 {
+                let drained = if consumed > 0 {
                     STATS
                         .submissions
                         .fetch_add(consumed as u64, Ordering::Relaxed);
-                    let _ = self.wait_batch(batch_id, consumed, |_, _| {});
-                }
-                return Err(err);
+                    self.wait_batch(batch_id, consumed, |_, _| {}).is_ok()
+                } else {
+                    true
+                };
+                return Err(SubmitNowaitError { err, drained });
             }
 
             let cur_head = self.load_sq_head();
@@ -1961,7 +1992,8 @@ mod linux {
         }
 
         /// Publishes `k` pushed SQEs, submits them AND waits for all `k` CQEs in ONE
-        /// `io_uring_enter` syscall (retrying transparently on `EINTR` or unrelated CQEs).
+        /// `io_uring_enter` syscall (retrying transparently on `EINTR` only when zero SQEs have
+        /// been consumed so an `IOSQE_IO_LINK` chain can never be split across two enters).
         fn submit_and_wait_batch<F>(
             &mut self,
             batch_id: u64,
@@ -1989,14 +2021,18 @@ mod linux {
                     raw_io_uring_enter(self.fd, pending, k as u32, IORING_ENTER_GETEVENTS)
                 };
                 if ret >= 0 {
-                    if self.load_sq_head() == new_tail || ret == 0 {
-                        break;
-                    }
-                    continue;
+                    // Never loop to submit a split tail in a second `io_uring_enter`: that would
+                    // detach trailing SQEs from an `IOSQE_IO_LINK` chain.
+                    break;
                 }
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                    // Only retry submission if zero SQEs were consumed; if any prefix SQEs were
+                    // already consumed, break so an `IOSQE_IO_LINK` chain is never split.
+                    if self.load_sq_head() == old_tail {
+                        continue;
+                    }
+                    break;
                 }
                 // Roll back unconsumed SQEs and drain any consumed ones BEFORE returning error,
                 // guaranteeing caller stack/heap buffers are no longer referenced by the kernel.
@@ -2211,16 +2247,19 @@ mod linux {
         .map_err(|_| io::Error::other("io_uring thread-local storage destroyed"))?
     }
 
-    /// Best-effort synchronous CQE drain invoked from `PipelinedRead::drop` (never panics).
-    pub(super) fn drain_batch_on_drop(batch_id: u64, expected: usize) {
-        let _ = RING.try_with(|cell| {
+    /// Synchronous CQE drain invoked from `PipelinedRead::drop` / `take_slab` (never panics).
+    /// Returns `true` ONLY when all `expected` CQEs were confirmed reaped.
+    pub(super) fn drain_batch_on_drop(batch_id: u64, expected: usize) -> bool {
+        RING.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
                 && let RingSlot::Ready(ring) = &mut *slot
                 && !ring.broken
             {
-                let _ = ring.wait_batch(batch_id, expected, |_, _| {});
+                return ring.wait_batch(batch_id, expected, |_, _| {}).is_ok();
             }
-        });
+            false
+        })
+        .unwrap_or(false)
     }
 
     // -----------------------------------------------------------------------
@@ -2402,21 +2441,32 @@ mod linux {
             }
         };
 
-        for &(mut off, mut len) in ranges {
-            if len == 0 || off > i64::MAX as u64 {
+        for &(off, raw_len) in ranges {
+            if raw_len == 0 || off > i64::MAX as u64 {
                 continue;
             }
-            len = len.min((i64::MAX as u64).saturating_sub(off));
-            while len > 0 {
-                let chunk = len.min(MAX_IO_CHUNK as u64);
-                pending_chunks[count] = (off, chunk as u32);
-                count += 1;
-                off += chunk;
-                len -= chunk;
-                if count == MAX_BATCH {
-                    flush(ring, &pending_chunks[..count], &mut total_ops);
-                    count = 0;
+            let len = raw_len.min((i64::MAX as u64).saturating_sub(off));
+            if len == 0 {
+                continue;
+            }
+            if len > MAX_IO_CHUNK as u64 {
+                // Delegate huge (> 2 GiB) ranges directly to a single `posix_fadvise` syscall
+                // instead of splitting into thousands/billions of 32-bit `IORING_OP_FADVISE` SQEs.
+                if let (Ok(c_off), Ok(c_len)) =
+                    (libc::off_t::try_from(off), libc::off_t::try_from(len))
+                {
+                    // SAFETY: `fd` is a valid open file descriptor and `c_off`/`c_len` fit in `off_t`.
+                    unsafe {
+                        let _ = libc::posix_fadvise(fd, c_off, c_len, libc::POSIX_FADV_WILLNEED);
+                    }
                 }
+                continue;
+            }
+            pending_chunks[count] = (off, len as u32);
+            count += 1;
+            if count == MAX_BATCH {
+                flush(ring, &pending_chunks[..count], &mut total_ops);
+                count = 0;
             }
         }
 
@@ -2550,6 +2600,9 @@ mod linux {
         data: &[u8],
         fdatasync: bool,
     ) -> io::Result<()> {
+        if header.is_empty() && data.is_empty() {
+            return write_all_and_sync_ring(ring, fd, &[], fdatasync);
+        }
         let mut h_off = 0usize;
         let mut d_off = 0usize;
 
@@ -3763,6 +3816,8 @@ mod tests {
 
         let fadvise_ranges: Vec<(u64, u64)> = (0..130u64).map(|i| (i * 2048, 2048)).collect();
         fadvise_willneed_batch(&file, &fadvise_ranges);
+        // Huge range (> u32::MAX) must return immediately via single posix_fadvise without spinning.
+        fadvise_willneed_batch(&file, &[(0, u64::MAX)]);
 
         // Reap all 5 overlapping handles in REVERSE order!
         for (pr, plans) in handles.into_iter().zip(expected_plans).rev() {
@@ -3772,6 +3827,52 @@ mod tests {
                 let off = plan.offset as usize;
                 assert_eq!(completed.slice(i), &data[off..off + plan.len]);
             }
+        }
+    }
+
+    #[test]
+    fn pipelined_read_panic_unwind_drains_cleanly() {
+        let _lock = ENGINE_TEST_LOCK.write();
+        #[cfg(target_os = "linux")]
+        let _g = EngineGuard::set(IoEngine::Uring).unwrap();
+
+        let data = make_pattern(512 * 1024, 0xc3);
+        let (_tf, file) = TempFile::create_with_bytes("panic_unwind", &data);
+        let plans: Vec<OwnedReadPlan> = (0..64)
+            .map(|i| OwnedReadPlan {
+                offset: (i * 4096) as u64,
+                len: 4096,
+            })
+            .collect();
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pr = submit_reads(&file, &plans, Vec::new()).unwrap();
+            #[cfg(target_os = "linux")]
+            assert_eq!(pr.in_flight(), 64);
+            let _hold = pr;
+            panic!("simulated caller panic while 64 io_uring reads are in-flight");
+        }));
+        assert!(caught.is_err());
+
+        // Subsequent reads on the same thread must see a completely clean ring and exact bytes.
+        let mut check_buf = vec![0u8; 8192];
+        read_batch(
+            &file,
+            &mut [ReadSpan {
+                offset: 16_384,
+                buf: &mut check_buf,
+            }],
+        )
+        .unwrap();
+        assert_eq!(check_buf.as_slice(), &data[16_384..16_384 + 8192]);
+
+        let completed = submit_reads(&file, &plans, Vec::new())
+            .unwrap()
+            .finish()
+            .unwrap();
+        for (i, plan) in plans.iter().enumerate() {
+            let off = plan.offset as usize;
+            assert_eq!(completed.slice(i), &data[off..off + plan.len]);
         }
     }
 
