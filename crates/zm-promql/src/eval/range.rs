@@ -1,6 +1,6 @@
 //! Bottom-up series-by-series range matrix evaluation (borrowed fast paths, columnar aggregations, batch subtrees).
 use super::{
-    EvalError, Evaluator, count_samples_after, is_stats_hint_eligible,
+    EvalError, Evaluator, count_samples_after, ensure_unique_labels, is_stats_hint_eligible,
     selector::{matrix_window_bounds, merge_matrix_same_labelset},
 };
 use crate::{
@@ -151,6 +151,7 @@ impl<'a> Evaluator<'a> {
             return Ok(None);
         }
         let temp_samples = self.samples_used;
+        let mut accum_out_samples = 0usize;
         let mut l_cur = l_mat
             .as_ref()
             .map_or_else(Vec::new, |m| vec![(0, 0); m.len()]);
@@ -178,6 +179,7 @@ impl<'a> Evaluator<'a> {
                     res,
                     t,
                     temp_samples,
+                    &mut accum_out_samples,
                     &mut self.peak_samples,
                     &mut by_metric,
                     &mut out_matrix,
@@ -324,6 +326,7 @@ impl<'a> Evaluator<'a> {
         child_matrix: Vec<Series>,
     ) -> Result<Vec<Series>, EvalError> {
         let temp_samples = self.samples_used;
+        let mut accum_out_samples = 0usize;
         let mut cursors: Vec<(usize, usize)> = vec![(0, 0); child_matrix.len()];
         let mut by_metric: HashMap<Labels, usize> = HashMap::new();
         let mut out_matrix: Vec<Series> = Vec::new();
@@ -359,10 +362,14 @@ impl<'a> Evaluator<'a> {
             if let FuncOut::Vector(res) = eval_function(func, evaluated, &mut fctx)
                 .map_err(|e| EvalError::Execution(e.to_string()))?
             {
+                if !matches!(func, "sort" | "sort_desc") {
+                    ensure_unique_labels(&res)?;
+                }
                 append_step_vector(
                     res,
                     t,
                     temp_samples,
+                    &mut accum_out_samples,
                     &mut self.peak_samples,
                     &mut by_metric,
                     &mut out_matrix,
@@ -827,6 +834,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let temp_samples = self.samples_used;
+        let mut accum_out_samples = 0usize;
         let mut cursors: Vec<(usize, usize)> = vec![(0, 0); child_matrix.len()];
         let mut by_metric: HashMap<Labels, usize> = HashMap::new();
         let mut out_matrix: Vec<Series> = Vec::new();
@@ -855,6 +863,7 @@ impl<'a> Evaluator<'a> {
                 res,
                 t,
                 temp_samples,
+                &mut accum_out_samples,
                 &mut self.peak_samples,
                 &mut by_metric,
                 &mut out_matrix,
@@ -882,7 +891,9 @@ impl<'a> Evaluator<'a> {
         without: bool,
     ) -> Result<Vec<Series>, EvalError> {
         let temp_samples = self.samples_used;
-        let steps = ((self.end_ms - self.start_ms) / self.step_ms + 1) as usize;
+        let mut accum_out_samples = 0usize;
+        let steps = (self.end_ms.saturating_sub(self.start_ms) / self.step_ms.max(1))
+            .saturating_add(1) as usize;
         let mut cursors: Vec<usize> = vec![0; child_matrix.len()];
         let mut group_of: Vec<usize> = Vec::with_capacity(child_matrix.len());
         let mut group_map: HashMap<Labels, usize> = HashMap::new();
@@ -974,7 +985,8 @@ impl<'a> Evaluator<'a> {
                         });
                     }
                 }
-                let peak_here = temp_samples + step_out;
+                accum_out_samples = accum_out_samples.saturating_add(step_out);
+                let peak_here = temp_samples.saturating_add(accum_out_samples);
                 if peak_here > self.peak_samples {
                     self.peak_samples = peak_here;
                 }
@@ -1008,7 +1020,7 @@ impl<'a> Evaluator<'a> {
                 .into_iter()
                 .map(|metric| Series {
                     metric,
-                    floats: Vec::with_capacity(steps),
+                    floats: Vec::with_capacity(steps.min(256)),
                     histograms: Vec::new(),
                 })
                 .collect();
@@ -1151,7 +1163,8 @@ impl<'a> Evaluator<'a> {
                         st: 0,
                     });
                 }
-                let peak_here = temp_samples + step_out;
+                accum_out_samples = accum_out_samples.saturating_add(step_out);
+                let peak_here = temp_samples.saturating_add(accum_out_samples);
                 if peak_here > self.peak_samples {
                     self.peak_samples = peak_here;
                 }
@@ -1244,20 +1257,22 @@ pub(super) fn extract_series_at_ts(matrix: &[Series], ts: i64) -> Vec<Sample> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_step_vector(
     res: Vec<Sample>,
     t: i64,
     temp_samples: usize,
+    accum_out_samples: &mut usize,
     peak_samples: &mut usize,
     by_metric: &mut HashMap<Labels, usize>,
     out_matrix: &mut Vec<Series>,
 ) -> Result<(), EvalError> {
     let mut step_out_samples = 0usize;
     for s in res {
-        step_out_samples += match &s.value {
+        step_out_samples = step_out_samples.saturating_add(match &s.value {
             SampleValue::Float(_) => 1,
             SampleValue::Histogram(h) => h.sample_size(),
-        };
+        });
         let idx = if let Some(&i) = by_metric.get(&s.metric) {
             i
         } else {
@@ -1284,7 +1299,8 @@ fn append_step_vector(
             }),
         }
     }
-    let peak_here = temp_samples + step_out_samples;
+    *accum_out_samples = accum_out_samples.saturating_add(step_out_samples);
+    let peak_here = temp_samples.saturating_add(*accum_out_samples);
     if peak_here > *peak_samples {
         *peak_samples = peak_here;
     }

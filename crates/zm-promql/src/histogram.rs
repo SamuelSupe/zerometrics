@@ -351,7 +351,7 @@ impl FloatHistogram {
                 continue;
             }
             let lower = -exp_bound(idx, self.schema);
-            let mut upper = -exp_bound(idx - 1, self.schema);
+            let mut upper = -exp_bound(idx.saturating_sub(1), self.schema);
             if upper < 0.0 && upper > -self.zero_threshold {
                 upper = -self.zero_threshold;
             }
@@ -379,7 +379,7 @@ impl FloatHistogram {
             if count == 0.0 {
                 continue;
             }
-            let mut lower = exp_bound(idx - 1, self.schema);
+            let mut lower = exp_bound(idx.saturating_sub(1), self.schema);
             let upper = exp_bound(idx, self.schema);
             if lower > 0.0 && lower < self.zero_threshold {
                 lower = self.zero_threshold;
@@ -430,7 +430,7 @@ impl FloatHistogram {
             }
             let b = Bucket {
                 lower: -exp_bound(idx, self.schema),
-                upper: -exp_bound(idx - 1, self.schema),
+                upper: -exp_bound(idx.saturating_sub(1), self.schema),
                 lower_inclusive: true,
                 upper_inclusive: false,
                 count,
@@ -455,7 +455,7 @@ impl FloatHistogram {
                 continue;
             }
             let b = Bucket {
-                lower: exp_bound(idx - 1, self.schema),
+                lower: exp_bound(idx.saturating_sub(1), self.schema),
                 upper: exp_bound(idx, self.schema),
                 lower_inclusive: false,
                 upper_inclusive: true,
@@ -554,7 +554,7 @@ impl FloatHistogram {
                 if c == 0.0 {
                     continue;
                 }
-                let lo = exp_bound(idx - 1, schema).max(self.zero_threshold);
+                let lo = exp_bound(idx.saturating_sub(1), schema).max(self.zero_threshold);
                 let hi = exp_bound(idx, schema);
                 if lo < target && target < hi {
                     return true;
@@ -963,7 +963,7 @@ impl FloatHistogram {
             if c == 0.0 {
                 continue;
             }
-            let mut lower = exp_bound(idx - 1, schema);
+            let mut lower = exp_bound(idx.saturating_sub(1), schema);
             let upper = exp_bound(idx, schema);
             if lower > 0.0 && lower < self.zero_threshold {
                 lower = self.zero_threshold;
@@ -992,7 +992,7 @@ impl FloatHistogram {
                 continue;
             }
             let lower = -exp_bound(idx, schema);
-            let mut upper = -exp_bound(idx - 1, schema);
+            let mut upper = -exp_bound(idx.saturating_sub(1), schema);
             if upper < 0.0 && upper > -self.zero_threshold {
                 upper = -self.zero_threshold;
             }

@@ -444,8 +444,7 @@ pub fn eval_function(name: &str, args: Vec<FuncArg>, ctx: &mut FuncContext<'_>) 
             let src = as_str(next_arg());
             let regex_str = as_str(next_arg());
             let normalized = normalize_re2_pattern(&regex_str);
-            let anchored = format!(r"\A(?s:{normalized})\z");
-            let re = Regex::new(&anchored).map_err(|_| {
+            let re = Regex::new(&normalized).map_err(|_| {
                 anyhow::anyhow!("invalid regular expression in label_replace(): {regex_str}")
             })?;
             if !is_valid_utf8_label_name(&dst, raw_string_bytes(ctx.raw_args.get(1))) {

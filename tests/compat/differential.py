@@ -339,6 +339,18 @@ def build_core_fixture():
         [],
     ))
 
+    # Overlapping-in-time series with identical non-name labels (for pointwise range duplicate-labelset 422)
+    series.append((
+        {"__name__": "dup_a", "job": "dup"},
+        [(NOW - 120_000, 1.0), (NOW - 60_000, 2.0), (NOW, 3.0)],
+        [],
+    ))
+    series.append((
+        {"__name__": "dup_b", "job": "dup"},
+        [(NOW - 120_000, 4.0), (NOW - 60_000, 5.0), (NOW, 6.0)],
+        [],
+    ))
+
     # Gapped series for anchored/smoothed lookback boundary tests (gap > 5m lookback)
     series.append((
         {"__name__": "gap_total", "job": "g"},
@@ -665,9 +677,11 @@ def core_queries():
     ]:
         add(expr)
 
-    # --- Disjoint-in-time range merge, anchored/smoothed gaps, timestamp(smoothed), subquery offset ---
+    # --- Disjoint-in-time range merge, pointwise duplicate-labelset 422, anchored/smoothed gaps, timestamp(smoothed), subquery offset ---
     add('rate({__name__=~"disj_a|disj_b"}[2m])', ranged=True, start=T0 + 60_000, end=NOW, step=60_000)
     add('-rate({__name__=~"disj_a|disj_b"}[2m])', ranged=True, start=T0 + 60_000, end=NOW, step=60_000)
+    add('abs(last_over_time({__name__=~"dup_a|dup_b"}[1m]))', ranged=True, start=NOW - 120_000, end=NOW, step=60_000)
+    add('round(first_over_time({__name__=~"dup_a|dup_b"}[1m]))', ranged=True, start=NOW - 120_000, end=NOW, step=60_000)
     add('rate(gap_total[1m] anchored)', ranged=True, start=T0 + 60_000, end=NOW, step=60_000)
     add('resets(gap_total[1m] anchored)', ranged=True, start=T0 + 60_000, end=NOW, step=60_000)
     add('changes(gap_total[1m] anchored)', ranged=True, start=T0 + 60_000, end=NOW, step=60_000)

@@ -472,7 +472,7 @@ fn histogram_mul_reset_trim_prom_eq_and_malformed_safety() {
     );
     assert!(curr.detect_reset(&prev));
 
-    // Malformed / pathological spans and extreme schema downscaling must not panic.
+    // Malformed / pathological spans (including i32::MIN underflow) and extreme schema must not panic.
     let mut bad = make_exp_hist(
         1.0,
         1.0,
@@ -488,6 +488,38 @@ fn histogram_mul_reset_trim_prom_eq_and_malformed_safety() {
     );
     let _ = bad.all_buckets();
     bad.downscale(-10);
+
+    let min_idx_hist = make_exp_hist(
+        1.0,
+        1.0,
+        0,
+        0.001,
+        0.0,
+        vec![BucketSpan {
+            offset: i32::MIN,
+            length: 1,
+        }],
+        vec![1.0],
+        CounterResetHint::Unknown,
+    );
+    let wider = make_exp_hist(
+        2.0,
+        2.0,
+        0,
+        0.5,
+        0.0,
+        vec![BucketSpan {
+            offset: 0,
+            length: 1,
+        }],
+        vec![2.0],
+        CounterResetHint::Unknown,
+    );
+    let _ = wider.detect_reset(&min_idx_hist);
+    let _ = min_idx_hist.all_buckets();
+    let _ = min_idx_hist.prometheus_string();
+    let mut trim_min = min_idx_hist.clone();
+    trim_min.trim_buckets(1.0, true);
 
     let mut vals = vec![0.1, 0.1];
     assert_eq!(calc_quantile(0.3, &mut vals), 0.1);
@@ -631,6 +663,14 @@ fn eval_aggregators_binary_range_merge_hist_and_subquery_edges() {
             ],
         ),
         fseries(
+            &[("__name__", "dup_a"), ("job", "dup")],
+            &[(now - 60_000, 1.0), (now, 2.0)],
+        ),
+        fseries(
+            &[("__name__", "dup_b"), ("job", "dup")],
+            &[(now - 60_000, 3.0), (now, 4.0)],
+        ),
+        fseries(
             &[("__name__", "cinf")],
             &[
                 (now - 120_000, f64::INFINITY),
@@ -714,6 +754,26 @@ fn eval_aggregators_binary_range_merge_hist_and_subquery_edges() {
     );
     assert_eq!(st, 200);
     assert!(v.contains(r#""job":"j""#), "{v}");
+
+    // Pointwise vector functions wrapping __name__-preserving range child must reject duplicate labelsets (422)
+    let (st, v) = eval_range(
+        &db,
+        r#"abs(last_over_time({__name__=~"dup_a|dup_b"}[1m]))"#,
+        now - 60_000,
+        now,
+        60_000,
+    );
+    assert_eq!(st, 422, "{v}");
+    assert!(v.contains("same labelset"), "{v}");
+    let (st, v) = eval_range(
+        &db,
+        r#"round(first_over_time({__name__=~"dup_a|dup_b"}[1m]))"#,
+        now - 60_000,
+        now,
+        60_000,
+    );
+    assert_eq!(st, 422, "{v}");
+    assert!(v.contains("same labelset"), "{v}");
 
     let (_, v) = eval_instant(&db, "deriv(cinf[5m])", now);
     assert!(v.contains(r#""NaN""#), "{v}");
