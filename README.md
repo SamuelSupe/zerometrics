@@ -1,5 +1,7 @@
 # ZeroMetrics 0.6.0
 
+> 📖 **在线文档站点**：[https://samuelsupe.github.io/zerometrics/](https://samuelsupe.github.io/zerometrics/)（包含单机/集群运维手册、[Prometheus 3.17.0 100% PromQL 兼容总览](https://samuelsupe.github.io/zerometrics/promql.html) 与 [Zerolang 优化及性能报告在线预览](https://samuelsupe.github.io/zerometrics/benchmarks.html)）
+
 ZeroMetrics 在单机和 Shared Nothing 集群中使用同一套多租户接口。每个租户独立配置写入配额、补写窗口、原始保留期、降采样规则和 OpenDAL 存储绑定。PromQL 由纯 Rust 引擎 `crates/zm-promql` 原生实现（**零 Go / 零 CGO**），以 Prometheus 3.17.0 为基线，使用原始指标名始终读取原始数据。历史汇总通过 `<原名>:zm:<层名>:<统计量>` 显式查询。
 
 **0.6.0 集群使用 v6 签名配置（`zerometrics/v6`）、ShardGroup 分段 WAL 与 CAS Blob Pool 轻量清单快照，同时保持 `ROUTING_VERSION = 5` 一致性哈希域稳定。** 不支持旧卷、旧版配置或旧版原生备份。用户请求须带单一租户编号和相应凭据。各租户逻辑隔离，物理隔离需分别部署。

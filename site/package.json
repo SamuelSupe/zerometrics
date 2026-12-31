@@ -1,0 +1,16 @@
+{
+  "name": "zerometrics-docs",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "ZeroMetrics 0.6.0 VitePress documentation site",
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "docs:dev": "node scripts/sync-docs.mjs && vitepress dev",
+    "docs:build": "node scripts/sync-docs.mjs && vitepress build",
+    "docs:preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3"
+  }
+}

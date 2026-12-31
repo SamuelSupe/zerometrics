@@ -1,0 +1,290 @@
+/* ZeroMetrics 0.6.0 VitePress Theme Customization */
+
+:root {
+  /* Crisp cobalt-to-cyan brand palette */
+  --vp-c-brand-1: #1d4ed8;
+  --vp-c-brand-2: #2563eb;
+  --vp-c-brand-3: #0891b2;
+  --vp-c-brand-soft: rgba(37, 99, 235, 0.12);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #1d4ed8 0%, #0284c7 52%, #06b6d4 100%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle at 50% 50%,
+    rgba(37, 99, 235, 0.24) 0%,
+    rgba(6, 182, 212, 0.14) 48%,
+    transparent 74%
+  );
+  --vp-home-hero-image-filter: blur(56px);
+
+  --vp-font-family-base:
+    'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC',
+    'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    sans-serif;
+  --vp-font-family-mono:
+    'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
+
+  --zm-card-bg: #f8fafc;
+  --zm-card-border: #e2e8f0;
+  --zm-card-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  --zm-accent-gradient: linear-gradient(135deg, #1d4ed8 0%, #0891b2 100%);
+  --zm-win-bg: rgba(16, 185, 129, 0.12);
+  --zm-win-text: #047857;
+  --zm-rust-bg: rgba(217, 119, 6, 0.12);
+  --zm-rust-text: #b45309;
+  --zm-info-bg: rgba(37, 99, 235, 0.1);
+  --zm-info-text: #1d4ed8;
+}
+
+.dark {
+  --vp-c-brand-1: #38bdf8;
+  --vp-c-brand-2: #60a5fa;
+  --vp-c-brand-3: #22d3ee;
+  --vp-c-brand-soft: rgba(56, 189, 248, 0.16);
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #60a5fa 0%, #38bdf8 50%, #22d3ee 100%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle at 50% 50%,
+    rgba(56, 189, 248, 0.28) 0%,
+    rgba(37, 99, 235, 0.18) 50%,
+    transparent 74%
+  );
+
+  --zm-card-bg: rgba(30, 41, 59, 0.55);
+  --zm-card-border: rgba(148, 163, 184, 0.18);
+  --zm-card-shadow: 0 4px 16px rgba(2, 6, 23, 0.35);
+  --zm-win-bg: rgba(16, 185, 129, 0.18);
+  --zm-win-text: #34d399;
+  --zm-rust-bg: rgba(245, 158, 11, 0.18);
+  --zm-rust-text: #fbbf24;
+  --zm-info-bg: rgba(56, 189, 248, 0.16);
+  --zm-info-text: #7dd3fc;
+}
+
+/* Hero visual balance */
+.VPHero .name {
+  letter-spacing: -0.02em;
+}
+
+.VPHero .text {
+  font-size: clamp(1.7rem, 3.2vw, 2.55rem) !important;
+  line-height: 1.28 !important;
+}
+
+.VPHero .tagline {
+  max-width: 640px;
+  font-size: 1.05rem !important;
+  line-height: 1.65 !important;
+}
+
+.VPHero .image-src {
+  max-width: 240px !important;
+  max-height: 240px !important;
+  border-radius: 28px;
+  filter: drop-shadow(0 18px 34px rgba(15, 23, 42, 0.18));
+}
+
+/* KPI Grid & Cards */
+.zm-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+  margin: 20px 0 28px;
+}
+
+.zm-kpi-card {
+  background: var(--zm-card-bg);
+  border: 1px solid var(--zm-card-border);
+  border-radius: 14px;
+  padding: 18px 18px 16px;
+  box-shadow: var(--zm-card-shadow);
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+
+.zm-kpi-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--vp-c-brand-1);
+}
+
+.zm-kpi-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+  letter-spacing: 0.02em;
+  margin-bottom: 6px;
+}
+
+.zm-kpi-value {
+  font-size: 1.62rem;
+  font-weight: 800;
+  line-height: 1.18;
+  font-variant-numeric: tabular-nums;
+  background: var(--zm-accent-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  margin-bottom: 6px;
+}
+
+.dark .zm-kpi-value {
+  background: linear-gradient(120deg, #60a5fa 0%, #22d3ee 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.zm-kpi-sub {
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+/* Inline status badges */
+.zm-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.zm-badge-win {
+  background: var(--zm-win-bg);
+  color: var(--zm-win-text);
+}
+
+.zm-badge-rust {
+  background: var(--zm-rust-bg);
+  color: var(--zm-rust-text);
+}
+
+.zm-badge-info {
+  background: var(--zm-info-bg);
+  color: var(--zm-info-text);
+}
+
+/* Homepage content container alignment */
+.zm-home-section {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 12px 24px 28px;
+}
+
+.zm-home-section h2 {
+  font-size: 1.55rem;
+  font-weight: 700;
+  margin: 28px 0 12px;
+  padding-top: 20px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+/* Responsive table readability */
+.vp-doc table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.vp-doc th {
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.vp-doc td,
+.vp-doc th {
+  padding: 9px 12px;
+}
+
+/* PDF Report Embed & Toolbar */
+.zm-pdf-box {
+  margin: 18px 0 30px;
+  border: 1px solid var(--zm-card-border);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--zm-card-bg);
+  box-shadow: var(--zm-card-shadow);
+}
+
+.zm-pdf-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--zm-card-border);
+}
+
+.zm-pdf-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+  color: var(--vp-c-text-1);
+}
+
+.zm-pdf-meta {
+  font-size: 0.8rem;
+  color: var(--vp-c-text-2);
+  margin-top: 2px;
+}
+
+.zm-pdf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.zm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: none !important;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.zm-btn:hover {
+  opacity: 0.9;
+  transform: translateY(-1px);
+}
+
+.zm-btn-primary {
+  background: var(--vp-c-brand-1);
+  color: #ffffff !important;
+}
+
+.dark .zm-btn-primary {
+  background: #0284c7;
+  color: #f8fafc !important;
+}
+
+.zm-btn-secondary {
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1) !important;
+  border: 1px solid var(--zm-card-border);
+}
+
+.zm-pdf-frame {
+  display: block;
+  width: 100%;
+  height: 760px;
+  border: 0;
+  background: #1e293b;
+}
+
+@media (max-width: 768px) {
+  .zm-pdf-frame {
+    height: 480px;
+  }
+
+  .zm-kpi-grid {
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  }
+}

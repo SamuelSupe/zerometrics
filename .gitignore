@@ -6,3 +6,8 @@
 .DS_Store
 __pycache__/
 /bench/zmbench
+site/node_modules/
+site/.vitepress/cache/
+site/.vitepress/dist/
+site/docs/
+site/public/reports/
