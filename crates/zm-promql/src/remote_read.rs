@@ -324,9 +324,10 @@ pub fn execute_remote_read(
             return RemoteReadStatus::Unavailable;
         };
         rows.sort_by(|a, b| a.metric.cmp(&b.metric));
-        series_total += rows.len() as u64;
+        series_total = series_total.saturating_add(rows.len() as u64);
         for r in &rows {
-            samples_total += (r.floats.len() + r.histograms.len()) as u64;
+            samples_total = samples_total
+                .saturating_add((r.floats.len().saturating_add(r.histograms.len())) as u64);
         }
         if samples_total > SAMPLE_LIMIT as u64
             || samples_total > max_points
@@ -595,8 +596,7 @@ impl BitWriter {
             self.buf.push(0);
             self.valid = 8;
         }
-        if bit {
-            let last = self.buf.last_mut().unwrap();
+        if bit && let Some(last) = self.buf.last_mut() {
             *last |= 1u8 << (self.valid - 1);
         }
         self.valid -= 1;
@@ -608,8 +608,9 @@ impl BitWriter {
             self.buf.push(byte);
             return;
         }
-        let last = self.buf.last_mut().unwrap();
-        *last |= byte >> (8 - self.valid);
+        if let Some(last) = self.buf.last_mut() {
+            *last |= byte >> (8 - self.valid);
+        }
         self.buf.push(byte << self.valid);
     }
 
@@ -753,12 +754,12 @@ fn encode_xor_chunk(points: &[(i64, f64)]) -> PbChunk {
                 b.write_bits(v_bits, 64);
             }
             1 => {
-                t_delta = (t - t_prev) as u64;
+                t_delta = t.wrapping_sub(t_prev) as u64;
                 b.write_uvarint(t_delta);
                 b.write_xor(v_bits, v_prev, &mut leading, &mut trailing);
             }
             _ => {
-                let cur_delta = (t - t_prev) as u64;
+                let cur_delta = t.wrapping_sub(t_prev) as u64;
                 let dod = cur_delta.wrapping_sub(t_delta) as i64;
                 if dod == 0 {
                     b.write_zero_bit();
@@ -779,9 +780,11 @@ fn encode_xor_chunk(points: &[(i64, f64)]) -> PbChunk {
         t_prev = t;
         v_prev = v_bits;
     }
+    let min_time_ms = points.first().map_or(0, |p| p.0);
+    let max_time_ms = points.last().map_or(min_time_ms, |p| p.0);
     PbChunk {
-        min_time_ms: points[0].0,
-        max_time_ms: points.last().unwrap().0,
+        min_time_ms,
+        max_time_ms,
         r#type: 1, // XOR
         data: b.finish(points.len() as u16),
     }

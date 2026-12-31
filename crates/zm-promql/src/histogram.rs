@@ -136,6 +136,7 @@ struct PbHistogram {
 /// Exact Prometheus exponential bucket boundary for index `idx` at `schema` (-4..=8).
 /// Matches `github.com/prometheus/prometheus/model/histogram.getBound`.
 pub fn exp_bound(idx: i32, schema: i32) -> f64 {
+    let schema = schema.clamp(MIN_EXP_SCHEMA, MAX_EXP_SCHEMA);
     if schema <= 0 {
         let exp = (idx as i64) << (-schema);
         if exp > 1023 {
@@ -220,13 +221,15 @@ pub fn expand_spans(spans: &[BucketSpan], counts: &[f64]) -> Vec<(i32, f64)> {
     let mut idx = 0i32;
     let mut pos = 0usize;
     for s in spans {
-        idx += s.offset;
-        for _ in 0..s.length {
-            if pos < counts.len() {
-                out.push((idx, counts[pos]));
-                pos += 1;
-            }
-            idx += 1;
+        idx = idx.wrapping_add(s.offset);
+        let take = (s.length as usize).min(counts.len().saturating_sub(pos));
+        for _ in 0..take {
+            out.push((idx, counts[pos]));
+            pos += 1;
+            idx = idx.wrapping_add(1);
+        }
+        if pos >= counts.len() {
+            break;
         }
     }
     out
@@ -318,20 +321,19 @@ impl FloatHistogram {
         if self.is_custom() {
             let pairs = expand_spans(&self.positive_spans, &self.positive_buckets);
             for (idx, count) in pairs {
-                if count == 0.0 {
+                if count == 0.0 || idx < 0 {
                     continue;
                 }
                 let u = idx as usize;
                 let lower = if u == 0 {
                     f64::NEG_INFINITY
                 } else {
-                    self.custom_values[u - 1]
+                    match self.custom_values.get(u - 1) {
+                        Some(&v) => v,
+                        None => continue,
+                    }
                 };
-                let upper = if u < self.custom_values.len() {
-                    self.custom_values[u]
-                } else {
-                    f64::INFINITY
-                };
+                let upper = self.custom_values.get(u).copied().unwrap_or(f64::INFINITY);
                 out.push(Bucket {
                     lower,
                     upper,
@@ -510,14 +512,14 @@ impl FloatHistogram {
         if self.is_custom() || target_schema >= self.schema {
             return;
         }
-        let shift = (self.schema - target_schema) as u32;
+        let shift = ((self.schema - target_schema) as u32).min(31);
         let merge_side = |spans: &[BucketSpan], counts: &[f64]| -> (Vec<BucketSpan>, Vec<f64>) {
             let expanded = expand_spans(spans, counts);
             let mut merged: Vec<(i32, f64)> = Vec::new();
             for (idx, c) in expanded {
                 // Prometheus bucket index mapping when downscaling by `shift`:
                 // new_idx = ((idx - 1) >> shift) + 1
-                let new_idx = ((idx - 1) >> shift) + 1;
+                let new_idx = (idx.saturating_sub(1) >> shift).saturating_add(1);
                 if let Some(last) = merged.last_mut()
                     && last.0 == new_idx
                 {
@@ -535,6 +537,31 @@ impl FloatHistogram {
         self.negative_spans = ns;
         self.negative_buckets = nb;
         self.schema = target_schema;
+    }
+
+    /// Check whether widening `self.zero_threshold` to `target` splits a populated bucket
+    /// (matching Prometheus `zeroCountForLargerThreshold`: returns true if `newThreshold != target`).
+    fn threshold_splits_populated_bucket(&self, target: f64) -> bool {
+        if self.is_custom() || target <= self.zero_threshold {
+            return false;
+        }
+        let schema = self.schema;
+        for (spans, counts) in [
+            (&self.positive_spans, &self.positive_buckets),
+            (&self.negative_spans, &self.negative_buckets),
+        ] {
+            for (idx, c) in expand_spans(spans, counts) {
+                if c == 0.0 {
+                    continue;
+                }
+                let lo = exp_bound(idx - 1, schema).max(self.zero_threshold);
+                let hi = exp_bound(idx, schema);
+                if lo < target && target < hi {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Widen zero threshold to `target` by folding buckets completely inside `[-target, target]`
@@ -613,6 +640,9 @@ impl FloatHistogram {
                     tmp.downscale(self.schema);
                 }
                 if self.zero_threshold > tmp.zero_threshold {
+                    if tmp.threshold_splits_populated_bucket(self.zero_threshold) {
+                        return true;
+                    }
                     tmp.widen_zero_threshold(self.zero_threshold);
                 }
                 owned = tmp;
@@ -655,6 +685,9 @@ impl FloatHistogram {
         }
         for c in &mut self.negative_buckets {
             *c *= factor;
+        }
+        if factor < 0.0 {
+            self.counter_reset_hint = CounterResetHint::GaugeType;
         }
         self.compact();
     }
@@ -873,15 +906,6 @@ impl FloatHistogram {
     /// Bucket trimming for `</` (`is_upper_trim = true`) and `>/` (`is_upper_trim = false`),
     /// matching Prometheus 3.17.0 `FloatHistogram.TrimUpper` / `TrimLower`.
     pub fn trim_buckets(&mut self, rhs: f64, is_upper_trim: bool) {
-        if rhs.is_nan() {
-            *self = Self {
-                schema: self.schema,
-                custom_values: self.custom_values.clone(),
-                counter_reset_hint: self.counter_reset_hint,
-                ..Default::default()
-            };
-            return;
-        }
         let is_custom = self.is_custom();
         let has_neg = !is_custom && self.negative_buckets.iter().any(|&c| c > 0.0);
         let has_pos = !is_custom && self.positive_buckets.iter().any(|&c| c > 0.0);
@@ -892,20 +916,19 @@ impl FloatHistogram {
         if is_custom {
             let mut keep = Vec::new();
             for (idx, c) in expand_spans(&self.positive_spans, &self.positive_buckets) {
-                if c == 0.0 {
+                if c == 0.0 || idx < 0 {
                     continue;
                 }
                 let u = idx as usize;
                 let lower = if u == 0 {
                     f64::NEG_INFINITY
                 } else {
-                    self.custom_values[u - 1]
+                    match self.custom_values.get(u - 1) {
+                        Some(&v) => v,
+                        None => continue,
+                    }
                 };
-                let upper = if u < self.custom_values.len() {
-                    self.custom_values[u]
-                } else {
-                    f64::INFINITY
-                };
+                let upper = self.custom_values.get(u).copied().unwrap_or(f64::INFINITY);
                 let b = Bucket {
                     lower,
                     upper,
@@ -1948,7 +1971,10 @@ pub fn classic_bucket_fraction(lower: f64, upper: f64, buckets: &mut Vec<(f64, f
         return f64::NAN;
     }
     buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if !buckets.last().unwrap().0.is_infinite() || buckets.last().unwrap().0.is_sign_negative() {
+    let Some(&(highest_ub, _)) = buckets.last() else {
+        return f64::NAN;
+    };
+    if !highest_ub.is_infinite() || highest_ub.is_sign_negative() {
         return f64::NAN;
     }
     coalesce_buckets(buckets);
@@ -1961,7 +1987,7 @@ pub fn classic_bucket_fraction(lower: f64, upper: f64, buckets: &mut Vec<(f64, f
             max = b.1;
         }
     }
-    let count = buckets.last().unwrap().1;
+    let count = buckets.last().map_or(0.0, |b| b.1);
     if count == 0.0 || lower.is_nan() || upper.is_nan() {
         return f64::NAN;
     }
@@ -2051,8 +2077,10 @@ pub fn classic_bucket_quantile(
         return (f64::NAN, None);
     }
     buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let highest = buckets.last().unwrap();
-    if !highest.0.is_infinite() || highest.0.is_sign_negative() {
+    let Some(&(highest_ub, _)) = buckets.last() else {
+        return (f64::NAN, None);
+    };
+    if !highest_ub.is_infinite() || highest_ub.is_sign_negative() {
         return (f64::NAN, None);
     }
     coalesce_buckets(buckets);
@@ -2095,7 +2123,7 @@ pub fn classic_bucket_quantile(
     if buckets.len() < 2 {
         return (f64::NAN, fix);
     }
-    let total = buckets.last().unwrap().1;
+    let total = buckets.last().map_or(0.0, |b| b.1);
     if total == 0.0 {
         return (f64::NAN, fix);
     }

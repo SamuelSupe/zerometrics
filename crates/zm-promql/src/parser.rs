@@ -83,10 +83,15 @@ fn is_disabled_experimental_fn(name: &str) -> bool {
     )
 }
 
+/// Maximum allowed AST nesting / chain depth to guarantee stack safety during
+/// parsing, type checking, evaluation, and formatting (even on 2 MiB debug stacks).
+pub const MAX_AST_DEPTH: usize = 128;
+
 struct Parser<'a> {
     input: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -95,7 +100,20 @@ impl<'a> Parser<'a> {
             input,
             tokens,
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn enter_depth(&mut self, pos: usize) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_AST_DEPTH {
+            return Err(self.err_at(pos, "expression exceeds maximum nesting depth"));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn err_at(&self, pos: usize, msg: impl std::fmt::Display) -> anyhow::Error {
@@ -144,12 +162,13 @@ impl<'a> Parser<'a> {
         matches!(&self.peek_n(n).kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case(kw))
     }
 
-    fn parse_ident_or_quoted_label(&mut self) -> Result<String> {
+    fn parse_matcher_label(&mut self) -> Result<String> {
         match &self.peek().kind {
-            TokenKind::String(s, _) => {
+            TokenKind::String(s, raw) => {
                 let s = s.clone();
+                let valid_utf8 = std::str::from_utf8(raw).is_ok();
                 self.next();
-                ensure!(!s.is_empty(), "empty label name");
+                ensure!(!s.is_empty() && valid_utf8, "invalid label name {s:?}");
                 Ok(s)
             }
             TokenKind::Ident(s) => {
@@ -165,11 +184,41 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_grouping_label(&mut self) -> Result<String> {
+        let pos = self.peek().pos;
+        match &self.peek().kind {
+            TokenKind::String(s, raw) => {
+                let s = s.clone();
+                let valid_utf8 = std::str::from_utf8(raw).is_ok();
+                self.next();
+                if s.is_empty() || !valid_utf8 {
+                    return Err(self.err_at(pos, format!("invalid label name for grouping: {s:?}")));
+                }
+                Ok(s)
+            }
+            TokenKind::Ident(s) => {
+                // `without` is excluded from Prometheus `maybe_label`; unquoted colons are allowed.
+                if s.eq_ignore_ascii_case("without") {
+                    return Err(
+                        self.err_at(pos, "unexpected <without> in grouping opts, expected label")
+                    );
+                }
+                let s = s.clone();
+                self.next();
+                Ok(s)
+            }
+            other => bail!(
+                "expected label name, got {other:?} at position {}",
+                self.peek().pos
+            ),
+        }
+    }
+
     fn parse_label_list(&mut self) -> Result<Vec<String>> {
         self.expect(TokenKind::LParen)?;
         let mut labels = Vec::new();
         while self.peek().kind != TokenKind::RParen {
-            labels.push(self.parse_ident_or_quoted_label()?);
+            labels.push(self.parse_grouping_label()?);
             if self.peek().kind == TokenKind::Comma {
                 self.next();
             } else {
@@ -181,10 +230,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr> {
+        self.enter_depth(self.peek().pos)?;
+        let res = self.parse_expr_inner(min_prec);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_expr_inner(&mut self, min_prec: u8) -> Result<Expr> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         while let Some((op, prec, right_assoc)) = self.peek_binop() {
             if prec < min_prec {
                 break;
+            }
+            chain += 1;
+            if self.depth + chain > MAX_AST_DEPTH {
+                return Err(
+                    self.err_at(self.peek().pos, "expression exceeds maximum nesting depth")
+                );
             }
             self.next(); // consume operator
             let (return_bool, matching) = self.parse_bin_modifier(op)?;
@@ -264,17 +327,23 @@ impl<'a> Parser<'a> {
         };
         let mut include = Vec::new();
         if self.ident_eq("group_left") {
+            let pos = self.peek().pos;
+            if !has_matching {
+                return Err(self.err_at(pos, "unexpected <group_left>"));
+            }
             ensure!(!op.is_set(), "no grouping allowed for set operations");
             self.next();
-            has_matching = true;
             card = MatchCardinality::ManyToOne;
             if self.peek().kind == TokenKind::LParen {
                 include = self.parse_label_list()?;
             }
         } else if self.ident_eq("group_right") {
+            let pos = self.peek().pos;
+            if !has_matching {
+                return Err(self.err_at(pos, "unexpected <group_right>"));
+            }
             ensure!(!op.is_set(), "no grouping allowed for set operations");
             self.next();
-            has_matching = true;
             card = MatchCardinality::OneToMany;
             if self.peek().kind == TokenKind::LParen {
                 include = self.parse_label_list()?;
@@ -329,9 +398,15 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
             match self.peek().kind {
                 TokenKind::LBracket => {
+                    chain += 1;
+                    if self.depth + chain > MAX_AST_DEPTH {
+                        return Err(self
+                            .err_at(self.peek().pos, "expression exceeds maximum nesting depth"));
+                    }
                     expr = self.parse_bracket_suffix(expr)?;
                 }
                 TokenKind::At => {
@@ -416,19 +491,36 @@ impl<'a> Parser<'a> {
                 step_expr,
                 offset_ms: 0,
                 offset_expr: None,
+                has_offset: false,
                 timestamp_ms: None,
                 start_or_end: None,
             }))
         } else {
             self.expect(TokenKind::RBracket)?;
-            match expr {
+            let mut expr = expr;
+            match &mut expr {
                 Expr::VectorSelector(vs) => {
                     ensure!(
                         !vs.has_offset && vs.timestamp_ms.is_none() && vs.start_or_end.is_none(),
                         "offset or @ modifier must be placed after range selector"
                     );
+                    let vector = std::mem::replace(
+                        vs,
+                        VectorSelector {
+                            name: String::new(),
+                            matchers: Vec::new(),
+                            offset_ms: 0,
+                            offset_expr: None,
+                            has_offset: false,
+                            timestamp_ms: None,
+                            start_or_end: None,
+                            anchored: false,
+                            smoothed: false,
+                            pos: 0,
+                        },
+                    );
                     Ok(Expr::MatrixSelector(MatrixSelector {
-                        vector: vs,
+                        vector,
                         range_ms,
                         range_expr: dyn_range,
                         has_duration_expr,
@@ -496,13 +588,19 @@ impl<'a> Parser<'a> {
         };
         match &mut expr {
             Expr::VectorSelector(vs) => {
-                ensure!(!vs.has_offset, "offset may not be set twice");
+                ensure!(
+                    vs.offset_ms == 0 && vs.offset_expr.is_none(),
+                    "offset may not be set twice"
+                );
                 vs.offset_ms = dur_ms;
                 vs.offset_expr = dyn_expr;
                 vs.has_offset = true;
             }
             Expr::MatrixSelector(ms) => {
-                ensure!(!ms.vector.has_offset, "offset may not be set twice");
+                ensure!(
+                    ms.vector.offset_ms == 0 && ms.vector.offset_expr.is_none(),
+                    "offset may not be set twice"
+                );
                 ms.vector.offset_ms = dur_ms;
                 ms.vector.offset_expr = dyn_expr;
                 ms.vector.has_offset = true;
@@ -514,6 +612,7 @@ impl<'a> Parser<'a> {
                 );
                 sq.offset_ms = dur_ms;
                 sq.offset_expr = dyn_expr;
+                sq.has_offset = true;
             }
             _ => bail!(
                 "offset modifier must be preceded by an instant vector selector or range vector selector or a subquery"
@@ -522,7 +621,7 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    /// Parse `@` modifier timestamp: `(-|+) <number|duration>` or `(<duration_expr>)` without consuming trailing infix `+`/`-`.
+    /// Parse `@` modifier timestamp: strictly `(+|-)? <number|duration>` (matches `signed_or_unsigned_number`).
     fn parse_at_timestamp(&mut self) -> Result<(i64, bool)> {
         let mut neg = false;
         if self.peek().kind == TokenKind::Sub {
@@ -531,9 +630,23 @@ impl<'a> Parser<'a> {
         } else if self.peek().kind == TokenKind::Add {
             self.next();
         }
-        let (node, is_expr, has_step) = self.parse_dur_atom()?;
-        ensure!(!has_step, "step() cannot be used in @ modifier");
-        let mut secs = node.eval_secs(0, 0)?;
+        let pos = self.peek().pos;
+        let mut secs = match self.peek().kind.clone() {
+            TokenKind::Number(v, _) => {
+                self.next();
+                v
+            }
+            TokenKind::Duration(ms, _) => {
+                self.next();
+                (ms as f64) / 1000.0
+            }
+            other => {
+                return Err(self.err_at(
+                    pos,
+                    format!("unexpected {other:?} in @, expected timestamp"),
+                ));
+            }
+        };
         if neg {
             secs = -secs;
         }
@@ -543,7 +656,7 @@ impl<'a> Parser<'a> {
             ms >= i64::MIN as f64 && ms <= i64::MAX as f64,
             "@ timestamp out of int64 range"
         );
-        Ok((ms as i64, is_expr))
+        Ok((ms as i64, false))
     }
 
     /// Parse Prometheus 3.17.0 duration expressions (`5m`, `1m+4m`, `step()`, `range()`, `min_of(...)`, `max_of(...)`).
@@ -554,6 +667,17 @@ impl<'a> Parser<'a> {
             neg = true;
         } else if self.peek().kind == TokenKind::Add {
             self.next();
+        }
+        // Fast path for plain duration literals (e.g. `1001ms`, `-1001ms`): preserve exact integer ms.
+        if let TokenKind::Duration(ms, _) = self.peek().kind {
+            self.next();
+            let signed_ms = if neg {
+                ms.checked_neg()
+                    .ok_or_else(|| anyhow::anyhow!("duration out of range"))?
+            } else {
+                ms
+            };
+            return Ok((DurationExpr::ConstMs(signed_ms), false));
         }
         let start_pos = self.peek().pos;
         let (mut node, is_expr, has_step) = self.parse_dur_atom()?;
@@ -569,16 +693,31 @@ impl<'a> Parser<'a> {
                 secs.is_finite(),
                 "{start_pos}:{end_pos}: duration is NaN or infinite"
             );
-            let ms = (secs * 1000.0).round();
             ensure!(
-                ms >= i64::MIN as f64 && ms <= i64::MAX as f64,
-                "duration out of int64 range"
+                (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs),
+                "duration out of range"
             );
-            Ok((DurationExpr::ConstMs(ms as i64), is_expr))
+            Ok((DurationExpr::ConstMs((secs * 1000.0) as i64), is_expr))
         }
     }
 
     fn parse_duration_expr(&mut self) -> Result<(DurationExpr, bool)> {
+        // Fast path for plain duration literals (`metric[1001ms]`, `metric[1001ms:1003ms]`):
+        // Prometheus `parseDuration` computes exact integer milliseconds without f64 seconds round-trip.
+        if let TokenKind::Duration(ms, _) = self.peek().kind
+            && !matches!(
+                self.peek_n(1).kind,
+                TokenKind::Add
+                    | TokenKind::Sub
+                    | TokenKind::Mul
+                    | TokenKind::Div
+                    | TokenKind::Mod
+                    | TokenKind::Pow
+            )
+        {
+            self.next();
+            return Ok((DurationExpr::ConstMs(ms), false));
+        }
         let start_pos = self.peek().pos;
         let (node, is_expr, has_step) = self.parse_dur_add(true)?;
         let end_pos = self.peek().pos;
@@ -590,18 +729,31 @@ impl<'a> Parser<'a> {
                 secs.is_finite(),
                 "{start_pos}:{end_pos}: duration is NaN or infinite"
             );
-            let ms = (secs * 1000.0).round();
             ensure!(
-                ms >= i64::MIN as f64 && ms <= i64::MAX as f64,
-                "duration out of int64 range"
+                (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs),
+                "duration out of range"
             );
-            Ok((DurationExpr::ConstMs(ms as i64), is_expr))
+            Ok((DurationExpr::ConstMs((secs * 1000.0) as i64), is_expr))
         }
     }
 
     fn parse_dur_add(&mut self, allow_unary: bool) -> Result<(DurNode, bool, bool)> {
+        self.enter_depth(self.peek().pos)?;
+        let res = self.parse_dur_add_inner(allow_unary);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_dur_add_inner(&mut self, allow_unary: bool) -> Result<(DurNode, bool, bool)> {
         let (mut lhs, mut is_expr, mut has_step) = self.parse_dur_mul(allow_unary)?;
+        let mut chain = 0usize;
         while matches!(self.peek().kind, TokenKind::Add | TokenKind::Sub) {
+            chain += 1;
+            if self.depth + chain > MAX_AST_DEPTH {
+                return Err(
+                    self.err_at(self.peek().pos, "expression exceeds maximum nesting depth")
+                );
+            }
             let op = if self.next().kind == TokenKind::Add {
                 DurOp::Add
             } else {
@@ -621,10 +773,17 @@ impl<'a> Parser<'a> {
 
     fn parse_dur_mul(&mut self, allow_unary: bool) -> Result<(DurNode, bool, bool)> {
         let (mut lhs, mut is_expr, mut has_step) = self.parse_dur_pow(allow_unary)?;
+        let mut chain = 0usize;
         while matches!(
             self.peek().kind,
             TokenKind::Mul | TokenKind::Div | TokenKind::Mod
         ) {
+            chain += 1;
+            if self.depth + chain > MAX_AST_DEPTH {
+                return Err(
+                    self.err_at(self.peek().pos, "expression exceeds maximum nesting depth")
+                );
+            }
             let op = match self.next().kind {
                 TokenKind::Mul => DurOp::Mul,
                 TokenKind::Div => DurOp::Div,
@@ -644,6 +803,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_dur_pow(&mut self, allow_unary: bool) -> Result<(DurNode, bool, bool)> {
+        self.enter_depth(self.peek().pos)?;
+        let res = self.parse_dur_pow_inner(allow_unary);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_dur_pow_inner(&mut self, allow_unary: bool) -> Result<(DurNode, bool, bool)> {
         let (mut neg, mut unary_used) = (false, false);
         if allow_unary {
             if self.peek().kind == TokenKind::Sub {
@@ -682,6 +848,10 @@ impl<'a> Parser<'a> {
             TokenKind::Number(v, _) => {
                 self.next();
                 ensure!(v.is_finite(), "invalid duration factor");
+                ensure!(
+                    (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&v),
+                    "duration out of range"
+                );
                 Ok((DurNode::ConstSecs(v), true, false))
             }
             TokenKind::Ident(ref s)
@@ -707,29 +877,17 @@ impl<'a> Parser<'a> {
                 let is_min = s.eq_ignore_ascii_case("min_of");
                 self.next();
                 self.expect(TokenKind::LParen)?;
-                let mut args = Vec::new();
-                let mut has_step = false;
-                while self.peek().kind != TokenKind::RParen {
-                    let (arg, _, hs) = self.parse_dur_add(true)?;
-                    has_step |= hs;
-                    args.push(arg);
-                    if self.peek().kind == TokenKind::Comma {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
+                let (arg1, _, hs1) = self.parse_dur_add(true)?;
+                self.expect(TokenKind::Comma)?;
+                let (arg2, _, hs2) = self.parse_dur_add(true)?;
                 self.expect(TokenKind::RParen)?;
-                ensure!(
-                    !args.is_empty(),
-                    "min_of/max_of requires at least 1 argument"
-                );
+                let args = vec![arg1, arg2];
                 let node = if is_min {
                     DurNode::MinOf(args)
                 } else {
                     DurNode::MaxOf(args)
                 };
-                Ok((node, true, has_step))
+                Ok((node, true, hs1 || hs2))
             }
             TokenKind::LParen => {
                 self.next();
@@ -800,15 +958,26 @@ impl<'a> Parser<'a> {
                     self.next(); // name
                     self.expect(TokenKind::LParen)?;
                     let mut args = Vec::new();
-                    while self.peek().kind != TokenKind::RParen {
-                        if self.at_eof() {
-                            return Err(self.err_at(self.peek().pos, "unclosed left parenthesis"));
-                        }
-                        args.push(self.parse_expr(0)?);
-                        if self.peek().kind == TokenKind::Comma {
-                            self.next();
-                        } else {
-                            break;
+                    if self.peek().kind != TokenKind::RParen {
+                        loop {
+                            if self.at_eof() {
+                                return Err(
+                                    self.err_at(self.peek().pos, "unclosed left parenthesis")
+                                );
+                            }
+                            args.push(self.parse_expr(0)?);
+                            if self.peek().kind == TokenKind::Comma {
+                                let comma_pos = self.peek().pos;
+                                self.next();
+                                if self.peek().kind == TokenKind::RParen {
+                                    return Err(self.err_at(
+                                        comma_pos,
+                                        "trailing commas not allowed in function call args",
+                                    ));
+                                }
+                            } else {
+                                break;
+                            }
                         }
                     }
                     if self.peek().kind != TokenKind::RParen {
@@ -951,7 +1120,7 @@ impl<'a> Parser<'a> {
     ) -> Result<VectorSelector> {
         self.expect(TokenKind::LBrace)?;
         let mut matchers = Vec::new();
-        let mut name = prefix_name.unwrap_or_default();
+        let name = prefix_name.unwrap_or_default();
         if !name.is_empty() {
             matchers.push(Matcher::new("__name__", MatchOp::Equal, name.clone()));
         }
@@ -965,15 +1134,15 @@ impl<'a> Parser<'a> {
             {
                 let metric_name = s.clone();
                 self.next();
+                // Match Prometheus `checkAST`: only unquoted prefix metric names forbid `__name__` inside braces.
                 ensure!(
                     name.is_empty(),
                     "metric name must not be set twice: {name:?} or {metric_name:?}"
                 );
                 ensure!(!metric_name.is_empty(), "empty metric name");
-                name = metric_name.clone();
                 matchers.push(Matcher::new("__name__", MatchOp::Equal, metric_name));
             } else {
-                let label = self.parse_ident_or_quoted_label()?;
+                let label = self.parse_matcher_label()?;
                 let op = match self.next().kind {
                     TokenKind::Eq => MatchOp::Equal,
                     TokenKind::Neq => MatchOp::NotEqual,
@@ -984,13 +1153,8 @@ impl<'a> Parser<'a> {
                 let TokenKind::String(val, _) = self.next().kind else {
                     bail!("expected string value in label matcher");
                 };
-                if label == "__name__" && op == MatchOp::Equal && !name.is_empty() {
+                if label == "__name__" && !name.is_empty() {
                     bail!("metric name must not be set twice: {name:?} or {val:?}");
-                }
-                if label == "__name__" && op == MatchOp::Equal && name.is_empty() {
-                    // Notice in Prometheus: `{__name__="foo"}` sets matchers, keeps `vs.Name == ""` ONLY if unquoted?
-                    // Actually Prometheus sets vs.Name = "" for `{__name__="foo"}` unless set via metric identifier or shorthand `{"foo"}`,
-                    // EXCEPT `vs.Name` is used in batchQuery only when checking `__name__`.
                 }
                 matchers.push(Matcher::new(label, op, val));
             }
@@ -1128,9 +1292,7 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
             }
             if lt == ValueType::Scalar && rt == ValueType::Scalar {
                 if let Some(m) = matching
-                    && (!m.matching_labels.is_empty()
-                        || m.on
-                        || m.card != MatchCardinality::OneToOne)
+                    && !m.matching_labels.is_empty()
                 {
                     bail!("vector matching only allowed between instant vectors");
                 }
@@ -1140,7 +1302,7 @@ fn check_node(input: &str, expr: &Expr) -> Result<()> {
             }
             if (lt == ValueType::Scalar) ^ (rt == ValueType::Scalar)
                 && let Some(m) = matching
-                && (!m.matching_labels.is_empty() || m.on || m.card != MatchCardinality::OneToOne)
+                && !m.matching_labels.is_empty()
             {
                 bail!("vector matching only allowed between instant vectors");
             }

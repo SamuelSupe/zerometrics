@@ -9,9 +9,9 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::io::Write;
 
-/// Zero-allocation float formatter matching `format!("{v}")` / Prometheus JSON:
-/// `+Inf`, `-Inf`, `NaN`, `-0`, exact integers via `itoa`, standard finite floats via `ryu`,
-/// and extreme magnitudes via direct `write!` — 100% byte-identical to `format_float_go`.
+/// Zero-allocation float formatter matching Prometheus 3.17.0 `util/jsonutil/marshal.go:MarshalFloat`:
+/// `+Inf`, `-Inf`, `NaN`, `-0`, scientific `'e'` when `abs != 0 && (abs < 1e-6 || abs >= 1e21)`,
+/// and fixed `'f'` otherwise (exact integers via `itoa`, standard floats via `ryu`/`Display`).
 #[inline]
 pub fn push_float_go(out: &mut Vec<u8>, v: f64) {
     if v.is_nan() {
@@ -30,8 +30,13 @@ pub fn push_float_go(out: &mut Vec<u8>, v: f64) {
         out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" });
         return;
     }
-    // Exact integer fast path: avoids `.0` suffix and scientific notation via `itoa`.
     let abs = v.abs();
+    // Match `jsonutil.MarshalFloat`: switch to `'e'` when `abs < 1e-6 || abs >= 1e21`.
+    if !(1e-6..1e21).contains(&abs) {
+        push_float_go_exp(out, v);
+        return;
+    }
+    // Exact integer fast path: avoids `.0` suffix via `itoa`.
     if abs < 9_007_199_254_740_992.0 && v.fract() == 0.0 {
         let mut ibuf = itoa::Buffer::new();
         out.extend_from_slice(ibuf.format(v as i64).as_bytes());
@@ -51,12 +56,50 @@ pub fn push_float_go(out: &mut Vec<u8>, v: f64) {
     let _ = write!(out, "{v}");
 }
 
-/// Format float matching Go `strconv.FormatFloat(v, 'f'/'g', -1, 64)` for Prometheus JSON values.
+/// Format finite non-zero float in Go `strconv.FormatFloat(v, 'e', -1, 64)` notation (`1.5e+21`, `1e-07`).
+fn push_float_go_exp(out: &mut Vec<u8>, v: f64) {
+    let s = format!("{v:e}");
+    if let Some((mant, exp)) = s.split_once('e') {
+        let exp_i: i32 = exp.parse().unwrap_or(0);
+        let sign = if exp_i < 0 { '-' } else { '+' };
+        let _ = write!(out, "{mant}e{sign}{:02}", exp_i.abs());
+    } else {
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Format float matching Prometheus `jsonutil.MarshalFloat` (`'e'` for `<1e-6 || >=1e21`, `'f'` otherwise).
 pub fn format_float_go(v: f64) -> String {
     let mut out = Vec::with_capacity(24);
     push_float_go(&mut out, v);
     // SAFETY: `push_float_go` emits strictly ASCII bytes.
     unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Format float matching Go `strconv.FormatFloat(v, 'f', -1, 64)` (always fixed decimal, used by `count_values`).
+pub fn format_float_fixed_go(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-Inf".to_owned()
+        } else {
+            "+Inf".to_owned()
+        };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0".to_owned()
+        } else {
+            "0".to_owned()
+        };
+    }
+    let abs = v.abs();
+    if abs < 9_007_199_254_740_992.0 && v.fract() == 0.0 {
+        return format!("{}", v as i64);
+    }
+    format!("{v}")
 }
 
 /// Format Unix millisecond timestamp as seconds JSON number matching Prometheus (`float64(ts)/1000`).
@@ -590,6 +633,391 @@ pub fn compare_canonical_keys(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering 
     a.is_empty().cmp(&b.is_empty()).reverse()
 }
 
+// --- Round-trip PromQL AST formatter ---
+
+/// Format a parsed PromQL AST back to valid PromQL source text.
+pub fn format_expr(expr: &crate::ast::Expr) -> String {
+    let mut out = String::new();
+    write_expr(&mut out, expr);
+    out
+}
+
+fn is_legacy_ident(s: &str, allow_colon: bool) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || (allow_colon && first == b':')) {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || (allow_colon && b == b':'))
+}
+
+fn write_label_name(out: &mut String, name: &str) {
+    if is_legacy_ident(name, false) {
+        out.push_str(name);
+    } else {
+        out.push_str(&crate::value::go_quote_bytes(name.as_bytes()));
+    }
+}
+
+fn write_label_list(out: &mut String, labels: &[String]) {
+    out.push('(');
+    for (i, l) in labels.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_label_name(out, l);
+    }
+    out.push(')');
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    if ms == 0 {
+        return "0s".to_owned();
+    }
+    let mut out = String::new();
+    let mut rem = if ms < 0 {
+        out.push('-');
+        ms.unsigned_abs()
+    } else {
+        ms as u64
+    };
+    for (unit, mul) in [
+        ("y", 365 * 24 * 3600 * 1000u64),
+        ("w", 7 * 24 * 3600 * 1000),
+        ("d", 24 * 3600 * 1000),
+        ("h", 3600 * 1000),
+        ("m", 60 * 1000),
+        ("s", 1000),
+        ("ms", 1),
+    ] {
+        if rem >= mul {
+            let n = rem / mul;
+            rem %= mul;
+            out.push_str(&n.to_string());
+            out.push_str(unit);
+        }
+    }
+    out
+}
+
+fn write_dur_node(out: &mut String, node: &crate::ast::DurNode) {
+    use crate::ast::{DurNode, DurOp};
+    match node {
+        DurNode::ConstSecs(v) => out.push_str(&format_float_go(*v)),
+        DurNode::Step => out.push_str("step()"),
+        DurNode::Range => out.push_str("range()"),
+        DurNode::Neg(inner) => {
+            out.push_str("-(");
+            write_dur_node(out, inner);
+            out.push(')');
+        }
+        DurNode::MinOf(args) => {
+            out.push_str("min_of(");
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_dur_node(out, a);
+            }
+            out.push(')');
+        }
+        DurNode::MaxOf(args) => {
+            out.push_str("max_of(");
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_dur_node(out, a);
+            }
+            out.push(')');
+        }
+        DurNode::Bin { op, lhs, rhs } => {
+            out.push('(');
+            write_dur_node(out, lhs);
+            out.push(' ');
+            out.push_str(match op {
+                DurOp::Add => "+",
+                DurOp::Sub => "-",
+                DurOp::Mul => "*",
+                DurOp::Div => "/",
+                DurOp::Mod => "%",
+                DurOp::Pow => "^",
+            });
+            out.push(' ');
+            write_dur_node(out, rhs);
+            out.push(')');
+        }
+    }
+}
+
+fn write_dur_expr(out: &mut String, ms: i64, dyn_expr: Option<&crate::ast::DurationExpr>) {
+    match dyn_expr {
+        Some(crate::ast::DurationExpr::Dynamic(node)) => write_dur_node(out, node),
+        Some(crate::ast::DurationExpr::ConstMs(c)) => out.push_str(&format_duration_ms(*c)),
+        None => out.push_str(&format_duration_ms(ms)),
+    }
+}
+
+fn write_vector_selector_core(out: &mut String, vs: &crate::ast::VectorSelector) {
+    let prefix = !vs.name.is_empty() && is_legacy_ident(&vs.name, true);
+    if prefix {
+        out.push_str(&vs.name);
+    }
+    let mut emitted = 0usize;
+    let mut body = String::new();
+    for m in &vs.matchers {
+        if prefix
+            && m.name == "__name__"
+            && m.op == crate::matcher::MatchOp::Equal as u8
+            && m.value == vs.name
+        {
+            continue;
+        }
+        if emitted > 0 {
+            body.push(',');
+        }
+        write_label_name(&mut body, &m.name);
+        if let Ok(op) = m.match_op() {
+            body.push_str(op.as_str());
+        }
+        body.push_str(&crate::value::go_quote_bytes(m.value.as_bytes()));
+        emitted += 1;
+    }
+    if emitted > 0 || !prefix {
+        out.push('{');
+        out.push_str(&body);
+        out.push('}');
+    }
+}
+
+fn write_at_and_offset(
+    out: &mut String,
+    timestamp_ms: Option<i64>,
+    start_or_end: Option<crate::ast::StartOrEnd>,
+    has_offset: bool,
+    offset_ms: i64,
+    offset_expr: Option<&crate::ast::DurationExpr>,
+) {
+    if has_offset {
+        out.push_str(" offset ");
+        if let Some(crate::ast::DurationExpr::Dynamic(node)) = offset_expr {
+            out.push('(');
+            write_dur_node(out, node);
+            out.push(')');
+        } else {
+            out.push_str(&format_duration_ms(offset_ms));
+        }
+    }
+    match (timestamp_ms, start_or_end) {
+        (Some(ts), _) => {
+            out.push_str(" @ ");
+            let mut ts_buf = Vec::with_capacity(24);
+            push_timestamp_sec(&mut ts_buf, ts);
+            out.push_str(std::str::from_utf8(&ts_buf).unwrap_or("0"));
+        }
+        (None, Some(crate::ast::StartOrEnd::Start)) => out.push_str(" @ start()"),
+        (None, Some(crate::ast::StartOrEnd::End)) => out.push_str(" @ end()"),
+        (None, None) => {}
+    }
+}
+
+fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
+    use crate::ast::{Expr, MatchCardinality, UnaryOp};
+    match expr {
+        Expr::NumberLiteral(v, _) => {
+            if v.is_infinite() && v.is_sign_positive() {
+                out.push_str("Inf");
+            } else {
+                out.push_str(&format_float_go(*v));
+            }
+        }
+        Expr::StringLiteral(_, raw, _) => out.push_str(&crate::value::go_quote_bytes(raw)),
+        Expr::Paren(inner, _) => {
+            out.push('(');
+            write_expr(out, inner);
+            out.push(')');
+        }
+        Expr::Unary { op, expr, .. } => {
+            out.push(match op {
+                UnaryOp::Add => '+',
+                UnaryOp::Sub => '-',
+            });
+            let wrap = matches!(expr.as_ref(), Expr::Binary { .. } | Expr::Unary { .. });
+            if wrap {
+                out.push('(');
+            }
+            write_expr(out, expr);
+            if wrap {
+                out.push(')');
+            }
+        }
+        Expr::VectorSelector(vs) => {
+            write_vector_selector_core(out, vs);
+            write_at_and_offset(
+                out,
+                vs.timestamp_ms,
+                vs.start_or_end,
+                vs.has_offset,
+                vs.offset_ms,
+                vs.offset_expr.as_ref(),
+            );
+            if vs.anchored {
+                out.push_str(" anchored");
+            }
+            if vs.smoothed {
+                out.push_str(" smoothed");
+            }
+        }
+        Expr::MatrixSelector(ms) => {
+            write_vector_selector_core(out, &ms.vector);
+            out.push('[');
+            write_dur_expr(out, ms.range_ms, ms.range_expr.as_ref());
+            out.push(']');
+            write_at_and_offset(
+                out,
+                ms.vector.timestamp_ms,
+                ms.vector.start_or_end,
+                ms.vector.has_offset,
+                ms.vector.offset_ms,
+                ms.vector.offset_expr.as_ref(),
+            );
+            if ms.vector.anchored {
+                out.push_str(" anchored");
+            }
+            if ms.vector.smoothed {
+                out.push_str(" smoothed");
+            }
+        }
+        Expr::Subquery(sq) => {
+            let wrap = matches!(sq.expr.as_ref(), Expr::Binary { .. } | Expr::Unary { .. });
+            if wrap {
+                out.push('(');
+            }
+            write_expr(out, &sq.expr);
+            if wrap {
+                out.push(')');
+            }
+            out.push('[');
+            write_dur_expr(out, sq.range_ms, sq.range_expr.as_ref());
+            out.push(':');
+            if sq.step_ms > 0 || sq.step_expr.is_some() {
+                write_dur_expr(out, sq.step_ms, sq.step_expr.as_ref());
+            }
+            out.push(']');
+            write_at_and_offset(
+                out,
+                sq.timestamp_ms,
+                sq.start_or_end,
+                sq.has_offset,
+                sq.offset_ms,
+                sq.offset_expr.as_ref(),
+            );
+        }
+        Expr::Binary {
+            op,
+            lhs,
+            rhs,
+            matching,
+            return_bool,
+            ..
+        } => {
+            let wrap_lhs = matches!(lhs.as_ref(), Expr::Binary { .. })
+                || (*op == crate::ast::BinOp::Pow
+                    && (matches!(lhs.as_ref(), Expr::Unary { .. })
+                        || matches!(
+                            lhs.as_ref(),
+                            Expr::NumberLiteral(v, _)
+                                if v.is_sign_negative() || (v.is_infinite() && v.is_sign_positive())
+                        )));
+            if wrap_lhs {
+                out.push('(');
+            }
+            write_expr(out, lhs);
+            if wrap_lhs {
+                out.push(')');
+            }
+            out.push(' ');
+            out.push_str(op.as_str());
+            if *return_bool {
+                out.push_str(" bool");
+            }
+            if let Some(m) = matching {
+                let emit_on_ign = m.on
+                    || !m.matching_labels.is_empty()
+                    || matches!(
+                        m.card,
+                        MatchCardinality::ManyToOne | MatchCardinality::OneToMany
+                    );
+                if emit_on_ign {
+                    out.push_str(if m.on { " on" } else { " ignoring" });
+                    write_label_list(out, &m.matching_labels);
+                }
+                match m.card {
+                    MatchCardinality::ManyToOne => {
+                        out.push_str(" group_left");
+                        if !m.include.is_empty() {
+                            write_label_list(out, &m.include);
+                        }
+                    }
+                    MatchCardinality::OneToMany => {
+                        out.push_str(" group_right");
+                        if !m.include.is_empty() {
+                            write_label_list(out, &m.include);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(' ');
+            let wrap_rhs = matches!(rhs.as_ref(), Expr::Binary { .. });
+            if wrap_rhs {
+                out.push('(');
+            }
+            write_expr(out, rhs);
+            if wrap_rhs {
+                out.push(')');
+            }
+        }
+        Expr::Aggregate {
+            op,
+            expr,
+            param,
+            grouping,
+            without,
+            ..
+        } => {
+            out.push_str(op.as_str());
+            if *without {
+                out.push_str(" without");
+                write_label_list(out, grouping);
+            } else if !grouping.is_empty() {
+                out.push_str(" by");
+                write_label_list(out, grouping);
+            }
+            out.push('(');
+            if let Some(p) = param {
+                write_expr(out, p);
+                out.push_str(", ");
+            }
+            write_expr(out, expr);
+            out.push(')');
+        }
+        Expr::Call { func, args, .. } => {
+            out.push_str(func);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(out, a);
+            }
+            out.push(')');
+        }
+    }
+}
+
 // Keep unused imports clean
 #[allow(dead_code)]
 fn _touch(_: FPoint, _: HPoint) {}
@@ -599,51 +1027,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_float_go_matches_display_across_special_and_standard_values() {
+    fn push_float_go_matches_prometheus_jsonutil_marshal() {
         let cases = [
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            42.0,
-            300100.0,
-            9_007_199_254_740_991.0,
-            -9_007_199_254_740_991.0,
-            0.5,
-            0.0001,
-            1e-5,
-            1e-12,
-            1e-300,
-            59.48724921107605,
-            1000.6510067114095,
-            9000105.353127275,
-            1e15,
-            1e16,
-            1e21,
-            f64::MAX,
-            f64::MIN_POSITIVE,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (1.0, "1"),
+            (-1.0, "-1"),
+            (42.0, "42"),
+            (300100.0, "300100"),
+            (9_007_199_254_740_991.0, "9007199254740991"),
+            (-9_007_199_254_740_991.0, "-9007199254740991"),
+            (0.5, "0.5"),
+            (0.0001, "0.0001"),
+            (1e-5, "0.00001"),
+            (1e-6, "0.000001"),
+            (9.999999e-7, "9.999999e-07"),
+            (1e-7, "1e-07"),
+            (1e-12, "1e-12"),
+            (1e-300, "1e-300"),
+            (5e-324, "5e-324"),
+            (59.48724921107605, "59.48724921107605"),
+            (1000.6510067114095, "1000.6510067114095"),
+            (9000105.353127275, "9000105.353127275"),
+            (1e15, "1000000000000000"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.6666666666666668e+298, "1.6666666666666668e+298"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "+Inf"),
+            (f64::NEG_INFINITY, "-Inf"),
         ];
-        for v in cases {
-            let expected = if v.is_nan() {
-                "NaN".to_owned()
-            } else if v.is_infinite() {
-                if v.is_sign_negative() {
-                    "-Inf".to_owned()
-                } else {
-                    "+Inf".to_owned()
-                }
-            } else if v == 0.0 {
-                if v.is_sign_negative() {
-                    "-0".to_owned()
-                } else {
-                    "0".to_owned()
-                }
-            } else {
-                format!("{v}")
-            };
+        for (v, expected) in cases {
             assert_eq!(format_float_go(v), expected, "mismatch for {v:?}");
         }
     }

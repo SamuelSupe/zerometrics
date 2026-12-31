@@ -76,7 +76,7 @@ pub struct CompiledMatcher {
 
 /// Normalize Go RE2 regex syntax quirks to Rust `regex` (linear-time NFA).
 /// PromQL anchors every regexp matcher as `^(?s:<pattern>)$`.
-fn normalize_re2_pattern(pattern: &str) -> String {
+pub(crate) fn normalize_re2_pattern(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 16);
     out.push_str(r"\A(?s:");
     let chars: Vec<char> = pattern.chars().collect();
@@ -87,15 +87,8 @@ fn normalize_re2_pattern(pattern: &str) -> String {
         if c == '\\' && i + 1 < chars.len() {
             let next = chars[i + 1];
             match next {
-                // Go RE2 allows \z; Rust regex uses \z as well.
-                // Go RE2 treats \v as vertical tab (0x0b), Rust regex also supports \v.
-                // Go RE2 allows escaping arbitrary ASCII punctuation even outside/inside classes.
-                // In Rust regex, `\a`, `\f`, `\n`, `\r`, `\t`, `\v`, `\x`, `\u`, `\d`, `\D`, `\s`, `\S`,
-                // `\w`, `\W`, `\b`, `\B`, `\A`, `\z`, `\p`, `\P`, `\Q`, `\E` are standard.
-                // Note: In Go RE2, `\d` is ASCII `[0-9]`, `\w` is ASCII `[0-9A-Za-z_]`, `\s` is ASCII `[\t\n\f\r ]`!
-                // Whereas Rust `regex` enables Unicode by default for `\d`, `\w`, `\s`.
-                // We wrap with `(?-u)`? Wait: in Go RE2, `.` matches any UTF-8 rune (Unicode),
-                // while `\d`, `\w`, `\s`, `\b`, `\B` are ALWAYS ASCII-only in RE2!
+                // In Go RE2, `\d`, `\D`, `\w`, `\W`, `\s`, `\S` are ALWAYS ASCII-only,
+                // whereas `.` matches any Unicode scalar value.
                 'd' if !in_class => {
                     out.push_str("[0-9]");
                     i += 2;
@@ -131,8 +124,18 @@ fn normalize_re2_pattern(pattern: &str) -> String {
                     i += 2;
                     continue;
                 }
+                'D' => {
+                    out.push_str("[^0-9]");
+                    i += 2;
+                    continue;
+                }
                 'w' => {
                     out.push_str("0-9A-Za-z_");
+                    i += 2;
+                    continue;
+                }
+                'W' => {
+                    out.push_str("[^0-9A-Za-z_]");
                     i += 2;
                     continue;
                 }
@@ -141,7 +144,31 @@ fn normalize_re2_pattern(pattern: &str) -> String {
                     i += 2;
                     continue;
                 }
-                'Q' => {
+                'S' => {
+                    out.push_str(r"[^\t\n\f\r ]");
+                    i += 2;
+                    continue;
+                }
+                // Go RE2 supports octal escapes `\0`..`\377` (1 to 3 octal digits, max 0377).
+                '0'..='7' => {
+                    let mut val = (next as u32) - ('0' as u32);
+                    let mut j = i + 2;
+                    while j < chars.len() && j < i + 4 && matches!(chars[j], '0'..='7') {
+                        val = val * 8 + ((chars[j] as u32) - ('0' as u32));
+                        j += 1;
+                    }
+                    if val <= 0o377 {
+                        out.push_str(&format!("\\u{{{val:04x}}}"));
+                        i = j;
+                        continue;
+                    }
+                    out.push(c);
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+                // Go RE2 only allows `\Q...\E` outside character classes.
+                'Q' if !in_class => {
                     i += 2;
                     let mut lit = String::new();
                     while i < chars.len() {
@@ -174,6 +201,11 @@ fn normalize_re2_pattern(pattern: &str) -> String {
             if i < chars.len() && chars[i] == ']' {
                 out.push_str(r"\]");
                 i += 1;
+            } else if i < chars.len() && chars[i] == '-' {
+                // Leading `-` in `[...]` is literal; escaping it prevents `[--a]` from
+                // triggering Rust `regex` set-difference while preserving range `-`..`a`.
+                out.push_str(r"\-");
+                i += 1;
             }
             continue;
         }
@@ -183,20 +215,43 @@ fn normalize_re2_pattern(pattern: &str) -> String {
             i += 1;
             continue;
         }
-        // Inside Go RE2 character classes, `[` can appear unescaped unless followed by `:` (POSIX class)
+        // Inside Go RE2 character classes, `[` is literal unless starting a POSIX class `[:...:]`.
         if c == '[' && in_class {
             if i + 1 < chars.len() && chars[i + 1] == ':' {
-                // Keep POSIX character class [:alpha:] etc.
-                out.push(c);
-                i += 1;
-                continue;
+                // Consume POSIX character class `[:name:]` or `[:^name:]` without ending `in_class`.
+                if let Some(end_off) = chars[i + 2..]
+                    .windows(2)
+                    .position(|w| w[0] == ':' && w[1] == ']')
+                {
+                    let end = i + 2 + end_off + 2;
+                    for &pc in &chars[i..end] {
+                        out.push(pc);
+                    }
+                    i = end;
+                    continue;
+                }
             }
             out.push_str(r"\[");
             i += 1;
             continue;
         }
-        // Go RE2 allows literal `(` / `)` inside `[...]`, Rust allows them too.
-        // Go RE2 treats `^` and `$` inside `(?s:...)` as start/end of text unless `(?m)` is set.
+        // Go RE2 does not have Rust `regex` character-class set operators (`--`, `&&`, `~~`).
+        // For `--`, preserve the first `-` (which may be a range operator like `[a--b]` invalid range
+        // or `[!--b]` valid range) and escape the second `-` as literal.
+        if in_class && i + 1 < chars.len() && chars[i + 1] == c {
+            if c == '-' {
+                out.push('-');
+                out.push_str(r"\-");
+                i += 2;
+                continue;
+            }
+            if matches!(c, '&' | '~') {
+                out.push('\\');
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        }
         out.push(c);
         i += 1;
     }
@@ -227,7 +282,7 @@ fn is_plain_literal(s: &str) -> bool {
 }
 
 fn compile_fast_regex(pattern: &str) -> Result<FastRegex> {
-    if pattern == ".*" || pattern == ".+" && false {
+    if pattern == ".*" {
         return Ok(FastRegex::MatchAll);
     }
     if is_plain_literal(pattern) {

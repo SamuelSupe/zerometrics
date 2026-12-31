@@ -1,5 +1,6 @@
 """Targeted probes derived from the pinned reference registry, plus HTTP edges."""
 import base64
+import re
 import struct
 from e2e import field, varint, sample, snappy_literal
 
@@ -126,7 +127,7 @@ def cases(info):
     }
     def make(expr,ranged=False,**extra):
         return dict(expr=expr,range_=ranged,start=NOW-120_000 if ranged else NOW,end=NOW,step=30_000,
-                    ordered=expr.startswith(("sort(","sort_desc(","topk(","bottomk(")),**extra)
+                    ordered=bool(re.match(r"^(sort|sort_desc|sort_by_label|sort_by_label_desc|topk|bottomk)\b",expr)),**extra)
     def query(expr,ranged=False,**extra):
         q=make(expr,ranged,**extra)
         q["range"]=q.pop("range_")

@@ -10,4 +10,22 @@ if [[ -z ${ZM_COMPLIANCE_DEPLOYMENT:-} ]]; then
     export ZM_COMPLIANCE_BEARER
 fi
 cd "$source_dir"
-go test -mod=readonly -overlay="$overlay" -count=1 -parallel=4 -timeout 5m -v -run '^TestZeroMetrics$' ./promql
+log="$scratch/compliance.log"
+set +e
+go test -mod=readonly -overlay="$overlay" -count=1 -parallel=4 -timeout 5m -v -run '^TestZeroMetrics$' ./promql | tee "$log"
+status=${PIPESTATUS[0]}
+set -e
+if [[ $status -ne 0 ]]; then
+    exit "$status"
+fi
+awk '
+    $1 == "---" && $2 == "SKIP:" { skipped++ }
+    $1 == "---" && $2 == "PASS:" && $3 ~ /^TestZeroMetrics\/zerometrics\// {
+        if ($3 == "TestZeroMetrics/zerometrics/_setup") setup++
+        else queries++
+    }
+    END {
+        printf "Verified compliance: setup=%d queries=%d skipped=%d\n", setup+0, queries+0, skipped+0
+        if (setup != 1 || queries != 660 || skipped != 0) exit 1
+    }
+' "$log"

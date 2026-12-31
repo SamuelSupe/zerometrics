@@ -12,9 +12,12 @@ pub mod parser;
 pub mod remote_read;
 pub mod value;
 
+#[cfg(test)]
+mod tests;
+
 pub use ast::BatchPlan;
 pub use eval::{EvalOutput, evaluate_http};
-pub use format::encode_batch_floats_json;
+pub use format::{encode_batch_floats_json, format_expr};
 pub use histogram::{CounterResetHint, FloatHistogram};
 pub use matcher::{CompiledMatcher, CompiledSelector, MatchOp, Matcher};
 pub use options::{EvalParams, SAMPLE_LIMIT};

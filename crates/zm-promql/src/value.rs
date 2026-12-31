@@ -274,6 +274,8 @@ pub struct Annotations {
     pub warnings: BTreeMap<String, Option<usize>>,
     pub infos: BTreeMap<String, Option<usize>>,
     pub mono_fix: Option<MonoFix>,
+    /// Keyed by metric name -> `(pos, occurrence_count)`, matching Prometheus `startTimeOverlapErr`.
+    pub start_time_overlaps: BTreeMap<String, (usize, usize)>,
 }
 
 pub fn byte_pos_to_line_col(src: &str, pos: usize) -> (usize, usize) {
@@ -457,9 +459,22 @@ impl Annotations {
             }
         }
     }
+    pub fn add_start_time_overlap(&mut self, metric_name: &str, pos: usize) {
+        let entry = self
+            .start_time_overlaps
+            .entry(metric_name.to_owned())
+            .or_insert((pos, 0));
+        entry.0 = pos;
+        entry.1 += 1;
+    }
     pub fn merge(&mut self, other: Annotations) {
         self.warnings.extend(other.warnings);
         self.infos.extend(other.infos);
+        for (name, (pos, cnt)) in other.start_time_overlaps {
+            let entry = self.start_time_overlaps.entry(name).or_insert((pos, 0));
+            entry.0 = pos;
+            entry.1 += cnt;
+        }
         if let Some(om) = other.mono_fix {
             match &mut self.mono_fix {
                 Some(m) => {
@@ -475,7 +490,10 @@ impl Annotations {
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.warnings.is_empty() && self.infos.is_empty() && self.mono_fix.is_none()
+        self.warnings.is_empty()
+            && self.infos.is_empty()
+            && self.mono_fix.is_none()
+            && self.start_time_overlaps.is_empty()
     }
     pub fn render(&self, expr_text: &str) -> (Vec<String>, Vec<String>) {
         let fmt_entry = |(msg, pos): (&String, &Option<usize>)| -> String {
@@ -487,7 +505,20 @@ impl Annotations {
                 None => msg.clone(),
             }
         };
-        let warnings: Vec<String> = self.warnings.iter().map(fmt_entry).collect();
+        let mut warnings: Vec<String> = self.warnings.iter().map(fmt_entry).collect();
+        for (metric_name, &(pos, count)) in &self.start_time_overlaps {
+            let (line, col) = byte_pos_to_line_col(expr_text, pos);
+            let qname = go_quote_bytes(metric_name.as_bytes());
+            if count > 1 {
+                warnings.push(format!(
+                    "PromQL warning: sample has start time that overlaps with previous sample timestamp for metric {qname} ({count} occurrences) ({line}:{col})"
+                ));
+            } else {
+                warnings.push(format!(
+                    "PromQL warning: sample has start time that overlaps with previous sample timestamp for metric {qname} ({line}:{col})"
+                ));
+            }
+        }
         let mut infos: Vec<String> = self.infos.iter().map(fmt_entry).collect();
         if let Some(m) = &self.mono_fix {
             let (line, col) = byte_pos_to_line_col(expr_text, m.pos);

@@ -206,14 +206,13 @@ pub enum DurOp {
     Pow,
 }
 
+pub const MAX_DURATION_SECS: f64 = (1u64 << 63) as f64 / 1e9;
+
 impl DurNode {
     pub fn eval_secs(&self, step_ms: i64, range_ms: i64) -> anyhow::Result<f64> {
         match self {
             Self::ConstSecs(v) => Ok(*v),
-            Self::Step => {
-                anyhow::ensure!(step_ms > 0, "step() can only be used in range queries");
-                Ok((step_ms as f64) / 1000.0)
-            }
+            Self::Step => Ok((step_ms as f64) / 1000.0),
             Self::Range => Ok((range_ms as f64) / 1000.0),
             Self::Neg(inner) => Ok(-inner.eval_secs(step_ms, range_ms)?),
             Self::MinOf(args) => {
@@ -251,11 +250,40 @@ impl DurNode {
                     DurOp::Add => Ok(l + r),
                     DurOp::Sub => Ok(l - r),
                     DurOp::Mul => Ok(l * r),
-                    DurOp::Div => Ok(l / r),
-                    DurOp::Mod => Ok(l % r),
+                    DurOp::Div => {
+                        anyhow::ensure!(r != 0.0, "division by zero");
+                        Ok(l / r)
+                    }
+                    DurOp::Mod => {
+                        anyhow::ensure!(r != 0.0, "modulo by zero");
+                        Ok(l % r)
+                    }
                     DurOp::Pow => Ok(l.powf(r)),
                 }
             }
+        }
+    }
+}
+
+impl Drop for DurNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<DurNode> = Vec::new();
+        let push_children = |node: &mut DurNode, stack: &mut Vec<DurNode>| match node {
+            DurNode::Neg(inner) => {
+                stack.push(std::mem::replace(inner.as_mut(), DurNode::Step));
+            }
+            DurNode::MinOf(args) | DurNode::MaxOf(args) => {
+                stack.append(args);
+            }
+            DurNode::Bin { lhs, rhs, .. } => {
+                stack.push(std::mem::replace(lhs.as_mut(), DurNode::Step));
+                stack.push(std::mem::replace(rhs.as_mut(), DurNode::Step));
+            }
+            DurNode::ConstSecs(_) | DurNode::Step | DurNode::Range => {}
+        };
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
         }
     }
 }
@@ -267,12 +295,11 @@ impl DurationExpr {
             Self::Dynamic(node) => {
                 let secs = node.eval_secs(step_ms, range_ms)?;
                 anyhow::ensure!(secs.is_finite(), "duration is NaN or infinite");
-                let ms = (secs * 1000.0).round();
                 anyhow::ensure!(
-                    ms >= i64::MIN as f64 && ms <= i64::MAX as f64,
-                    "duration out of int64 range"
+                    (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs),
+                    "duration out of range"
                 );
-                Ok(ms as i64)
+                Ok((secs * 1000.0) as i64)
             }
         }
     }
@@ -309,6 +336,7 @@ pub struct SubqueryExpr {
     pub step_expr: Option<DurationExpr>,
     pub offset_ms: i64,
     pub offset_expr: Option<DurationExpr>,
+    pub has_offset: bool,
     pub timestamp_ms: Option<i64>,
     pub start_or_end: Option<StartOrEnd>,
 }
@@ -381,6 +409,50 @@ impl Expr {
             Self::Call { func, .. } => lookup_function(func)
                 .map(|f| f.return_type)
                 .unwrap_or(ValueType::Vector),
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Expr> = Vec::new();
+        let push_children = |node: &mut Expr, stack: &mut Vec<Expr>| match node {
+            Expr::Paren(inner, _) | Expr::Unary { expr: inner, .. } => {
+                stack.push(std::mem::replace(
+                    inner.as_mut(),
+                    Expr::NumberLiteral(0.0, 0),
+                ));
+            }
+            Expr::Subquery(sq) => {
+                stack.push(std::mem::replace(
+                    sq.expr.as_mut(),
+                    Expr::NumberLiteral(0.0, 0),
+                ));
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(std::mem::replace(lhs.as_mut(), Expr::NumberLiteral(0.0, 0)));
+                stack.push(std::mem::replace(rhs.as_mut(), Expr::NumberLiteral(0.0, 0)));
+            }
+            Expr::Aggregate { expr, param, .. } => {
+                stack.push(std::mem::replace(
+                    expr.as_mut(),
+                    Expr::NumberLiteral(0.0, 0),
+                ));
+                if let Some(p) = param {
+                    stack.push(std::mem::replace(p.as_mut(), Expr::NumberLiteral(0.0, 0)));
+                }
+            }
+            Expr::Call { args, .. } => {
+                stack.append(args);
+            }
+            Expr::NumberLiteral(_, _)
+            | Expr::StringLiteral(_, _, _)
+            | Expr::VectorSelector(_)
+            | Expr::MatrixSelector(_) => {}
+        };
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
         }
     }
 }
