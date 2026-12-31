@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod codec;
 pub mod delta;
 pub mod history;
+pub mod io_uring;
 pub mod kernel;
 pub mod layout;
 pub mod model;
