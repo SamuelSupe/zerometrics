@@ -499,12 +499,15 @@ impl Wal {
     pub(super) fn flush_due(&self) -> bool {
         self.asynchronous && (0..self.group_count).any(|gid| self.flush_due_group(gid))
     }
-    fn synced_group(&self, g: &mut SegGroup, elapsed: Duration) {
+    fn record_fdatasync(&self, elapsed: Duration) {
         let ns = elapsed.as_nanos() as u64;
         let m = &self.metrics;
         m.journal_fdatasync.observe(ns);
         m.journal_fdatasync_ns.fetch_add(ns, Relaxed);
+    }
+    fn clear_pending_group(&self, g: &mut SegGroup) {
         if self.asynchronous {
+            let m = &self.metrics;
             g.pending_since = None;
             let count = std::mem::take(&mut g.pending_count);
             let bytes = std::mem::take(&mut g.pending_bytes);
@@ -520,6 +523,10 @@ impl Wal {
             }
         }
     }
+    fn synced_group(&self, g: &mut SegGroup, elapsed: Duration) {
+        self.record_fdatasync(elapsed);
+        self.clear_pending_group(g);
+    }
     pub(super) fn flush_pending_group(&self, gid: usize) -> Result<()> {
         if !self.asynchronous {
             return Ok(());
@@ -533,7 +540,7 @@ impl Wal {
         crate::cluster::pause_before(&self.root.path, "ASYNC_FLUSH", 0)?;
         let sync = Tick::now();
         if let Some(active) = &mut g.active {
-            active.file.sync_data()?;
+            zm_core::io_uring::fdatasync_batch(&[&active.file])?;
             if active.needs_dir_sync {
                 snapshot::sync_dir(&g.dir)?;
                 active.needs_dir_sync = false;
@@ -543,8 +550,55 @@ impl Wal {
         Ok(())
     }
     pub(super) fn flush_pending(&self) -> Result<()> {
-        for gid in 0..self.group_count {
-            self.flush_pending_group(gid)?;
+        if !self.asynchronous {
+            return Ok(());
+        }
+        if self.group_count == 1 {
+            return self.flush_pending_group(0);
+        }
+        // Acquire group locks strictly in ascending `gid` order to prevent any lock-order
+        // inversion; retain only groups with pending buffered writes so clean groups stay
+        // unblocked and concurrent `append_group`s cannot slip unsynced writes past the batch.
+        let mut dirty = Vec::new();
+        for group in &self.groups {
+            let guard = group.lock();
+            if guard.pending_count > 0 {
+                dirty.push(guard);
+            }
+        }
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "fault-injection")]
+        crate::cluster::pause_before(&self.root.path, "ASYNC_FLUSH", 0)?;
+
+        let sync = Tick::now();
+        {
+            let files: Vec<&File> = dirty
+                .iter()
+                .filter_map(|g| g.active.as_ref().map(|a| &a.file))
+                .collect();
+            if !files.is_empty() {
+                zm_core::io_uring::fdatasync_batch(&files)?;
+            }
+        }
+        // Deduplicate directory fsyncs across groups (all ShardGroups share `root/wal`).
+        let mut synced_dirs: Vec<PathBuf> = Vec::new();
+        for guard in &mut dirty {
+            let g = &mut **guard;
+            if let Some(active) = &mut g.active
+                && active.needs_dir_sync
+            {
+                if !synced_dirs.iter().any(|dir| dir == &g.dir) {
+                    snapshot::sync_dir(&g.dir)?;
+                    synced_dirs.push(g.dir.clone());
+                }
+                active.needs_dir_sync = false;
+            }
+        }
+        self.record_fdatasync(sync.elapsed());
+        for g in &mut dirty {
+            self.clear_pending_group(g);
         }
         Ok(())
     }
@@ -674,14 +728,16 @@ impl Wal {
             let active = g.ensure_active()?;
             let seg_seq = active.seq;
             let offset = active.len;
-            active.file.write_all(&frame)?;
-            active.len += bytes;
             if !buffered {
-                active.file.sync_data()?;
+                zm_core::io_uring::write_all_and_sync(&active.file, &frame, true)?;
+                active.len += bytes;
                 if active.needs_dir_sync {
                     snapshot::sync_dir(&dir)?;
                     active.needs_dir_sync = false;
                 }
+            } else {
+                active.file.write_all(&frame)?;
+                active.len += bytes;
             }
             (seg_seq, offset)
         };
@@ -897,6 +953,302 @@ impl Wal {
             self.track_prefix(s, has.then_some(image.index));
         }
         self.retired.lock().extend(pending);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::io_test;
+    use crate::tenant::auth::Action;
+    use zm_core::io_uring::{self, IoEngine};
+
+    fn test_wal(root_dir: &Path, asynchronous: bool, group_count: usize) -> Result<Wal> {
+        let wal_dir = root_dir.join("wal");
+        fs::create_dir_all(&wal_dir)?;
+        let db = Database::create(root_dir.join("WAL.redb"))?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root_dir.join("LOCK"))?;
+        let mut groups = Vec::with_capacity(group_count);
+        for gid in 0..group_count {
+            groups.push(Mutex::new(SegGroup::open(
+                wal_dir.clone(),
+                gid,
+                &BTreeMap::new(),
+            )?));
+        }
+        Ok(Wal {
+            db,
+            grouped: true,
+            asynchronous,
+            group_count,
+            groups,
+            cut_indices: Mutex::default(),
+            trimming: Mutex::default(),
+            root: Root {
+                _lock: lock,
+                path: root_dir.to_path_buf(),
+                identity: Vec::new(),
+            },
+            volume: Id(1, 1),
+            origin: Mutex::default(),
+            retired: Mutex::default(),
+            metrics: Arc::new(Metrics::default()),
+        })
+    }
+
+    fn sample_entry(slot: Shard, index: u64) -> Entry {
+        let tenant: TenantId = "41".parse().unwrap();
+        let grant = Grant {
+            ingress: 1,
+            actor: [0x11; 32],
+            delegate: None,
+            tenant,
+            auth_epoch: 1,
+            policy_version: 1,
+            dictionary: 1,
+            request: [0x22; 16],
+            until: 99_999,
+            action: Action::Write,
+        };
+        let chunk = wire::Chunk {
+            tenant,
+            dictionary: 1,
+            shard: slot,
+            id: Id(77, index),
+            sequence: 0,
+            logical: 64,
+            digest: [0x33; 32],
+            payload: (0..64u8)
+                .map(|b| b.wrapping_add(slot as u8).wrapping_add(index as u8))
+                .collect(),
+        };
+        Entry {
+            slot,
+            index,
+            bytes: 0,
+            command: Command::Indexed {
+                write: crate::cluster::wire::Write {
+                    grant,
+                    chunk,
+                    handoff: None,
+                    received: 1_000 + index as i64,
+                    epoch: 2,
+                    policy: 1,
+                },
+                at: 1_000 + index as i64,
+            },
+        }
+    }
+
+    #[test]
+    fn append_group_sync_uses_io_uring_and_replays_identically_across_engines() -> Result<()> {
+        let _lock = io_test::lock();
+        let mut segment_bytes_by_engine: Vec<(IoEngine, Vec<u8>)> = Vec::new();
+        let mut replayed_by_engine: Vec<(IoEngine, Vec<Vec<u8>>)> = Vec::new();
+
+        for &engine in io_test::engines() {
+            let _guard = io_test::EngineGuard::set(engine).map_err(anyhow::Error::msg)?;
+            let dir = tempfile::tempdir()?;
+            let wal = test_wal(dir.path(), false, 2)?;
+
+            let before = io_uring::metrics();
+            // Issue 4 synchronous (`!buffered`) appends touching slots 0 and 2 (both in group 0).
+            for batch in 0..4u64 {
+                let mut entries = vec![
+                    sample_entry(0, batch * 2 + 1),
+                    sample_entry(0, batch * 2 + 2),
+                    sample_entry(2, batch + 1),
+                ];
+                wal.append_group(0, &mut entries)?;
+                assert!(entries.iter().map(|e| e.bytes).sum::<u64>() > 0);
+            }
+            let after = io_uring::metrics();
+
+            if engine == IoEngine::Uring {
+                assert!(io_uring::is_active());
+                let write_ops = after.write_ops - before.write_ops;
+                let fsync_ops = after.fsync_ops - before.fsync_ops;
+                let submissions = after.submissions - before.submissions;
+                let enters = after.enters - before.enters;
+                assert!(write_ops >= 4, "expected >= 4 write_ops, got {write_ops}");
+                assert!(fsync_ops >= 4, "expected >= 4 fsync_ops, got {fsync_ops}");
+                assert!(
+                    submissions >= enters && submissions - enters >= 4,
+                    "expected linked write+fdatasync to save >= 4 enters (submissions={submissions}, enters={enters})"
+                );
+            } else {
+                assert!(!io_uring::is_active());
+            }
+
+            // Directory sync must have been cleared on the first durable append.
+            {
+                let g = wal.groups[0].lock();
+                let active = g.active.as_ref().context("missing active segment")?;
+                assert!(!active.needs_dir_sync);
+                assert_eq!(g.pending_count, 0);
+            }
+
+            let seg_path = dir.path().join("wal").join(segments::seg_filename(0, 1));
+            let raw_segment = fs::read(&seg_path)?;
+            assert!(!raw_segment.is_empty());
+            segment_bytes_by_engine.push((engine, raw_segment));
+
+            // Reopen fresh from disk and replay all entries under the active engine.
+            let reopened = SegGroup::open(dir.path().join("wal"), 0, &BTreeMap::new())?;
+            let mut decoded = Vec::new();
+            let b0 = reopened.replay(0, 0, 8, |cmd| {
+                decoded.push(wire::encode(&cmd)?);
+                Ok(())
+            })?;
+            let b2 = reopened.replay(2, 0, 4, |cmd| {
+                decoded.push(wire::encode(&cmd)?);
+                Ok(())
+            })?;
+            assert!(b0 > 0 && b2 > 0);
+            assert_eq!(decoded.len(), 12);
+            replayed_by_engine.push((engine, decoded));
+        }
+
+        if segment_bytes_by_engine.len() == 2 {
+            assert_eq!(
+                segment_bytes_by_engine[0].1, segment_bytes_by_engine[1].1,
+                "WAL segment bytes must be bit-exact between Uring and Posix"
+            );
+            assert_eq!(
+                replayed_by_engine[0].1, replayed_by_engine[1].1,
+                "WAL replay output must match identically between Uring and Posix"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flush_pending_batches_multi_group_fdatasync_and_updates_metrics() -> Result<()> {
+        let _lock = io_test::lock();
+        let mut segment_snapshots: Vec<(IoEngine, Vec<Vec<u8>>)> = Vec::new();
+
+        for &engine in io_test::engines() {
+            let _guard = io_test::EngineGuard::set(engine).map_err(anyhow::Error::msg)?;
+            let dir = tempfile::tempdir()?;
+            let group_count = 4usize;
+            let wal = test_wal(dir.path(), true, group_count)?;
+
+            // Buffer pure sample writes into all 4 groups (slots 0, 1, 2, 3 -> groups 0, 1, 2, 3).
+            for gid in 0..group_count {
+                let slot = gid as Shard;
+                let mut entries = vec![sample_entry(slot, 1), sample_entry(slot, 2)];
+                wal.append_group(gid, &mut entries)?;
+            }
+
+            let expected_entries = (group_count * 2) as u64;
+            assert_eq!(wal.metrics.journal_pending.load(Relaxed), expected_entries);
+            assert_eq!(wal.metrics.journal_flushed.load(Relaxed), 0);
+            assert!(wal.metrics.journal_pending_bytes.load(Relaxed) > 0);
+            assert!(wal.metrics.journal_pending_since.load(Relaxed) > 0);
+            for group in &wal.groups {
+                let g = group.lock();
+                assert_eq!(g.pending_count, 2);
+                assert!(g.pending_bytes > 0);
+                assert!(g.pending_since.is_some());
+                assert!(g.active.as_ref().is_some_and(|a| a.needs_dir_sync));
+            }
+
+            let before = io_uring::metrics();
+            wal.flush_pending()?;
+            let after = io_uring::metrics();
+
+            if engine == IoEngine::Uring {
+                let fsync_ops = after.fsync_ops - before.fsync_ops;
+                let submissions = after.submissions - before.submissions;
+                let enters = after.enters - before.enters;
+                assert!(
+                    fsync_ops >= group_count as u64,
+                    "expected >= {group_count} fsync_ops, got {fsync_ops}"
+                );
+                assert!(
+                    submissions >= group_count as u64
+                        && submissions >= enters
+                        && submissions - enters >= (group_count as u64 - 1),
+                    "expected 4-group flush_pending to batch into 1 io_uring_enter (submissions={submissions}, enters={enters})"
+                );
+            }
+
+            // All 4 groups must be marked flushed and clean.
+            assert_eq!(wal.metrics.journal_pending.load(Relaxed), 0);
+            assert_eq!(wal.metrics.journal_pending_bytes.load(Relaxed), 0);
+            assert_eq!(wal.metrics.journal_pending_since.load(Relaxed), 0);
+            assert_eq!(wal.metrics.journal_flushed.load(Relaxed), expected_entries);
+            assert!(wal.metrics.journal_fdatasync_ns.load(Relaxed) > 0);
+            for group in &wal.groups {
+                let g = group.lock();
+                assert_eq!(g.pending_count, 0);
+                assert_eq!(g.pending_bytes, 0);
+                assert!(g.pending_since.is_none());
+                assert!(g.active.as_ref().is_some_and(|a| !a.needs_dir_sync));
+            }
+
+            // Calling flush_pending again when clean must be a zero-op no-op.
+            let clean_before = io_uring::metrics();
+            wal.flush_pending()?;
+            let clean_after = io_uring::metrics();
+            assert_eq!(wal.metrics.journal_flushed.load(Relaxed), expected_entries);
+            if engine == IoEngine::Uring {
+                assert_eq!(clean_after.fsync_ops - clean_before.fsync_ops, 0);
+            }
+
+            // Partial dirty batch: write only to groups 1 and 3, verify only 2 fdatasyncs run.
+            for gid in [1usize, 3usize] {
+                let mut entries = vec![sample_entry(gid as Shard, 3)];
+                wal.append_group(gid, &mut entries)?;
+            }
+            assert_eq!(wal.metrics.journal_pending.load(Relaxed), 2);
+            let partial_before = io_uring::metrics();
+            wal.flush_pending()?;
+            let partial_after = io_uring::metrics();
+            if engine == IoEngine::Uring {
+                let fsync_ops = partial_after.fsync_ops - partial_before.fsync_ops;
+                let submissions = partial_after.submissions - partial_before.submissions;
+                let enters = partial_after.enters - partial_before.enters;
+                assert!(fsync_ops >= 2, "expected >= 2 fsync_ops, got {fsync_ops}");
+                assert!(
+                    submissions >= enters && submissions - enters >= 1,
+                    "expected 2 dirty groups to batch in 1 enter (submissions={submissions}, enters={enters})"
+                );
+            }
+            assert_eq!(wal.metrics.journal_pending.load(Relaxed), 0);
+            assert_eq!(
+                wal.metrics.journal_flushed.load(Relaxed),
+                expected_entries + 2
+            );
+
+            // Capture raw segment bytes across all 4 groups and verify replay after reopen.
+            let mut segs = Vec::with_capacity(group_count);
+            for gid in 0..group_count {
+                let seg_path = dir.path().join("wal").join(segments::seg_filename(gid, 1));
+                segs.push(fs::read(&seg_path)?);
+                let reopened = SegGroup::open(dir.path().join("wal"), gid, &BTreeMap::new())?;
+                let expected_last = if gid == 1 || gid == 3 { 3 } else { 2 };
+                let mut count = 0u64;
+                reopened.replay(gid as Shard, 0, expected_last, |_| {
+                    count += 1;
+                    Ok(())
+                })?;
+                assert_eq!(count, expected_last);
+            }
+            segment_snapshots.push((engine, segs));
+        }
+
+        if segment_snapshots.len() == 2 {
+            assert_eq!(
+                segment_snapshots[0].1, segment_snapshots[1].1,
+                "multi-group async WAL segments must be bit-exact between Uring and Posix"
+            );
+        }
         Ok(())
     }
 }

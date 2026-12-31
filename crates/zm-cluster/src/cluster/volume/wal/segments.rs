@@ -9,6 +9,8 @@ const FRAME_HEADER_LEN: usize = 16;
 const FLAG_LZ4: u8 = 1;
 const MAX_SEGMENT_BYTES: u64 = 32 << 20;
 const MAX_FRAME_PAYLOAD: usize = 512 << 20;
+const REPLAY_BATCH_FRAMES: usize = 32;
+const REPLAY_BATCH_BYTES: usize = 4 << 20;
 pub(super) const MAX_BUNDLE: usize = 128;
 
 #[derive(Serialize, Deserialize)]
@@ -435,44 +437,90 @@ impl SegGroup {
         let mut current = from;
         let mut bytes = 0u64;
         let mut open_seg: Option<(u64, File)> = None;
-        let mut buf = Vec::new();
-        for (&last, &loc) in idx.range((from + 1)..=to) {
-            ensure!(
-                loc.first_index == current + 1
-                    && last == loc.last_index
-                    && last > current
-                    && last - current <= MAX_BUNDLE as u64,
-                "WAL sequence gap"
-            );
-            if open_seg.as_ref().is_none_or(|(s, _)| *s != loc.seg_seq) {
-                let f = File::open(self.dir.join(seg_filename(self.gid, loc.seg_seq)))?;
-                open_seg = Some((loc.seg_seq, f));
-            }
-            let (_, file) = open_seg
-                .as_mut()
-                .context("missing WAL segment file handle")?;
-            file.seek(SeekFrom::Start(loc.offset))?;
-            buf.resize(loc.frame_len as usize, 0);
-            file.read_exact(&mut buf)?;
-            let records = decode_frame(&buf)?;
-            let mut matched = false;
-            for rec in records {
-                if rec.slot == slot && rec.last_index == last {
-                    ensure!(
-                        rec.first_index == current + 1
-                            && rec.commands.len() as u64 == last - current,
-                        "invalid WAL bundle"
-                    );
-                    for cmd in rec.commands {
-                        apply(cmd)?;
-                    }
-                    matched = true;
+        let mut slab = Vec::new();
+        let mut iter = idx.range((from + 1)..=to).peekable();
+        let mut batch: Vec<(u64, RecordLoc)> = Vec::with_capacity(REPLAY_BATCH_FRAMES);
+
+        while let Some(&(_, &first_loc)) = iter.peek() {
+            batch.clear();
+            let seg_seq = first_loc.seg_seq;
+            let mut batch_bytes = 0usize;
+            let mut expected = current;
+
+            while let Some(&(&last, &loc)) = iter.peek() {
+                if !batch.is_empty() && loc.seg_seq != seg_seq {
                     break;
                 }
+                let flen = loc.frame_len as usize;
+                if !batch.is_empty()
+                    && (batch.len() >= REPLAY_BATCH_FRAMES
+                        || batch_bytes.saturating_add(flen) > REPLAY_BATCH_BYTES)
+                {
+                    break;
+                }
+                ensure!(
+                    expected.checked_add(1) == Some(loc.first_index)
+                        && last == loc.last_index
+                        && last > expected
+                        && last - expected <= MAX_BUNDLE as u64,
+                    "WAL sequence gap"
+                );
+                iter.next();
+                expected = last;
+                batch_bytes = batch_bytes
+                    .checked_add(flen)
+                    .context("WAL replay batch size overflow")?;
+                batch.push((last, loc));
             }
-            ensure!(matched, "missing WAL record for slot");
-            current = last;
-            bytes += loc.frame_len as u64;
+
+            if open_seg.as_ref().is_none_or(|(s, _)| *s != seg_seq) {
+                let f = File::open(self.dir.join(seg_filename(self.gid, seg_seq)))?;
+                open_seg = Some((seg_seq, f));
+            }
+            let (_, file) = open_seg
+                .as_ref()
+                .context("missing WAL segment file handle")?;
+
+            slab.resize(batch_bytes, 0);
+            {
+                let mut spans = Vec::with_capacity(batch.len());
+                let mut rest = slab.as_mut_slice();
+                for &(_, loc) in &batch {
+                    let (chunk, tail) = rest.split_at_mut(loc.frame_len as usize);
+                    spans.push(zm_core::io_uring::ReadSpan {
+                        offset: loc.offset,
+                        buf: chunk,
+                    });
+                    rest = tail;
+                }
+                zm_core::io_uring::read_batch(file, &mut spans)?;
+            }
+
+            let mut cursor = 0usize;
+            for &(last, loc) in &batch {
+                let flen = loc.frame_len as usize;
+                let frame = &slab[cursor..cursor + flen];
+                cursor += flen;
+                let records = decode_frame(frame)?;
+                let mut matched = false;
+                for rec in records {
+                    if rec.slot == slot && rec.last_index == last {
+                        ensure!(
+                            rec.first_index == current + 1
+                                && rec.commands.len() as u64 == last - current,
+                            "invalid WAL bundle"
+                        );
+                        for cmd in rec.commands {
+                            apply(cmd)?;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                ensure!(matched, "missing WAL record for slot");
+                current = last;
+                bytes += loc.frame_len as u64;
+            }
         }
         ensure!(current == to, "incomplete WAL tail");
         Ok(bytes)
@@ -669,6 +717,64 @@ mod tests {
 
         // Checkpoint ahead of WAL (`from > to`) must error on replay.
         assert!(g.replay(0, 5, 2, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_batches_multiple_frames_with_io_uring_and_matches_posix() -> Result<()> {
+        let _lock = crate::cluster::io_test::lock();
+        let dir = tempfile::tempdir()?;
+        let wal_dir = dir.path().join("wal");
+        fs::create_dir_all(&wal_dir)?;
+
+        // Write 10 separate frames into a single segment so replay issues a multi-span read_batch.
+        let mut g = SegGroup::open(wal_dir.clone(), 0, &BTreeMap::new())?;
+        for seq in 1..=10u64 {
+            let recs = vec![WalRecord {
+                slot: 0,
+                first_index: seq,
+                last_index: seq,
+                commands: vec![Command::Maintenance {
+                    tenant: "9".parse().unwrap(),
+                    at: seq as i64 * 10,
+                    expiry_limit: 500,
+                }],
+            }];
+            let frame = encode_frame(&recs)?;
+            let active = g.ensure_active()?;
+            active.file.write_all(&frame)?;
+            active.len += frame.len() as u64;
+        }
+        g.seal_active()?;
+
+        let reopened = SegGroup::open(wal_dir, 0, &BTreeMap::new())?;
+        let mut results = Vec::new();
+        for &engine in crate::cluster::io_test::engines() {
+            let _guard =
+                crate::cluster::io_test::EngineGuard::set(engine).map_err(anyhow::Error::msg)?;
+            let before = zm_core::io_uring::metrics();
+            let mut decoded = Vec::new();
+            let bytes = reopened.replay(0, 0, 10, |cmd| {
+                decoded.push(wire::encode(&cmd)?);
+                Ok(())
+            })?;
+            let after = zm_core::io_uring::metrics();
+            assert_eq!(decoded.len(), 10);
+            if engine == zm_core::io_uring::IoEngine::Uring {
+                let read_ops = after.read_ops - before.read_ops;
+                let submissions = after.submissions - before.submissions;
+                let enters = after.enters - before.enters;
+                assert!(read_ops >= 10, "expected >= 10 read_ops, got {read_ops}");
+                assert!(
+                    submissions >= enters && submissions - enters >= 9,
+                    "expected 10 frames in 1 read_batch enter (submissions={submissions}, enters={enters})"
+                );
+            }
+            results.push((bytes, decoded));
+        }
+        if results.len() == 2 {
+            assert_eq!(results[0], results[1]);
+        }
         Ok(())
     }
 }

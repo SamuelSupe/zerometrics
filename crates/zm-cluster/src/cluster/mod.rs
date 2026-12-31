@@ -238,3 +238,41 @@ impl Gateway {
         unreachable!()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod io_test {
+    use parking_lot::{Mutex, MutexGuard};
+    use zm_core::io_uring::{self, IoEngine};
+
+    static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        ENGINE_LOCK.lock()
+    }
+
+    pub(crate) struct EngineGuard {
+        prev: IoEngine,
+    }
+
+    impl EngineGuard {
+        pub(crate) fn set(engine: IoEngine) -> Result<Self, String> {
+            let prev = io_uring::mode();
+            io_uring::configure(engine)?;
+            Ok(Self { prev })
+        }
+    }
+
+    impl Drop for EngineGuard {
+        fn drop(&mut self) {
+            let _ = io_uring::configure(self.prev);
+        }
+    }
+
+    pub(crate) fn engines() -> &'static [IoEngine] {
+        if cfg!(target_os = "linux") {
+            &[IoEngine::Uring, IoEngine::Posix]
+        } else {
+            &[IoEngine::Posix]
+        }
+    }
+}

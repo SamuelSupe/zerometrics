@@ -235,11 +235,10 @@ impl Transfers {
         }
         if offset == n && !block.is_empty() {
             f.seek(SeekFrom::Start(n))?;
-            f.write_all(&block)?;
+            // A returned offset is a durable resume point. Link write + fdatasync
+            // in one io_uring_enter; full SHA-256 is still verified before install.
+            zm_core::io_uring::write_all_and_sync(&f, &block, true)?;
             n += block.len() as u64;
-            // A returned offset is a durable resume point. The complete
-            // SHA-256 is still mandatory before installation.
-            f.sync_data()?;
             if offset == 0 {
                 snapshot::sync_dir(&self.root)?;
             }
