@@ -49,8 +49,10 @@ impl Lane {
     /// Finish its publish/verify protocol and defer the next turn instead
     /// of endlessly rejecting the same object or sleeping in a node permit.
     pub fn debit(&self, bytes: u64) {
-        if let Some(rate) = self.rate {
-            let duration = Duration::from_secs_f64(bytes as f64 / rate as f64);
+        if let Some(rate) = self.rate
+            && rate > 0
+            && let Ok(duration) = Duration::try_from_secs_f64(bytes as f64 / rate as f64)
+        {
             let mut next = self.next.lock();
             let start = (*next).max(Instant::now());
             *next = start + duration;

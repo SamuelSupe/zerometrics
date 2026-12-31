@@ -93,7 +93,7 @@ impl Target {
                 binding: b.name().into(),
                 binding_version: b.record.binding_version,
                 generation: self.generation,
-                upload: upload[..16].try_into().unwrap(),
+                upload: upload[..16].try_into()?,
                 first: end,
                 last: end,
                 step,
@@ -174,7 +174,10 @@ impl Bundle {
                 && count.is_power_of_two(),
             "restore requires a fresh tenant and matching tier semantics"
         );
-        let stage = Stage::begin(self.dir.parent().unwrap(), target.id())?;
+        let stage = Stage::begin(
+            self.dir.parent().context("missing backup directory")?,
+            target.id(),
+        )?;
         let mut outputs = Vec::new();
         let mut sources = Vec::new();
         let mut meta = None;
@@ -222,7 +225,10 @@ impl Bundle {
             write_frame(
                 &mut file,
                 &Frame::Start(Header {
-                    identity: cfg.identity.clone().unwrap(),
+                    identity: cfg
+                        .identity
+                        .clone()
+                        .context("missing restore target identity")?,
                     replicated,
                     policy: cfg.policy_version,
                     metadata: metadata.clone(),
@@ -252,17 +258,31 @@ impl Bundle {
                 let mut batches = BTreeMap::<u32, Vec<Series>>::new();
                 for row in rows {
                     model::check_key(&row.key)?;
-                    ensure!(
+                    let expected_source = if self.root.version == 3 {
                         routing::shard_for_layout(
                             self.root.record.id(),
                             &row.key,
                             self.root.shards.len() as u32,
                             &mut scratch,
-                            if self.root.version == 3 { 2 } else { 4 }
-                        ) == index as u32,
-                        "misrouted source series"
+                            2,
+                        )
+                    } else {
+                        routing::group_shard(
+                            self.root.record.id(),
+                            &row.key,
+                            self.root.shards.len() as u32,
+                            &mut scratch,
+                            self.root.record.tenant.ha.as_ref(),
+                        )
+                    };
+                    ensure!(expected_source == index as u32, "misrouted source series");
+                    let shard = routing::group_shard(
+                        target.id(),
+                        &row.key,
+                        count,
+                        &mut scratch,
+                        target.tenant.ha.as_ref(),
                     );
-                    let shard = routing::shard(target.id(), &row.key, count, &mut scratch);
                     let out = &mut outputs[shard as usize];
                     remap.push((
                         shard,
@@ -415,10 +435,10 @@ pub fn install_scoped(
     let mut next = None;
     let mut raw = None;
     let mut scratch = Vec::new();
-    let prefix = segment::generate(dst, "prefix-restore.zms".into(), 0, |boundary| {
+    let prefix = segment::generate(dst, "prefix-0.zms".into(), 0, |boundary| {
         raw = Some(segment::generate(
             dst,
-            "retained-restore.zms".into(),
+            "retained-0.zms".into(),
             0,
             |builder| {
                 loop {
@@ -453,7 +473,7 @@ pub fn install_scoped(
                         if !row.points.is_empty() {
                             ensure!(
                                 row.points.windows(2).all(|p| p[0].ts < p[1].ts)
-                                    && row.points.last().unwrap().ts == row.last.ts,
+                                    && row.points.last().is_some_and(|p| p.ts == row.last.ts),
                                 "invalid restored chronology"
                             );
                             let refs = row.points.iter().map(Point::as_ref).collect::<Vec<_>>();
@@ -481,7 +501,7 @@ pub fn install_scoped(
     } else {
         fs::remove_file(dst.join(prefix.file))?;
     }
-    let raw = raw.unwrap();
+    let raw = raw.context("missing restored raw segment")?;
     m.count = raw.count;
     if raw.count > 0 {
         m.parts.push(raw);
@@ -524,7 +544,7 @@ pub fn install_scoped(
                     part += 1;
                     files.push(segment::generate(
                         dst,
-                        format!("tier-restore-{part:x}.zms"),
+                        format!("tier-0-{part:x}.zms"),
                         0,
                         |out| {
                             for col in columns {
@@ -588,4 +608,139 @@ pub fn install_scoped(
         orders,
         sealed: m.book.sealed_before,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        model::{Batch, NAME, SampleRef},
+        storage::replica::{NoopWindows, Replica, Shared},
+        tenant::{Ha, Platform, Tenant},
+    };
+
+    #[test]
+    fn multishard_ha_bundle_plan_and_install_reshards_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src_id: TenantId = "101".parse().unwrap();
+        let dst_id: TenantId = "202".parse().unwrap();
+        let ha = Ha::default();
+        let make_record = |id: TenantId, name: &str| {
+            let mut r = Record::new(
+                Tenant {
+                    ha: Some(ha.clone()),
+                    id,
+                    name: name.into(),
+                    state: crate::tenant::State::Active,
+                    placement_id: String::new(),
+                    storage_binding: None,
+                    storage_binding_version: None,
+                    retention_hold: false,
+                    quotas: Default::default(),
+                    policy: Default::default(),
+                },
+                0,
+            );
+            r.tenant.policy.backfill_window = std::time::Duration::from_secs(7200);
+            r
+        };
+        let src_record = make_record(src_id, "src");
+        let dst_record = make_record(dst_id, "dst");
+        let base = Config {
+            cluster_id: "test-cluster".into(),
+            platform: Platform::default(),
+            ..Default::default()
+        };
+
+        let src_shards = 4u32;
+        let pool = Pool::new(&base.platform, &base.cluster_id, dir.path());
+        let shared = Shared::new(1, pool.clone(), Arc::new(NoopWindows));
+        let backup_root = dir.path().join("backups");
+        let stage = Stage::begin(&backup_root, src_id)?;
+
+        // Populate 4 source shards using production HA routing (ROUTING_VERSION = 5).
+        let mut expected_series = std::collections::BTreeMap::<Vec<u8>, Vec<(i64, u64)>>::new();
+        let mut per_shard: Vec<Batch> = (0..src_shards).map(|_| Batch::default()).collect();
+        let mut scratch = Vec::new();
+        for host in 0..24u32 {
+            for replica in ["a", "b"] {
+                let mut labels = [
+                    (NAME, "http_requests_total"),
+                    ("cluster", "prod"),
+                    ("host", &format!("h{host}")),
+                    ("__replica__", replica),
+                ];
+                let mut key_bytes = Vec::new();
+                model::encode_key(&mut labels, &mut key_bytes)?;
+                let shard =
+                    routing::group_shard(src_id, &key_bytes, src_shards, &mut scratch, Some(&ha));
+                let b = &mut per_shard[shard as usize];
+                let k = b.canonical_key(&key_bytes)?;
+                let ts = 10_000 + i64::from(host) * 100;
+                let val = (host as f64) + if replica == "a" { 0.25 } else { 0.75 };
+                b.push(k, SampleRef::float(ts, val))?;
+                expected_series.insert(key_bytes, vec![(ts, val.to_bits())]);
+            }
+        }
+        for shard in 0..src_shards {
+            let mut cfg = src_record.engine(&base, shard, src_shards);
+            cfg.cluster_ha = Some(ha.clone());
+            let shard_dir = dir.path().join(format!("src-{shard}"));
+            let mut rep = Replica::open(cfg, &shared, &shard_dir, true)?;
+            if !per_shard[shard as usize].is_empty() {
+                rep.commit(std::mem::take(&mut per_shard[shard as usize]), 20_000)?;
+                rep.freeze().seal(0)?;
+            }
+            let file = File::create_new(Bundle::part(stage.path(), shard))?;
+            rep.snapshot(20_000).export_tenant(file, None, || true)?;
+        }
+
+        let key = Bundle::finish(
+            stage,
+            base.cluster_id.clone(),
+            src_record,
+            20_000,
+            src_shards,
+            true,
+        )?;
+        let bundle = Bundle::open(&backup_root, &key, src_id)?;
+
+        // Plan & install into a different shard count (4 -> 8) with HA enabled.
+        let dst_shards = 8u32;
+        let plan = bundle.plan(&dst_record, &base, dst_shards, true, &pool, || true)?;
+        let mut restored_series = std::collections::BTreeMap::<Vec<u8>, Vec<(i64, u64)>>::new();
+        for shard in 0..dst_shards {
+            let mut cfg = dst_record.engine(&base, shard, dst_shards);
+            cfg.cluster_ha = Some(ha.clone());
+            let dst_dir = dir.path().join(format!("dst-{shard}"));
+            fs::create_dir_all(&dst_dir)?;
+            install(
+                &plan.path(shard),
+                &plan.parts[shard as usize],
+                &cfg,
+                &dst_dir,
+                true,
+                true,
+            )?;
+            let rep = Replica::open(cfg, &shared, &dst_dir, true)?;
+            let snap = rep.snapshot(20_000);
+            let ids: Vec<u32> = (0..snap.series_count() as u32).collect();
+            let keys = snap.keys(&ids);
+            let rows = snap.raw(&ids, i64::MIN, i64::MAX)?;
+            for (k, pts) in keys.into_iter().zip(rows) {
+                restored_series.insert(k, pts.into_iter().map(|p| (p.ts, p.bits)).collect());
+            }
+            // Verify restored segment filenames are clean hex (reclaimable by checkpoint::cleanup).
+            for entry in fs::read_dir(&dst_dir)? {
+                let name = entry?.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".zms") {
+                    assert!(!s.contains("restore"), "unexpected non-hex segment {s}");
+                }
+            }
+        }
+        assert_eq!(restored_series, expected_series);
+        Ok(())
+    }
 }

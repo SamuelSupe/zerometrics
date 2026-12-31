@@ -80,7 +80,7 @@ impl Head {
         let page_idx = id / LINK_PAGE;
         let off = id % LINK_PAGE;
         let mut prev = self.link_page_mut(page_idx)[off];
-        debug_assert!(self.len < MASK as usize);
+        assert!(self.len < MASK as usize, "head row capacity exceeded");
         if late {
             self.late += 1;
             prev |= LATE;
@@ -122,6 +122,9 @@ impl Head {
         mut latest: &mut [Last],
     ) {
         assert_eq!(words.len(), latest.len());
+        if words.is_empty() {
+            return;
+        }
         let recent = Last {
             ts,
             ..Last::default()
@@ -180,7 +183,7 @@ impl Head {
         hi: i64,
         mut accept: impl FnMut(SampleRef<'a>, bool) -> bool,
     ) {
-        if lo > self.max || hi < self.min {
+        if lo > hi || lo > self.max || hi < self.min {
             return;
         }
         let id = id as usize;
@@ -297,5 +300,18 @@ mod tests {
             assert_eq!(out[0].ts, 2000);
             assert_eq!(out[0].bits, (i as f64).to_bits());
         }
+    }
+
+    #[test]
+    fn empty_append_run_and_inverted_query_range_keep_invariants() {
+        let mut head = Head::new();
+        head.append_run(0, 1234, &[], &mut []);
+        assert!(head.is_empty());
+        assert_eq!((head.min, head.max), (i64::MAX, i64::MIN));
+        head.append(0, SampleRef::float(500, 1.0), false);
+        assert!(!head.has_point_in(0, head.len(), 600, 400));
+        let mut out = Vec::new();
+        head.collect(0, head.len(), 600, 400, &mut out);
+        assert!(out.is_empty());
     }
 }

@@ -290,7 +290,7 @@ struct Header<'a> {
     data: &'a [u8],
 }
 
-fn header(mut data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
+fn parse_prefix(mut data: &[u8]) -> Result<(u8, usize, i64, &[u8])> {
     ensure!(!data.is_empty(), "empty encoded block");
     let flags = data[0];
     data = &data[1..];
@@ -300,10 +300,50 @@ fn header(mut data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
         "invalid block header"
     );
     let first = le_u64(data) as i64;
+    Ok((flags, n, first, &data[8..]))
+}
+
+#[inline]
+fn validate_stride(first: i64, n: usize, stride: u64) -> Result<i64> {
+    ensure!(stride != 0, "invalid timestamp stride");
+    let last = first as i128 + (n - 1) as i128 * stride as i128;
+    ensure!(last <= i64::MAX as i128, "invalid timestamp stride");
+    Ok(last as i64)
+}
+
+#[inline]
+fn regular_bounds(
+    first: i64,
+    stride: u64,
+    n: usize,
+    lo: i64,
+    hi: i64,
+    last_only: bool,
+) -> (usize, usize) {
+    let mut begin = if lo <= first {
+        0
+    } else if stride == 0 {
+        n
+    } else {
+        (lo.wrapping_sub(first) as u64).div_ceil(stride) as usize
+    };
+    let end = (hi.wrapping_sub(first) as u64)
+        .checked_div(stride)
+        .map_or(1, |i| (i.saturating_add(1) as usize).min(n));
+    if last_only {
+        begin = begin.max(end.saturating_sub(1));
+    }
+    (begin, end)
+}
+
+fn header(data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
+    if lo > hi {
+        return Ok(None);
+    }
+    let (flags, n, first, mut data) = parse_prefix(data)?;
     if first > hi {
         return Ok(None);
     }
-    data = &data[8..];
     let stamps = data;
     let mut stride = 0;
     if flags & IRREGULAR != 0 {
@@ -312,11 +352,8 @@ fn header(mut data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
         }
     } else if n > 1 {
         stride = read_var(&mut data)?;
-        ensure!(
-            stride != 0 && (first as i128 + (n - 1) as i128 * stride as i128) <= i64::MAX as i128,
-            "invalid timestamp stride"
-        );
-        if first.wrapping_add((stride as i64).wrapping_mul((n - 1) as i64)) < lo {
+        let last = validate_stride(first, n, stride)?;
+        if last < lo {
             return Ok(None);
         }
     }
@@ -464,24 +501,12 @@ impl StampSpan {
 }
 
 /// Extract only the timestamps from an encoded column (skips all float/XOR/detail decoding).
-pub(super) fn read_stamps(mut data: &[u8]) -> Result<StampSpan> {
-    ensure!(!data.is_empty(), "empty encoded block");
-    let flags = data[0];
-    data = &data[1..];
-    let n = read_var(&mut data)? as usize;
-    ensure!(
-        n > 0 && n <= MAX_BLOCK_POINTS && data.len() >= 16 && flags <= AFFINE,
-        "invalid block header"
-    );
-    let first = le_u64(data) as i64;
-    data = &data[8..];
+pub(super) fn read_stamps(data: &[u8]) -> Result<StampSpan> {
+    let (flags, n, first, mut data) = parse_prefix(data)?;
     if flags & IRREGULAR == 0 {
         let stride = if n > 1 {
             let s = read_var(&mut data)?;
-            ensure!(
-                s != 0 && (first as i128 + (n - 1) as i128 * s as i128) <= i64::MAX as i128,
-                "invalid timestamp stride"
-            );
+            validate_stride(first, n, s)?;
             s
         } else {
             0
@@ -506,19 +531,11 @@ pub(super) fn read_stamps(mut data: &[u8]) -> Result<StampSpan> {
 }
 
 /// Zero-allocation check for at least one sample in `[lo, hi]` without decoding values/details.
-pub(super) fn has_point_in(mut data: &[u8], lo: i64, hi: i64) -> Result<bool> {
+pub(super) fn has_point_in(data: &[u8], lo: i64, hi: i64) -> Result<bool> {
     if lo > hi {
         return Ok(false);
     }
-    ensure!(!data.is_empty(), "empty encoded block");
-    let flags = data[0];
-    data = &data[1..];
-    let n = read_var(&mut data)? as usize;
-    ensure!(
-        n > 0 && n <= MAX_BLOCK_POINTS && data.len() >= 16 && flags <= AFFINE,
-        "invalid block header"
-    );
-    let first = le_u64(data) as i64;
+    let (flags, n, first, mut data) = parse_prefix(data)?;
     if first > hi {
         return Ok(false);
     }
@@ -528,13 +545,9 @@ pub(super) fn has_point_in(mut data: &[u8], lo: i64, hi: i64) -> Result<bool> {
     if n == 1 {
         return Ok(false);
     }
-    data = &data[8..];
     if flags & IRREGULAR == 0 {
         let stride = read_var(&mut data)?;
-        ensure!(
-            stride != 0 && (first as i128 + (n - 1) as i128 * stride as i128) <= i64::MAX as i128,
-            "invalid timestamp stride"
-        );
+        validate_stride(first, n, stride)?;
         let delta = (lo as i128 - first as i128) as u128;
         let i = delta.div_ceil(stride as u128);
         if i >= n as u128 {
@@ -575,19 +588,7 @@ fn decode_body<T: Value>(
     let mut bits = le_u64(data);
     data = &data[8..];
     if flags == AFFINE || flags & (PACKED | FIXED_DETAIL) != 0 || flags & !STALE == CONSTANT {
-        let mut begin = if lo <= first {
-            0
-        } else if stride == 0 {
-            n
-        } else {
-            (lo.wrapping_sub(first) as u64).div_ceil(stride) as usize
-        };
-        let end = (hi.wrapping_sub(first) as u64)
-            .checked_div(stride)
-            .map_or(1, |i| (i.saturating_add(1) as usize).min(n));
-        if last_only {
-            begin = begin.max(end.saturating_sub(1));
-        }
+        let (mut begin, end) = regular_bounds(first, stride, n, lo, hi, last_only);
         if flags == AFFINE || flags & !STALE == CONSTANT {
             let delta = if flags == AFFINE {
                 ensure!(n >= 2 && data.len() == 8, "invalid affine column");
@@ -660,31 +661,16 @@ fn decode_body<T: Value>(
         return Ok(());
     }
     if flags & (IRREGULAR | CONSTANT | DETAIL) == 0 && n >= 17 && kernel::enabled() {
-        let step_i = stride as i64;
-        ensure!(step_i > 0, "invalid timestamp delta");
-        let last_ts = ((n - 1) as i64)
-            .checked_mul(step_i)
-            .and_then(|span| first.checked_add(span))
-            .ok_or_else(|| anyhow::anyhow!("invalid timestamp delta"))?;
+        let last_ts = validate_stride(first, n, stride)?;
         let mut decoded = vec![0u64; n - 1];
         let consumed = kernel::codec::xor_delta_decode(data, bits, &mut decoded)?;
         ensure!(consumed == data.len(), "trailing column bytes");
         if hi >= first && lo <= last_ts {
-            let mut begin = if lo <= first {
-                0
-            } else {
-                (lo.wrapping_sub(first) as u64).div_ceil(stride) as usize
-            };
-            let end = (hi.wrapping_sub(first) as u64)
-                .checked_div(stride)
-                .map_or(1, |i| (i.saturating_add(1) as usize).min(n));
-            if last_only {
-                begin = begin.max(end.saturating_sub(1));
-            }
+            let (begin, end) = regular_bounds(first, stride, n, lo, hi, last_only);
             if begin < end {
                 out.reserve(end - begin);
                 for i in begin..end {
-                    let ts_i = first.wrapping_add((stride * i as u64) as i64);
+                    let ts_i = first.wrapping_add(stride.wrapping_mul(i as u64) as i64);
                     let word = if i == 0 { bits } else { decoded[i - 1] };
                     out.push(T::pair(ts_i, word));
                 }
@@ -912,6 +898,92 @@ mod tests {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn large_signed_span_regular_xor_column_decodes_cleanly() {
+        // (n - 1) * stride exceeds i64::MAX, yet first + (n - 1) * stride fits in i64.
+        let first = -5_000_000_000_000_000_000i64;
+        let stride = 600_000_000_000_000_000i64;
+        let samples: Vec<_> = (0..17i64)
+            .map(|i| SampleRef {
+                ts: (first as i128 + i as i128 * stride as i128) as i64,
+                // Vary across all 8 bytes so the column takes the regular XOR path (not PACKED/AFFINE).
+                bits: (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                detail: &[],
+            })
+            .collect();
+        let mut buf = Vec::new();
+        encode(&samples, &mut buf, &mut Vec::new()).unwrap();
+        assert_eq!(buf[0] & (IRREGULAR | CONSTANT | PACKED | DETAIL), 0);
+        let mut out = Vec::new();
+        decode(&buf, i64::MIN, i64::MAX, &mut out).unwrap();
+        assert_eq!(
+            out,
+            samples
+                .iter()
+                .copied()
+                .map(SampleRef::to_owned)
+                .collect::<Vec<_>>()
+        );
+        // Inverted range returns empty without error.
+        out.clear();
+        decode(&buf, 100, -100, &mut out).unwrap();
+        assert!(out.is_empty());
+        // Stamp probes agree with decoded range.
+        let last_ts = (first as i128 + 16 * stride as i128) as i64;
+        let mid_ts = (first as i128 + 8 * stride as i128) as i64;
+        let span = read_stamps(&buf).unwrap();
+        assert!(span.has_point_in(first, first));
+        assert!(span.has_point_in(last_ts, i64::MAX));
+        assert!(!span.has_point_in(first + 1, first + stride - 1));
+        assert!(has_point_in(&buf, mid_ts, mid_ts).unwrap());
+        assert!(!has_point_in(&buf, first + 1, first + stride - 1).unwrap());
+    }
+
+    #[test]
+    fn corrupt_and_truncated_codec_blocks_return_err_without_panicking() {
+        let samples: Vec<_> = (0..32i64)
+            .map(|i| SampleRef {
+                ts: 1000 + i * 10 + (i % 3),
+                bits: (i as u64).wrapping_mul(0x1234_5678_9abc_def1),
+                detail: if i % 4 == 0 {
+                    &[2, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]
+                } else {
+                    &[]
+                },
+            })
+            .collect();
+        let mut encoded = Vec::new();
+        encode(&samples, &mut encoded, &mut Vec::new()).unwrap();
+        let mut out = Vec::new();
+        for end in 0..encoded.len() {
+            out.clear();
+            let _ = decode(&encoded[..end], i64::MIN, i64::MAX, &mut out);
+            let _ = read_stamps(&encoded[..end]);
+            let _ = has_point_in(&encoded[..end], 0, 10_000);
+            let _ = regular_values(&encoded[..end], &mut Vec::new());
+        }
+        // Single-byte mutations across header and payload must never panic.
+        for pos in 0..encoded.len() {
+            let mut mutated = encoded.clone();
+            mutated[pos] ^= 0xff;
+            out.clear();
+            let _ = decode(&mutated, i64::MIN, i64::MAX, &mut out);
+            let _ = read_stamps(&mutated);
+            let _ = has_point_in(&mutated, 0, 10_000);
+            let _ = regular_values(&mutated, &mut Vec::new());
+        }
+        // Explicit invalid flags, zero count, zero stride, and oversized flags.
+        for bad in [
+            vec![],
+            vec![0xff, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![PACKED, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            out.clear();
+            assert!(decode(&bad, i64::MIN, i64::MAX, &mut out).is_err());
         }
     }
 }

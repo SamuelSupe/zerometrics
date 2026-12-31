@@ -79,12 +79,13 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.0.working.store(false, Release);
         let mut running = self.0.pool.jobs.lock();
-        let count = running.get_mut(&self.0.scope.tenant).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            running.remove(&self.0.scope.tenant);
-            if running.is_empty() {
-                self.0.pool.jobs_notify.notify_waiters();
+        if let Some(count) = running.get_mut(&self.0.scope.tenant) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(&self.0.scope.tenant);
+                if running.is_empty() {
+                    self.0.pool.jobs_notify.notify_waiters();
+                }
             }
         }
     }
@@ -407,8 +408,17 @@ impl Handle {
     ) -> Result<(Reference, Vec<u8>)> {
         let local = sources
             .iter()
-            .map(|src| (src.end, s.state.rollups[&h.tier][&src.end].clone()))
-            .collect::<Vec<_>>();
+            .map(|src| {
+                let window = s
+                    .state
+                    .rollups
+                    .get(&h.tier)
+                    .and_then(|tier| tier.get(&src.end))
+                    .cloned()
+                    .context("missing local rollup window")?;
+                Ok((src.end, window))
+            })
+            .collect::<Result<Vec<_>>>()?;
         for ((_, window), src) in local.iter().zip(sources) {
             ensure!(
                 super::source_hash(&window.dir, &window.parts)? == src.hash,

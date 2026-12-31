@@ -19,7 +19,7 @@ use crate::{
     model::{self, Labels, MetricKind, NAME, Point},
 };
 use aggregate::{Samples, Summary};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -318,7 +318,7 @@ impl Manager {
         if !cuts.is_empty() {
             let mut next = manifest.clone();
             for (name, first) in &cuts {
-                let t = next.tiers.get_mut(name).unwrap();
+                let t = next.tiers.get_mut(name).context("missing rollup tier")?;
                 drop(t.windows.split_off(first));
                 drop(t.sources.split_off(first));
             }

@@ -13,15 +13,22 @@ pub struct Pool {
     maintenance: Arc<Semaphore>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Idle,
+    More,
+    Closed,
+}
+
 struct WriteActor {
-    writer: Writer,
+    writer: Option<Writer>,
     incoming: Receiver<Command>,
     pending: Option<Command>,
     closed: bool,
 }
 
 struct CheckpointActor {
-    seals: Receiver<Seal>,
+    seals: Option<Receiver<Seal>>,
     last: Vec<Last>,
     closed: bool,
 }
@@ -33,7 +40,7 @@ struct MaintActor {
 }
 
 struct FlushActor {
-    flushes: Receiver<writer::Flush>,
+    flushes: Option<Receiver<writer::Flush>>,
     previous: Instant,
     closed: bool,
 }
@@ -50,76 +57,125 @@ pub(super) struct Worker {
 }
 
 impl WriteActor {
-    fn step(&mut self) -> Result<bool> {
+    fn step(&mut self) -> Result<Step> {
         if self.closed {
-            return Ok(false);
+            return Ok(Step::Closed);
         }
+        let Some(writer) = self.writer.as_mut() else {
+            return Ok(Step::Closed);
+        };
         // Amortize spawn_blocking round-trips under sustained load while
         // still yielding fairly across tenants every few milliseconds.
         let deadline = Instant::now() + Duration::from_millis(4);
         for _ in 0..16 {
-            let written = self.writer.step(&self.incoming, &mut self.pending)?;
+            let written = writer.step(&self.incoming, &mut self.pending)?;
             if !written || (self.pending.is_none() && self.incoming.is_empty()) {
-                return Ok(false);
+                return Ok(Step::Idle);
             }
             if Instant::now() >= deadline {
-                return Ok(true);
+                return Ok(Step::More);
             }
         }
-        Ok(self.pending.is_some() || !self.incoming.is_empty())
+        Ok(if self.pending.is_some() || !self.incoming.is_empty() {
+            Step::More
+        } else {
+            Step::Idle
+        })
     }
 }
 
 impl CheckpointActor {
-    fn step(&mut self, core: &Arc<Core>, maint_notify: &Notify) -> Result<bool> {
+    fn close(&mut self) {
+        self.closed = true;
+        self.seals = None;
+    }
+    fn step(&mut self, core: &Arc<Core>, maint_notify: &Notify) -> Result<Step> {
         if self.closed {
-            return Ok(false);
+            self.seals = None;
+            return Ok(Step::Closed);
         }
-        if let Ok(seal) = self.seals.try_recv() {
-            maintenance::checkpoint_one(core, seal, &mut self.last)?;
-            maint_notify.notify_one();
-            return Ok(!self.seals.is_empty());
+        let Some(seals) = self.seals.as_ref() else {
+            return Ok(Step::Closed);
+        };
+        match seals.try_recv() {
+            Ok(seal) => {
+                if let Err(err) = maintenance::checkpoint_one(core, seal, &mut self.last) {
+                    self.close();
+                    return Err(err);
+                }
+                maint_notify.notify_one();
+                Ok(if self.seals.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                    Step::More
+                } else {
+                    Step::Idle
+                })
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => Ok(Step::Idle),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.close();
+                Ok(Step::Closed)
+            }
         }
-        Ok(false)
     }
 }
 
 impl MaintActor {
-    fn step(&mut self, core: &Arc<Core>) -> Result<bool> {
-        if self.closed || !self.maintain || core.stopping.load(Relaxed) {
-            return Ok(false);
+    fn step(&mut self, core: &Arc<Core>) -> Result<Step> {
+        if self.closed || core.stopping.load(Acquire) {
+            return Ok(Step::Closed);
         }
-        if core.exporting.load(Acquire) {
-            return Ok(false);
+        if !self.maintain || core.exporting.load(Acquire) {
+            return Ok(Step::Idle);
         }
         if let Some(group) = {
             let v = core.view.read();
             maintenance::next_group(&v.segments)
         } {
             maintenance::compact(core, &group, 0)?;
-            return Ok(true);
+            return Ok(Step::More);
         }
         if Instant::now() < self.next_maintenance {
-            return Ok(false);
+            return Ok(Step::Idle);
         }
         if (core.tiers.enabled() || !core.config.raw_retention.is_zero()) && rollup::advance(core) {
-            return Ok(true);
+            return Ok(Step::More);
         }
         self.next_maintenance = Instant::now() + Duration::from_millis(500);
-        Ok(false)
+        Ok(Step::Idle)
     }
 }
 
 impl FlushActor {
-    fn step(&mut self, core: &Arc<Core>) -> Result<bool> {
+    fn close(&mut self) {
+        self.closed = true;
+        self.flushes = None;
+    }
+    fn step(&mut self, core: &Arc<Core>) -> Result<Step> {
         if self.closed {
-            return Ok(false);
+            self.flushes = None;
+            return Ok(Step::Closed);
         }
-        if let Ok(task) = self.flushes.try_recv() {
-            writer::flush_one(core, task, &mut self.previous)?;
-            return Ok(!self.flushes.is_empty());
+        let Some(flushes) = self.flushes.as_ref() else {
+            return Ok(Step::Closed);
+        };
+        match flushes.try_recv() {
+            Ok(task) => {
+                if let Err(err) = writer::flush_one(core, task, &mut self.previous) {
+                    self.close();
+                    return Err(err);
+                }
+                Ok(if self.flushes.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                    Step::More
+                } else {
+                    Step::Idle
+                })
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => Ok(Step::Idle),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.close();
+                Ok(Step::Closed)
+            }
         }
-        Ok(false)
     }
 }
 
@@ -131,28 +187,31 @@ impl Worker {
         {
             let mut guard = self.writer.lock();
             let a = &mut *guard;
-            let mut finish = || -> Result<()> {
-                while (a.pending.is_some() || !a.incoming.is_empty())
-                    && core.failure.lock().is_none()
-                {
-                    a.writer.step(&a.incoming, &mut a.pending)?;
+            if let Some(writer) = a.writer.as_mut() {
+                let mut finish = || -> Result<()> {
+                    while (a.pending.is_some() || !a.incoming.is_empty())
+                        && core.failure.lock().is_none()
+                    {
+                        writer.step(&a.incoming, &mut a.pending)?;
+                    }
+                    writer.sync()
+                };
+                if let Err(e) = finish() {
+                    core.fail(e);
                 }
-                a.writer.sync()
-            };
-            if let Err(e) = finish() {
-                core.fail(e);
             }
+            a.writer = None;
             a.closed = true;
         }
         self.write_notify.notify_one();
         // Wait for any in-flight background checkpoint, compaction, or fsync
         // to release its actor lock before Service::drop finishes.
-        self.checkpoint.lock().closed = true;
+        self.checkpoint.lock().close();
         self.checkpoint_notify.notify_one();
         self.maint.lock().closed = true;
         self.maint_notify.notify_one();
         if let Some(flusher) = &self.flusher {
-            flusher.lock().closed = true;
+            flusher.lock().close();
         }
         if let Some(notify) = &self.flush_notify {
             notify.notify_one();
@@ -188,7 +247,7 @@ impl Pool {
             let (ftx, frx) = bounded(1);
             let notify = Arc::new(Notify::new());
             let actor = Arc::new(Mutex::new(FlushActor {
-                flushes: frx,
+                flushes: Some(frx),
                 previous: Instant::now(),
                 closed: false,
             }));
@@ -210,13 +269,13 @@ impl Pool {
             periodic,
         );
         let writer_actor = Arc::new(Mutex::new(WriteActor {
-            writer,
+            writer: Some(writer),
             incoming,
             pending: None,
             closed: false,
         }));
         let checkpoint_actor = Arc::new(Mutex::new(CheckpointActor {
-            seals,
+            seals: Some(seals),
             last,
             closed: false,
         }));
@@ -227,6 +286,9 @@ impl Pool {
         }));
 
         // 1. Event-driven writer task (0 idle OS threads).
+        // Never hold a strong `Arc<Core>` outside the actor mutex so `Service::drop`
+        // releases `Core` (and its `LOCK` file descriptor) synchronously once `Worker::stop`
+        // acquires and closes every actor.
         {
             let weak = Arc::downgrade(&writer_actor);
             let reference = Arc::downgrade(&core);
@@ -244,25 +306,38 @@ impl Pool {
                     let Some(actor) = weak.upgrade() else {
                         break;
                     };
-                    let Some(core) = reference.upgrade() else {
-                        break;
-                    };
-                    if core.stopping.load(Relaxed) {
-                        break;
-                    }
+                    let core_ref = reference.clone();
                     match tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        actor.lock().step()
+                        let mut guard = actor.lock();
+                        if guard.closed {
+                            return Step::Closed;
+                        }
+                        let Some(core) = core_ref.upgrade() else {
+                            return Step::Closed;
+                        };
+                        if core.stopping.load(Acquire) {
+                            return Step::Closed;
+                        }
+                        let out = match guard.step() {
+                            Ok(step) => step,
+                            Err(e) => {
+                                core.fail(e);
+                                Step::Closed
+                            }
+                        };
+                        drop(core);
+                        out
                     })
                     .await
                     {
-                        Ok(Ok(next)) => more = next,
-                        Ok(Err(e)) => {
-                            core.fail(e);
-                            break;
-                        }
+                        Ok(Step::More) => more = true,
+                        Ok(Step::Idle) => more = false,
+                        Ok(Step::Closed) => break,
                         Err(e) => {
-                            core.fail(e.into());
+                            if let Some(core) = reference.upgrade() {
+                                core.fail(e.into());
+                            }
                             break;
                         }
                     }
@@ -289,24 +364,41 @@ impl Pool {
                     let Some(actor) = weak.upgrade() else {
                         break;
                     };
-                    let Some(core) = reference.upgrade() else {
-                        break;
-                    };
-                    let job = core.clone();
+                    let core_ref = reference.clone();
                     let next_maint = maint_wake.clone();
                     match tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        actor.lock().step(&job, &next_maint)
+                        let mut guard = actor.lock();
+                        if guard.closed {
+                            guard.close();
+                            return Step::Closed;
+                        }
+                        let Some(core) = core_ref.upgrade() else {
+                            guard.close();
+                            return Step::Closed;
+                        };
+                        let out = match guard.step(&core, &next_maint) {
+                            Ok(step) => step,
+                            Err(e) => {
+                                core.fail(e);
+                                Step::Closed
+                            }
+                        };
+                        drop(core);
+                        out
                     })
                     .await
                     {
-                        Ok(Ok(next)) => more = next,
-                        Ok(Err(e)) => {
-                            core.fail(e);
-                            break;
-                        }
+                        Ok(Step::More) => more = true,
+                        Ok(Step::Idle) => more = false,
+                        Ok(Step::Closed) => break,
                         Err(e) => {
-                            core.fail(e.into());
+                            if let Some(actor) = weak.upgrade() {
+                                actor.lock().close();
+                            }
+                            if let Some(core) = reference.upgrade() {
+                                core.fail(e.into());
+                            }
                             break;
                         }
                     }
@@ -333,26 +425,35 @@ impl Pool {
                     let Some(actor) = weak.upgrade() else {
                         break;
                     };
-                    let Some(core) = reference.upgrade() else {
-                        break;
-                    };
-                    if core.stopping.load(Relaxed) {
-                        break;
-                    }
-                    let job = core.clone();
+                    let core_ref = reference.clone();
                     match tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        actor.lock().step(&job)
+                        let mut guard = actor.lock();
+                        if guard.closed {
+                            return Step::Closed;
+                        }
+                        let Some(core) = core_ref.upgrade() else {
+                            return Step::Closed;
+                        };
+                        let out = match guard.step(&core) {
+                            Ok(step) => step,
+                            Err(e) => {
+                                core.fail(e);
+                                Step::Closed
+                            }
+                        };
+                        drop(core);
+                        out
                     })
                     .await
                     {
-                        Ok(Ok(next)) => more = next,
-                        Ok(Err(e)) => {
-                            core.fail(e);
-                            break;
-                        }
+                        Ok(Step::More) => more = true,
+                        Ok(Step::Idle) => more = false,
+                        Ok(Step::Closed) => break,
                         Err(e) => {
-                            core.fail(e.into());
+                            if let Some(core) = reference.upgrade() {
+                                core.fail(e.into());
+                            }
                             break;
                         }
                     }
@@ -378,23 +479,40 @@ impl Pool {
                     let Some(actor) = weak.upgrade() else {
                         break;
                     };
-                    let Some(core) = reference.upgrade() else {
-                        break;
-                    };
-                    let job = core.clone();
+                    let core_ref = reference.clone();
                     match tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        actor.lock().step(&job)
+                        let mut guard = actor.lock();
+                        if guard.closed {
+                            guard.close();
+                            return Step::Closed;
+                        }
+                        let Some(core) = core_ref.upgrade() else {
+                            guard.close();
+                            return Step::Closed;
+                        };
+                        let out = match guard.step(&core) {
+                            Ok(step) => step,
+                            Err(e) => {
+                                core.fail(e);
+                                Step::Closed
+                            }
+                        };
+                        drop(core);
+                        out
                     })
                     .await
                     {
-                        Ok(Ok(next)) => more = next,
-                        Ok(Err(e)) => {
-                            core.fail(e);
-                            break;
-                        }
+                        Ok(Step::More) => more = true,
+                        Ok(Step::Idle) => more = false,
+                        Ok(Step::Closed) => break,
                         Err(e) => {
-                            core.fail(e.into());
+                            if let Some(actor) = weak.upgrade() {
+                                actor.lock().close();
+                            }
+                            if let Some(core) = reference.upgrade() {
+                                core.fail(e.into());
+                            }
                             break;
                         }
                     }

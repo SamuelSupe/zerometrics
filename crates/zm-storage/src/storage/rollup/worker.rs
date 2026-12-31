@@ -182,10 +182,13 @@ impl Database {
 }
 
 pub(super) fn nonce() -> u128 {
-    SystemTime::now()
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Relaxed) as u128;
+    (nanos << 32) | (seq & 0xffff_ffff)
 }
 
 fn append(
@@ -353,17 +356,18 @@ fn refresh(core: &Arc<Core>, s: &Snapshot, p: &Policy, first: i64, mut n: usize)
     // Checkpoints that raced with this scan can invalidate a suffix of
     // the batch. A later job recomputes only that suffix from a fresh snapshot.
     let mut batch = result?;
-    let valid = batch
-        .len()
-        .min(((fence as i128 - first as i128) / (p.step as i128) + 1) as usize);
+    let valid = (((fence as i128 - first as i128) / (p.step as i128) + 1).min(batch.len() as i128))
+        as usize;
     for part in batch.drain(valid..).flatten() {
         checkpoint::remove(&core.config.data_dir, &part.file);
     }
     m.discarded.fetch_add((n - valid) as u64, Relaxed);
     let mut next = manifest.clone();
-    let stored = next.tiers.get_mut(name).unwrap();
+    let stored = next.tiers.get_mut(name).context("missing rollup tier")?;
     for (j, parts) in batch.iter().enumerate() {
-        let end = first + j as i64 * p.step;
+        let end = first
+            .checked_add((j as i64).saturating_mul(p.step))
+            .context("rollup window end overflow")?;
         ensure!(
             !stored.remote.contains_key(&end),
             "cannot replace sealed remote window"
@@ -378,9 +382,13 @@ fn refresh(core: &Arc<Core>, s: &Snapshot, p: &Policy, first: i64, mut n: usize)
     super::super::crash_at("rollup_after_manifest");
     *manifest = next;
     let mut state = core.view.write();
-    let windows = Arc::make_mut(&mut state.rollups).get_mut(name).unwrap();
+    let windows = Arc::make_mut(&mut state.rollups)
+        .get_mut(name)
+        .context("missing rollup tier view")?;
     for (j, parts) in batch.into_iter().enumerate() {
-        let end = first + j as i64 * p.step;
+        let end = first
+            .checked_add((j as i64).saturating_mul(p.step))
+            .context("rollup window end overflow")?;
         if let Some(old) = windows.insert(end, Window::new(&core.config, parts)) {
             old.retire();
         }
@@ -434,7 +442,7 @@ fn expire_windows(core: &Core, s: &Snapshot) -> Result<()> {
         }
         let mut manifest = core.manifest.lock();
         let mut next = manifest.clone();
-        let stored = next.tiers.get_mut(name).unwrap();
+        let stored = next.tiers.get_mut(name).context("missing rollup tier")?;
         // An outage may last longer than the configured retention. Keep the
         // only durable copy until the required archive has been published.
         let cutoff = if p.tier.storage.remote() {
@@ -470,7 +478,9 @@ fn expire_windows(core: &Core, s: &Snapshot) -> Result<()> {
         next.publish(&core.config.data_dir)?;
         *manifest = next;
         let mut state = core.view.write();
-        let windows = Arc::make_mut(&mut state.rollups).get_mut(name).unwrap();
+        let windows = Arc::make_mut(&mut state.rollups)
+            .get_mut(name)
+            .context("missing rollup tier view")?;
         let kept = windows.split_off(&cutoff);
         for w in windows.values() {
             if let Some(b) = &core.config.archive
@@ -583,5 +593,65 @@ pub(in crate::storage) fn run(core: Arc<Core>) {
             continue;
         }
         thread::park_timeout(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn nonce_is_strictly_unique_across_concurrent_threads() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..256).map(|_| nonce()).collect::<Vec<_>>()))
+            .collect();
+        let mut all = HashSet::new();
+        for h in handles {
+            for value in h.join().unwrap() {
+                assert!(all.insert(value), "duplicate nonce {value:x}");
+            }
+        }
+        assert_eq!(all.len(), 1024);
+    }
+
+    #[test]
+    fn negative_timestamp_rollup_with_max_fence_publishes_all_windows() -> Result<()> {
+        use crate::model::{Batch, SampleRef};
+        use crate::storage::replica::{NoopWindows, Replica, Shared};
+
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config {
+            data_dir: dir.path().into(),
+            expected_series: 16,
+            ..Default::default()
+        };
+        cfg.tiers.push(Tier {
+            name: "fast".into(),
+            interval: Duration::from_millis(1),
+            retention: Duration::from_secs(3600),
+            rules: vec![],
+            storage: Default::default(),
+        });
+        let shared = Shared::new(
+            1,
+            crate::storage::object::Pool::new(&cfg.platform, "test", dir.path()),
+            Arc::new(NoopWindows),
+        );
+        let mut db = Replica::open(cfg, &shared, dir.path(), true)?;
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "neg_metric")])?;
+        // Negative timestamps with step=1ms used to overflow `((i64::MAX as i128 - first) + 1) as usize`.
+        b.push(k, SampleRef::float(-10, 1.0))?;
+        b.push(k, SampleRef::float(-9, 2.0))?;
+        db.commit(b, 0)?;
+        db.maintenance(0, i64::MAX)?;
+        let snap = db.snapshot(0);
+        assert!(
+            snap.rollup_window_count("fast") >= 2,
+            "expected materialized negative-timestamp windows, got {}",
+            snap.rollup_window_count("fast")
+        );
+        Ok(())
     }
 }

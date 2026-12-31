@@ -281,7 +281,10 @@ impl Snapshot {
             })?;
         }
         let mut scan = |head: &Head, bound: usize| -> Result<()> {
-            for (&id, row) in ids.iter().zip(&mut rows) {
+            for (i, (&id, row)) in ids.iter().zip(&mut rows).enumerate() {
+                if i % 64 == 0 {
+                    check()?;
+                }
                 let start = row.len();
                 let mut exhausted = false;
                 head.visit(id, bound, lo, hi, |p, _| {

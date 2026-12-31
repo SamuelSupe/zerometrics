@@ -133,6 +133,7 @@ impl Segment {
         let offset = src.part.object.offset;
         let created = src.part.object.header.last;
         let bytes = &src.part.index;
+        ensure!(bytes.len() >= 20, "short archived raw index");
         let pos = bytes.len() - 20;
         let foot = &bytes[pos..];
         let magic = &foot[12..];
@@ -183,13 +184,14 @@ impl Segment {
             "unsupported segment {}",
             part.file
         );
-        let len = le_u64(&foot) as usize;
+        let len_u64 = le_u64(&foot);
         ensure!(
-            len <= MAX_PAGE && len + 20 <= size as usize,
+            len_u64 <= MAX_PAGE as u64 && len_u64 + 20 <= size,
             "invalid index length"
         );
+        let len = len_u64 as usize;
         let mut buf = vec![0; len];
-        let index_start = size - 20 - len as u64;
+        let index_start = size - 20 - len_u64;
         file.read_exact_at(&mut buf, index_start)?;
         ensure!(
             crc32fast::hash(&buf) == le_u32(&foot[8..]),
@@ -791,7 +793,7 @@ pub(super) fn generate_with_order(
         part = Some(builder.finish(file.clone(), level)?);
         Ok(())
     })?;
-    Ok(part.unwrap())
+    part.context("missing generated segment part")
 }
 
 /// A batch of immutable window files has one publication point in the
@@ -868,7 +870,10 @@ pub fn seal(
         part = Some(builder.finish(file.clone(), 0)?);
         Ok(())
     })?;
-    Ok(Arc::new(Segment::open(dir, part.unwrap())?))
+    Ok(Arc::new(Segment::open(
+        dir,
+        part.context("missing sealed segment part")?,
+    )?))
 }
 
 pub(super) struct Cursor<'a> {
@@ -955,7 +960,10 @@ pub fn merge(
         part = Some(builder.finish(file.clone(), level)?);
         Ok(())
     })?;
-    Ok(Arc::new(Segment::open(dir, part.unwrap())?))
+    Ok(Arc::new(Segment::open(
+        dir,
+        part.context("missing sealed segment part")?,
+    )?))
 }
 
 #[cfg(test)]
@@ -1101,6 +1109,48 @@ mod tests {
         assert_eq!(
             seg_hot.present_ids().unwrap(),
             seg_cold.present_ids().unwrap()
+        );
+    }
+
+    #[test]
+    fn corrupt_and_truncated_segments_fail_cleanly_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let pts = [SampleRef::float(100, 1.5), SampleRef::float(200, 2.5)];
+        let part = generate(dir.path(), "valid.zms".into(), 0, |b| b.add(0, &pts)).unwrap();
+        let original = std::fs::read(dir.path().join("valid.zms")).unwrap();
+
+        // Truncated file lengths (including < 20-byte footer).
+        for short in [0usize, 1, 19, 20, original.len() - 1] {
+            let mut p = part.clone();
+            p.size = short as u64;
+            std::fs::write(dir.path().join("valid.zms"), &original[..short]).unwrap();
+            assert!(Segment::open(dir.path(), p).is_err(), "short={short}");
+        }
+
+        // Corrupted footer magic, index CRC, and page payload CRC.
+        for (label, pos) in [
+            ("magic", original.len() - 1),
+            ("index_crc", original.len() - 10),
+            ("index_len", original.len() - 19),
+        ] {
+            let mut bad = original.clone();
+            bad[pos] ^= 0x55;
+            std::fs::write(dir.path().join("valid.zms"), &bad).unwrap();
+            assert!(
+                Segment::open(dir.path(), part.clone()).is_err(),
+                "label={label}"
+            );
+        }
+
+        let mut bad_page = original.clone();
+        bad_page[0] ^= 0x01;
+        std::fs::write(dir.path().join("valid.zms"), &bad_page).unwrap();
+        let seg = Segment::open(dir.path(), part).unwrap();
+        assert!(seg.verify(&mut Vec::new()).is_err());
+        let mut rows = vec![vec![]];
+        assert!(
+            seg.collect(&[0], i64::MIN, i64::MAX, &mut rows, &mut Buffers::default())
+                .is_err()
         );
     }
 }

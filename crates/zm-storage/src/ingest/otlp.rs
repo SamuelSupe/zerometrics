@@ -38,7 +38,10 @@ impl Converted {
     }
 }
 
-fn any(v: &AnyValue) -> Result<Cow<'_, str>> {
+const MAX_ATTR_DEPTH: usize = 32;
+
+fn any(v: &AnyValue, depth: usize) -> Result<Cow<'_, str>> {
+    ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
     Ok(
         match v.value.as_ref().context("missing OTLP attribute value")? {
             Value::StringValue(s) => Cow::Borrowed(s),
@@ -48,20 +51,26 @@ fn any(v: &AnyValue) -> Result<Cow<'_, str>> {
             Value::BytesValue(data) => base64::engine::general_purpose::STANDARD
                 .encode(data)
                 .into(),
-            Value::ArrayValue(a) => {
-                serde_json::to_string(&a.values.iter().map(any).collect::<Result<Vec<_>>>()?)?
-                    .into()
+            Value::ArrayValue(a) => serde_json::to_string(
+                &a.values
+                    .iter()
+                    .map(|item| any(item, depth + 1))
+                    .collect::<Result<Vec<_>>>()?,
+            )?
+            .into(),
+            Value::KvlistValue(m) => {
+                serde_json::to_string(&attributes(&m.values, depth + 1)?)?.into()
             }
-            Value::KvlistValue(m) => serde_json::to_string(&attributes(&m.values)?)?.into(),
             Value::StringValueStrindex(_) => bail!("unsupported dictionary reference"),
         },
     )
 }
 
-fn attributes(attrs: &[KeyValue]) -> Result<BTreeMap<&str, Cow<'_, str>>> {
+fn attributes(attrs: &[KeyValue], depth: usize) -> Result<BTreeMap<&str, Cow<'_, str>>> {
+    ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
     let mut result = BTreeMap::new();
     for kv in attrs {
-        let v = any(kv.value.as_ref().context("attribute missing value")?)?;
+        let v = any(kv.value.as_ref().context("attribute missing value")?, depth)?;
         ensure!(
             !kv.key.is_empty() && kv.key != NAME && result.insert(kv.key.as_str(), v).is_none(),
             "invalid or duplicate OTLP attribute"
@@ -96,7 +105,7 @@ impl Stream<'_> {
         for kv in attrs {
             owned.push((
                 kv.key.as_str(),
-                any(kv.value.as_ref().context("missing OTLP attribute")?)?,
+                any(kv.value.as_ref().context("missing OTLP attribute")?, 0)?,
             ));
         }
         for (k, v) in &owned {
@@ -287,15 +296,19 @@ fn exp_side(side: Option<Buckets>, scale: i32) -> Result<(Vec<Span>, Vec<i64>)> 
         );
     }
     let mut buckets = BTreeMap::<i32, i64>::new();
-    for (i, count) in side.bucket_counts.iter().enumerate() {
+    for (i, &count) in side.bucket_counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
         let idx = side
             .offset
             .checked_add(i.try_into()?)
             .context("bucket offset overflow")?;
         let v = buckets.entry((idx >> (scale - 8)) + 1).or_default();
         *v = v
-            .checked_add(i64::try_from(*count)?)
+            .checked_add(i64::try_from(count)?)
             .context("bucket count overflow")?;
+        ensure!(buckets.len() <= 1_000_000, "too many histogram buckets");
     }
     crate::delta::pack(buckets)
 }
@@ -308,7 +321,7 @@ pub fn convert(req: Request) -> Result<Converted> {
             common.push(("otel_resource_schema_url".into(), resource.schema_url));
         }
         if let Some(r) = resource.resource {
-            let mut attrs = attributes(&r.attributes)?;
+            let mut attrs = attributes(&r.attributes, 0)?;
             if let Some(service) = attrs.remove("service.name") {
                 let job = match attrs.remove("service.namespace") {
                     Some(ns) => format!("{ns}/{service}"),
@@ -339,7 +352,7 @@ pub fn convert(req: Request) -> Result<Converted> {
                     common.push(("otel_scope_version".into(), s.version));
                 }
                 common.extend(
-                    attributes(&s.attributes)?
+                    attributes(&s.attributes, 0)?
                         .into_iter()
                         .map(|(k, v)| (format!("otel_scope_{k}"), v.into_owned())),
                 );
@@ -433,4 +446,56 @@ pub async fn submit(
 pub enum ExportError {
     Invalid(String),
     Write(WriteError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
+
+    #[test]
+    fn rejects_deeply_nested_otlp_attributes_without_stack_overflow() {
+        let mut val = AnyValue {
+            value: Some(Value::StringValue("leaf".into())),
+        };
+        for _ in 0..=MAX_ATTR_DEPTH {
+            val = AnyValue {
+                value: Some(Value::ArrayValue(ArrayValue { values: vec![val] })),
+            };
+        }
+        assert!(any(&val, 0).is_err());
+
+        let mut kv = AnyValue {
+            value: Some(Value::IntValue(1)),
+        };
+        for _ in 0..=MAX_ATTR_DEPTH {
+            kv = AnyValue {
+                value: Some(Value::KvlistValue(KeyValueList {
+                    values: vec![KeyValue {
+                        key: "k".into(),
+                        value: Some(kv),
+                        ..Default::default()
+                    }],
+                })),
+            };
+        }
+        assert!(any(&kv, 0).is_err());
+    }
+
+    #[test]
+    fn high_scale_sparse_exponential_histogram_skips_zero_buckets() {
+        let mut counts = vec![0u64; 20_000];
+        counts[0] = 3;
+        counts[19_999] = 5;
+        let (spans, deltas) = exp_side(
+            Some(Buckets {
+                offset: 10,
+                bucket_counts: counts,
+            }),
+            12,
+        )
+        .unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(deltas, vec![3, 2]);
+    }
 }

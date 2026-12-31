@@ -259,6 +259,10 @@ impl Journal {
     }
     pub fn append(&mut self, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= MAX_FRAME, "frame is too large");
+        ensure!(
+            self.frames <= u32::MAX as u64,
+            "journal frame sequence overflow"
+        );
         let mut buf = [0u8; HEADER + 20];
         let header = &mut buf[..HEADER + self.domain.len()];
         header[HEADER..].copy_from_slice(&self.domain);
@@ -274,7 +278,10 @@ impl Journal {
             super::crash_at("wal_header");
             anyhow::bail!("failed to inject WAL interruption");
         }
-        write_frame(&mut self.file, header, data)?;
+        if let Err(err) = write_frame(&mut self.file, header, data) {
+            let _ = self.file.set_len(self.length);
+            return Err(err.into());
+        }
         self.length += (data.len() + header.len()) as u64;
         self.frames += 1;
         Ok(())
@@ -379,5 +386,67 @@ mod tests {
         bytes[HEADER] ^= 1;
         std::fs::write(&path, bytes).unwrap();
         assert!(Journal::recover(&path, WAL, true, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn batched_recovery_matches_active_tail_truncation_and_domain_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("series.log");
+        let id = crate::tenant::Identity {
+            cluster: "c".into(),
+            tenant: "42".parse().unwrap(),
+            shard: 1,
+            dictionary: 7,
+        };
+        let wrong_id = crate::tenant::Identity {
+            shard: 2,
+            ..id.clone()
+        };
+        let mut j = Journal::new_bound(dir.path(), "series.log", SERIES, Some(&id)).unwrap();
+        j.append(b"frame-0").unwrap();
+        j.append(b"frame-1").unwrap();
+        let safe = j.length;
+        j.append(b"torn-tail").unwrap();
+        j.file.set_len(j.length - 3).unwrap();
+        drop(j);
+
+        // Wrong domain must be rejected.
+        assert!(
+            Journal::recover_bound_batched(&path, SERIES, Some(&wrong_id), true, 16, |_| Ok(()))
+                .is_err()
+        );
+        // Sealed recovery must reject torn tail.
+        assert!(
+            Journal::recover_bound_batched(&path, SERIES, Some(&id), false, 16, |_| Ok(()))
+                .is_err()
+        );
+        // Active recovery truncates torn tail and allows clean subsequent appends.
+        let mut seen = Vec::new();
+        let mut j = Journal::recover_bound_batched(&path, SERIES, Some(&id), true, 4, |batch| {
+            for frame in batch {
+                ensure!(crc32fast::hash(&frame.data) == frame.crc);
+                seen.push(frame.data);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![b"frame-0".to_vec(), b"frame-1".to_vec()]);
+        assert_eq!(j.length, safe);
+        j.append(b"frame-2").unwrap();
+        drop(j);
+        let mut replayed = Vec::new();
+        Journal::recover_bound(&path, SERIES, Some(&id), false, |d| {
+            replayed.push(d.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            replayed,
+            vec![
+                b"frame-0".to_vec(),
+                b"frame-1".to_vec(),
+                b"frame-2".to_vec()
+            ]
+        );
     }
 }

@@ -3,7 +3,7 @@ use super::{
     head::{Head, Last},
     segment::{self, Segment},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
 use std::{
@@ -196,7 +196,7 @@ pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Resul
         .trim_end_matches(".zms")
         .split('-')
         .nth(1)
-        .unwrap();
+        .context("invalid segment filename")?;
     let file = format!(
         "part-{first}-{:x}-{level:x}.zms",
         u8::from(group[0].part.late)

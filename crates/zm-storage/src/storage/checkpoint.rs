@@ -23,7 +23,7 @@ pub struct Pacer {
 impl Pacer {
     pub fn new(mib: usize) -> Self {
         Self {
-            rate: mib << 20,
+            rate: mib.saturating_mul(1 << 20),
             bytes: 0,
             dirty: 0,
             since: std::time::Instant::now(),
@@ -218,10 +218,11 @@ impl Manifest {
             let mut magic = [0; 8];
             let compressed = f.read_exact(&mut magic).is_ok() && &magic == LAST_V2;
             if !compressed {
-                ensure!(
-                    f.metadata()?.len() == (self.series * 12 + 4) as u64,
-                    "bad latest index length"
-                );
+                let expected = (self.series as u64)
+                    .checked_mul(12)
+                    .and_then(|v| v.checked_add(4))
+                    .context("latest index length overflow")?;
+                ensure!(f.metadata()?.len() == expected, "bad latest index length");
                 std::io::Seek::rewind(&mut f)?;
             }
             let mut buf = vec![0; 12 * LAST_ROWS];
@@ -307,7 +308,7 @@ pub fn wals(dir: &Path, through: u64) -> Result<Vec<u64>> {
     ids.sort_unstable();
     for (i, id) in ids.iter().enumerate() {
         ensure!(
-            *id == through + i as u64 + 1,
+            through.checked_add(i as u64 + 1) == Some(*id),
             "gap in WAL sequence after checkpoint {through}"
         );
     }
@@ -340,9 +341,10 @@ pub fn cleanup(dir: &Path, m: &Manifest, durable: bool) -> Result<()> {
             && !live.contains(s)
             && let Some((kind, body)) = stem.split_once('-')
             && matches!(kind, "part" | "tier" | "prefix" | "retained")
-            && body
-                .split('-')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            && body.split('-').all(|part| {
+                !part.is_empty()
+                    && (part == "restore" || part.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
         {
             remove(dir, s);
         }
@@ -364,4 +366,93 @@ pub fn cleanup(dir: &Path, m: &Manifest, durable: bool) -> Result<()> {
         journal::sync_dir(dir)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_reclaims_restore_and_hex_segments_while_preserving_live_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest {
+            through: 3,
+            ..Default::default()
+        };
+        m.parts.push(Part {
+            file: "part-0000000000000003-0.zms".into(),
+            level: 0,
+            late: false,
+            count: 1,
+            min: 1,
+            max: 1,
+            size: 20,
+        });
+        let obsolete = [
+            "part-0000000000000001-0.zms",
+            "part-restore-0-1.zms",
+            "prefix-restore.zms",
+            "retained-restore.zms",
+            "tier-restore-1.zms",
+            "prefix-0.zms",
+            "retained-0.zms",
+            "wal-0000000000000003.log",
+            "latest-0000000000000002.idx",
+        ];
+        let keep = [
+            "part-0000000000000003-0.zms",
+            "wal-0000000000000004.log",
+            "latest-0000000000000003.idx",
+            "unrelated.txt",
+        ];
+        for name in obsolete.iter().chain(keep.iter()) {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        cleanup(dir.path(), &m, false).unwrap();
+        for name in obsolete {
+            assert!(!dir.path().join(name).exists(), "{name} should be removed");
+        }
+        for name in keep {
+            assert!(dir.path().join(name).exists(), "{name} should remain");
+        }
+    }
+
+    #[test]
+    fn corrupt_manifest_latest_and_wal_gaps_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        // Corrupt manifest checksum.
+        fs::write(dir.path().join(MANIFEST), b"bad").unwrap();
+        assert!(Manifest::open(dir.path()).is_err());
+
+        // WAL sequence gap after checkpoint 2 (missing wal-3, present wal-4).
+        let gap_dir = tempfile::tempdir().unwrap();
+        fs::write(gap_dir.path().join(wal_name(4)), b"").unwrap();
+        assert!(wals(gap_dir.path(), 2).is_err());
+
+        // Corrupt latest index checksum and trailing bytes.
+        let latest_dir = tempfile::tempdir().unwrap();
+        let rows = [Last {
+            ts: 100,
+            sub_ns: 7,
+            flags: 2,
+        }];
+        write_latest(latest_dir.path(), 1, &rows).unwrap();
+        let m = Manifest {
+            through: 1,
+            series: 1,
+            ..Default::default()
+        };
+        assert_eq!(m.load_latest(latest_dir.path(), 2).unwrap()[0], rows[0]);
+
+        let idx_path = latest_dir.path().join(last_name(1));
+        let mut bytes = fs::read(&idx_path).unwrap();
+        bytes.push(0);
+        fs::write(&idx_path, &bytes).unwrap();
+        assert!(m.load_latest(latest_dir.path(), 1).is_err());
+        bytes.pop();
+        let last_pos = bytes.len() - 1;
+        bytes[last_pos] ^= 1;
+        fs::write(&idx_path, &bytes).unwrap();
+        assert!(m.load_latest(latest_dir.path(), 1).is_err());
+    }
 }

@@ -59,6 +59,9 @@ pub struct Replica {
 }
 impl Drop for Replica {
     fn drop(&mut self) {
+        self.core
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
         rollup::stop_preparing(&self.core);
     }
 }

@@ -270,6 +270,7 @@ impl Config {
         Ok(serde_yaml_ng::from_value(config)?)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.shards > 0, "shards must be positive");
         ensure!(
             (1..=crate::model::MAX_SERIES).contains(&self.max_series),
             "max_series must be in 1..2^30"
@@ -409,5 +410,14 @@ mod tests {
         assert!(c.validate().is_err());
         c.raw_retention = Duration::from_secs(4 * 3600);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_zero_shards() {
+        let c = Config {
+            shards: 0,
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
     }
 }

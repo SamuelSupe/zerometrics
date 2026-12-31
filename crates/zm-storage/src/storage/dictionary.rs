@@ -71,7 +71,7 @@ fn decode_frame(raw: RawFrame, parallel_inner: bool) -> Result<DecodedFrame> {
         if n == 0 {
             ensure!(data.len() - pos >= 4, "truncated metric metadata");
             let len = le_u32(&data[pos..]) as usize;
-            ensure!(data.len() - pos >= 4 + len, "short metric metadata");
+            ensure!(len <= data.len() - pos - 4, "short metric metadata");
             let (name, m): (String, Metadata) =
                 serde_json::from_slice(&data[pos + 4..pos + 4 + len])?;
             meta.push((key_spans.len(), name, m));

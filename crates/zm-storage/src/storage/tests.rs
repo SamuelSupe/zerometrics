@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{DELTA, NAME, SampleRef};
 use std::time::Duration;
 
+mod hardening;
 mod runs;
 
 fn config(dir: &tempfile::TempDir) -> Config {

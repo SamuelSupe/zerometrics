@@ -26,9 +26,11 @@ fn side(
         if let Some(bounds) = custom {
             ensure!(pos <= bounds as i64 + 1, "bucket outside explicit bounds");
         }
-        n += span.length as usize;
+        n = n
+            .checked_add(span.length as usize)
+            .filter(|&total| total <= 1_000_000)
+            .context("too many histogram buckets")?;
     }
-    ensure!(n <= 1_000_000, "too many histogram buckets");
     if floating {
         ensure!(
             n == counts.len() && deltas.is_empty() && counts.iter().all(|v| *v >= 0.),
@@ -58,7 +60,7 @@ pub fn validate(h: &Histogram) -> Result<()> {
         "unsupported native histogram schema"
     );
     ensure!(
-        (0..=3).contains(&h.reset_hint) && h.zero_threshold >= 0.,
+        (0..=3).contains(&h.reset_hint) && h.zero_threshold.is_finite() && h.zero_threshold >= 0.,
         "invalid histogram reset or zero threshold"
     );
     let float = matches!(h.count, Some(Count::Float(_)));
@@ -146,5 +148,39 @@ mod tests {
         h.schema = 0;
         h.custom_values.clear();
         validate(&h).unwrap();
+    }
+
+    #[test]
+    fn rejects_nonfinite_zero_threshold_oversized_spans_and_bucket_overflows() {
+        for bad_zt in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.01] {
+            let h = Histogram {
+                schema: 0,
+                zero_threshold: bad_zt,
+                ..Default::default()
+            };
+            assert!(validate(&h).is_err(), "zero_threshold={bad_zt:?}");
+        }
+        // Oversized span length rejected immediately.
+        let huge = Histogram {
+            schema: 0,
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 1_000_001,
+            }],
+            ..Default::default()
+        };
+        assert!(validate(&huge).is_err());
+        // Integer delta overflow rejected cleanly.
+        let overflow = Histogram {
+            schema: 0,
+            count: Some(Count::Int(1)),
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![i64::MAX, 1],
+            ..Default::default()
+        };
+        assert!(validate(&overflow).is_err());
     }
 }

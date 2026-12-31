@@ -204,7 +204,10 @@ impl Selection<'_> {
         if let Some(r) = &window.remote
             && (window.parts.is_empty() || paths.is_err())
         {
-            let (base, _) = self.name.rsplit_once(":zm:").unwrap();
+            let (base, _) = self
+                .name
+                .rsplit_once(":zm:")
+                .context("invalid derived metric name")?;
             return self
                 .snapshot
                 .archive_columns(r, end, base, self.ids, check, |id, key, row| {

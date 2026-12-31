@@ -1,5 +1,7 @@
 //! Standalone authority. The tenant gate is held through the last read or
 //! write response. Changes queue an exclusive barrier before updating disk.
+mod store;
+
 use super::{
     Record, State, TenantId,
     auth::{Action, Denied, Grant, Principal, TenantContext},
@@ -11,220 +13,16 @@ use crate::{
     config::Config,
     storage::{Database, now_ms, pool::Pool},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    fs::{self, File},
+    path::PathBuf,
     sync::Arc,
 };
+use store::{AuditStore, DIRECTORY_FORMAT, Directory, LedgerEvent, LedgerLog};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock as Barrier, watch};
-
-const DIRECTORY_FORMAT: u32 = 5;
-const LEDGER_COMPACT_BYTES: u64 = 2 << 20;
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Directory {
-    format: u32,
-    cluster: String,
-    records: BTreeMap<TenantId, Record>,
-}
-impl Directory {
-    fn read(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        ensure!(
-            bytes.len() > 32 && crate::codec::sha256(&bytes[32..]) == bytes[..32],
-            "tenant directory checksum mismatch"
-        );
-        let d: Directory = crate::codec::decode(&bytes[32..])?;
-        ensure!(
-            d.format == DIRECTORY_FORMAT && d.records.iter().all(|(id, r)| *id == r.id()),
-            "tenant directory identity mismatch"
-        );
-        Ok(d)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum LedgerEvent {
-    Charge {
-        tenant: TenantId,
-        now: i64,
-        op: Charge,
-    },
-    Elect {
-        tenant: TenantId,
-        now: i64,
-        groups: Vec<super::quota::Candidate>,
-    },
-    AdvanceEpoch(TenantId),
-    ResetCollectors(TenantId),
-    Remove(TenantId),
-}
-
-fn append_frame<T: Serialize>(file: &mut File, value: &T, sync: bool) -> Result<u64> {
-    let payload = crate::codec::encode(value)?;
-    let len = u32::try_from(payload.len())?;
-    let crc = crc32fast::hash(&payload);
-    let mut header = [0u8; 8];
-    header[..4].copy_from_slice(&len.to_le_bytes());
-    header[4..8].copy_from_slice(&crc.to_le_bytes());
-    file.write_all(&header)?;
-    file.write_all(&payload)?;
-    if sync {
-        file.sync_data()?;
-    }
-    Ok(8 + payload.len() as u64)
-}
-
-fn read_frames<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    if !path.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let mut file = File::open(path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 8 <= raw.len() {
-        let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
-        if pos + 8 + len > raw.len() {
-            // Truncated tail after crash: ignore partial trailing frame.
-            break;
-        }
-        let body = &raw[pos + 8..pos + 8 + len];
-        if crc32fast::hash(body) != crc {
-            break;
-        }
-        out.push(crate::codec::decode(body)?);
-        pos += 8 + len;
-    }
-    Ok(out)
-}
-
-struct AuditStore {
-    entries: Vec<Audit>,
-    file: File,
-}
-impl AuditStore {
-    fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join("AUDIT.log");
-        let entries = read_frames(&path)?;
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self { entries, file })
-    }
-    fn push(&mut self, audit: Audit) -> Result<()> {
-        append_frame(&mut self.file, &audit, true)?;
-        self.entries.push(audit);
-        Ok(())
-    }
-}
-
-struct LedgerLog {
-    dir: PathBuf,
-    file: File,
-    bytes: u64,
-}
-type LedgerMap = BTreeMap<TenantId, Arc<Mutex<Ledger>>>;
-impl LedgerLog {
-    fn open(dir: &Path, records: &BTreeMap<TenantId, Record>) -> Result<(Self, LedgerMap)> {
-        let snap_path = dir.join("LEDGER.snap");
-        let mut map: BTreeMap<TenantId, Ledger> = if snap_path.try_exists()? {
-            let bytes = fs::read(&snap_path)?;
-            if bytes.len() > 32 && crate::codec::sha256(&bytes[32..]) == bytes[..32] {
-                crate::codec::decode(&bytes[32..])?
-            } else {
-                BTreeMap::new()
-            }
-        } else {
-            BTreeMap::new()
-        };
-        let log_path = dir.join("LEDGER.log");
-        let events: Vec<LedgerEvent> = read_frames(&log_path)?;
-        for ev in events {
-            match ev {
-                LedgerEvent::Charge { tenant, now, op } => {
-                    if let Some(r) = records.get(&tenant) {
-                        map.entry(tenant)
-                            .or_default()
-                            .charge(&r.tenant.quotas, now, op);
-                    }
-                }
-                LedgerEvent::Elect {
-                    tenant,
-                    now,
-                    groups,
-                } => {
-                    if let Some(r) = records.get(&tenant)
-                        && let Some(policy) = r.tenant.ha.as_ref()
-                    {
-                        map.entry(tenant).or_default().elect(policy, now, &groups);
-                    }
-                }
-                LedgerEvent::AdvanceEpoch(id) => {
-                    if let Some(l) = map.get_mut(&id) {
-                        l.advance_epoch();
-                    }
-                }
-                LedgerEvent::ResetCollectors(id) => {
-                    if let Some(l) = map.get_mut(&id) {
-                        l.reset_collectors();
-                    }
-                }
-                LedgerEvent::Remove(id) => {
-                    map.remove(&id);
-                }
-            }
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        let bytes = file.metadata()?.len();
-        let sharded = map
-            .into_iter()
-            .map(|(k, v)| (k, Arc::new(Mutex::new(v))))
-            .collect();
-        Ok((
-            Self {
-                dir: dir.to_path_buf(),
-                file,
-                bytes,
-            },
-            sharded,
-        ))
-    }
-    fn append(&mut self, event: &LedgerEvent, sync: bool) -> Result<bool> {
-        self.bytes += append_frame(&mut self.file, event, sync)?;
-        Ok(self.bytes >= LEDGER_COMPACT_BYTES)
-    }
-    fn compact(&mut self, snapshot: &BTreeMap<TenantId, Ledger>) -> Result<()> {
-        let data = crate::codec::encode(snapshot)?;
-        let digest = crate::codec::sha256(&data);
-        crate::storage::journal::atomic_file(&self.dir, "LEDGER.snap", |f| {
-            f.write_all(&digest)?;
-            f.write_all(&data)?;
-            Ok(())
-        })?;
-        let log_path = self.dir.join("LEDGER.log");
-        let fresh = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)?;
-        fresh.sync_data()?;
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        self.bytes = 0;
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct Slot {
@@ -239,6 +37,7 @@ pub struct Local {
     dir: PathBuf,
     state: RwLock<Directory>,
     audits: Mutex<AuditStore>,
+    // Lock hierarchy for ledger state: `ledgers` -> `ledger[id]` (ascending TenantId) -> `ledger_log`.
     ledgers: RwLock<BTreeMap<TenantId, Arc<Mutex<Ledger>>>>,
     ledger_log: Mutex<LedgerLog>,
     slots: Mutex<BTreeMap<TenantId, Arc<Slot>>>,
@@ -254,15 +53,6 @@ pub struct Bound {
     _writer: Option<OwnedRwLockReadGuard<()>>,
 }
 
-fn save(dir: &Path, d: &Directory) -> Result<()> {
-    let data = crate::codec::encode(d)?;
-    let digest = crate::codec::sha256(&data);
-    crate::storage::journal::atomic_file(dir, "TENANTS", |f| {
-        f.write_all(&digest)?;
-        f.write_all(&data)?;
-        Ok(())
-    })
-}
 impl Local {
     pub fn open(cfg: Config) -> Result<Arc<Self>> {
         let root = &cfg.data_dir;
@@ -299,7 +89,7 @@ impl Local {
                 cluster: cfg.cluster_id.clone(),
                 records: cfg.platform.records(&cfg)?,
             };
-            save(&dir, &d)?;
+            d.save(&dir)?;
             crate::storage::journal::sync_dir(root)?;
             d
         };
@@ -371,11 +161,18 @@ impl Local {
             let path = self.cfg.data_dir.join(dir);
             if !path.try_exists()? {
                 fs::create_dir_all(&path)?;
-                crate::storage::journal::sync_dir(path.parent().unwrap())?;
+                crate::storage::journal::sync_dir(
+                    path.parent().context("missing shard parent directory")?,
+                )?;
             }
         }
         let opened = self.pool.open(config, record.tenant.state.maintenance())?;
-        crate::storage::journal::sync_dir(self.path(record.id()).parent().unwrap())?;
+        let tenant_path = self.path(record.id());
+        crate::storage::journal::sync_dir(
+            tenant_path
+                .parent()
+                .context("missing tenant parent directory")?,
+        )?;
         opened.start_archive();
         *db = Some(opened.clone());
         Ok(opened)
@@ -460,13 +257,25 @@ impl Local {
         if !need_compact {
             return;
         }
-        let snap: BTreeMap<TenantId, Ledger> = self
-            .ledgers
-            .read()
-            .iter()
-            .map(|(&id, l)| (id, l.lock().clone()))
-            .collect();
-        if let Err(e) = self.ledger_log.lock().compact(&snap) {
+        // Snapshot every tenant ledger in ascending TenantId order before locking
+        // `ledger_log` (preserving `ledgers -> ledger[id] -> ledger_log`), then hold
+        // `ledger_log` across snapshot write + log truncation so no concurrent event
+        // appended to `LEDGER.log` can be lost.
+        let mut log = {
+            let ledgers = self.ledgers.read();
+            let guards: Vec<_> = ledgers.iter().map(|(&id, l)| (id, l.lock())).collect();
+            let log = self.ledger_log.lock();
+            if !log.needs_compact() {
+                return;
+            }
+            let snap: BTreeMap<TenantId, Ledger> = guards
+                .into_iter()
+                .map(|(id, guard)| (id, guard.clone()))
+                .collect();
+            drop(ledgers);
+            (log, snap)
+        };
+        if let Err(e) = log.0.compact(&log.1) {
             tracing::warn!(error=%e, "ledger compaction failed");
         }
     }
@@ -474,7 +283,7 @@ impl Local {
         let mut d = self.state.write();
         let mut next = d.clone();
         let out = apply(&mut next)?;
-        save(&self.dir, &next)?;
+        next.save(&self.dir)?;
         *d = next;
         Ok(out)
     }
@@ -547,21 +356,28 @@ impl Local {
             r.tenant.quotas.clone()
         };
         let ledger = self.ledger(grant.tenant);
-        let accepted = ledger.lock().charge(&quotas, now, op);
-        // Ephemeral in-flight queue/query/release operations stay 100% in memory (zero syscalls!).
-        // Cumulative Write/Read charges append a tiny O(1) framed record (no fsync, no TENANTS rewrite,
-        // survives SIGKILL via kernel page cache!).
-        if matches!(op, Charge::Write { .. } | Charge::Read { .. }) {
-            let compact = self.ledger_log.lock().append(
+        let mut guard = ledger.lock();
+        let accepted = guard.charge(&quotas, now, op);
+        // Ephemeral in-flight queue/query/release operations stay in memory unless
+        // read-metering is enabled (in which case Query/Release must be logged so
+        // replayed Read charges find their active query slot).
+        let persist = matches!(op, Charge::Write { .. } | Charge::Read { .. })
+            || (quotas.meter_reads()
+                && matches!(op, Charge::Query { .. } | Charge::Release { .. }));
+        let compact = if persist {
+            self.ledger_log.lock().append(
                 &LedgerEvent::Charge {
                     tenant: grant.tenant,
                     now,
                     op,
                 },
                 false,
-            )?;
-            self.maybe_compact_ledgers(compact);
-        }
+            )?
+        } else {
+            false
+        };
+        drop(guard);
+        self.maybe_compact_ledgers(compact);
         Ok(accepted)
     }
     pub async fn revise(self: &Arc<Self>, revision: Revision) -> Result<()> {
@@ -620,7 +436,8 @@ impl Local {
             if purging {
                 node.start_reaper(id);
             } else if restart {
-                node.open_db(&node.record(id).unwrap(), &slot)?;
+                let record = node.record(id).context("missing revised tenant record")?;
+                node.open_db(&record, &slot)?;
             }
             Ok(())
         })
@@ -676,15 +493,20 @@ impl Local {
                 Audit::cleared(&audits.entries, id)?
             };
             self.transaction(|d| {
-                d.records.get_mut(&id).unwrap().finish_purge(r.auth_epoch)?;
+                d.records
+                    .get_mut(&id)
+                    .context("unknown purge tenant")?
+                    .finish_purge(r.auth_epoch)?;
                 Ok(())
             })?;
             self.audits.lock().push(cleared)?;
-            self.ledgers.write().remove(&id);
-            let compact = self
-                .ledger_log
-                .lock()
-                .append(&LedgerEvent::Remove(id), true)?;
+            let compact = {
+                let mut ledgers = self.ledgers.write();
+                ledgers.remove(&id);
+                self.ledger_log
+                    .lock()
+                    .append(&LedgerEvent::Remove(id), true)?
+            };
             self.maybe_compact_ledgers(compact);
             #[cfg(feature = "fault-injection")]
             crate::storage::crash_at("purge_after_tombstone");
@@ -695,7 +517,9 @@ impl Local {
         self.objects.clear(id)?;
         if path.try_exists()? {
             fs::remove_dir_all(&path)?;
-            crate::storage::journal::sync_dir(path.parent().unwrap())?;
+            crate::storage::journal::sync_dir(
+                path.parent().context("missing tenant parent directory")?,
+            )?;
         }
         Ok(None)
     }
@@ -776,7 +600,7 @@ impl Local {
             );
             let plan = bundle.plan(&record, &node.cfg, 1, false, &node.objects, valid)?;
             let path = node.path(id);
-            let parent = path.parent().unwrap();
+            let parent = path.parent().context("missing tenant parent directory")?;
             fs::create_dir_all(parent)?;
             let stage = transfer::Stage::begin(parent, id)?;
             let mut cfg = record.engine(&node.cfg, 0, 1);

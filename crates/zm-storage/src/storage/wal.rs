@@ -181,7 +181,7 @@ pub fn decode<'a>(
         if tag & EXTRA != 0 {
             ensure!(data.len() >= 4, "short detail record");
             let n = le_u32(data) as usize;
-            ensure!(data.len() >= n + 4 && n > 0, "truncated detail");
+            ensure!(n > 0 && n <= data.len() - 4, "truncated detail");
             detail = &data[4..n + 4];
             check_detail(detail)?;
             data = &data[4 + n..];

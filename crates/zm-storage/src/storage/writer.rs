@@ -274,6 +274,173 @@ impl Writer {
         Ok(())
     }
 
+    fn series_limit(
+        core: &Core,
+        before: usize,
+        maximum: usize,
+        received: i64,
+        rate: Option<u64>,
+        births: &mut Option<(i64, u64)>,
+    ) -> usize {
+        let mut limit = maximum;
+        if let (Some(rate), Some(bucket)) = (rate, births.as_mut()) {
+            let second = received.div_euclid(1000);
+            if second > bucket.0 {
+                *bucket = (second, 0);
+            }
+            let shard = core.config.identity.as_ref().map_or(0, |i| i.shard);
+            let shards = core.config.shards.max(1);
+            let rotating = (shard.wrapping_add(bucket.0.rem_euclid(shards as i64) as u32)) % shards;
+            let share = crate::tenant::share(rate, rotating, shards);
+            limit = limit.min(before.saturating_add(share.saturating_sub(bucket.1) as usize));
+        }
+        limit
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_summary(
+        &mut self,
+        snapshot: &Snapshot,
+        cat: &crate::catalog::Catalog,
+        head: &Head,
+        batch: &Batch,
+        range: std::ops::Range<usize>,
+        cutoff: i64,
+        limit: usize,
+    ) -> Result<Option<&'static str>> {
+        let mut needed = cat.len();
+        let mut seen_new = smallvec::SmallVec::<[(u64, &[u8], i64, u64); 8]>::new();
+        let mut seen_existing = smallvec::SmallVec::<[(SeriesId, i64, u64); 8]>::new();
+        for member in &batch.points[range] {
+            let point = batch.sample(member);
+            if point.ts < cutoff {
+                return Ok(Some("sample is outside the backfill window"));
+            }
+            let key_bytes = batch.key_bytes(member.key);
+            let id = member
+                .key
+                .resolved()
+                .or_else(|| cat.find(member.key.hash, key_bytes));
+            if let Some(id) = id {
+                if let Some(&(_, prev_ts, prev_bits)) =
+                    seen_existing.iter().find(|&&(sid, _, _)| sid == id)
+                    && prev_ts == point.ts
+                    && prev_bits != point.bits
+                {
+                    return Ok(Some("conflicting timestamp"));
+                }
+                seen_existing.push((id, point.ts, point.bits));
+                let last = &self.last[id as usize];
+                if last.is_delta() {
+                    return Ok(Some("series temporality changed"));
+                }
+                if point.ts <= last.ts
+                    && let Check::Reject(msg) = check_older(
+                        snapshot,
+                        head,
+                        id,
+                        point,
+                        last,
+                        &mut self.scratch,
+                        &mut self.overlap,
+                    )?
+                {
+                    return Ok(Some(msg));
+                }
+            } else if let Some(&(_, _, prev_ts, prev_bits)) = seen_new
+                .iter()
+                .find(|&&(h, bytes, _, _)| h == member.key.hash && bytes == key_bytes)
+            {
+                if prev_ts == point.ts && prev_bits != point.bits {
+                    return Ok(Some("conflicting timestamp"));
+                }
+            } else {
+                seen_new.push((member.key.hash, key_bytes, point.ts, point.bits));
+                needed += 1;
+            }
+        }
+        if needed > limit {
+            return Ok(Some("active series limit reached"));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_append_run<const REPLICATED: bool>(
+        &mut self,
+        batch: &Batch,
+        head: &mut Head,
+        i: usize,
+        id: SeriesId,
+        ts: i64,
+        first_insert: &mut i64,
+        result: &mut Outcome,
+    ) -> (usize, bool) {
+        let end = batch.len().min(i + wal::MAX_RUN);
+        let input = &batch.points[i..end];
+        let latest = &mut self.last[id as usize..];
+        let mut mask = 0;
+        let fresh = if REPLICATED {
+            crate::kernel::write::replica_gather(input, id, ts, latest, &mut self.run)
+        } else {
+            mask = crate::kernel::write::gather(input, id, ts, &mut self.run);
+            self.run.len() >= 16 && crate::kernel::write::fresh(&latest[..self.run.len()], ts)
+        };
+        let n = self.run.len();
+        if n >= 16 && fresh {
+            if !REPLICATED {
+                self.records.push_run(id, ts, &self.run, mask);
+            }
+            head.append_run(id, ts, &self.run, &mut latest[..n]);
+            *first_insert = (*first_insert).min(ts);
+            result.inserted += n;
+            result.floats += n;
+            return (n, true);
+        }
+        (n, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_commit<const REPLICATED: bool>(
+        core: &Core,
+        first_insert: i64,
+        limit: usize,
+        min: i64,
+        series: usize,
+        has_definitions: bool,
+        metadata: Option<Arc<std::collections::BTreeMap<String, crate::model::Metadata>>>,
+        cuts: &[(String, i64)],
+    ) {
+        let mut published = core.view.write();
+        published.version += 1;
+        if REPLICATED {
+            let version = published.version;
+            let first = if !has_definitions {
+                first_insert
+            } else {
+                i64::MIN
+            };
+            Arc::make_mut(&mut published.prefixes).change(first, version);
+        }
+        // Leave the newest five seconds uncached. Across concurrently
+        // submitted batches, neighbouring timestamps can arrive in either
+        // order without invalidating the whole historical prefix.
+        let before = first_insert.saturating_sub(5_000);
+        if first_insert < published.unchanged_before || has_definitions {
+            published.range_epoch = published.version;
+            published.unchanged_before = before;
+        } else {
+            published.unchanged_before = published.unchanged_before.max(before);
+        }
+        published.limit = limit;
+        published.head_min = min;
+        if let Some(metadata) = metadata {
+            super::rollup::Manager::publish_type_changes(&mut published.rollups, cuts);
+            published.metadata = metadata;
+        }
+        published.series = series;
+    }
+
     // Replicated state is derived exclusively from committed commands. The
     // local dictionary and sealed pages are checkpoint material, never an
     // independent commit log or a second acknowledgement path.
@@ -303,18 +470,8 @@ impl Writer {
         let mut type_changes = Vec::new();
         for request in writes.iter_mut() {
             let before = cat.len();
-            let mut limit = maximum;
-            if let (Some(rate), Some(bucket)) = (rate, births.as_mut()) {
-                let second = request.received.div_euclid(1000);
-                if second > bucket.0 {
-                    *bucket = (second, 0);
-                }
-                let shard = core.config.identity.as_ref().map_or(0, |i| i.shard);
-                let shards = core.config.shards;
-                let rotating = (shard + bucket.0.rem_euclid(shards as i64) as u32) % shards;
-                let share = crate::tenant::share(rate, rotating, shards);
-                limit = limit.min(before.saturating_add(share.saturating_sub(bucket.1) as usize));
-            }
+            let limit =
+                Self::series_limit(core, before, maximum, request.received, rate, &mut births);
             let batch = request.batch.borrow();
             let cutoff = request
                 .received
@@ -339,52 +496,20 @@ impl Writer {
                 }
                 // Count and sum plus every quantile either all commit, or the
                 // receiver reports exactly one rejected OTLP data point.
-                if summaries.peek().is_some_and(|r| r.start == i) {
-                    let range = summaries.next().unwrap();
-                    let mut needed = cat.len();
-                    let mut reason = None;
-                    for member in &batch.points[range.clone()] {
-                        let point = batch.sample(member);
-                        if point.ts < cutoff {
-                            reason = Some("sample is outside the backfill window");
-                            break;
-                        }
-                        let id = member
-                            .key
-                            .resolved()
-                            .or_else(|| cat.find(member.key.hash, batch.key_bytes(member.key)));
-                        if let Some(id) = id {
-                            let last = &self.last[id as usize];
-                            if last.is_delta() {
-                                reason = Some("series temporality changed");
-                                break;
-                            }
-                            if point.ts <= last.ts
-                                && let Check::Reject(msg) = check_older(
-                                    &snapshot,
-                                    &head,
-                                    id,
-                                    point,
-                                    last,
-                                    &mut self.scratch,
-                                    &mut self.overlap,
-                                )?
-                            {
-                                reason = Some(msg);
-                                break;
-                            }
-                        } else {
-                            needed += 1;
-                        }
-                    }
-                    if needed > limit {
-                        reason = Some("active series limit reached");
-                    }
-                    if let Some(msg) = reason {
-                        result.reject(i, msg);
-                        skip = range.end;
-                        continue;
-                    }
+                if let Some(range) = summaries.next_if(|r| r.start == i)
+                    && let Some(msg) = self.validate_summary(
+                        &snapshot,
+                        &cat,
+                        &head,
+                        batch,
+                        range.clone(),
+                        cutoff,
+                        limit,
+                    )?
+                {
+                    result.reject(i, msg);
+                    skip = range.end;
+                    continue;
                 }
                 let p = batch.sample(item);
                 if p.ts < cutoff {
@@ -398,33 +523,17 @@ impl Writer {
                         && batch.points[i + 1].plain_at(id + 1, p.ts)
                         && batch.points[i + 2].plain_at(id + 2, p.ts)
                     {
-                        let end = batch.len().min(i + wal::MAX_RUN);
-                        let input = &batch.points[i..end];
-                        let latest = &mut self.last[id as usize..];
-                        let mut mask = 0;
-                        let fresh = if REPLICATED {
-                            crate::kernel::write::replica_gather(
-                                input,
-                                id,
-                                p.ts,
-                                latest,
-                                &mut self.run,
-                            )
-                        } else {
-                            mask = crate::kernel::write::gather(input, id, p.ts, &mut self.run);
-                            self.run.len() >= 16
-                                && crate::kernel::write::fresh(&latest[..self.run.len()], p.ts)
-                        };
-                        let n = self.run.len();
+                        let (n, applied) = self.try_append_run::<REPLICATED>(
+                            batch,
+                            &mut head,
+                            i,
+                            id,
+                            p.ts,
+                            &mut first_insert,
+                            result,
+                        );
                         next_run = i + n;
-                        if n >= 16 && fresh {
-                            if !REPLICATED {
-                                self.records.push_run(id, p.ts, &self.run, mask);
-                            }
-                            head.append_run(id, p.ts, &self.run, &mut latest[..n]);
-                            first_insert = first_insert.min(p.ts);
-                            result.inserted += n;
-                            result.floats += n;
+                        if applied {
                             points.nth(n - 2);
                             continue;
                         }
@@ -594,34 +703,16 @@ impl Writer {
             super::crash_at("wal_before_publish");
         }
         if new_points || !self.definitions.is_empty() {
-            let mut published = core.view.write();
-            published.version += 1;
-            if REPLICATED {
-                let version = published.version;
-                let first = if self.definitions.is_empty() {
-                    first_insert
-                } else {
-                    i64::MIN
-                };
-                Arc::make_mut(&mut published.prefixes).change(first, version);
-            }
-            // Leave the newest five seconds uncached. Across concurrently
-            // submitted batches, neighbouring timestamps can arrive in either
-            // order without invalidating the whole historical prefix.
-            let before = first_insert.saturating_sub(5_000);
-            if first_insert < published.unchanged_before || !self.definitions.is_empty() {
-                published.range_epoch = published.version;
-                published.unchanged_before = before;
-            } else {
-                published.unchanged_before = published.unchanged_before.max(before);
-            }
-            published.limit = limit;
-            published.head_min = min;
-            if let Some(metadata) = metadata {
-                super::rollup::Manager::publish_type_changes(&mut published.rollups, &cuts);
-                published.metadata = metadata;
-            }
-            published.series = series;
+            Self::publish_commit::<REPLICATED>(
+                core,
+                first_insert,
+                limit,
+                min,
+                series,
+                !self.definitions.is_empty(),
+                metadata,
+                &cuts,
+            );
         }
         drop(manifest);
         let stats = &core.stats;

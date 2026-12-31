@@ -52,7 +52,8 @@ struct State {
 impl State {
     fn touch(&mut self, id: Key) -> Option<&Entry> {
         let entry = self.entries.get_mut(&id)?;
-        let age = &mut self.tenants.get_mut(&id.0).unwrap().age[entry.index.is_none() as usize];
+        let account = self.tenants.get_mut(&id.0)?;
+        let age = &mut account.age[entry.index.is_none() as usize];
         age.remove(&entry.clock);
         self.clock += 1;
         entry.clock = self.clock;
@@ -62,10 +63,11 @@ impl State {
     fn evict(&mut self, id: Key, root: &Path) {
         if let Some(e) = self.entries.remove(&id) {
             let tier = e.index.is_none() as usize;
-            self.used[tier] -= e.bytes;
-            let account = self.tenants.get_mut(&id.0).unwrap();
-            account.age[tier].remove(&e.clock);
-            account.bytes -= e.bytes;
+            self.used[tier] = self.used[tier].saturating_sub(e.bytes);
+            if let Some(account) = self.tenants.get_mut(&id.0) {
+                account.age[tier].remove(&e.clock);
+                account.bytes = account.bytes.saturating_sub(e.bytes);
+            }
             if e.index.is_none() {
                 let _ = fs::remove_file(id.path(root));
             }
@@ -108,7 +110,9 @@ impl State {
             let Some((_, key)) = victim else {
                 break;
             };
-            self.tenants.get_mut(&key.0).unwrap().evictions += 1;
+            if let Some(account) = self.tenants.get_mut(&key.0) {
+                account.evictions += 1;
+            }
             self.evict(key, &cache.root);
         }
     }

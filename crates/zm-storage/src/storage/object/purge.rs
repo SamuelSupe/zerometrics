@@ -6,7 +6,7 @@ use crate::{
     storage::{Core, Snapshot, now_ms},
     tenant::Record,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -61,7 +61,7 @@ impl Reaper {
         if locations.is_empty() {
             return Ok(None);
         }
-        let at = record.purge_started_at.unwrap();
+        let at = record.purge_started_at.context("purge timestamp missing")?;
         if at.saturating_add(b.pool.limits.gc_grace.as_millis() as i64) > now_ms() {
             return Ok(Some("gc_grace"));
         }

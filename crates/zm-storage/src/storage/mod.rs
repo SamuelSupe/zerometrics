@@ -584,7 +584,10 @@ impl Database {
         }
         let id = rx.await?.map_err(anyhow::Error::msg)?;
         while self.stats().checkpoint.load(Acquire) < id {
-            ensure!(self.ready(), "checkpoint worker unavailable");
+            ensure!(
+                self.ready() && !self.inner.core.stopping.load(Acquire),
+                "checkpoint worker unavailable"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(id)

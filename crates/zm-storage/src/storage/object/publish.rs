@@ -2,7 +2,7 @@
 use super::{Binding, Book, Hash, Intent, Reference, hex};
 use crate::storage::{Core, checkpoint::Manifest, replica::Replica, rollup::Window};
 use crate::tenant::TenantId;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -163,7 +163,7 @@ pub(super) fn apply(core: &Arc<Core>, op: &Operation) -> Result<bool> {
                 .parts
                 .iter()
                 .find(|p| p.file == intent.file)
-                .unwrap()
+                .context("missing raw part for archive commit")?
                 .clone();
             let src = super::raw::Source::new(&core.config, intent.part.clone())?;
             let remote = crate::storage::segment::Segment::remote(part, src)?;
@@ -211,7 +211,10 @@ pub(super) fn apply(core: &Arc<Core>, op: &Operation) -> Result<bool> {
                 return Ok(false);
             }
             let h = &i.object.header;
-            let t = m.tiers.get_mut(&h.tier).unwrap();
+            let t = m
+                .tiers
+                .get_mut(&h.tier)
+                .context("missing tier for archive publish")?;
             let mut previous = None;
             for src in &i.sources {
                 previous = t.remote.insert(src.end, i.object.clone());
@@ -246,8 +249,11 @@ pub(super) fn apply(core: &Arc<Core>, op: &Operation) -> Result<bool> {
                     .at
                     .saturating_sub(t.policy.storage.evict_after.as_millis() as i64);
                 for (&end, r) in t.remote.range(..=cutoff) {
-                    if r.digest == *hash && !t.windows[&end].is_empty() {
-                        t.windows.get_mut(&end).unwrap().clear();
+                    if r.digest == *hash
+                        && let Some(parts) = t.windows.get_mut(&end)
+                        && !parts.is_empty()
+                    {
+                        parts.clear();
                         updates.push((name.clone(), end, true));
                     }
                 }
