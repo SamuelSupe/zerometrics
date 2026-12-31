@@ -116,6 +116,11 @@ fn main() {
             "xor_delta_decode",
             "ts_delta_encode",
             "json_safe",
+            "welford_var4",
+            "point24_extrema",
+            "point24_clamp",
+            "point24_div_scalar",
+            "hist_scale",
         ] {
             kernel(&out, &arch, name, simd);
         }

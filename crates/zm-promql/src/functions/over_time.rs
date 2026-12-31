@@ -15,7 +15,6 @@ use hashbrown::HashMap;
 /// Reusable per-series scratch buffers for zero-allocation borrowed range evaluation.
 #[derive(Default)]
 pub(crate) struct BorrowedRangeScratch {
-    bits: Vec<u64>,
     vals: Vec<f64>,
 }
 
@@ -71,7 +70,7 @@ pub(crate) fn linear_regression_floats(floats: &[FPoint], intercept_time: i64) -
     (slope, intercept)
 }
 
-fn sum_over_time_floats(floats: &[FPoint]) -> f64 {
+pub(crate) fn sum_over_time_floats(floats: &[FPoint]) -> f64 {
     let mut sum = floats[0].val;
     let mut c = 0.0;
     for p in &floats[1..] {
@@ -80,7 +79,7 @@ fn sum_over_time_floats(floats: &[FPoint]) -> f64 {
     sum + c
 }
 
-fn avg_over_time_floats(floats: &[FPoint]) -> f64 {
+pub(crate) fn avg_over_time_floats(floats: &[FPoint]) -> f64 {
     let mut sum = floats[0].val;
     let mut c = 0.0;
     let mut incremental = false;
@@ -122,30 +121,11 @@ fn avg_over_time_floats(floats: &[FPoint]) -> f64 {
     }
 }
 
-fn min_max_over_time_floats(floats: &[FPoint], is_max: bool, bits_buf: &mut Vec<u64>) -> f64 {
-    if floats.len() >= 32 && zm_core::kernel::enabled() {
-        bits_buf.clear();
-        bits_buf.extend(floats.iter().map(|p| p.val.to_bits()));
-        if let Some(ff) = zm_core::kernel::float_flags(bits_buf)
-            && ff.vector_extrema
-        {
-            return if is_max {
-                zm_core::kernel::extreme::<true>(bits_buf)
-            } else {
-                zm_core::kernel::extreme::<false>(bits_buf)
-            };
-        }
-    }
-    let mut b = floats[0].val;
-    for p in &floats[1..] {
-        if b.is_nan() || (is_max && p.val > b) || (!is_max && p.val < b) {
-            b = p.val;
-        }
-    }
-    b
+fn min_max_over_time_floats(floats: &[FPoint], is_max: bool) -> f64 {
+    zm_core::kernel::promql::point24_extrema(FPoint::as_point24_slice(floats), is_max)
 }
 
-fn stddev_var_over_time_floats(floats: &[FPoint], is_dev: bool) -> f64 {
+pub(crate) fn stddev_var_over_time_floats(floats: &[FPoint], is_dev: bool) -> f64 {
     let mut mean = floats[0].val;
     let mut c_mean = 0.0;
     let mut aux = 0.0;
@@ -286,7 +266,6 @@ pub(crate) fn eval_min_max_over_time(
     annos: &mut Annotations,
 ) -> Vec<Sample> {
     let mut out = Vec::with_capacity(matrix.len());
-    let mut bits_buf = Vec::new();
     for s in matrix {
         if s.floats.is_empty() {
             continue;
@@ -301,7 +280,7 @@ pub(crate) fn eval_min_max_over_time(
                 arg_pos,
             );
         }
-        let best = min_max_over_time_floats(&s.floats, is_max, &mut bits_buf);
+        let best = min_max_over_time_floats(&s.floats, is_max);
         out.push(Sample {
             metric: s.metric.drop_name(),
             ts,
@@ -425,7 +404,30 @@ pub(crate) fn eval_stddev_var_over_time(
     annos: &mut Annotations,
 ) -> Vec<Sample> {
     let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
+    // 0-ULP bit-exact 4-series lockstep Welford+Kahan variance for groups of 4 equal-length series.
+    let mut precomputed: Vec<Option<f64>> = vec![None; matrix.len()];
+    if matrix.len() >= 4 && zm_core::kernel::enabled() {
+        let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, s) in matrix.iter().enumerate() {
+            if s.floats.len() >= 4 {
+                by_len.entry(s.floats.len()).or_default().push(idx);
+            }
+        }
+        for indices in by_len.values() {
+            for chunk in indices.as_chunks::<4>().0 {
+                let res = zm_core::kernel::promql::welford_var4(
+                    FPoint::as_point24_slice(&matrix[chunk[0]].floats),
+                    FPoint::as_point24_slice(&matrix[chunk[1]].floats),
+                    FPoint::as_point24_slice(&matrix[chunk[2]].floats),
+                    FPoint::as_point24_slice(&matrix[chunk[3]].floats),
+                );
+                for (k, &si) in chunk.iter().enumerate() {
+                    precomputed[si] = res[k];
+                }
+            }
+        }
+    }
+    for (series_idx, s) in matrix.into_iter().enumerate() {
         if s.floats.is_empty() {
             continue;
         }
@@ -439,7 +441,12 @@ pub(crate) fn eval_stddev_var_over_time(
                 arg_pos,
             );
         }
-        let v = stddev_var_over_time_floats(&s.floats, is_dev);
+        let v = if let Some(aux_total) = precomputed[series_idx] {
+            let var = (aux_total / (s.floats.len() as f64)).max(0.0);
+            if is_dev { var.sqrt() } else { var }
+        } else {
+            stddev_var_over_time_floats(&s.floats, is_dev)
+        };
         out.push(Sample {
             metric: s.metric.drop_name(),
             ts,
@@ -539,11 +546,9 @@ pub(crate) fn eval_range_float_borrowed(
             floats,
             func == "stddev_over_time",
         )),
-        "min_over_time" | "max_over_time" => Some(min_max_over_time_floats(
-            floats,
-            func == "max_over_time",
-            &mut scratch.bits,
-        )),
+        "min_over_time" | "max_over_time" => {
+            Some(min_max_over_time_floats(floats, func == "max_over_time"))
+        }
         "sum_over_time" => Some(sum_over_time_floats(floats)),
         "avg_over_time" => Some(avg_over_time_floats(floats)),
         "quantile_over_time" => {

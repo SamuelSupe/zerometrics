@@ -7,8 +7,9 @@ use crate::{
     aggregators::{AggPositions, evaluate_aggregation, kahan_add, validate_k_param},
     ast::*,
     functions::{
-        BorrowedRangeScratch, FuncArg, FuncContext, FuncOut, can_eval_range_float_borrowed,
-        eval_function, eval_range_float_borrowed, range_func_keeps_name,
+        BorrowedRangeScratch, FuncArg, FuncContext, FuncOut, avg_over_time_floats,
+        can_eval_range_float_borrowed, eval_function, eval_range_float_borrowed,
+        range_func_keeps_name, stddev_var_over_time_floats, sum_over_time_floats,
     },
     histogram::CounterResetHint,
     matcher::CompiledSelector,
@@ -150,6 +151,32 @@ impl<'a> Evaluator<'a> {
         if l_mat.is_none() && r_mat.is_none() {
             return Ok(None);
         }
+        // Fast series-wise pure-float paths for arithmetic +,-,*,/ without per-step HashMap / Label cloning.
+        if !return_bool && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            match (&l_mat, l_const, &r_mat, r_const) {
+                (Some(mat), None, None, Some(c)) if mat.iter().all(|s| s.histograms.is_empty()) => {
+                    return self
+                        .eval_range_binary_scalar(op, l_mat.unwrap(), c, false)
+                        .map(Some);
+                }
+                (None, Some(c), Some(mat), None) if mat.iter().all(|s| s.histograms.is_empty()) => {
+                    return self
+                        .eval_range_binary_scalar(op, r_mat.unwrap(), c, true)
+                        .map(Some);
+                }
+                (Some(lm), None, Some(rm), None)
+                    if lm.iter().all(|s| s.histograms.is_empty())
+                        && rm.iter().all(|s| s.histograms.is_empty()) =>
+                {
+                    let default_m = VectorMatching::default();
+                    let m = matching.unwrap_or(&default_m);
+                    if let Some(res) = self.try_eval_range_binary_aligned(op, lm, rm, m)? {
+                        return Ok(Some(res));
+                    }
+                }
+                _ => {}
+            }
+        }
         let temp_samples = self.samples_used;
         let mut accum_out_samples = 0usize;
         let mut l_cur = l_mat
@@ -195,6 +222,222 @@ impl<'a> Evaluator<'a> {
         if self.samples_used > self.peak_samples {
             self.peak_samples = self.samples_used;
         }
+        Ok(Some(out_matrix))
+    }
+
+    fn eval_range_binary_scalar(
+        &mut self,
+        op: BinOp,
+        mut mat: Vec<Series>,
+        scalar: f64,
+        scalar_on_left: bool,
+    ) -> Result<Vec<Series>, EvalError> {
+        let temp_samples = self.samples_used;
+        for s in &mut mat {
+            self.check()?;
+            s.metric = s.metric.drop_name();
+            match op {
+                BinOp::Add => {
+                    for p in &mut s.floats {
+                        p.val += scalar;
+                    }
+                }
+                BinOp::Sub => {
+                    if scalar_on_left {
+                        for p in &mut s.floats {
+                            p.val = scalar - p.val;
+                        }
+                    } else {
+                        for p in &mut s.floats {
+                            p.val -= scalar;
+                        }
+                    }
+                }
+                BinOp::Mul => {
+                    for p in &mut s.floats {
+                        p.val *= scalar;
+                    }
+                }
+                BinOp::Div => {
+                    zm_core::kernel::promql::point24_div_scalar(
+                        FPoint::as_point24_slice_mut(&mut s.floats),
+                        scalar,
+                        scalar_on_left,
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        mat.retain(|s| !s.floats.is_empty());
+        let out_matrix = merge_matrix_same_labelset(mat)?;
+        let out_total = count_matrix_samples(&out_matrix);
+        let peak_here = temp_samples.saturating_add(out_total);
+        if peak_here > self.peak_samples {
+            self.peak_samples = peak_here;
+        }
+        if peak_here > SAMPLE_LIMIT {
+            return Err(EvalError::Execution(format!(
+                "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
+            )));
+        }
+        self.samples_used = out_total;
+        Ok(out_matrix)
+    }
+
+    fn try_eval_range_binary_aligned(
+        &mut self,
+        op: BinOp,
+        lv: &[Series],
+        rv: &[Series],
+        m: &VectorMatching,
+    ) -> Result<Option<Vec<Series>>, EvalError> {
+        let sig = |lbls: &Labels| -> Labels {
+            if m.on {
+                lbls.keep_labels(&m.matching_labels)
+            } else {
+                lbls.drop_labels(&m.matching_labels, true)
+            }
+        };
+        let swap = m.card == MatchCardinality::OneToMany;
+        let (many_side, one_side) = if swap { (rv, lv) } else { (lv, rv) };
+        let mut one_map: HashMap<Labels, usize> = HashMap::with_capacity(one_side.len());
+        for (idx, s) in one_side.iter().enumerate() {
+            let k = sig(&s.metric);
+            if one_map.insert(k, idx).is_some() {
+                // Fall back to per-step evaluation so duplicate-series errors only fire on overlapping steps.
+                return Ok(None);
+            }
+        }
+
+        let mut matched_keys: HashMap<Labels, ()> = HashMap::new();
+        let mut out_metrics: HashMap<Labels, ()> = HashMap::new();
+        let mut pairs: Vec<(usize, usize, Labels)> = Vec::with_capacity(many_side.len());
+        for (mi, ms) in many_side.iter().enumerate() {
+            let k = sig(&ms.metric);
+            let Some(&oi) = one_map.get(&k) else {
+                continue;
+            };
+            let os = &one_side[oi];
+            let result_metric = if m.card == MatchCardinality::OneToOne {
+                if matched_keys.insert(k, ()).is_some() {
+                    return Ok(None);
+                }
+                let base = ms.metric.drop_name();
+                if m.on {
+                    base.keep_labels(&m.matching_labels)
+                } else {
+                    base.drop_labels(&m.matching_labels, false)
+                }
+            } else {
+                let mut base = ms.metric.drop_name();
+                for inc in &m.include {
+                    let v = os.metric.get(inc);
+                    base.set(inc.clone(), v.to_owned());
+                }
+                base
+            };
+            if out_metrics.insert(result_metric.clone(), ()).is_some() {
+                return Ok(None);
+            }
+            pairs.push((mi, oi, result_metric));
+        }
+
+        let temp_samples = self.samples_used;
+        let mut out_matrix = Vec::with_capacity(pairs.len());
+        let mut out_total = 0usize;
+        for (mi, oi, metric) in pairs {
+            self.check()?;
+            let (lf, rf) = if swap {
+                (&one_side[oi].floats, &many_side[mi].floats)
+            } else {
+                (&many_side[mi].floats, &one_side[oi].floats)
+            };
+            let aligned = lf.len() == rf.len() && lf.iter().zip(rf).all(|(a, b)| a.ts == b.ts);
+            let mut floats = Vec::with_capacity(lf.len().min(rf.len()));
+            if aligned {
+                match op {
+                    BinOp::Add => {
+                        for (a, b) in lf.iter().zip(rf) {
+                            floats.push(FPoint {
+                                ts: a.ts,
+                                val: a.val + b.val,
+                                st: 0,
+                            });
+                        }
+                    }
+                    BinOp::Sub => {
+                        for (a, b) in lf.iter().zip(rf) {
+                            floats.push(FPoint {
+                                ts: a.ts,
+                                val: a.val - b.val,
+                                st: 0,
+                            });
+                        }
+                    }
+                    BinOp::Mul => {
+                        for (a, b) in lf.iter().zip(rf) {
+                            floats.push(FPoint {
+                                ts: a.ts,
+                                val: a.val * b.val,
+                                st: 0,
+                            });
+                        }
+                    }
+                    BinOp::Div => {
+                        for (a, b) in lf.iter().zip(rf) {
+                            floats.push(FPoint {
+                                ts: a.ts,
+                                val: a.val / b.val,
+                                st: 0,
+                            });
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < lf.len() && j < rf.len() {
+                    match lf[i].ts.cmp(&rf[j].ts) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let val = match op {
+                                BinOp::Add => lf[i].val + rf[j].val,
+                                BinOp::Sub => lf[i].val - rf[j].val,
+                                BinOp::Mul => lf[i].val * rf[j].val,
+                                BinOp::Div => lf[i].val / rf[j].val,
+                                _ => unreachable!(),
+                            };
+                            floats.push(FPoint {
+                                ts: lf[i].ts,
+                                val,
+                                st: 0,
+                            });
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            if !floats.is_empty() {
+                out_total = out_total.saturating_add(floats.len());
+                let peak_here = temp_samples.saturating_add(out_total);
+                if peak_here > self.peak_samples {
+                    self.peak_samples = peak_here;
+                }
+                if peak_here > SAMPLE_LIMIT {
+                    return Err(EvalError::Execution(format!(
+                        "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
+                    )));
+                }
+                out_matrix.push(Series {
+                    metric,
+                    floats,
+                    histograms: Vec::new(),
+                });
+            }
+        }
+        self.samples_used = out_total;
         Ok(Some(out_matrix))
     }
 
@@ -323,8 +566,70 @@ impl<'a> Evaluator<'a> {
         args: &[Expr],
         pos: usize,
         v_idx: usize,
-        child_matrix: Vec<Series>,
+        mut child_matrix: Vec<Series>,
     ) -> Result<Vec<Series>, EvalError> {
+        // Fast series-wise pure-float path for `clamp`, `clamp_min`, `clamp_max`, and `abs`.
+        if matches!(func, "clamp" | "clamp_min" | "clamp_max" | "abs")
+            && child_matrix.iter().all(|s| s.histograms.is_empty())
+        {
+            let temp_samples = self.samples_used;
+            match func {
+                "clamp" | "clamp_min" | "clamp_max" => {
+                    let (min_v, max_v) = match func {
+                        "clamp" => (
+                            unwrap_const_scalar(&args[1]).unwrap_or(f64::NAN),
+                            unwrap_const_scalar(&args[2]).unwrap_or(f64::NAN),
+                        ),
+                        "clamp_min" => (
+                            unwrap_const_scalar(&args[1]).unwrap_or(f64::NAN),
+                            f64::INFINITY,
+                        ),
+                        _ => (
+                            f64::NEG_INFINITY,
+                            unwrap_const_scalar(&args[1]).unwrap_or(f64::NAN),
+                        ),
+                    };
+                    if func == "clamp" && max_v < min_v {
+                        self.samples_used = 0;
+                        return Ok(Vec::new());
+                    }
+                    for s in &mut child_matrix {
+                        self.check()?;
+                        s.metric = s.metric.drop_name();
+                        zm_core::kernel::promql::point24_clamp(
+                            FPoint::as_point24_slice_mut(&mut s.floats),
+                            min_v,
+                            max_v,
+                        );
+                    }
+                }
+                "abs" => {
+                    for s in &mut child_matrix {
+                        self.check()?;
+                        s.metric = s.metric.drop_name();
+                        for p in &mut s.floats {
+                            p.val = p.val.abs();
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            child_matrix.retain(|s| !s.floats.is_empty());
+            let out_matrix = merge_matrix_same_labelset(child_matrix)?;
+            let out_total = count_matrix_samples(&out_matrix);
+            let peak_here = temp_samples.saturating_add(out_total);
+            if peak_here > self.peak_samples {
+                self.peak_samples = peak_here;
+            }
+            if peak_here > SAMPLE_LIMIT {
+                return Err(EvalError::Execution(format!(
+                    "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
+                )));
+            }
+            self.samples_used = out_total;
+            return Ok(out_matrix);
+        }
+
         let temp_samples = self.samples_used;
         let mut accum_out_samples = 0usize;
         let mut cursors: Vec<(usize, usize)> = vec![(0, 0); child_matrix.len()];
@@ -448,24 +753,26 @@ impl<'a> Evaluator<'a> {
             let mut max_win_samples = 0usize;
             let mut total_queryable = 0usize;
             let mut samples_read = 0usize;
-            for (step_idx, &ts) in step_ts_list.iter().enumerate() {
-                if step_idx % 64 == 0 {
-                    if db.is_cancelled() {
-                        return Err(EvalError::Canceled);
+            let batch_lockstep = monotonic
+                && zm_core::kernel::enabled()
+                && step_ts_list.len() >= 4
+                && matches!(
+                    func,
+                    "sum_over_time" | "avg_over_time" | "stddev_over_time" | "stdvar_over_time"
+                );
+            if batch_lockstep {
+                let mut wins: Vec<(i64, usize, usize)> = Vec::with_capacity(step_ts_list.len());
+                for (step_idx, &ts) in step_ts_list.iter().enumerate() {
+                    if step_idx % 64 == 0 {
+                        if db.is_cancelled() {
+                            return Err(EvalError::Canceled);
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(EvalError::Timeout);
+                        }
                     }
-                    if Instant::now() >= deadline {
-                        return Err(EvalError::Timeout);
-                    }
-                }
-                let eval_ts = match (vs.timestamp_ms, vs.start_or_end) {
-                    (Some(v), _) => v,
-                    (None, Some(StartOrEnd::Start)) => start_ms,
-                    (None, Some(StartOrEnd::End)) => end_ms,
-                    (None, None) => ts,
-                }
-                .saturating_sub(vs.offset_ms);
-                let range_start = eval_ts.saturating_sub(ms.range_ms);
-                let slice: &[FPoint] = if monotonic {
+                    let eval_ts = ts.saturating_sub(vs.offset_ms);
+                    let range_start = eval_ts.saturating_sub(ms.range_ms);
                     while f_lo < n && clean[f_lo].ts <= range_start {
                         f_lo += 1;
                     }
@@ -475,71 +782,188 @@ impl<'a> Evaluator<'a> {
                     while f_hi < n && clean[f_hi].ts <= eval_ts {
                         f_hi += 1;
                     }
-                    &clean[f_lo..f_hi]
-                } else {
-                    let (lo, hi) = matrix_window_bounds(
-                        &clean,
-                        |p| p.ts,
+                    let win_samples = f_hi - f_lo;
+                    if win_samples == 0 {
+                        continue;
+                    }
+                    if win_samples > max_win_samples {
+                        max_win_samples = win_samples;
+                        if win_samples > SAMPLE_LIMIT {
+                            return Err(EvalError::Execution(format!(
+                                "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
+                            )));
+                        }
+                    }
+                    total_queryable += win_samples;
+                    if step_idx == 0 {
+                        samples_read += win_samples;
+                    } else {
+                        samples_read += count_samples_after(
+                            &clean[f_lo..f_hi],
+                            &[],
+                            eval_ts.saturating_sub(step_ms),
+                        );
+                    }
+                    wins.push((ts, f_lo, f_hi));
+                }
+                let is_var = matches!(func, "stddev_over_time" | "stdvar_over_time");
+                let is_dev = func == "stddev_over_time";
+                let is_avg = func == "avg_over_time";
+                let pts_all = FPoint::as_point24_slice(&clean);
+                let mut wi = 0usize;
+                while wi < wins.len() {
+                    if wi + 4 <= wins.len() {
+                        let (t0, l0, h0) = wins[wi];
+                        let (t1, l1, h1) = wins[wi + 1];
+                        let (t2, l2, h2) = wins[wi + 2];
+                        let (t3, l3, h3) = wins[wi + 3];
+                        let len0 = h0 - l0;
+                        if len0 >= 4 && h1 - l1 == len0 && h2 - l2 == len0 && h3 - l3 == len0 {
+                            let nf = len0 as f64;
+                            let bounds = [(t0, l0, h0), (t1, l1, h1), (t2, l2, h2), (t3, l3, h3)];
+                            if is_var {
+                                let res = zm_core::kernel::promql::welford_var4(
+                                    &pts_all[l0..h0],
+                                    &pts_all[l1..h1],
+                                    &pts_all[l2..h2],
+                                    &pts_all[l3..h3],
+                                );
+                                for (k, &(ts, lo, hi)) in bounds.iter().enumerate() {
+                                    let val = if let Some(aux_total) = res[k] {
+                                        let var = (aux_total / nf).max(0.0);
+                                        if is_dev { var.sqrt() } else { var }
+                                    } else {
+                                        stddev_var_over_time_floats(&clean[lo..hi], is_dev)
+                                    };
+                                    out_floats.push(FPoint { ts, val, st: 0 });
+                                }
+                            } else {
+                                let res = zm_core::kernel::promql::kahan_sum4(
+                                    &pts_all[l0..h0],
+                                    &pts_all[l1..h1],
+                                    &pts_all[l2..h2],
+                                    &pts_all[l3..h3],
+                                );
+                                for (k, &(ts, lo, hi)) in bounds.iter().enumerate() {
+                                    let val = if let Some((sum, c)) = res[k] {
+                                        if is_avg { sum / nf + c / nf } else { sum + c }
+                                    } else if is_avg {
+                                        avg_over_time_floats(&clean[lo..hi])
+                                    } else {
+                                        sum_over_time_floats(&clean[lo..hi])
+                                    };
+                                    out_floats.push(FPoint { ts, val, st: 0 });
+                                }
+                            }
+                            wi += 4;
+                            continue;
+                        }
+                    }
+                    let (ts, lo, hi) = wins[wi];
+                    let val = if is_var {
+                        stddev_var_over_time_floats(&clean[lo..hi], is_dev)
+                    } else if is_avg {
+                        avg_over_time_floats(&clean[lo..hi])
+                    } else {
+                        sum_over_time_floats(&clean[lo..hi])
+                    };
+                    out_floats.push(FPoint { ts, val, st: 0 });
+                    wi += 1;
+                }
+            } else {
+                for (step_idx, &ts) in step_ts_list.iter().enumerate() {
+                    if step_idx % 64 == 0 {
+                        if db.is_cancelled() {
+                            return Err(EvalError::Canceled);
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(EvalError::Timeout);
+                        }
+                    }
+                    let eval_ts = match (vs.timestamp_ms, vs.start_or_end) {
+                        (Some(v), _) => v,
+                        (None, Some(StartOrEnd::Start)) => start_ms,
+                        (None, Some(StartOrEnd::End)) => end_ms,
+                        (None, None) => ts,
+                    }
+                    .saturating_sub(vs.offset_ms);
+                    let range_start = eval_ts.saturating_sub(ms.range_ms);
+                    let slice: &[FPoint] = if monotonic {
+                        while f_lo < n && clean[f_lo].ts <= range_start {
+                            f_lo += 1;
+                        }
+                        if f_hi < f_lo {
+                            f_hi = f_lo;
+                        }
+                        while f_hi < n && clean[f_hi].ts <= eval_ts {
+                            f_hi += 1;
+                        }
+                        &clean[f_lo..f_hi]
+                    } else {
+                        let (lo, hi) = matrix_window_bounds(
+                            &clean,
+                            |p| p.ts,
+                            range_start,
+                            eval_ts,
+                            lookback_ms,
+                            vs.anchored,
+                            vs.smoothed,
+                        );
+                        if pre_filtered {
+                            &clean[lo..hi]
+                        } else {
+                            stale_tmp.clear();
+                            stale_tmp.extend(
+                                clean[lo..hi]
+                                    .iter()
+                                    .copied()
+                                    .filter(|p| !is_stale_nan(p.val)),
+                            );
+                            &stale_tmp
+                        }
+                    };
+                    let win_samples = slice.len();
+                    if win_samples == 0 {
+                        continue;
+                    }
+                    if win_samples > max_win_samples {
+                        max_win_samples = win_samples;
+                        if win_samples > SAMPLE_LIMIT {
+                            return Err(EvalError::Execution(format!(
+                                "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
+                            )));
+                        }
+                    }
+                    total_queryable += win_samples;
+                    let refetch =
+                        step_idx == 0 || (vs.timestamp_ms.is_none() && vs.start_or_end.is_none());
+                    if refetch {
+                        if step_idx == 0 {
+                            samples_read += win_samples;
+                        } else {
+                            samples_read +=
+                                count_samples_after(slice, &[], eval_ts.saturating_sub(step_ms));
+                        }
+                    }
+                    if let Some(v) = eval_range_float_borrowed(
+                        func,
+                        slice,
+                        &s.metric,
+                        raw_matrix_arg,
+                        scalar_arg,
+                        ts,
                         range_start,
                         eval_ts,
                         lookback_ms,
                         vs.anchored,
                         vs.smoothed,
-                    );
-                    if pre_filtered {
-                        &clean[lo..hi]
-                    } else {
-                        stale_tmp.clear();
-                        stale_tmp.extend(
-                            clean[lo..hi]
-                                .iter()
-                                .copied()
-                                .filter(|p| !is_stale_nan(p.val)),
-                        );
-                        &stale_tmp
+                        use_st,
+                        &mut warned_counter,
+                        &mut scratch,
+                        &mut local_annos,
+                    ) {
+                        out_floats.push(FPoint { ts, val: v, st: 0 });
                     }
-                };
-                let win_samples = slice.len();
-                if win_samples == 0 {
-                    continue;
-                }
-                if win_samples > max_win_samples {
-                    max_win_samples = win_samples;
-                    if win_samples > SAMPLE_LIMIT {
-                        return Err(EvalError::Execution(format!(
-                            "query processing would load too many samples into memory (limit: {SAMPLE_LIMIT})"
-                        )));
-                    }
-                }
-                total_queryable += win_samples;
-                let refetch =
-                    step_idx == 0 || (vs.timestamp_ms.is_none() && vs.start_or_end.is_none());
-                if refetch {
-                    if step_idx == 0 {
-                        samples_read += win_samples;
-                    } else {
-                        samples_read +=
-                            count_samples_after(slice, &[], eval_ts.saturating_sub(step_ms));
-                    }
-                }
-                if let Some(v) = eval_range_float_borrowed(
-                    func,
-                    slice,
-                    &s.metric,
-                    raw_matrix_arg,
-                    scalar_arg,
-                    ts,
-                    range_start,
-                    eval_ts,
-                    lookback_ms,
-                    vs.anchored,
-                    vs.smoothed,
-                    use_st,
-                    &mut warned_counter,
-                    &mut scratch,
-                    &mut local_annos,
-                ) {
-                    out_floats.push(FPoint { ts, val: v, st: 0 });
                 }
             }
             let series = (!out_floats.is_empty()).then(|| Series {

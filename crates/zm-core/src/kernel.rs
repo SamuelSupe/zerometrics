@@ -65,7 +65,12 @@ pub mod profile {
         BUCKET_DELTAS,
         XOR_DELTA_DECODE,
         TS_DELTA_ENCODE,
-        JSON_SAFE
+        JSON_SAFE,
+        WELFORD_VAR4,
+        POINT24_EXTREMA,
+        POINT24_CLAMP,
+        POINT24_DIV_SCALAR,
+        HIST_SCALE
     );
 }
 

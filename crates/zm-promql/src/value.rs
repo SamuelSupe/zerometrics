@@ -222,6 +222,19 @@ impl FPoint {
             )
         }
     }
+
+    #[inline]
+    pub fn as_point24_slice_mut(slice: &mut [Self]) -> &mut [zm_core::kernel::promql::Point24] {
+        // SAFETY: compile-time assertions above guarantee identical size, alignment, and field layout.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                slice
+                    .as_mut_ptr()
+                    .cast::<zm_core::kernel::promql::Point24>(),
+                slice.len(),
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

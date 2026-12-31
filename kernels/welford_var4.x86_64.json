@@ -1,0 +1,217 @@
+{
+  "schema": "zerolang-contract-v2",
+  "version": "0.7.0",
+  "verification_mode": "self_verified",
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "id": "zerometrics/welford_var4",
+  "abi": {
+    "params": [
+      {
+        "name": "p0",
+        "reg": "rdi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "add",
+          "a": {
+            "op": "param",
+            "reg": "r8"
+          },
+          "b": {
+            "op": "const",
+            "value": 16
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "p1",
+        "reg": "rsi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "add",
+          "a": {
+            "op": "param",
+            "reg": "r8"
+          },
+          "b": {
+            "op": "const",
+            "value": 16
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "p2",
+        "reg": "rdx",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "add",
+          "a": {
+            "op": "param",
+            "reg": "r8"
+          },
+          "b": {
+            "op": "const",
+            "value": 16
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "p3",
+        "reg": "rcx",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "add",
+          "a": {
+            "op": "param",
+            "reg": "r8"
+          },
+          "b": {
+            "op": "const",
+            "value": 16
+          }
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "limit",
+        "reg": "r8",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 3072
+      },
+      {
+        "name": "state",
+        "reg": "r9",
+        "kind": "ptr",
+        "access": "readwrite",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 160
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [],
+    "clobbers": [
+      "rax",
+      "r10",
+      "xmm0",
+      "xmm1",
+      "xmm2",
+      "xmm3",
+      "xmm4",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "flags"
+    ],
+    "preserves": [
+      "rbx",
+      "rcx",
+      "rdx",
+      "rsi",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r8",
+      "r9",
+      "r11",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm13",
+      "xmm14",
+      "xmm15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdi",
+        "r9"
+      ],
+      [
+        "rsi",
+        "r9"
+      ],
+      [
+        "rdx",
+        "r9"
+      ],
+      [
+        "rcx",
+        "r9"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "r8"
+    }
+  },
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "code_sha256": "sha256:d305711551402997c10a6995353db5130858fdf366454d5720dcab5350ad896a",
+  "code_bytes": 1076
+}

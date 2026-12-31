@@ -1,0 +1,39 @@
+0000: 45 31 c0             ; xor r8d,r8d
+0003: 49 39 f0             ; cmp r8,rsi
+0006: 0f 83 ad 00 00 00    ; jae 0xb9
+000c: f2 0f 10 22          ; movsd xmm4,qword ptr [rdx]
+0010: 48 85 c9             ; test rcx,rcx
+0013: 75 52                ; jne 0x67
+0015: f2 42 0f 10 44 07 08 ; movsd xmm0,qword ptr [rdi+r8*1+0x8]
+001c: f2 0f 5e c4          ; divsd xmm0,xmm4
+0020: f2 42 0f 11 44 07 08 ; movsd qword ptr [rdi+r8*1+0x8],xmm0
+0027: f2 42 0f 10 4c 07 20 ; movsd xmm1,qword ptr [rdi+r8*1+0x20]
+002e: f2 0f 5e cc          ; divsd xmm1,xmm4
+0032: f2 42 0f 11 4c 07 20 ; movsd qword ptr [rdi+r8*1+0x20],xmm1
+0039: f2 42 0f 10 54 07 38 ; movsd xmm2,qword ptr [rdi+r8*1+0x38]
+0040: f2 0f 5e d4          ; divsd xmm2,xmm4
+0044: f2 42 0f 11 54 07 38 ; movsd qword ptr [rdi+r8*1+0x38],xmm2
+004b: f2 42 0f 10 5c 07 50 ; movsd xmm3,qword ptr [rdi+r8*1+0x50]
+0052: f2 0f 5e dc          ; divsd xmm3,xmm4
+0056: f2 42 0f 11 5c 07 50 ; movsd qword ptr [rdi+r8*1+0x50],xmm3
+005d: 49 83 c0 60          ; add r8,0x60
+0061: 49 39 f0             ; cmp r8,rsi
+0064: 72 af                ; jb 0x15
+0066: c3                   ; ret
+0067: f3 0f 7e c4          ; movq xmm0,xmm4
+006b: f2 42 0f 5e 44 07 08 ; divsd xmm0,qword ptr [rdi+r8*1+0x8]
+0072: f2 42 0f 11 44 07 08 ; movsd qword ptr [rdi+r8*1+0x8],xmm0
+0079: f3 0f 7e cc          ; movq xmm1,xmm4
+007d: f2 42 0f 5e 4c 07 20 ; divsd xmm1,qword ptr [rdi+r8*1+0x20]
+0084: f2 42 0f 11 4c 07 20 ; movsd qword ptr [rdi+r8*1+0x20],xmm1
+008b: f3 0f 7e d4          ; movq xmm2,xmm4
+008f: f2 42 0f 5e 54 07 38 ; divsd xmm2,qword ptr [rdi+r8*1+0x38]
+0096: f2 42 0f 11 54 07 38 ; movsd qword ptr [rdi+r8*1+0x38],xmm2
+009d: f3 0f 7e dc          ; movq xmm3,xmm4
+00a1: f2 42 0f 5e 5c 07 50 ; divsd xmm3,qword ptr [rdi+r8*1+0x50]
+00a8: f2 42 0f 11 5c 07 50 ; movsd qword ptr [rdi+r8*1+0x50],xmm3
+00af: 49 83 c0 60          ; add r8,0x60
+00b3: 49 39 f0             ; cmp r8,rsi
+00b6: 72 af                ; jb 0x67
+00b8: c3                   ; ret
+00b9: c3                   ; ret

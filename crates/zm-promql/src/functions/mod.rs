@@ -5,8 +5,9 @@ mod over_time;
 mod rate;
 
 pub(crate) use over_time::{
-    BorrowedRangeScratch, can_eval_range_float_borrowed, eval_range_float_borrowed,
-    range_func_keeps_name,
+    BorrowedRangeScratch, avg_over_time_floats, can_eval_range_float_borrowed,
+    eval_range_float_borrowed, range_func_keeps_name, stddev_var_over_time_floats,
+    sum_over_time_floats,
 };
 pub(crate) use rate::{
     interpolate_histograms, pick_or_interpolate_left, pick_or_interpolate_right,

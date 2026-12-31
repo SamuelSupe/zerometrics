@@ -175,6 +175,31 @@ fn ldexp(x: f64, exp: i32) -> f64 {
     }
 }
 
+/// True iff `spans` is already canonical (positive lengths, strictly separated non-wrapping gaps,
+/// and exact bucket count match), so `pairs_to_spans(&expand_spans(...))` is a no-op when no bucket is 0.0.
+#[inline]
+fn spans_are_canonical(spans: &[BucketSpan], buckets_len: usize) -> bool {
+    let mut total = 0usize;
+    let mut idx = 0i32;
+    for (i, s) in spans.iter().enumerate() {
+        if s.length == 0 || (i > 0 && s.offset <= 0) {
+            return false;
+        }
+        let Some(start) = idx.checked_add(s.offset) else {
+            return false;
+        };
+        let Ok(len_i32) = i32::try_from(s.length) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(len_i32) else {
+            return false;
+        };
+        idx = end;
+        total = total.saturating_add(s.length as usize);
+    }
+    total == buckets_len
+}
+
 /// Convert raw index-count pairs (sorted by index ascending) into compact spans + counts.
 fn pairs_to_spans(pairs: &[(i32, f64)]) -> (Vec<BucketSpan>, Vec<f64>) {
     let mut spans = Vec::new();
@@ -680,16 +705,23 @@ impl FloatHistogram {
         self.count *= factor;
         self.sum *= factor;
         self.zero_count *= factor;
-        for c in &mut self.positive_buckets {
-            *c *= factor;
-        }
-        for c in &mut self.negative_buckets {
-            *c *= factor;
-        }
+        let pos_hz = zm_core::kernel::promql::hist_scale(&mut self.positive_buckets, factor, false);
+        let neg_hz = zm_core::kernel::promql::hist_scale(&mut self.negative_buckets, factor, false);
         if factor < 0.0 {
             self.counter_reset_hint = CounterResetHint::GaugeType;
         }
-        self.compact();
+        if pos_hz || !spans_are_canonical(&self.positive_spans, self.positive_buckets.len()) {
+            let pos = expand_spans(&self.positive_spans, &self.positive_buckets);
+            let (ps, pb) = pairs_to_spans(&pos);
+            self.positive_spans = ps;
+            self.positive_buckets = pb;
+        }
+        if neg_hz || !spans_are_canonical(&self.negative_spans, self.negative_buckets.len()) {
+            let neg = expand_spans(&self.negative_spans, &self.negative_buckets);
+            let (ns, nb) = pairs_to_spans(&neg);
+            self.negative_spans = ns;
+            self.negative_buckets = nb;
+        }
     }
 
     pub fn div(&mut self, divisor: f64) {
@@ -703,16 +735,23 @@ impl FloatHistogram {
             self.negative_buckets.clear();
             return;
         }
-        for c in &mut self.positive_buckets {
-            *c /= divisor;
-        }
-        for c in &mut self.negative_buckets {
-            *c /= divisor;
-        }
+        let pos_hz = zm_core::kernel::promql::hist_scale(&mut self.positive_buckets, divisor, true);
+        let neg_hz = zm_core::kernel::promql::hist_scale(&mut self.negative_buckets, divisor, true);
         if divisor < 0.0 {
             self.counter_reset_hint = CounterResetHint::GaugeType;
         }
-        self.compact();
+        if pos_hz || !spans_are_canonical(&self.positive_spans, self.positive_buckets.len()) {
+            let pos = expand_spans(&self.positive_spans, &self.positive_buckets);
+            let (ps, pb) = pairs_to_spans(&pos);
+            self.positive_spans = ps;
+            self.positive_buckets = pb;
+        }
+        if neg_hz || !spans_are_canonical(&self.negative_spans, self.negative_buckets.len()) {
+            let neg = expand_spans(&self.negative_spans, &self.negative_buckets);
+            let (ns, nb) = pairs_to_spans(&neg);
+            self.negative_spans = ns;
+            self.negative_buckets = nb;
+        }
     }
 
     /// Adjust counter reset hint on histogram addition/subtraction (matching Prometheus `adjustCounterReset`).
@@ -1381,13 +1420,15 @@ impl HistAccumulator {
         let n_f = self.n as f64;
         let prev_n = (self.n - 1) as f64;
 
-        let mut rhs = other.clone();
+        let owned_rhs;
         let mut reconciled = false;
-
-        if self.acc.is_custom() {
-            if self.acc.custom_values != rhs.custom_values {
+        let rhs: &FloatHistogram = if self.acc.is_custom() {
+            if self.acc.custom_values == other.custom_values {
+                other
+            } else {
+                let mut tmp = other.clone();
                 let intersected =
-                    intersect_custom_bucket_bounds(&self.acc.custom_values, &rhs.custom_values);
+                    intersect_custom_bucket_bounds(&self.acc.custom_values, &tmp.custom_values);
                 let (ps, pb) = add_custom_buckets_with_mismatches(
                     false,
                     &self.acc.positive_spans,
@@ -1405,45 +1446,65 @@ impl HistAccumulator {
 
                 let (rps, rpb) = add_custom_buckets_with_mismatches(
                     false,
-                    &rhs.positive_spans,
-                    &rhs.positive_buckets,
-                    &rhs.custom_values,
+                    &tmp.positive_spans,
+                    &tmp.positive_buckets,
+                    &tmp.custom_values,
                     &[],
                     &[],
                     &[],
                     &intersected,
                 );
-                rhs.positive_spans = rps;
-                rhs.positive_buckets = rpb;
-                rhs.custom_values = intersected;
+                tmp.positive_spans = rps;
+                tmp.positive_buckets = rpb;
+                tmp.custom_values = intersected;
                 reconciled = true;
                 self.reconciled = true;
+                owned_rhs = tmp;
+                &owned_rhs
             }
         } else {
-            let target_schema = self.acc.schema.min(rhs.schema);
+            let target_schema = self.acc.schema.min(other.schema);
             if self.acc.schema > target_schema {
                 self.acc.downscale(target_schema);
                 self.pos_c = vec![0.0; self.acc.positive_buckets.len()];
                 self.neg_c = vec![0.0; self.acc.negative_buckets.len()];
             }
-            if rhs.schema > target_schema {
-                rhs.downscale(target_schema);
+            if other.schema == target_schema && other.zero_threshold >= self.acc.zero_threshold {
+                if self.acc.zero_threshold < other.zero_threshold {
+                    self.acc.widen_zero_threshold(other.zero_threshold);
+                    self.pos_c = vec![0.0; self.acc.positive_buckets.len()];
+                    self.neg_c = vec![0.0; self.acc.negative_buckets.len()];
+                }
+                other
+            } else {
+                let mut tmp = other.clone();
+                if tmp.schema > target_schema {
+                    tmp.downscale(target_schema);
+                }
+                let target_zt = self.acc.zero_threshold.max(tmp.zero_threshold);
+                if self.acc.zero_threshold < target_zt {
+                    self.acc.widen_zero_threshold(target_zt);
+                    self.pos_c = vec![0.0; self.acc.positive_buckets.len()];
+                    self.neg_c = vec![0.0; self.acc.negative_buckets.len()];
+                }
+                if tmp.zero_threshold < target_zt {
+                    tmp.widen_zero_threshold(target_zt);
+                }
+                owned_rhs = tmp;
+                &owned_rhs
             }
-            let target_zt = self.acc.zero_threshold.max(rhs.zero_threshold);
-            if self.acc.zero_threshold < target_zt {
-                self.acc.widen_zero_threshold(target_zt);
-                self.pos_c = vec![0.0; self.acc.positive_buckets.len()];
-                self.neg_c = vec![0.0; self.acc.negative_buckets.len()];
-            }
-            if rhs.zero_threshold < target_zt {
-                rhs.widen_zero_threshold(target_zt);
-            }
-        }
+        };
 
         // Check whether adding would overflow count/sum/zero/buckets in avg mode (matching FloatHistogram.HasOverflow).
         if self.is_avg && !self.incremental {
             let bucket_overflows =
                 |a_s: &[BucketSpan], a_b: &[f64], b_s: &[BucketSpan], b_b: &[f64]| -> bool {
+                    if a_s == b_s && a_b.len() == b_b.len() {
+                        return a_b
+                            .iter()
+                            .zip(b_b)
+                            .any(|(&a, &b)| (a + b).is_infinite() && !b.is_infinite());
+                    }
                     let pa = expand_spans(a_s, a_b);
                     let pb = expand_spans(b_s, b_b);
                     let (mut i, mut j) = (0, 0);
@@ -1618,28 +1679,91 @@ impl HistAccumulator {
             (spans, vals, comps)
         };
 
-        let (ps, pb, pc) = combine_side(
-            &self.acc.positive_spans,
-            &self.acc.positive_buckets,
-            &self.pos_c,
+        // Fast aligned in-place Kahan path (auto-vectorized by LLVM; avoids 5 temporary Vec allocations).
+        let combine_aligned_or_general = |a_spans: &mut Vec<BucketSpan>,
+                                          a_b: &mut Vec<f64>,
+                                          a_c: &mut Vec<f64>,
+                                          b_spans: &[BucketSpan],
+                                          b_b: &[f64]| {
+            if a_spans.as_slice() == b_spans && a_b.len() == b_b.len() && a_c.len() == a_b.len() {
+                let mut has_both_zero = false;
+                if rhs_div == 1.0 {
+                    for ((v, c), &r) in a_b.iter_mut().zip(a_c.iter_mut()).zip(b_b) {
+                        crate::aggregators::kahan_add(v, c, r);
+                        has_both_zero |= *v == 0.0 && *c == 0.0;
+                    }
+                } else {
+                    for ((v, c), &r) in a_b.iter_mut().zip(a_c.iter_mut()).zip(b_b) {
+                        crate::aggregators::kahan_add(v, c, r / rhs_div);
+                        has_both_zero |= *v == 0.0 && *c == 0.0;
+                    }
+                }
+                if !has_both_zero && spans_are_canonical(a_spans, a_b.len()) {
+                    return;
+                }
+                let pa = expand_spans(a_spans, a_b);
+                let ca = expand_spans(a_spans, a_c);
+                let mut spans = Vec::new();
+                let mut vals = Vec::new();
+                let mut comps = Vec::new();
+                let mut prev_end = 0i32;
+                let mut k = 0;
+                while k < pa.len() {
+                    if pa[k].1 == 0.0 && ca[k].1 == 0.0 {
+                        k += 1;
+                        continue;
+                    }
+                    let start = pa[k].0;
+                    let offset = if spans.is_empty() {
+                        start
+                    } else {
+                        start - prev_end
+                    };
+                    let mut len = 0u32;
+                    let mut cur = start;
+                    while k < pa.len() && pa[k].0 == cur {
+                        if pa[k].1 == 0.0 && ca[k].1 == 0.0 {
+                            break;
+                        }
+                        vals.push(pa[k].1);
+                        comps.push(ca[k].1);
+                        len += 1;
+                        cur += 1;
+                        k += 1;
+                    }
+                    spans.push(BucketSpan {
+                        offset,
+                        length: len,
+                    });
+                    prev_end = cur;
+                }
+                *a_spans = spans;
+                *a_b = vals;
+                *a_c = comps;
+                return;
+            }
+            let (ns, nb, nc) = combine_side(a_spans, a_b, a_c, b_spans, b_b);
+            *a_spans = ns;
+            *a_b = nb;
+            *a_c = nc;
+        };
+
+        combine_aligned_or_general(
+            &mut self.acc.positive_spans,
+            &mut self.acc.positive_buckets,
+            &mut self.pos_c,
             &rhs.positive_spans,
             &rhs.positive_buckets,
         );
-        self.acc.positive_spans = ps;
-        self.acc.positive_buckets = pb;
-        self.pos_c = pc;
 
         if !self.acc.is_custom() {
-            let (ns, nb, nc) = combine_side(
-                &self.acc.negative_spans,
-                &self.acc.negative_buckets,
-                &self.neg_c,
+            combine_aligned_or_general(
+                &mut self.acc.negative_spans,
+                &mut self.acc.negative_buckets,
+                &mut self.neg_c,
                 &rhs.negative_spans,
                 &rhs.negative_buckets,
             );
-            self.acc.negative_spans = ns;
-            self.acc.negative_buckets = nb;
-            self.neg_c = nc;
         }
         Ok(reconciled)
     }
