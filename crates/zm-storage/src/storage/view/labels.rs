@@ -575,16 +575,50 @@ impl Snapshot {
             return Ok(MatchedSet::All);
         }
         let visible = self.state.series;
-        let ha_touched = self.config().cluster_ha.as_ref().is_some_and(|ha| {
-            selectors
+        if let Some(ha) = self.config().cluster_ha.as_ref()
+            && selectors
                 .iter()
                 .any(|(ms, _)| ms.iter().any(|m| m.name == ha.replica_label))
-        });
-        if ha_touched {
-            // Preserve exact HA replica filtering when a selector targets the replica label.
+        {
+            // Preserve exact HA replica filtering directly against the already-borrowed `cat`
+            // (never re-acquiring `self.core.catalog.read()`).
             let mut ids = Vec::new();
             for (ms, f) in selectors {
-                ids.extend(self.try_matching(ms, usize::MAX, |i, v| f(i, v), check)?);
+                if !ms.iter().any(|m| m.name == ha.replica_label) {
+                    ids.extend(cat.try_matching(ms, visible, visible, |i, v| f(i, v), check)?);
+                    continue;
+                }
+                let kept: Vec<(usize, &Matcher)> = ms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.name != ha.replica_label)
+                    .collect();
+                let source: Vec<Matcher> = kept.iter().map(|(_, m)| (*m).clone()).collect();
+                let cand =
+                    cat.try_matching(&source, visible, visible, |i, v| f(kept[i].0, v), check)?;
+                for (n, id) in cand.into_iter().enumerate() {
+                    if n % 512 == 0 {
+                        check()?;
+                    }
+                    let key = cat.key(id);
+                    let value = if ha.source(&key).is_some() {
+                        ""
+                    } else {
+                        crate::model::label(&key, &ha.replica_label)
+                    };
+                    if ms
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.name == ha.replica_label)
+                        .all(|(i, m)| match m.op {
+                            0 => m.value == value,
+                            1 => m.value != value,
+                            _ => f(i, value),
+                        })
+                    {
+                        ids.push(id);
+                    }
+                }
             }
             ids.sort_unstable();
             ids.dedup();
@@ -2163,5 +2197,103 @@ mod tests {
             snap.try_series_matching_json(&sel_rare, 500, 1_500, 1, 10, || Ok(()))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ha_match_on_replica_label_never_deadlocks_under_concurrent_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            cluster_ha: Some(crate::tenant::Ha {
+                cluster_label: "ha_cluster".into(),
+                replica_label: "replica".into(),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let db = Database::open(cfg).unwrap();
+        let mut batch = Batch::default();
+        // Grouped HA series (replica stripped) + ungrouped series (replica kept).
+        let k_grouped = batch
+            .key(&mut [
+                (NAME, "up"),
+                ("ha_cluster", "c1"),
+                ("replica", "r1"),
+                ("service", "grouped-svc"),
+            ])
+            .unwrap();
+        let k_plain = batch
+            .key(&mut [(NAME, "up"), ("replica", "r1"), ("service", "plain-svc")])
+            .unwrap();
+        batch.push(k_grouped, SampleRef::float(1_000, 1.0)).unwrap();
+        batch.push(k_plain, SampleRef::float(1_000, 1.0)).unwrap();
+        db.write_at(batch, 1_000).await.unwrap();
+
+        let snap = db.snapshot();
+        let m_rep = [Matcher {
+            name: "replica".into(),
+            op: 0,
+            value: "r1".into(),
+        }];
+        let sel_rep = [(m_rep.as_slice(), |_: usize, _: &str| false)];
+
+        // Verify both matching_json paths evaluate HA replica selectors without reentrant read locks.
+        let vals_json = snap
+            .label_values_matching_json("service", &sel_rep, i64::MIN, i64::MAX, 0, &[], || Ok(()))
+            .unwrap();
+        let vals: serde_json::Value = serde_json::from_slice(&vals_json).unwrap();
+        assert_eq!(vals["data"], serde_json::json!(["plain-svc"]));
+
+        let names_json = snap
+            .label_names_matching_json(&sel_rep, i64::MIN, i64::MAX, 0, &[], || Ok(()))
+            .unwrap();
+        let names: serde_json::Value = serde_json::from_slice(&names_json).unwrap();
+        assert_eq!(
+            names["data"],
+            serde_json::json!(["__name__", "replica", "service"])
+        );
+
+        // Repeat with concurrent writes contending on `catalog.write()` to prove no write-preferring deadlock.
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let s = db.snapshot();
+            handles.push(std::thread::spawn(move || {
+                let m = [Matcher {
+                    name: "replica".into(),
+                    op: 0,
+                    value: "r1".into(),
+                }];
+                let sel = [(m.as_slice(), |_: usize, _: &str| false)];
+                for _ in 0..25 {
+                    let _ = s
+                        .label_values_matching_json(
+                            "service",
+                            &sel,
+                            i64::MIN,
+                            i64::MAX,
+                            0,
+                            &[],
+                            || Ok(()),
+                        )
+                        .unwrap();
+                    let _ = s
+                        .label_names_matching_json(&sel, i64::MIN, i64::MAX, 0, &[], || Ok(()))
+                        .unwrap();
+                }
+                t
+            }));
+        }
+        for i in 0..20usize {
+            let mut b = Batch::default();
+            let svc = format!("extra-{i}");
+            let k = b
+                .key(&mut [(NAME, "up"), ("replica", "r1"), ("service", &svc)])
+                .unwrap();
+            b.push(k, SampleRef::float(2_000 + i as i64, 1.0)).unwrap();
+            db.write_at(b, 2_000 + i as i64).await.unwrap();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

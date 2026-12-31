@@ -2012,4 +2012,52 @@ mod tests {
         assert!(restored.insert(fingerprint(&bad_key), &bad_key).is_err());
         Ok(())
     }
+
+    #[test]
+    fn concurrent_rayon_sorted_and_trigram_builds_never_deadlock() -> Result<()> {
+        let n = 10_000usize;
+        let mut c = Catalog::with_capacity(n);
+        for i in 0..n {
+            let mut k = Vec::new();
+            let val = format!("tok-{:06}-needle{}", n - i, i % 100);
+            model::encode_key(&mut [(model::NAME, "m"), ("k", &val)], &mut k)?;
+            c.insert(fingerprint(&k), &k)?;
+        }
+        let f = Matcher {
+            name: "k".into(),
+            op: 2,
+            value: ".*needle42.*".into(),
+        }
+        .compile()?;
+        // Hammer the exact same cold label from 32 parallel Rayon tasks simultaneously
+        // (both `ensure_sorted` via `par_sort_unstable_by` and `ensure_trigram` via `build_parallel`).
+        let results: Vec<(usize, usize)> = (0..32)
+            .into_par_iter()
+            .map(|i| {
+                if i % 2 == 0 {
+                    let ids = c.matching(std::slice::from_ref(&f), n);
+                    (ids.len(), 0)
+                } else {
+                    let mut count = 0usize;
+                    let _ = c.try_for_each_label_value_sorted("k", |_, _, _| {
+                        count += 1;
+                        if count == 50 {
+                            Ok(ControlFlow::Break(()))
+                        } else {
+                            Ok(ControlFlow::Continue(()))
+                        }
+                    });
+                    (0, count)
+                }
+            })
+            .collect();
+        for (idx, (m_cnt, s_cnt)) in results.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                assert_eq!(m_cnt, 100);
+            } else {
+                assert_eq!(s_cnt, 50);
+            }
+        }
+        Ok(())
+    }
 }

@@ -85,55 +85,48 @@ impl SortedOrder {
         self.tail_end == total_len
     }
 
-    fn update(&mut self, entries: &[LabelValueEntry], pool: &StringPool) {
+    fn build_full(entries: &[LabelValueEntry], pool: &StringPool) -> Self {
         let total = entries.len();
-        if self.tail_end == total {
-            return;
+        let already_sorted = total <= 1
+            || entries
+                .windows(2)
+                .all(|w| pool.get_bytes(w[0].val_id) < pool.get_bytes(w[1].val_id));
+        if already_sorted {
+            return Self::identity(total);
         }
-        let unsorted_since_base = total - self.indexed_len;
-        let rebuild_threshold = (self.indexed_len / 16).max(4_096);
-        if self.indexed_len == 0 || unsorted_since_base > rebuild_threshold {
-            // Check if already sorted (common for sequential or restored data).
-            let already_sorted = total <= 1
-                || entries
-                    .windows(2)
-                    .all(|w| pool.get_bytes(w[0].val_id) < pool.get_bytes(w[1].val_id));
-            if already_sorted {
-                self.slots.clear();
-                self.slots.shrink_to_fit();
-                self.tail_slots.clear();
-                self.tail_slots.shrink_to_fit();
-                self.indexed_len = total;
-                self.tail_end = total;
-                self.identity_sorted = true;
-                return;
-            }
-            let mut slots: Vec<u32> = (0..total as u32).collect();
-            if total >= 8_192 {
-                slots.par_sort_unstable_by(|&a, &b| {
-                    pool.get_bytes(entries[a as usize].val_id)
-                        .cmp(pool.get_bytes(entries[b as usize].val_id))
-                });
-            } else {
-                slots.sort_unstable_by(|&a, &b| {
-                    pool.get_bytes(entries[a as usize].val_id)
-                        .cmp(pool.get_bytes(entries[b as usize].val_id))
-                });
-            }
-            self.slots = slots;
-            self.tail_slots.clear();
-            self.indexed_len = total;
-            self.tail_end = total;
-            self.identity_sorted = false;
-        } else {
-            self.tail_slots
-                .extend((self.tail_end as u32)..(total as u32));
-            self.tail_slots.sort_unstable_by(|&a, &b| {
+        let mut slots: Vec<u32> = (0..total as u32).collect();
+        if total >= 8_192 {
+            slots.par_sort_unstable_by(|&a, &b| {
                 pool.get_bytes(entries[a as usize].val_id)
                     .cmp(pool.get_bytes(entries[b as usize].val_id))
             });
-            self.tail_end = total;
+        } else {
+            slots.sort_unstable_by(|&a, &b| {
+                pool.get_bytes(entries[a as usize].val_id)
+                    .cmp(pool.get_bytes(entries[b as usize].val_id))
+            });
         }
+        Self {
+            slots,
+            indexed_len: total,
+            identity_sorted: false,
+            tail_slots: Vec::new(),
+            tail_end: total,
+        }
+    }
+
+    fn update_tail_sequential(&mut self, entries: &[LabelValueEntry], pool: &StringPool) {
+        let total = entries.len();
+        if self.tail_end >= total {
+            return;
+        }
+        self.tail_slots
+            .extend((self.tail_end as u32)..(total as u32));
+        self.tail_slots.sort_unstable_by(|&a, &b| {
+            pool.get_bytes(entries[a as usize].val_id)
+                .cmp(pool.get_bytes(entries[b as usize].val_id))
+        });
+        self.tail_end = total;
     }
 }
 
@@ -282,11 +275,30 @@ impl LabelIndex {
 
     fn ensure_sorted(&self, pool: &StringPool) {
         let total = self.entries.len();
-        if self.sorted.read().is_up_to_date(total) {
-            return;
+        let need_full_rebuild = {
+            let guard = self.sorted.read();
+            if guard.is_up_to_date(total) {
+                return;
+            }
+            let unsorted_since_base = total - guard.indexed_len;
+            let rebuild_threshold = (guard.indexed_len / 16).max(4_096);
+            guard.indexed_len == 0 || unsorted_since_base > rebuild_threshold
+        };
+        if need_full_rebuild {
+            // Run any parallel Rayon sort completely outside the write lock to prevent
+            // work-stealing self-deadlock on non-reentrant `RwLock::write`.
+            let built = SortedOrder::build_full(&self.entries, pool);
+            let mut guard = self.sorted.write();
+            if !guard.is_up_to_date(total) {
+                *guard = built;
+            }
+        } else {
+            // Strictly sequential small-tail update (no Rayon work under lock).
+            let mut guard = self.sorted.write();
+            if !guard.is_up_to_date(total) {
+                guard.update_tail_sequential(&self.entries, pool);
+            }
         }
-        let mut guard = self.sorted.write();
-        guard.update(&self.entries, pool);
     }
 
     /// Stream `(val_str, first_id, many_postings)` in strictly ascending lexicographical order
@@ -466,16 +478,27 @@ impl LabelIndex {
         if len <= TRIGRAM_THRESHOLD {
             return false;
         }
-        {
+        let need_full_build = {
             let guard = self.trigram.read();
-            if guard.as_ref().is_some_and(|t| t.indexed_len() == len) {
-                return true;
+            match guard.as_ref() {
+                Some(t) if t.indexed_len() == len => return true,
+                Some(_) => false,
+                None => true,
             }
-        }
-        let mut guard = self.trigram.write();
-        match guard.as_mut() {
-            Some(t) => t.update_incremental(&self.entries, pool),
-            None => *guard = Some(TrigramIndex::build_parallel(&self.entries, pool)),
+        };
+        if need_full_build {
+            // Build outside the write lock so Rayon work-stealing can never deadlock.
+            let built = TrigramIndex::build_parallel(&self.entries, pool);
+            let mut guard = self.trigram.write();
+            if guard.as_ref().is_none_or(|t| t.indexed_len() < len) {
+                *guard = Some(built);
+            }
+        } else {
+            // Strictly sequential incremental catch-up (no Rayon work under lock).
+            let mut guard = self.trigram.write();
+            if let Some(t) = guard.as_mut() {
+                t.update_incremental(&self.entries, pool);
+            }
         }
         true
     }

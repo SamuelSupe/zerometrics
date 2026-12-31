@@ -170,6 +170,7 @@ impl Keys {
         self.prev_len = idx.min(PREV_CACHE_SLOTS);
 
         let enc_len = self.scratch.len();
+        ensure!(enc_len <= 0xF_FFFF, "encoded key exceeds span limit");
         if self
             .pages
             .last()
