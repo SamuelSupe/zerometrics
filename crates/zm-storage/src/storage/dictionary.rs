@@ -319,22 +319,138 @@ fn decode_frame(raw: RawFrame, parallel_inner: bool) -> Result<DecodedFrame> {
     })
 }
 
-pub fn open(
-    dir: &Path,
+struct ScannedFrame {
+    data: Vec<u8>,
+    key_spans: Vec<(usize, usize)>,
+    meta: Vec<(String, Metadata)>,
+    frame_crc: crc32fast::Hasher,
+}
+
+fn scan_frame_for_snapshot(raw: RawFrame) -> Result<ScannedFrame> {
+    let offset = raw.offset;
+    ensure!(
+        crc32fast::hash(&raw.data) == raw.crc,
+        "journal checksum mismatch at {offset}"
+    );
+    let data = unpack_owned(raw.data).with_context(|| format!("invalid frame at {offset}"))?;
+    let mut key_spans: Vec<(usize, usize)> = Vec::new();
+    let mut meta: Vec<(String, Metadata)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        ensure!(data.len() - pos >= 2, "truncated dictionary record");
+        let n = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if n == 0 {
+            ensure!(data.len() - pos >= 4, "truncated metric metadata");
+            let len = le_u32(&data[pos..]) as usize;
+            ensure!(len <= data.len() - pos - 4, "short metric metadata");
+            let (name, m): (String, Metadata) =
+                serde_json::from_slice(&data[pos + 4..pos + 4 + len])?;
+            meta.push((name, m));
+            pos += 4 + len;
+        } else {
+            ensure!(data.len() - pos >= n, "truncated series key");
+            key_spans.push((pos, pos + n));
+            pos += n;
+        }
+    }
+    let mut frame_crc = crc32fast::Hasher::new();
+    if meta.is_empty() {
+        frame_crc.update(&data);
+    } else {
+        for &(a, b) in &key_spans {
+            frame_crc.update(&((b - a) as u16).to_le_bytes());
+            frame_crc.update(&data[a..b]);
+        }
+    }
+    Ok(ScannedFrame {
+        data,
+        key_spans,
+        meta,
+        frame_crc,
+    })
+}
+
+type TailFrame = (Vec<u8>, Vec<(usize, usize)>);
+
+struct SnapshotScan {
+    log: Journal,
+    total_keys: usize,
+    prefix_crc: u32,
+    metadata: Vec<(String, Metadata)>,
+    tail_frames: Vec<TailFrame>,
+}
+
+/// Verify every `series.log` frame CRC, record boundary, and domain binding in parallel,
+/// computing the exact `prefix_crc` over `0..snap_through`, extracting all metadata records,
+/// and retaining ONLY trailing key spans `snap_through..total_keys` (dropping prefix data
+/// immediately per 16 MiB batch).
+fn scan_series_log_for_snapshot(
+    path: &Path,
+    identity: Option<&crate::tenant::Identity>,
+    active: bool,
+    snap_through: usize,
+) -> Result<SnapshotScan> {
+    let mut total_keys = 0usize;
+    let mut prefix_crc = crc32fast::Hasher::new();
+    let mut metadata: Vec<(String, Metadata)> = Vec::new();
+    let mut tail_frames: Vec<TailFrame> = Vec::new();
+
+    let log = Journal::recover_bound_batched(path, SERIES, identity, active, 16 << 20, |batch| {
+        let scanned: Vec<ScannedFrame> = if batch.len() >= 2 {
+            batch
+                .into_par_iter()
+                .map(scan_frame_for_snapshot)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            batch
+                .into_iter()
+                .map(scan_frame_for_snapshot)
+                .collect::<Result<Vec<_>>>()?
+        };
+        for mut sf in scanned {
+            metadata.append(&mut sf.meta);
+            let base = total_keys;
+            let count = sf.key_spans.len();
+            let end = base + count;
+            if end <= snap_through {
+                prefix_crc.combine(&sf.frame_crc);
+                // Prefix bytes are verified via `prefix_crc`; drop frame buffer immediately.
+            } else if base < snap_through {
+                let prefix_take = snap_through - base;
+                for &(a, b) in &sf.key_spans[..prefix_take] {
+                    prefix_crc.update(&((b - a) as u16).to_le_bytes());
+                    prefix_crc.update(&sf.data[a..b]);
+                }
+                let tail_spans = sf.key_spans.split_off(prefix_take);
+                if !tail_spans.is_empty() {
+                    tail_frames.push((sf.data, tail_spans));
+                }
+            } else if count > 0 {
+                tail_frames.push((sf.data, sf.key_spans));
+            }
+            total_keys = end;
+        }
+        Ok(())
+    })?;
+
+    Ok(SnapshotScan {
+        log,
+        total_keys,
+        prefix_crc: prefix_crc.finalize(),
+        metadata,
+        tail_frames,
+    })
+}
+
+fn open_full(
+    path: &Path,
     expected: usize,
-    fresh: bool,
     replicated: bool,
     identity: Option<&crate::tenant::Identity>,
+    mut saved: Option<IndexImage>,
 ) -> Result<(Catalog, Journal)> {
     let mut cat = Catalog::with_capacity(expected);
-    let path = dir.join("series.log");
-    if fresh && !path.try_exists()? {
-        return Ok((
-            cat,
-            Journal::create(dir, "series.log", SERIES, identity, !replicated)?,
-        ));
-    }
-    let mut saved = IndexImage::open(&dir.join(INDEX));
     let mut ready_index: Option<(IndexImage, u32)> = None;
     let per_shard_est = expected / ID_SHARDS;
     let mut shard_entries: Vec<Vec<(u64, SeriesId)>> = (0..ID_SHARDS)
@@ -342,7 +458,7 @@ pub fn open(
         .collect();
     // A replica is opened from a sealed image, never from a live tail.
     let log =
-        Journal::recover_bound_batched(&path, SERIES, identity, !replicated, 16 << 20, |batch| {
+        Journal::recover_bound_batched(path, SERIES, identity, !replicated, 16 << 20, |batch| {
             let decoded: Vec<DecodedFrame> = if batch.len() >= 2 {
                 batch
                     .into_par_iter()
@@ -401,6 +517,100 @@ pub fn open(
     drop(saved);
     cat.finish_recovery();
     Ok((cat, log))
+}
+
+pub fn open(
+    dir: &Path,
+    expected: usize,
+    fresh: bool,
+    replicated: bool,
+    identity: Option<&crate::tenant::Identity>,
+) -> Result<(Catalog, Journal)> {
+    let path = dir.join("series.log");
+    if fresh && !path.try_exists()? {
+        return Ok((
+            Catalog::with_capacity(expected),
+            Journal::create(dir, "series.log", SERIES, identity, !replicated)?,
+        ));
+    }
+    let saved = match IndexImage::open(&dir.join(INDEX)) {
+        Some(image) if image.has_catalog_snapshot() && image.through > 0 => {
+            let snap_through = image.through;
+            let snap_crc = image.prefix_crc();
+            let (cat_res, scan_res) = rayon::join(
+                || image.decode_catalog_speculative(),
+                || scan_series_log_for_snapshot(&path, identity, !replicated, snap_through),
+            );
+            // Any error in authoritative `series.log` itself must surface immediately.
+            let scan = scan_res?;
+            if scan.total_keys >= snap_through && scan.prefix_crc == snap_crc {
+                match cat_res {
+                    Ok((mut cat, decoded_crc)) if decoded_crc == snap_crc => {
+                        for (name, meta) in scan.metadata {
+                            cat.metadata.insert(name, meta);
+                        }
+                        if !scan.tail_frames.is_empty() {
+                            let tail_count = scan.total_keys - snap_through;
+                            let tail_hashes: Vec<Vec<u64>> = scan
+                                .tail_frames
+                                .par_iter()
+                                .map(|(data, spans)| {
+                                    spans
+                                        .iter()
+                                        .map(|&(a, b)| {
+                                            let key = &data[a..b];
+                                            model::check_key(key)?;
+                                            Ok(fingerprint(key))
+                                        })
+                                        .collect::<Result<Vec<u64>>>()
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            let per_shard = tail_count / ID_SHARDS;
+                            let mut shard_entries: Vec<Vec<(u64, SeriesId)>> = (0..ID_SHARDS)
+                                .map(|_| Vec::with_capacity(per_shard))
+                                .collect();
+                            for ((data, spans), hashes) in scan.tail_frames.iter().zip(tail_hashes)
+                            {
+                                for (&(a, b), hash) in spans.iter().zip(hashes) {
+                                    let key = &data[a..b];
+                                    let id = cat.append_recovered_key(key)?;
+                                    cat.update_key_crc_for(key);
+                                    shard_entries[id_shard_index(hash)].push((hash, id));
+                                }
+                            }
+                            cat.populate_recovered_ids_tail(shard_entries)?;
+                            cat.finish_recovery();
+                        }
+                        if !replicated {
+                            scan.log.sync()?;
+                        }
+                        return Ok((cat, scan.log));
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            "catalog snapshot CRC mismatch, falling back to full replay"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "catalog snapshot decode failed, falling back to full replay"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    snap_through,
+                    total_keys = scan.total_keys,
+                    "catalog snapshot prefix mismatch with series.log, falling back to full replay"
+                );
+            }
+            drop(scan);
+            None
+        }
+        other => other,
+    };
+    open_full(&path, expected, replicated, identity, saved)
 }
 
 /// Optional derived data has no part in the commit protocol. A failed write

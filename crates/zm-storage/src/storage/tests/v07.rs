@@ -884,3 +884,244 @@ async fn parallel_cold_zstd_decompress_and_series_log_compaction_on_explicit_che
     assert_eq!(rows[0].len(), 1);
     assert_eq!(rows[0][0].value(), 42.5);
 }
+
+#[tokio::test]
+async fn zmps0003_catalog_snapshot_fast_open_compaction_tail_and_corruption_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        wal: WalMode::Async,
+        expected_series: 10_000,
+        ..Default::default()
+    };
+    let base_ts = 1_700_000_000_000i64;
+    let indexed_series = 5_000u32;
+    let tail_series = 250u32;
+    let meta = crate::model::Metadata {
+        kind: crate::model::MetricKind::Counter,
+        help: "high-card requests".into(),
+        unit: "1".into(),
+    };
+
+    // 1. Write 5,000 series across small batches + metadata, then explicit checkpoint
+    //    (which compacts series.log first and then writes ZMPS0003 with CatalogSnapshot!).
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+        let mut s = 0u32;
+        while s < indexed_series {
+            let mut b = Batch::default();
+            if s == 0 {
+                b.metadata
+                    .insert("snap_requests_total".into(), meta.clone());
+            }
+            for _ in 0..2 {
+                if s >= indexed_series {
+                    break;
+                }
+                let svc = format!("svc-{:02}", s % 16);
+                let host = format!(
+                    "node-prod-us-east-1-{s:06}-x{:04x}",
+                    s.wrapping_mul(40503) & 0xffff
+                );
+                let k = b
+                    .key(&mut [
+                        (NAME, "snap_requests_total"),
+                        ("service", &svc),
+                        ("instance", &host),
+                    ])
+                    .unwrap();
+                b.push(k, SampleRef::float(base_ts, s as f64)).unwrap();
+                s += 1;
+            }
+            db.write_at(b, base_ts + 60_000).await.unwrap();
+        }
+        db.checkpoint().await.unwrap();
+
+        // Append 250 trailing unindexed series + updated metadata (NO checkpoint!)
+        // to test fast CatalogSnapshot restore + tail replay in dictionary::open.
+        let mut b_tail = Batch::default();
+        for t in 0..tail_series {
+            let id = indexed_series + t;
+            let host = format!("tail-node-{id:06}");
+            let k = b_tail
+                .key(&mut [
+                    (NAME, "snap_requests_total"),
+                    ("service", "svc-tail"),
+                    ("instance", &host),
+                ])
+                .unwrap();
+            b_tail
+                .push(k, SampleRef::float(base_ts + 15_000, id as f64))
+                .unwrap();
+        }
+        db.write_at(b_tail, base_ts + 60_000).await.unwrap();
+    }
+
+    // Confirm postings.idx exists and carries ZMPS0003 CatalogSnapshot.
+    let idx_path = dir.path().join("postings.idx");
+    let idx_bytes = fs::read(&idx_path).unwrap();
+    let img = crate::catalog::IndexImage::open(&idx_path).expect("postings.idx must open");
+    assert!(img.has_catalog_snapshot());
+    assert_eq!(img.through, indexed_series as usize);
+    drop(img);
+
+    // 2. Fast cold open using CatalogSnapshot + tail replay!
+    let expected_crc = {
+        let reopened = Database::open(cfg.clone()).unwrap();
+        assert_eq!(
+            reopened.catalog(|c| c.indexed_on_open()),
+            indexed_series as usize,
+            "fast open must restore CatalogSnapshot through indexed_series"
+        );
+        assert_eq!(
+            reopened.snapshot().series_count(),
+            (indexed_series + tail_series) as usize
+        );
+        assert_eq!(
+            reopened.snapshot().metadata().get("snap_requests_total"),
+            Some(&meta)
+        );
+        // Verify trigram/exact/regex queries over both snapshot (lazy mmap) and tail series!
+        let tail_hits = reopened.snapshot().matching(&[crate::catalog::Matcher {
+            name: "service".into(),
+            op: 0,
+            value: "svc-tail".into(),
+        }
+        .compile()
+        .unwrap()]);
+        assert_eq!(tail_hits.len(), tail_series as usize);
+        let regex_hits = reopened.snapshot().matching(&[crate::catalog::Matcher {
+            name: "instance".into(),
+            op: 2,
+            value: ".*004999.*".into(),
+        }
+        .compile()
+        .unwrap()]);
+        assert_eq!(regex_hits, vec![4999]);
+        // Duplicate check on a snapshot series must still recognize the existing ID!
+        let mut dup = Batch::default();
+        let host0 = format!("node-prod-us-east-1-{:06}-x{:04x}", 0u32, 0u32);
+        let k0 = dup
+            .key(&mut [
+                (NAME, "snap_requests_total"),
+                ("service", "svc-00"),
+                ("instance", &host0),
+            ])
+            .unwrap();
+        dup.push(k0, SampleRef::float(base_ts + 30_000, 99.0))
+            .unwrap();
+        reopened.write_at(dup, base_ts + 60_000).await.unwrap();
+        assert_eq!(
+            reopened.snapshot().series_count(),
+            (indexed_series + tail_series) as usize,
+            "existing snapshot series must deduplicate instead of allocating a new SeriesId"
+        );
+        reopened.catalog(|c| c.key_crc_digest())
+    };
+
+    // 3. Corrupt postings.idx -> clean deterministic fallback to full series.log replay with identical key_crc!
+    let mut corrupt = idx_bytes.clone();
+    let mid = corrupt.len() / 2;
+    corrupt[mid] ^= 0xff;
+    fs::write(&idx_path, &corrupt).unwrap();
+    {
+        let fallback = Database::open(cfg.clone()).unwrap();
+        assert_eq!(fallback.catalog(|c| c.indexed_on_open()), 0);
+        assert_eq!(
+            fallback.snapshot().series_count(),
+            (indexed_series + tail_series) as usize
+        );
+        assert_eq!(fallback.catalog(|c| c.key_crc_digest()), expected_crc);
+        assert_eq!(
+            fallback.snapshot().metadata().get("snap_requests_total"),
+            Some(&meta)
+        );
+    }
+
+    // 4. Valid postings.idx with mismatched prefix_crc (foreign DB) -> clean fallback!
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_cfg = Config {
+        data_dir: other_dir.path().into(),
+        ..Default::default()
+    };
+    {
+        let other = Database::open(other_cfg).unwrap();
+        let mut b = Batch::default();
+        let k = b.key(&mut [(NAME, "foreign_metric"), ("a", "b")]).unwrap();
+        b.push(k, SampleRef::float(base_ts, 1.0)).unwrap();
+        other.write_at(b, base_ts + 60_000).await.unwrap();
+        other.checkpoint().await.unwrap();
+    }
+    fs::copy(other_dir.path().join("postings.idx"), &idx_path).unwrap();
+    {
+        let fallback2 = Database::open(cfg).unwrap();
+        assert_eq!(fallback2.catalog(|c| c.indexed_on_open()), 0);
+        assert_eq!(
+            fallback2.snapshot().series_count(),
+            (indexed_series + tail_series) as usize
+        );
+        assert_eq!(fallback2.catalog(|c| c.key_crc_digest()), expected_crc);
+    }
+}
+
+#[test]
+#[ignore = "cold-open timing probe for high-cardinality ZMPS0003 CatalogSnapshot startup"]
+fn bench_zmps0003_highcard_cold_open_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = 1_140_000usize;
+    let mut cat = crate::catalog::Catalog::with_capacity(n);
+    let mut log = journal::Journal::new(dir.path(), "series.log", journal::SERIES).unwrap();
+    let mut slab = Vec::with_capacity(4 << 20);
+    let mut kbuf = Vec::with_capacity(256);
+    for i in 0..n {
+        let metric = if i < 300_000 {
+            "uhc_client_requests_total"
+        } else {
+            "ephemeral_job_duration_seconds"
+        };
+        let svc = format!("svc-{:02}", i % 20);
+        let id_val = format!("id-{i:08x}");
+        kbuf.clear();
+        crate::model::encode_key(
+            &mut [
+                (NAME, metric),
+                ("cluster", "prod-us-east-1"),
+                ("env", "prod"),
+                ("service", &svc),
+                ("client_id", &id_val),
+            ],
+            &mut kbuf,
+        )
+        .unwrap();
+        cat.insert(crate::model::fingerprint(&kbuf), &kbuf).unwrap();
+        dictionary::define(&mut slab, &kbuf);
+        if slab.len() >= (4 << 20) - 512 {
+            dictionary::append(&mut log, &slab, true).unwrap();
+            slab.clear();
+        }
+    }
+    if !slab.is_empty() {
+        dictionary::append(&mut log, &slab, true).unwrap();
+    }
+    log.sync().unwrap();
+    let series_log_bytes = log.length;
+    drop(log);
+    let img = cat.index_image().unwrap().unwrap();
+    let idx_bytes = img.bytes.len();
+    fs::write(dir.path().join("postings.idx"), &img.bytes).unwrap();
+    let expected_crc = cat.key_crc_digest();
+    drop(cat);
+
+    let start = std::time::Instant::now();
+    let (reopened, _) = dictionary::open(dir.path(), n, false, false, None).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(reopened.len(), n);
+    assert_eq!(reopened.indexed_on_open(), n);
+    assert_eq!(reopened.key_crc_digest(), expected_crc);
+    eprintln!(
+        "highcard-1.14m dictionary::open (ZMPS0003 CatalogSnapshot): {:.2} ms (series.log={:.1} MiB, postings.idx={:.1} MiB)",
+        elapsed.as_secs_f64() * 1000.0,
+        series_log_bytes as f64 / 1048576.0,
+        idx_bytes as f64 / 1048576.0,
+    );
+}
