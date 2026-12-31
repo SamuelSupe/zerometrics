@@ -22,7 +22,7 @@ enum Step {
 
 struct WriteActor {
     writer: Option<Writer>,
-    incoming: Receiver<Command>,
+    incoming: Option<Receiver<Command>>,
     pending: Option<Command>,
     closed: bool,
 }
@@ -57,26 +57,32 @@ pub(super) struct Worker {
 }
 
 impl WriteActor {
+    fn close(&mut self) {
+        self.closed = true;
+        self.writer = None;
+        self.incoming = None;
+        self.pending = None;
+    }
     fn step(&mut self) -> Result<Step> {
         if self.closed {
             return Ok(Step::Closed);
         }
-        let Some(writer) = self.writer.as_mut() else {
+        let (Some(writer), Some(incoming)) = (self.writer.as_mut(), self.incoming.as_ref()) else {
             return Ok(Step::Closed);
         };
         // Amortize spawn_blocking round-trips under sustained load while
         // still yielding fairly across tenants every few milliseconds.
         let deadline = Instant::now() + Duration::from_millis(4);
         for _ in 0..16 {
-            let written = writer.step(&self.incoming, &mut self.pending)?;
-            if !written || (self.pending.is_none() && self.incoming.is_empty()) {
+            let written = writer.step(incoming, &mut self.pending)?;
+            if !written || (self.pending.is_none() && incoming.is_empty()) {
                 return Ok(Step::Idle);
             }
             if Instant::now() >= deadline {
                 return Ok(Step::More);
             }
         }
-        Ok(if self.pending.is_some() || !self.incoming.is_empty() {
+        Ok(if self.pending.is_some() || !incoming.is_empty() {
             Step::More
         } else {
             Step::Idle
@@ -183,25 +189,45 @@ impl Worker {
     pub(super) fn wake(&self) {
         self.write_notify.notify_one();
     }
+    #[cfg(test)]
+    pub(super) fn actor_closed_states(&self) -> (bool, bool, bool) {
+        let writer = {
+            let g = self.writer.lock();
+            g.closed && g.writer.is_none() && g.incoming.is_none() && g.pending.is_none()
+        };
+        let checkpoint = {
+            let g = self.checkpoint.lock();
+            g.closed && g.seals.is_none()
+        };
+        let flusher = self.flusher.as_ref().is_none_or(|f| {
+            let g = f.lock();
+            g.closed && g.flushes.is_none()
+        });
+        (writer, checkpoint, flusher)
+    }
     pub(super) fn stop(&self, core: &Arc<Core>) {
         {
             let mut guard = self.writer.lock();
             let a = &mut *guard;
-            if let Some(writer) = a.writer.as_mut() {
+            if let (Some(writer), Some(incoming)) = (a.writer.as_mut(), a.incoming.as_ref())
+                && core.failure.lock().is_none()
+            {
                 let mut finish = || -> Result<()> {
-                    while (a.pending.is_some() || !a.incoming.is_empty())
+                    while (a.pending.is_some() || !incoming.is_empty())
                         && core.failure.lock().is_none()
                     {
-                        writer.step(&a.incoming, &mut a.pending)?;
+                        writer.step(incoming, &mut a.pending)?;
                     }
-                    writer.sync()
+                    if core.failure.lock().is_none() {
+                        writer.sync()?;
+                    }
+                    Ok(())
                 };
                 if let Err(e) = finish() {
                     core.fail(e);
                 }
             }
-            a.writer = None;
-            a.closed = true;
+            a.close();
         }
         self.write_notify.notify_one();
         // Wait for any in-flight background checkpoint, compaction, or fsync
@@ -270,7 +296,7 @@ impl Pool {
         );
         let writer_actor = Arc::new(Mutex::new(WriteActor {
             writer: Some(writer),
-            incoming,
+            incoming: Some(incoming),
             pending: None,
             closed: false,
         }));
@@ -311,17 +337,30 @@ impl Pool {
                         let _permit = permit;
                         let mut guard = actor.lock();
                         if guard.closed {
+                            guard.close();
                             return Step::Closed;
                         }
                         let Some(core) = core_ref.upgrade() else {
+                            guard.close();
                             return Step::Closed;
                         };
                         if core.stopping.load(Acquire) {
+                            drop(core);
+                            return Step::Closed;
+                        }
+                        if core.failure.lock().is_some() {
+                            guard.close();
+                            drop(core);
                             return Step::Closed;
                         }
                         let out = match guard.step() {
+                            Ok(_) if core.failure.lock().is_some() => {
+                                guard.close();
+                                Step::Closed
+                            }
                             Ok(step) => step,
                             Err(e) => {
+                                guard.close();
                                 core.fail(e);
                                 Step::Closed
                             }
@@ -335,6 +374,9 @@ impl Pool {
                         Ok(Step::Idle) => more = false,
                         Ok(Step::Closed) => break,
                         Err(e) => {
+                            if let Some(actor) = weak.upgrade() {
+                                actor.lock().close();
+                            }
                             if let Some(core) = reference.upgrade() {
                                 core.fail(e.into());
                             }
@@ -438,6 +480,7 @@ impl Pool {
                         let out = match guard.step(&core) {
                             Ok(step) => step,
                             Err(e) => {
+                                guard.closed = true;
                                 core.fail(e);
                                 Step::Closed
                             }
@@ -451,6 +494,9 @@ impl Pool {
                         Ok(Step::Idle) => more = false,
                         Ok(Step::Closed) => break,
                         Err(e) => {
+                            if let Some(actor) = weak.upgrade() {
+                                actor.lock().closed = true;
+                            }
                             if let Some(core) = reference.upgrade() {
                                 core.fail(e.into());
                             }

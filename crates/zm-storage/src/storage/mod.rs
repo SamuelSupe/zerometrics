@@ -48,7 +48,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool,
-            Ordering::{Acquire, Relaxed},
+            Ordering::{Acquire, Relaxed, Release},
         },
     },
     thread::{self, JoinHandle},
@@ -170,7 +170,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         {
             let _barrier = self.core.ordered.lock();
-            self.core.stopping.store(true, Relaxed);
+            self.core.stopping.store(true, Release);
             if let Some(b) = &self.core.config.archive {
                 b.stop();
             }
@@ -548,22 +548,25 @@ impl Database {
         }
         let (reply, wait) = oneshot::channel();
         stats.queued.fetch_add(1, Relaxed);
-        if self
-            .inner
-            .tx
-            .try_send(Command::Write(Box::new(Write {
-                batch,
-                cost,
-                received,
-                reply,
-                outcome: Outcome::default(),
-            })))
-            .is_err()
-        {
-            stats.queued_bytes.fetch_sub(cost, Relaxed);
-            stats.queued.fetch_sub(1, Relaxed);
-            stats.busy.fetch_add(1, Relaxed);
-            return Err(WriteError::Busy);
+        match self.inner.tx.try_send(Command::Write(Box::new(Write {
+            batch,
+            cost,
+            received,
+            reply,
+            outcome: Outcome::default(),
+        }))) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                stats.queued_bytes.fetch_sub(cost, Relaxed);
+                stats.queued.fetch_sub(1, Relaxed);
+                stats.busy.fetch_add(1, Relaxed);
+                return Err(WriteError::Busy);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                stats.queued_bytes.fetch_sub(cost, Relaxed);
+                stats.queued.fetch_sub(1, Relaxed);
+                return Err(WriteError::Unavailable("writer stopped".into()));
+            }
         }
         if let Some(p) = &self.inner.pooled {
             p.wake();
@@ -575,10 +578,13 @@ impl Database {
 
     pub async fn checkpoint(&self) -> Result<u64> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .tx
-            .try_send(Command::Checkpoint(tx))
-            .map_err(|_| anyhow::anyhow!("writer busy"))?;
+        match self.inner.tx.try_send(Command::Checkpoint(tx)) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => anyhow::bail!("writer busy"),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                anyhow::bail!("writer stopped")
+            }
+        }
         if let Some(p) = &self.inner.pooled {
             p.wake();
         }

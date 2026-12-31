@@ -56,6 +56,72 @@ async fn pooled_database_lifecycle_and_checkpoint_do_not_leak_or_hang() {
 }
 
 #[tokio::test]
+async fn pooled_writer_failure_closes_actors_and_unblocks_waiters() {
+    let base = tempfile::tempdir().unwrap();
+    let base_cfg = Config {
+        data_dir: base.path().into(),
+        query_block_cache_mib: 2,
+        ..Default::default()
+    };
+    let pool = pool::Pool::new(&base_cfg);
+    for mode in [WalMode::Sync, WalMode::Async] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().into(),
+            wal: mode,
+            flush_interval: Duration::from_millis(5),
+            expected_series: 16,
+            ..Default::default()
+        };
+        let db = pool.open(cfg.clone(), true).unwrap();
+        db.write_at(batch(&[100]), 1000).await.unwrap();
+
+        // Block WAL rotation by occupying the next WAL filename with a directory.
+        let blocked_wal = dir.path().join(checkpoint::wal_name(2));
+        std::fs::create_dir(&blocked_wal).unwrap();
+
+        // Trigger rotation failure in WriteActor (handled inside Writer::dispatch).
+        let err = tokio::time::timeout(Duration::from_secs(5), db.checkpoint())
+            .await
+            .expect("failing checkpoint should not hang");
+        assert!(err.is_err());
+        assert!(!db.ready());
+
+        // Subsequent writes must fail promptly without hanging.
+        let write_err =
+            tokio::time::timeout(Duration::from_secs(5), db.write_at(batch(&[200]), 1000))
+                .await
+                .expect("write after failure should not hang");
+        assert!(matches!(write_err, Err(WriteError::Unavailable(_))));
+
+        // WriteActor must close immediately (dropping writer/incoming/pending), and
+        // NotifySender::drop must wake CheckpointActor and FlushActor to close cleanly.
+        let pooled = db.inner.pooled.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let states = pooled.actor_closed_states();
+            if states == (true, true, true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pooled actors did not close after writer failure: {states:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(db);
+
+        // Removing the rogue wal-2 directory allows immediate reopen with no lock leak
+        // and full recovery of the previously committed point.
+        std::fs::remove_dir(&blocked_wal).unwrap();
+        let reopened = pool.open(cfg, false).unwrap();
+        assert_eq!(times(&reopened.snapshot()), [100]);
+        drop(reopened);
+    }
+}
+
+#[tokio::test]
 async fn summary_group_atomicity_handles_exact_budget_and_intra_summary_conflicts() {
     // 1. Exact budget with duplicate new key inside a summary must not double-count `needed`.
     let dir = tempfile::tempdir().unwrap();
@@ -90,6 +156,41 @@ async fn summary_group_atomicity_handles_exact_budget_and_intra_summary_conflict
     assert_eq!(res.inserted, 0);
     assert_eq!(res.rejected, 1);
     assert_eq!(db2.snapshot().series_count(), 0);
+
+    // 3. Multi-timestamp intra-summary conflict on a NEW series (conflict on 2nd timestamp, not 1st).
+    let mut multi_new = Batch::default();
+    let k_new = multi_new.key(&mut [(NAME, "multi_new_sum")]).unwrap();
+    multi_new.push(k_new, SampleRef::float(100, 1.0)).unwrap();
+    multi_new.push(k_new, SampleRef::float(200, 2.0)).unwrap();
+    multi_new.push(k_new, SampleRef::float(200, 3.0)).unwrap();
+    multi_new.summaries.push(0..3);
+    let res = db2.write_at(multi_new, 200).await.unwrap();
+    assert_eq!(res.inserted, 0);
+    assert_eq!(res.rejected, 1);
+    assert_eq!(db2.snapshot().series_count(), 0);
+
+    // 4. Multi-timestamp intra-summary conflict on an EXISTING series (conflict on 2nd timestamp, not 1st).
+    let mut seed = Batch::default();
+    let k_seed = seed.key(&mut [(NAME, "existing_sum")]).unwrap();
+    seed.push(k_seed, SampleRef::float(50, 0.5)).unwrap();
+    assert_eq!(db2.write_at(seed, 200).await.unwrap().inserted, 1);
+
+    let mut multi_existing = Batch::default();
+    let k_ex = multi_existing.key(&mut [(NAME, "existing_sum")]).unwrap();
+    multi_existing
+        .push(k_ex, SampleRef::float(100, 1.0))
+        .unwrap();
+    multi_existing
+        .push(k_ex, SampleRef::float(200, 2.0))
+        .unwrap();
+    multi_existing
+        .push(k_ex, SampleRef::float(200, 3.0))
+        .unwrap();
+    multi_existing.summaries.push(0..3);
+    let res = db2.write_at(multi_existing, 200).await.unwrap();
+    assert_eq!(res.inserted, 0);
+    assert_eq!(res.rejected, 1);
+    assert_eq!(times(&db2.snapshot()), [50]);
 }
 
 #[tokio::test]

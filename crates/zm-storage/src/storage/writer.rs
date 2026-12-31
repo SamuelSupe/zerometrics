@@ -76,31 +76,49 @@ pub(super) struct Flush {
     through: u64,
 }
 
-#[derive(Clone)]
 pub(super) struct NotifySender<T> {
-    tx: Sender<T>,
+    tx: Option<Sender<T>>,
     notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl<T> NotifySender<T> {
     pub(super) fn new(tx: Sender<T>) -> Self {
-        Self { tx, notify: None }
+        Self {
+            tx: Some(tx),
+            notify: None,
+        }
     }
     pub(super) fn with_notify(tx: Sender<T>, notify: Arc<tokio::sync::Notify>) -> Self {
         Self {
-            tx,
+            tx: Some(tx),
             notify: Some(notify),
         }
     }
     pub(super) fn is_full(&self) -> bool {
-        self.tx.is_full()
+        self.tx.as_ref().is_none_or(Sender::is_full)
     }
     pub(super) fn send(&self, value: T) -> Result<(), crossbeam_channel::SendError<T>> {
-        self.tx.send(value)?;
+        match &self.tx {
+            Some(tx) => {
+                tx.send(value)?;
+                if let Some(n) = &self.notify {
+                    n.notify_one();
+                }
+                Ok(())
+            }
+            None => Err(crossbeam_channel::SendError(value)),
+        }
+    }
+}
+
+impl<T> Drop for NotifySender<T> {
+    fn drop(&mut self) {
+        // Disconnect before waking so pooled receivers observe Disconnected
+        // instead of racing back to notified().await.
+        self.tx.take();
         if let Some(n) = &self.notify {
             n.notify_one();
         }
-        Ok(())
     }
 }
 
@@ -309,8 +327,8 @@ impl Writer {
         limit: usize,
     ) -> Result<Option<&'static str>> {
         let mut needed = cat.len();
-        let mut seen_new = smallvec::SmallVec::<[(u64, &[u8], i64, u64); 8]>::new();
-        let mut seen_existing = smallvec::SmallVec::<[(SeriesId, i64, u64); 8]>::new();
+        let mut seen_new = smallvec::SmallVec::<[(u64, &[u8], SampleRef<'_>); 8]>::new();
+        let mut seen_existing = smallvec::SmallVec::<[(SeriesId, SampleRef<'_>); 8]>::new();
         for member in &batch.points[range] {
             let point = batch.sample(member);
             if point.ts < cutoff {
@@ -322,16 +340,15 @@ impl Writer {
                 .resolved()
                 .or_else(|| cat.find(member.key.hash, key_bytes));
             if let Some(id) = id {
-                if let Some(&(_, prev_ts, prev_bits)) =
-                    seen_existing.iter().find(|&&(sid, _, _)| sid == id)
-                    && prev_ts == point.ts
-                    && prev_bits != point.bits
+                if seen_existing
+                    .iter()
+                    .any(|&(sid, prev)| sid == id && prev.ts == point.ts && prev != point)
                 {
                     return Ok(Some("conflicting timestamp"));
                 }
-                seen_existing.push((id, point.ts, point.bits));
+                seen_existing.push((id, point));
                 let last = &self.last[id as usize];
-                if last.is_delta() {
+                if last.ts != i64::MIN && point.is_delta() != last.is_delta() {
                     return Ok(Some("series temporality changed"));
                 }
                 if point.ts <= last.ts
@@ -347,16 +364,20 @@ impl Writer {
                 {
                     return Ok(Some(msg));
                 }
-            } else if let Some(&(_, _, prev_ts, prev_bits)) = seen_new
-                .iter()
-                .find(|&&(h, bytes, _, _)| h == member.key.hash && bytes == key_bytes)
-            {
-                if prev_ts == point.ts && prev_bits != point.bits {
-                    return Ok(Some("conflicting timestamp"));
-                }
             } else {
-                seen_new.push((member.key.hash, key_bytes, point.ts, point.bits));
-                needed += 1;
+                let mut key_seen = false;
+                for &(h, bytes, prev) in &seen_new {
+                    if h == member.key.hash && bytes == key_bytes {
+                        key_seen = true;
+                        if prev.ts == point.ts && prev != point {
+                            return Ok(Some("conflicting timestamp"));
+                        }
+                    }
+                }
+                if !key_seen {
+                    needed += 1;
+                }
+                seen_new.push((member.key.hash, key_bytes, point));
             }
         }
         if needed > limit {
