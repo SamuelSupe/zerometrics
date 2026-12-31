@@ -72,7 +72,10 @@ pub mod profile {
         POINT24_EXTREMA,
         POINT24_CLAMP,
         POINT24_DIV_SCALAR,
-        HIST_SCALE
+        HIST_SCALE,
+        ASCII_SCAN,
+        POSTINGS_DIFF,
+        POSTINGS_UNION
     );
 }
 
@@ -136,6 +139,7 @@ link_leaves!(
     "expand",
     "keydiff",
     "ascii",
+    "ascii_scan",
     "json_safe",
     "inversions",
     "value_inversions",
@@ -145,6 +149,7 @@ link_leaves!(
 unsafe extern "C" {
     fn zm_keydiff(a: *const u8, b: *const u8, bytes: usize) -> u64;
     fn zm_ascii(a: *const u8, bytes: usize) -> u64;
+    fn zm_ascii_scan(bytes: *const u8, len: usize) -> u64;
     fn zm_json_safe(bytes: *const u8, len: usize) -> u64;
     fn zm_inversions(a: *const [u64; 2], bytes: usize) -> u64;
     fn zm_value_inversions(a: *const [u64; 2], bytes: usize) -> u64;
@@ -229,11 +234,27 @@ fn sorted_pairs<const VALUES: bool>(pairs: &[[u64; 2]]) -> bool {
 #[inline]
 pub fn ascii(bytes: &[u8]) -> bool {
     #[cfg(zero_native)]
-    if matches!(bytes.len(), 100..=127 | 152..=191) && enabled() {
-        called!(ASCII);
-        // SAFETY: read-only over the exact, possibly unaligned byte range
-        // allowed by the leaf contract. Only its high result bit is used.
-        return unsafe { zm_ascii(bytes.as_ptr(), bytes.len()) < 128 };
+    if bytes.len() >= 100 && enabled() {
+        if bytes.len() >= 193 {
+            if cfg!(target_arch = "x86_64") || (bytes.len() & 63) != 0 {
+                let mut rest = bytes;
+                while rest.len() >= 64 {
+                    let n = rest.len().min(4096);
+                    called!(ASCII_SCAN);
+                    // SAFETY: contract bounds `64 <= n <= 4096`, pure read-only over `rest[..n]`.
+                    if unsafe { zm_ascii_scan(rest.as_ptr(), n) } != 0 {
+                        return false;
+                    }
+                    rest = &rest[n..];
+                }
+                return rest.is_ascii();
+            }
+        } else if matches!(bytes.len(), 100..=127 | 152..=191) {
+            called!(ASCII);
+            // SAFETY: read-only over the exact, possibly unaligned byte range
+            // allowed by the leaf contract. Only its high result bit is used.
+            return unsafe { zm_ascii(bytes.as_ptr(), bytes.len()) < 128 };
+        }
     }
     bytes.is_ascii()
 }

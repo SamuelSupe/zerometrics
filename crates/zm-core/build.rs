@@ -123,6 +123,9 @@ fn main() {
             "point24_clamp",
             "point24_div_scalar",
             "hist_scale",
+            "ascii_scan",
+            "postings_diff",
+            "postings_union",
         ] {
             kernel(&out, &arch, name, simd);
         }

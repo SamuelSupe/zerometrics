@@ -393,18 +393,65 @@ impl Catalog {
             include.truncate(1);
             exclude.retain(|p| !matches!(p.as_ref(), Postings::Large(_)));
         }
-        let mut intersection;
+        let (mut buf_a, mut buf_b);
         let mut used = 1;
         let candidates: Box<dyn Iterator<Item = SeriesId> + '_> = if bound.min(limit) >= 16
-            && let [first, second, ..] = include.as_slice()
-            && let (Postings::Small(a), Postings::Small(b)) = (first.as_ref(), second.as_ref())
-            && a.len().min(b.len()) <= SMALL_IDS
+            && let Some(first) = include.first()
+            && let Postings::Small(a) = first.as_ref()
+            && a.len() <= SMALL_IDS
         {
-            intersection = [0; SMALL_IDS];
-            let n = crate::kernel::postings::intersect(a, b, &mut intersection);
-            bound = bound.min(n);
-            used = 2;
-            Box::new(intersection[..n].iter().copied())
+            buf_a = [0; SMALL_IDS];
+            buf_b = [0; SMALL_IDS];
+            let mut cur_len = a.len();
+            let mut use_a = false;
+            let mut has_buf = false;
+            if let Some(second) = include.get(1)
+                && let Postings::Small(b) = second.as_ref()
+                && b.len() <= SMALL_IDS
+            {
+                cur_len = crate::kernel::postings::intersect(a, b, &mut buf_a);
+                bound = bound.min(cur_len);
+                used = 2;
+                use_a = true;
+                has_buf = true;
+            }
+            if cur_len >= 16
+                && exclude
+                    .iter()
+                    .any(|p| matches!(p.as_ref(), Postings::Small(ex) if ex.len() >= 16))
+            {
+                for p in &exclude {
+                    if let Postings::Small(ex) = p.as_ref() {
+                        if cur_len == 0 {
+                            break;
+                        }
+                        if !has_buf {
+                            cur_len = crate::kernel::postings::diff(a, ex, &mut buf_a);
+                            use_a = true;
+                            has_buf = true;
+                        } else if use_a {
+                            cur_len =
+                                crate::kernel::postings::diff(&buf_a[..cur_len], ex, &mut buf_b);
+                            use_a = false;
+                        } else {
+                            cur_len =
+                                crate::kernel::postings::diff(&buf_b[..cur_len], ex, &mut buf_a);
+                            use_a = true;
+                        }
+                    }
+                }
+                exclude.retain(|p| !matches!(p.as_ref(), Postings::Small(_)));
+                bound = bound.min(cur_len);
+            }
+            if has_buf {
+                if use_a {
+                    Box::new(buf_a[..cur_len].iter().copied())
+                } else {
+                    Box::new(buf_b[..cur_len].iter().copied())
+                }
+            } else {
+                first.iter()
+            }
         } else if let Some(p) = include.first() {
             p.iter()
         } else {
@@ -780,5 +827,58 @@ mod tests {
         ];
         assert_eq!(c.matching(&matches, 1), vec![0]);
         assert_eq!(c.matching(&matches, 2), vec![0, 1]);
+    }
+
+    #[test]
+    fn small_postings_union_and_diff_match_full_scan() {
+        let mut c = Catalog::default();
+        for i in 0..400u32 {
+            let mut k = Vec::new();
+            let host = format!("h{}", i % 10);
+            let group = format!("g{}", i % 4);
+            let role = format!("r{}", i % 8);
+            model::encode_key(
+                &mut [
+                    (model::NAME, "req"),
+                    ("host", &host),
+                    ("group", &group),
+                    ("role", &role),
+                    ("id", &i.to_string()),
+                ],
+                &mut k,
+            )
+            .unwrap();
+            c.insert(fingerprint(&k), &k).unwrap();
+        }
+        // Small union (<= 128), large union (> 128 from Small sets), and Small diff (!= / !~)
+        for case in [
+            vec![("host", 2, "h0|h1|h2"), ("role", 1, "r0")],
+            vec![("host", 2, "h0|h1"), ("role", 3, "r1|r2")],
+            vec![("group", 0, "g1"), ("host", 3, "h1|h5|h9")],
+            vec![("host", 2, "h0|h1|h2|h3|h4"), ("role", 1, "r3")],
+        ] {
+            let filters: Vec<_> = case
+                .into_iter()
+                .map(|(n, op, v)| {
+                    Matcher {
+                        name: n.into(),
+                        op,
+                        value: v.into(),
+                    }
+                    .compile()
+                    .unwrap()
+                })
+                .collect();
+            for visible in [1, 32, 128, 400] {
+                let expected: Vec<SeriesId> = (0..visible as SeriesId)
+                    .filter(|&id| {
+                        filters
+                            .iter()
+                            .all(|f| f.matches(c.label(id, &f.matcher.name)))
+                    })
+                    .collect();
+                assert_eq!(c.matching(&filters, visible), expected);
+            }
+        }
     }
 }

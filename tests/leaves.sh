@@ -14,6 +14,7 @@ for arch in aarch64 x86_64; do
     names+=(kahan_sum linear_regression hist_decreased rw_v2_samples bucket_deltas xor_delta_decode ts_delta_encode json_safe)
     names+=(welford_var4 point24_extrema point24_clamp point24_div_scalar hist_scale)
     names+=(ts_delta_decode sample_ts_delta)
+    names+=(ascii_scan postings_diff postings_union)
     for name in "${names[@]}"; do
         args=()
         case "$arch/$name" in
@@ -42,5 +43,7 @@ for arch in aarch64 x86_64; do
         "./verify-v7-promql-$arch"
         "$arch-linux-gnu-gcc" -Wall -Werror -O2 -static -I"$project/tests" "$project/tests/leaves_v7_codec.c" -lm -o "verify-v7-codec-$arch"
         "./verify-v7-codec-$arch"
+        "$arch-linux-gnu-gcc" -Wall -Werror -O2 -static "$project/tests/leaves_v7_index.c" -o "verify-v7-index-$arch"
+        "./verify-v7-index-$arch"
     )
 done

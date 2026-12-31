@@ -15,12 +15,25 @@ use std::mem::MaybeUninit;
 #[test]
 fn ascii_matches_slice_is_ascii_across_all_lengths_and_positions() {
     for len in [
-        0, 1, 63, 64, 65, 99, 100, 126, 127, 128, 129, 151, 152, 190, 191, 192, 193, 256, 512,
+        0, 1, 63, 64, 65, 99, 100, 126, 127, 128, 129, 151, 152, 190, 191, 192, 193, 255, 256, 319,
+        511, 512, 1024, 4095, 4096, 4097, 4159, 4160, 8200,
     ] {
         let mut buf = vec![0x7fu8; len];
         assert!(ascii(&buf), "all-ascii len={len}");
         if len > 0 {
-            for pos in [0, 1, len / 2, len.saturating_sub(64), len - 1] {
+            for pos in [
+                0,
+                1,
+                63,
+                64,
+                127,
+                128,
+                191,
+                192,
+                len / 2,
+                len.saturating_sub(64),
+                len - 1,
+            ] {
                 if pos >= len {
                     continue;
                 }
@@ -589,6 +602,8 @@ fn remaining_kernels_empty_and_single_element_smoke() {
     );
     let mut empty_out = [0u32; 0];
     assert_eq!(postings::intersect(&[], &[], &mut empty_out), 0);
+    assert_eq!(postings::diff(&[], &[], &mut empty_out), 0);
+    assert_eq!(postings::union(&[], &[], &mut empty_out), 0);
     assert!(!postings::overlaps(&[], &[]));
     let mut scores = [];
     distributed::rendezvous(&[], &mut scores);

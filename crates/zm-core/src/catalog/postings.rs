@@ -164,6 +164,27 @@ impl Postings {
         if sets.len() == 1 {
             return sets.pop().unwrap();
         }
+        // Fast path: when all sets are One/Small and bounded, merge sorted u32
+        // slices directly via `kernel::postings::union` instead of unsorted
+        // `RoaringBitmap::extend`. Keeps small unions as `Postings::Small` so
+        // downstream intersection/difference stay in the SIMD small path.
+        if sets.iter().all(|p| !matches!(p.as_ref(), Self::Large(_))) {
+            let total: usize = sets.iter().map(|p| p.len()).sum();
+            if total == 0 {
+                return Cow::Owned(Self::Small(Vec::new()));
+            }
+            if total <= 8192 {
+                let mut merged = Self::merge_small_sets(&sets);
+                return match merged.len() {
+                    1 => Cow::Owned(Self::One(merged[0])),
+                    n if n <= SMALL_IDS => Cow::Owned(Self::Small(merged)),
+                    _ => Cow::Owned(Self::Large(Box::new(
+                        RoaringBitmap::from_sorted_iter(merged.drain(..))
+                            .expect("union yields strictly sorted IDs"),
+                    ))),
+                };
+            }
+        }
         let mut bits = RoaringBitmap::new();
         for p in sets {
             match p.as_ref() {
@@ -172,6 +193,50 @@ impl Postings {
             }
         }
         Cow::Owned(Self::Large(Box::new(bits)))
+    }
+
+    fn merge_small_sets(sets: &[Cow<'_, Self>]) -> Vec<SeriesId> {
+        fn as_slice(p: &Postings) -> &[u32] {
+            match p {
+                Postings::One(id) => std::slice::from_ref(id),
+                Postings::Small(v) => v.as_slice(),
+                Postings::Large(_) => unreachable!("filtered to non-Large"),
+            }
+        }
+        // Round 1: pair up borrowed slices directly with zero input clones.
+        let mut level: Vec<Vec<SeriesId>> = Vec::with_capacity(sets.len().div_ceil(2));
+        let mut i = 0;
+        while i < sets.len() {
+            if i + 1 < sets.len() {
+                let a = as_slice(sets[i].as_ref());
+                let b = as_slice(sets[i + 1].as_ref());
+                let mut out = vec![0u32; a.len() + b.len()];
+                let n = crate::kernel::postings::union(a, b, &mut out);
+                out.truncate(n);
+                level.push(out);
+                i += 2;
+            } else {
+                level.push(as_slice(sets[i].as_ref()).to_vec());
+                i += 1;
+            }
+        }
+        // Balanced binary-tree reduction for O(N log K) work.
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut it = level.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    let mut out = vec![0u32; a.len() + b.len()];
+                    let n = crate::kernel::postings::union(&a, &b, &mut out);
+                    out.truncate(n);
+                    next.push(out);
+                } else {
+                    next.push(a);
+                }
+            }
+            level = next;
+        }
+        level.pop().unwrap_or_default()
     }
 
     pub fn iter(&self) -> Box<dyn Iterator<Item = SeriesId> + '_> {

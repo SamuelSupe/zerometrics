@@ -1,0 +1,55 @@
+0000: 22 00 01 d1 ; sub x2, x1, #0x40
+0004: 03 00 02 8b ; add x3, x0, x2
+0008: 00 04 40 ad ; ldp q0, q1, [x0]
+000c: 02 0c 41 ad ; ldp q2, q3, [x0, #32]
+0010: 64 14 40 ad ; ldp q4, q5, [x3]
+0014: 66 1c 41 ad ; ldp q6, q7, [x3, #32]
+0018: 00 1c a4 4e ; orr v0.16b, v0.16b, v4.16b
+001c: 21 1c a5 4e ; orr v1.16b, v1.16b, v5.16b
+0020: 42 1c a6 4e ; orr v2.16b, v2.16b, v6.16b
+0024: 63 1c a7 4e ; orr v3.16b, v3.16b, v7.16b
+0028: 00 1c a1 4e ; orr v0.16b, v0.16b, v1.16b
+002c: 42 1c a3 4e ; orr v2.16b, v2.16b, v3.16b
+0030: 00 1c a2 4e ; orr v0.16b, v0.16b, v2.16b
+0034: 00 a8 30 6e ; umaxv b0, v0.16b
+0038: 05 00 26 1e ; fmov w5, s0
+003c: c5 04 38 37 ; tbnz w5, #7, 0xd4
+0040: 3f 04 02 f1 ; cmp x1, #0x81
+0044: 43 04 00 54 ; b.cc 0xcc
+0048: 04 08 80 d2 ; mov x4, #0x40
+004c: 06 00 01 91 ; add x6, x0, #0x40
+0050: 3f 04 03 f1 ; cmp x1, #0xc1
+0054: 83 02 00 54 ; b.cc 0xa4
+0058: 27 00 02 d1 ; sub x7, x1, #0x80
+005c: c0 04 40 ad ; ldp q0, q1, [x6]
+0060: c2 0c 41 ad ; ldp q2, q3, [x6, #32]
+0064: c4 14 42 ad ; ldp q4, q5, [x6, #64]
+0068: c6 1c 43 ad ; ldp q6, q7, [x6, #96]
+006c: 00 1c a4 4e ; orr v0.16b, v0.16b, v4.16b
+0070: 21 1c a5 4e ; orr v1.16b, v1.16b, v5.16b
+0074: 42 1c a6 4e ; orr v2.16b, v2.16b, v6.16b
+0078: 63 1c a7 4e ; orr v3.16b, v3.16b, v7.16b
+007c: 00 1c a1 4e ; orr v0.16b, v0.16b, v1.16b
+0080: 42 1c a3 4e ; orr v2.16b, v2.16b, v3.16b
+0084: 00 1c a2 4e ; orr v0.16b, v0.16b, v2.16b
+0088: 00 a8 30 6e ; umaxv b0, v0.16b
+008c: 05 00 26 1e ; fmov w5, s0
+0090: 25 02 38 37 ; tbnz w5, #7, 0xd4
+0094: c6 00 02 91 ; add x6, x6, #0x80
+0098: 84 00 02 91 ; add x4, x4, #0x80
+009c: 9f 00 07 eb ; cmp x4, x7
+00a0: e3 fd ff 54 ; b.cc 0x5c
+00a4: 9f 00 02 eb ; cmp x4, x2
+00a8: 22 01 00 54 ; b.cs 0xcc
+00ac: c0 04 40 ad ; ldp q0, q1, [x6]
+00b0: c2 0c 41 ad ; ldp q2, q3, [x6, #32]
+00b4: 00 1c a1 4e ; orr v0.16b, v0.16b, v1.16b
+00b8: 42 1c a3 4e ; orr v2.16b, v2.16b, v3.16b
+00bc: 00 1c a2 4e ; orr v0.16b, v0.16b, v2.16b
+00c0: 00 a8 30 6e ; umaxv b0, v0.16b
+00c4: 05 00 26 1e ; fmov w5, s0
+00c8: 65 00 38 37 ; tbnz w5, #7, 0xd4
+00cc: 00 00 80 d2 ; mov x0, #0x0
+00d0: c0 03 5f d6 ; ret
+00d4: 20 00 80 d2 ; mov x0, #0x1
+00d8: c0 03 5f d6 ; ret
