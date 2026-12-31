@@ -1,10 +1,12 @@
 //! Zero-recheck UTF-8 paged byte arena and global deduplicated string pool.
 //!
 //! Every string inserted into [`Utf8Arena`] is validated as UTF-8 at most once
-//! upon insertion. Read paths return `&str` without repeating `std::str::from_utf8`
-//! validation across millions of label values.
+//! upon insertion (or in parallel across aligned chunks during snapshot reload).
+//! Read paths return `&str` without repeating `std::str::from_utf8` validation
+//! across millions of label values.
 use anyhow::{Result, ensure};
 use hashbrown::HashTable;
+use rayon::prelude::*;
 use std::hash::BuildHasher;
 
 /// 4 MiB fixed-size arena pages (power of two for shift/mask addressing).
@@ -17,11 +19,11 @@ const ARENA_PAGE_MASK: usize = ARENA_PAGE - 1;
 /// Append-only paged byte arena that exclusively stores valid UTF-8 strings.
 ///
 /// # Safety Invariant
-/// The sole mutating operation [`Self::push_str`] accepts `&str` (guaranteed
-/// valid UTF-8 by Rust's type system). Existing pages are never mutated,
-/// truncated, or reallocated past `ARENA_PAGE`, and every returned span
-/// `(offset << 16) | len` addresses the exact bytes of one previously inserted
-/// `&str` inside a single page. Therefore [`Self::get_str`] can soundly
+/// Every `(offset << 16) | len` span stored in `StringPool::spans` points to bytes
+/// validated as UTF-8 either via [`Self::push_str`] (`&str`) or via parallel
+/// `std::str::from_utf8` validation in [`StringPool::from_snapshot_bytes`].
+/// Existing pages are never mutated, truncated, or reallocated past `ARENA_PAGE`,
+/// and no string spans across two pages. Therefore [`Self::get_str`] can soundly
 /// reconstruct `&str` via `std::str::from_utf8_unchecked`.
 #[derive(Default)]
 pub(super) struct Utf8Arena {
@@ -59,8 +61,8 @@ impl Utf8Arena {
     #[inline]
     pub(super) fn get_str(&self, span: u64) -> &str {
         let bytes = self.get_bytes(span);
-        // SAFETY: `Utf8Arena` invariant guarantees every span was created by
-        // `push_str(&mut self, s: &str)` and pages are strictly append-only.
+        // SAFETY: `Utf8Arena` invariant guarantees every span points to UTF-8
+        // validated bytes inside an immutable page slice.
         unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 }
@@ -144,5 +146,111 @@ impl StringPool {
             hasher.hash_one(arena.get_bytes(spans[existing as usize]))
         });
         Ok((id, true))
+    }
+
+    /// Serialize `0..count` strings into packed `u16` LE lengths and raw concatenated bytes.
+    pub(super) fn serialize_snapshot(&self, count: usize) -> (Vec<u8>, Vec<u8>) {
+        let total_bytes: usize = self.spans[..count]
+            .iter()
+            .map(|&s| (s & 0xFFFF) as usize)
+            .sum();
+        let mut lens = Vec::with_capacity(count * 2);
+        let mut raw = Vec::with_capacity(total_bytes);
+        for &span in &self.spans[..count] {
+            let len = (span & 0xFFFF) as u16;
+            lens.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(self.arena.get_bytes(span));
+        }
+        (lens, raw)
+    }
+
+    /// Reconstruct a `StringPool` from snapshot `u16` LE lengths + raw bytes, validating
+    /// UTF-8 in parallel across string-aligned page chunks and hashing in parallel.
+    pub(super) fn from_snapshot_bytes(lens_bytes: &[u8], raw: &[u8]) -> Result<Self> {
+        ensure!(
+            lens_bytes.len().is_multiple_of(2),
+            "odd snapshot length table"
+        );
+        let count = lens_bytes.len() / 2;
+        let mut pages: Vec<Vec<u8>> = Vec::new();
+        let mut spans: Vec<u64> = Vec::with_capacity(count);
+        let mut page_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut raw_pos = 0usize;
+        let mut page_start = 0usize;
+        let mut page_len = 0usize;
+
+        // Pass 1: Partition `raw` into `ARENA_PAGE`-bounded ranges without splitting any string,
+        // and compute exact `spans` in one linear scan.
+        for chunk in lens_bytes.as_chunks::<2>().0 {
+            let len = u16::from_le_bytes(*chunk) as usize;
+            let next_pos = raw_pos
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("snapshot string offset overflow"))?;
+            ensure!(next_pos <= raw.len(), "snapshot string extends past raw");
+            if page_len > 0 && page_len + len > ARENA_PAGE {
+                page_ranges.push((page_start, raw_pos));
+                page_start = raw_pos;
+                page_len = 0;
+            }
+            let page_no = page_ranges.len();
+            let offset = (page_no << ARENA_PAGE_SHIFT) | page_len;
+            spans.push(((offset as u64) << 16) | (len as u64));
+            page_len += len;
+            raw_pos = next_pos;
+        }
+        ensure!(raw_pos == raw.len(), "trailing bytes in string pool");
+        if count > 0 {
+            page_ranges.push((page_start, raw_pos));
+        }
+
+        // Pass 2: Validate UTF-8 in parallel across string-aligned page ranges (soundness
+        // guarantee even for untrusted snapshot bytes) and materialize arena pages.
+        if page_ranges.len() >= 2 {
+            pages = page_ranges
+                .par_iter()
+                .map(|&(a, b)| -> Result<Vec<u8>> {
+                    let slice = &raw[a..b];
+                    std::str::from_utf8(slice)?;
+                    let mut p = Vec::with_capacity(ARENA_PAGE);
+                    p.extend_from_slice(slice);
+                    Ok(p)
+                })
+                .collect::<Result<Vec<_>>>()?;
+        } else {
+            for &(a, b) in &page_ranges {
+                let slice = &raw[a..b];
+                std::str::from_utf8(slice)?;
+                let mut p = Vec::with_capacity(ARENA_PAGE.max(slice.len()));
+                p.extend_from_slice(slice);
+                pages.push(p);
+            }
+        }
+
+        let arena = Utf8Arena { pages };
+        let hasher = foldhash::fast::RandomState::default();
+        let mut table = HashTable::with_capacity(count);
+        if count >= 4_096 {
+            // Parallel hash computation across all CPU cores, then fast pre-sized insertion.
+            let hashes: Vec<u64> = (0..count)
+                .into_par_iter()
+                .map(|i| hasher.hash_one(arena.get_bytes(spans[i])))
+                .collect();
+            for (i, &h) in hashes.iter().enumerate() {
+                table.insert_unique(h, i as u32, |&e| hashes[e as usize]);
+            }
+        } else {
+            for (i, &sp) in spans.iter().enumerate() {
+                let h = hasher.hash_one(arena.get_bytes(sp));
+                table.insert_unique(h, i as u32, |&e| {
+                    hasher.hash_one(arena.get_bytes(spans[e as usize]))
+                });
+            }
+        }
+        Ok(Self {
+            arena,
+            spans,
+            table,
+            hasher,
+        })
     }
 }

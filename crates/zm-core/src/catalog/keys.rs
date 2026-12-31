@@ -63,6 +63,33 @@ fn decode_u32(enc: &[u8], i: &mut usize) -> u32 {
     }
 }
 
+/// Bounds-checked varint decoder used only when validating deserialized `CatalogSnapshot` keys.
+#[inline(always)]
+fn decode_u32_checked(enc: &[u8], i: &mut usize) -> Result<u32> {
+    ensure!(*i < enc.len(), "truncated varint");
+    let b0 = enc[*i];
+    if b0 < 0x80 {
+        *i += 1;
+        Ok(b0 as u32)
+    } else if b0 < 0xC0 {
+        ensure!(*i + 2 <= enc.len(), "truncated 2B varint");
+        let v = 128 + ((((b0 & 0x3F) as u32) << 8) | enc[*i + 1] as u32);
+        *i += 2;
+        Ok(v)
+    } else if b0 < 0xFF {
+        ensure!(*i + 3 <= enc.len(), "truncated 3B varint");
+        let v = (128 + 16_384)
+            + ((((b0 - 0xC0) as u32) << 16) | ((enc[*i + 1] as u32) << 8) | (enc[*i + 2] as u32));
+        *i += 3;
+        Ok(v)
+    } else {
+        ensure!(*i + 5 <= enc.len(), "truncated 5B varint");
+        let v = u32::from_le_bytes([enc[*i + 1], enc[*i + 2], enc[*i + 3], enc[*i + 4]]);
+        *i += 5;
+        Ok(v)
+    }
+}
+
 pub(super) struct Keys {
     pages: Vec<Vec<u8>>,
     spans: Vec<u64>,
@@ -186,6 +213,107 @@ impl Keys {
         Ok(())
     }
 
+    /// Serialize `0..count` encoded keys into `u16` LE lengths and raw concatenated varint bytes.
+    pub(super) fn serialize_snapshot(&self, count: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        let total_bytes: usize = self.spans[..count]
+            .iter()
+            .map(|&s| (s & 0xF_FFFF) as usize)
+            .sum();
+        let mut lens = Vec::with_capacity(count * 2);
+        let mut raw = Vec::with_capacity(total_bytes);
+        for id in 0..count as SeriesId {
+            let enc = self.encoded(id);
+            ensure!(
+                enc.len() <= u16::MAX as usize,
+                "encoded key length exceeds u16 snapshot limit"
+            );
+            lens.extend_from_slice(&(enc.len() as u16).to_le_bytes());
+            raw.extend_from_slice(enc);
+        }
+        Ok((lens, raw))
+    }
+
+    /// Reconstruct `Keys` from snapshot `u16` LE lengths + raw varint bytes.
+    /// Caller MUST validate decoded `(NameId, ValueId)` bounds via [`Self::validate_and_fingerprint`].
+    pub(super) fn from_snapshot_bytes(lens_bytes: &[u8], raw: &[u8]) -> Result<Self> {
+        ensure!(lens_bytes.len().is_multiple_of(2), "odd key length table");
+        let count = lens_bytes.len() / 2;
+        let mut pages: Vec<Vec<u8>> = Vec::new();
+        let mut spans: Vec<u64> = Vec::with_capacity(count);
+        let mut raw_pos = 0usize;
+        let mut page_start = 0usize;
+        let mut page_len = 0usize;
+        let mut page_ranges: Vec<(usize, usize)> = Vec::new();
+
+        for chunk in lens_bytes.as_chunks::<2>().0 {
+            let len = u16::from_le_bytes(*chunk) as usize;
+            ensure!(len > 0, "empty encoded key in snapshot");
+            let next_pos = raw_pos
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("snapshot key offset overflow"))?;
+            ensure!(next_pos <= raw.len(), "snapshot key extends past raw");
+            if page_len > 0 && page_len + len > ARENA_PAGE {
+                page_ranges.push((page_start, raw_pos));
+                page_start = raw_pos;
+                page_len = 0;
+            }
+            let page_no = page_ranges.len();
+            let offset = (page_no << ARENA_PAGE_SHIFT) | page_len;
+            spans.push(((offset as u64) << 20) | (len as u64));
+            page_len += len;
+            raw_pos = next_pos;
+        }
+        ensure!(raw_pos == raw.len(), "trailing bytes in keys snapshot");
+        if page_len > 0 {
+            page_ranges.push((page_start, raw_pos));
+        }
+
+        for &(a, b) in &page_ranges {
+            let slice = &raw[a..b];
+            let mut p = Vec::with_capacity(ARENA_PAGE.max(slice.len()));
+            p.extend_from_slice(slice);
+            pages.push(p);
+        }
+
+        Ok(Self {
+            pages,
+            spans,
+            prev_pairs: [(u32::MAX, u32::MAX); PREV_CACHE_SLOTS],
+            prev_len: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Validate all `(nid, vid)` varints and bounds for series `id` AND compute its canonical
+    /// key fingerprint in a single pass (used during parallel `CatalogSnapshot` restoration).
+    #[inline]
+    pub(super) fn validate_and_fingerprint(
+        &self,
+        id: SeriesId,
+        names: &StringPool,
+        values: &StringPool,
+        buf: &mut KeyBytes,
+    ) -> Result<u64> {
+        buf.clear();
+        let enc = self.encoded(id);
+        let max_nid = names.len() as u32;
+        let max_vid = values.len() as u32;
+        let mut i = 0usize;
+        while i < enc.len() {
+            let nid = decode_u32_checked(enc, &mut i)?;
+            let vid = decode_u32_checked(enc, &mut i)?;
+            ensure!(nid < max_nid, "snapshot name id out of bounds");
+            ensure!(vid < max_vid, "snapshot value id out of bounds");
+            let k = names.get_bytes(nid);
+            let v = values.get_bytes(vid);
+            buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v);
+        }
+        Ok(fingerprint(buf))
+    }
+
     #[inline]
     pub(super) fn encoded(&self, id: SeriesId) -> &[u8] {
         let span = self.spans[id as usize];
@@ -280,9 +408,6 @@ impl Keys {
             if raw.len() < entry_len {
                 return false;
             }
-            // Exercise `crate::kernel::key_equal` (native `zm_keydiff` leaf on >= 64B slices)
-            // directly on name/value slices with zero copy; also cover the rare case where the
-            // combined entry is >= 64B while both individual slices are < 64B.
             if klen < 64 && vlen < 64 && entry_len >= 64 {
                 let mut stack_entry = [0u8; 132];
                 stack_entry[..4].copy_from_slice(&raw[..4]);
@@ -301,8 +426,6 @@ impl Keys {
         raw.is_empty()
     }
 
-    /// Because interning is unbounded and canonical label order is unique,
-    /// two series keys are equal if and only if their encoded bytes are equal.
     #[inline]
     pub(super) fn equals_id(&self, a: SeriesId, b: SeriesId) -> bool {
         self.encoded(a) == self.encoded(b)

@@ -169,7 +169,7 @@ impl<'a> ResidualMatcher<'a> {
                     res
                 }
                 ResidualCacheKind::LabelSlotBits(words) => {
-                    let Some(slot) = cat.postings[nid as usize].slot_of(vid) else {
+                    let Some(slot) = cat.postings[nid as usize].slot_of(vid, &cat.values) else {
                         return regex_matches(self.filter_idx, cat.values.get_str(vid));
                     };
                     let idx = slot as usize;
@@ -236,7 +236,7 @@ impl Catalog {
             .unwrap_or_else(|_| unreachable!("exact shard count"));
         Self {
             names: StringPool::with_capacity(64),
-            values: StringPool::with_capacity(n),
+            values: StringPool::with_capacity(n.saturating_add(n / 2)),
             name_order: Vec::with_capacity(64),
             keys: Keys::with_capacity(n),
             ids,
@@ -247,6 +247,37 @@ impl Catalog {
             key_crc: crc32fast::Hasher::new(),
             indexed_on_open: 0,
             index_attempt: std::sync::atomic::AtomicUsize::new(0),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_restored_snapshot(
+        names: StringPool,
+        values: StringPool,
+        name_order: Vec<NameId>,
+        keys: Keys,
+        ids: Box<[HashTable<SeriesId>; ID_SHARDS]>,
+        postings: Vec<LabelIndex>,
+        metric_name_id: Option<NameId>,
+        type_name_id: Option<NameId>,
+        unit_name_id: Option<NameId>,
+        prefix_crc: u32,
+        through: usize,
+    ) -> Self {
+        Self {
+            names,
+            values,
+            name_order,
+            keys,
+            ids,
+            postings,
+            metric_name_id,
+            type_name_id,
+            unit_name_id,
+            key_crc: crc32fast::Hasher::new_with_initial(prefix_crc),
+            indexed_on_open: through,
+            index_attempt: std::sync::atomic::AtomicUsize::new(through),
             metadata: BTreeMap::new(),
         }
     }
@@ -712,6 +743,46 @@ impl Catalog {
         Ok(())
     }
 
+    /// Insert trailing recovered series IDs (appended after a snapshot prefix) into the 64
+    /// hash shards in parallel with duplicate detection.
+    pub fn populate_recovered_ids_tail(
+        &mut self,
+        shard_entries: Vec<Vec<(u64, SeriesId)>>,
+    ) -> Result<()> {
+        ensure!(shard_entries.len() == ID_SHARDS, "invalid shard count");
+        let keys = &self.keys;
+        let names = &self.names;
+        let values = &self.values;
+        self.ids
+            .par_iter_mut()
+            .zip(shard_entries.into_par_iter())
+            .try_for_each(|(table, entries)| -> Result<()> {
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                let needed = table.len() + entries.len();
+                if needed > table.capacity() {
+                    table.reserve(entries.len(), |&existing| {
+                        keys.fingerprint(existing, names, values)
+                    });
+                }
+                for (hash, id) in entries {
+                    ensure!((id as usize) < keys.len(), "series id out of bounds");
+                    match table.entry(
+                        hash,
+                        |&existing| keys.equals_id(existing, id),
+                        |&existing| keys.fingerprint(existing, names, values),
+                    ) {
+                        Entry::Occupied(_) => anyhow::bail!("duplicate series definition"),
+                        Entry::Vacant(slot) => {
+                            slot.insert(id);
+                        }
+                    }
+                }
+                Ok(())
+            })
+    }
+
     pub fn key_crc_digest(&self) -> u32 {
         self.key_crc.clone().finalize()
     }
@@ -758,7 +829,7 @@ impl Catalog {
                 .names
                 .get(m.name.as_str())
                 .zip(self.values.get(m.value.as_str()))
-                .and_then(|(nid, vid)| self.postings[nid as usize].get_by_val(vid));
+                .and_then(|(nid, vid)| self.postings[nid as usize].get_by_val(vid, &self.values));
             match (p, m.op) {
                 (None, 0) => return Ok(MatchPlan::Empty),
                 (Some(set), 0) => {
@@ -853,10 +924,10 @@ impl Catalog {
                         continue;
                     }
                     if let Some(vid) = self.values.get(lit.as_str())
-                        && let Some(slot) = li.slot_of(vid)
+                        && let Some(p) = li.get_by_val(vid, &self.values)
                         && !regex_matches(i, self.values.get_str(vid))
                     {
-                        exclude.push(li.entry(slot).postings());
+                        exclude.push(p);
                     }
                 }
                 continue;
@@ -870,10 +941,9 @@ impl Catalog {
                 match &plan {
                     MatcherPlan::Exact(lit) => {
                         if let Some(vid) = self.values.get(lit.as_str())
-                            && let Some(slot) = li.slot_of(vid)
+                            && let Some(p) = li.get_by_val(vid, &self.values)
                             && regex_matches(i, self.values.get_str(vid)) != default
                         {
-                            let p = li.entry(slot).postings();
                             count += p.len();
                             sets.push(p);
                         }
@@ -882,10 +952,9 @@ impl Catalog {
                     MatcherPlan::ExactSet(lits) if lits.len() * 4 < li.len() && li.len() > 16 => {
                         for lit in lits {
                             if let Some(vid) = self.values.get(lit.as_str())
-                                && let Some(slot) = li.slot_of(vid)
+                                && let Some(p) = li.get_by_val(vid, &self.values)
                                 && regex_matches(i, self.values.get_str(vid)) != default
                             {
-                                let p = li.entry(slot).postings();
                                 count += p.len();
                                 sets.push(p);
                             }
@@ -896,12 +965,12 @@ impl Catalog {
                         let mut slots = Vec::new();
                         li.prefix_slots(&self.values, prefix.as_bytes(), &mut slots);
                         for (j, slot) in slots.into_iter().enumerate() {
-                            if j % 512 == 0 {
+                            if j.is_multiple_of(512) {
                                 check()?;
                             }
-                            let e = li.entry(slot);
-                            if regex_matches(i, self.values.get_str(e.val_id)) != default {
-                                let p = e.postings();
+                            let vid = li.slot_val_id(slot);
+                            if regex_matches(i, self.values.get_str(vid)) != default {
+                                let (_, p) = li.slot_val_and_postings(slot);
                                 count += p.len();
                                 sets.push(p);
                             }
@@ -914,15 +983,15 @@ impl Catalog {
                         if let Some(cands) = li.trigram_literal(&self.values, lit.as_bytes()) {
                             let finder = memchr::memmem::Finder::new(lit.as_bytes());
                             for (j, slot) in cands.iter().enumerate() {
-                                if j % 512 == 0 {
+                                if j.is_multiple_of(512) {
                                     check()?;
                                 }
-                                let e = li.entry(slot);
-                                let val_bytes = self.values.get_bytes(e.val_id);
+                                let vid = li.slot_val_id(slot);
+                                let val_bytes = self.values.get_bytes(vid);
                                 if finder.find(val_bytes).is_some()
-                                    && regex_matches(i, self.values.get_str(e.val_id)) != default
+                                    && regex_matches(i, self.values.get_str(vid)) != default
                                 {
-                                    let p = e.postings();
+                                    let (_, p) = li.slot_val_and_postings(slot);
                                     count += p.len();
                                     sets.push(p);
                                 }
@@ -936,7 +1005,6 @@ impl Catalog {
                         required,
                         any_of,
                     } if li.len() > 64 && bound > 64 => {
-                        // Narrow using sorted prefix search and/or adaptive trigram index.
                         let mut narrowed: Option<Vec<u32>> = None;
                         if let Some(p) = prefix {
                             let mut slots = Vec::new();
@@ -965,11 +1033,11 @@ impl Catalog {
                             let p_bytes = prefix.as_deref().map(str::as_bytes);
                             let s_bytes = suffix.as_deref().map(str::as_bytes);
                             for (j, slot) in slots.into_iter().enumerate() {
-                                if j % 512 == 0 {
+                                if j.is_multiple_of(512) {
                                     check()?;
                                 }
-                                let e = li.entry(slot);
-                                let vb = self.values.get_bytes(e.val_id);
+                                let vid = li.slot_val_id(slot);
+                                let vb = self.values.get_bytes(vid);
                                 if p_bytes.is_some_and(|p| !vb.starts_with(p)) {
                                     continue;
                                 }
@@ -979,8 +1047,8 @@ impl Catalog {
                                 if required.iter().any(|r| !contains_bytes(vb, r.as_bytes())) {
                                     continue;
                                 }
-                                if regex_matches(i, self.values.get_str(e.val_id)) != default {
-                                    let p = e.postings();
+                                if regex_matches(i, self.values.get_str(vid)) != default {
+                                    let (_, p) = li.slot_val_and_postings(slot);
                                     count += p.len();
                                     sets.push(p);
                                 }
@@ -993,7 +1061,6 @@ impl Catalog {
             }
 
             if !handled {
-                // Avoid a full dictionary scan when `bound` is much smaller than dictionary size.
                 if li.len() > (bound / 4).clamp(1, 65_536) {
                     residual.push(ResidualMatcher::new(
                         i,
@@ -1012,22 +1079,23 @@ impl Catalog {
                     }
                     _ => None,
                 };
-                for (j, e) in li.entries().iter().enumerate() {
-                    if j % 512 == 0 {
+                let mut j = 0usize;
+                li.for_each_value(&self.values, |val_str, p| {
+                    if j.is_multiple_of(512) {
                         check()?;
                     }
-                    let val_str = self.values.get_str(e.val_id);
+                    j += 1;
                     let fast_skip = if let Some(ref finder) = sub_finder {
                         finder.find(val_str.as_bytes()).is_none()
                     } else {
                         false
                     };
                     if !fast_skip && regex_matches(i, val_str) != default {
-                        let p = e.postings();
                         count += p.len();
                         sets.push(p);
                     }
-                }
+                    Ok(())
+                })?;
             }
 
             if count == 0 {
@@ -1366,12 +1434,10 @@ impl Catalog {
     pub fn for_each_label_value(
         &self,
         name: &str,
-        mut f: impl FnMut(&str, Cow<'_, Postings>) -> Result<()>,
+        f: impl FnMut(&str, Cow<'_, Postings>) -> Result<()>,
     ) -> Result<()> {
         if let Some(nid) = self.names.get(name) {
-            for (val, postings) in self.postings[nid as usize].iter(&self.values) {
-                f(val, postings)?;
-            }
+            self.postings[nid as usize].for_each_value(&self.values, f)?;
         }
         Ok(())
     }
@@ -1379,14 +1445,10 @@ impl Catalog {
     pub fn try_for_each_label_value<'a, B>(
         &'a self,
         name: &str,
-        mut f: impl FnMut(&'a str, SeriesId, Option<&'a Postings>) -> Result<ControlFlow<B>>,
+        f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
         if let Some(nid) = self.names.get(name) {
-            for (val, first, many) in self.postings[nid as usize].iter_raw(&self.values) {
-                if let ControlFlow::Break(b) = f(val, first, many)? {
-                    return Ok(ControlFlow::Break(b));
-                }
-            }
+            return self.postings[nid as usize].try_for_each_raw(&self.values, f);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1396,7 +1458,7 @@ impl Catalog {
     pub fn try_for_each_label_value_sorted<'a, B>(
         &'a self,
         name: &str,
-        f: impl FnMut(&'a str, SeriesId, Option<&'a Postings>) -> Result<ControlFlow<B>>,
+        f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
         if let Some(nid) = self.names.get(name) {
             return self.postings[nid as usize].try_for_each_sorted(&self.values, f);
@@ -1405,17 +1467,13 @@ impl Catalog {
     }
 
     /// Short-circuiting label posting scan that skips UTF-8 decoding of value bytes.
-    pub fn try_for_each_label_posting<'a, B>(
-        &'a self,
+    pub fn try_for_each_label_posting<B>(
+        &self,
         name: &str,
-        mut f: impl FnMut(SeriesId, Option<&'a Postings>) -> Result<ControlFlow<B>>,
+        f: impl FnMut(SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
         if let Some(nid) = self.names.get(name) {
-            for (first, many) in self.postings[nid as usize].iter_postings_raw() {
-                if let ControlFlow::Break(b) = f(first, many)? {
-                    return Ok(ControlFlow::Break(b));
-                }
-            }
+            return self.postings[nid as usize].try_for_each_postings_raw(f);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1423,15 +1481,15 @@ impl Catalog {
     pub fn label_postings(&self, name: &str, value: &str) -> Option<Cow<'_, Postings>> {
         let nid = self.names.get(name)?;
         let vid = self.values.get(value)?;
-        self.postings[nid as usize].get_by_val(vid)
+        self.postings[nid as usize].get_by_val(vid, &self.values)
     }
 
     pub fn metric_names(&self) -> impl Iterator<Item = &str> {
-        self.metric_name_id.into_iter().flat_map(|nid| {
-            self.postings[nid as usize]
-                .iter(&self.values)
-                .map(|(v, _)| v)
-        })
+        let list = self
+            .metric_name_id
+            .map(|nid| self.postings[nid as usize].collect_value_strs(&self.values))
+            .unwrap_or_default();
+        list.into_iter()
     }
 
     pub fn has_metric_before(&self, name: &str, visible: usize) -> bool {
@@ -1442,7 +1500,7 @@ impl Catalog {
             return false;
         };
         self.postings[nid as usize]
-            .get_by_val(vid)
+            .get_by_val(vid, &self.values)
             .and_then(|set| set.iter().next())
             .is_some_and(|id| (id as usize) < visible)
     }
@@ -1452,12 +1510,10 @@ impl Catalog {
     }
 
     pub fn top_metrics(&self, n: usize) -> Vec<(&str, usize)> {
-        let mut metrics: Vec<_> = self
+        let mut metrics = self
             .metric_name_id
-            .into_iter()
-            .flat_map(|nid| self.postings[nid as usize].iter(&self.values))
-            .map(|(k, p)| (k, p.len()))
-            .collect();
+            .map(|nid| self.postings[nid as usize].collect_value_counts(&self.values))
+            .unwrap_or_default();
         metrics.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
         metrics.truncate(n);
         metrics
@@ -2058,6 +2114,187 @@ mod tests {
                 assert_eq!(s_cnt, 50);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zmps0003_lazy_mmap_persisted_trigram_and_catalog_snapshot_restore() -> Result<()> {
+        let n = 22_000usize; // > TRIGRAM_THRESHOLD (4096) and > SHARD_VALUES (16384)
+        let mut src = Catalog::with_capacity(n);
+        for i in 0..n {
+            let mut k = Vec::new();
+            let metric = if i < 12_000 { "m_one" } else { "m_two" };
+            let high = if i % 2_000 == 0 {
+                format!("pfx-deadbeef-{i:06}")
+            } else if i % 3_000 == 0 {
+                format!("pfx-cafebabe-{i:06}")
+            } else {
+                format!("val-{i:06x}-end")
+            };
+            let mut labels = vec![
+                (model::NAME, metric),
+                ("high", &high as &str),
+                ("zone", ["a", "b", "c"][i % 3]),
+            ];
+            if i >= 12_000 {
+                labels.push(("only_two", &high));
+            }
+            model::encode_key(&mut labels, &mut k)?;
+            src.insert(fingerprint(&k), &k)?;
+        }
+        let expected_crc = src.key_crc_digest();
+        let image = src.index_image()?.expect("ZMPS0003 image");
+        assert!(image.has_catalog_snapshot());
+        assert_eq!(image.prefix_crc(), expected_crc);
+
+        let idx_path =
+            std::env::temp_dir().join(format!("zm_p1_zmps0003_{}.idx", std::process::id()));
+        std::fs::write(&idx_path, &image.bytes)?;
+
+        // Restore full Catalog directly from mmap ZMPS0003 without replaying series.log.
+        let opened = IndexImage::open(&idx_path).expect("mmap open");
+        assert!(opened.has_catalog_snapshot());
+        assert_eq!(opened.prefix_crc(), expected_crc);
+        let mut restored = opened.restore_catalog(expected_crc)?;
+        assert_eq!(restored.len(), n);
+        assert_eq!(restored.indexed_on_open(), n);
+        assert_eq!(restored.key_crc_digest(), expected_crc);
+
+        // High-card labels stay lazy mmap-backed (0 eager posting decode); low-card hydrated.
+        let nid_high = restored.name_id("high").unwrap();
+        let nid_zone = restored.name_id("zone").unwrap();
+        assert!(restored.postings[nid_high as usize].as_lazy().is_some());
+        assert!(restored.postings[nid_zone as usize].as_lazy().is_none());
+
+        // Cold substring / negative / prefix / HIR any_of / exact / sorted limit=50 directly on mmap.
+        for case in [
+            vec![(model::NAME, 0, "m_one"), ("high", 2, ".*deadbeef.*")],
+            vec![(model::NAME, 0, "m_one"), ("high", 3, ".*000.*")],
+            vec![(model::NAME, 0, "m_one"), ("high", 2, "pfx-.*")],
+            vec![
+                (model::NAME, 0, "m_one"),
+                ("high", 2, ".*(deadbeef|cafebabe).*"),
+            ],
+            vec![("high", 0, "pfx-deadbeef-002000")],
+        ] {
+            let filters: Vec<_> = case
+                .iter()
+                .map(|&(name, op, val)| {
+                    Matcher {
+                        name: name.into(),
+                        op,
+                        value: val.into(),
+                    }
+                    .compile()
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                restored.matching(&filters, n),
+                src.matching(&filters, n),
+                "lazy mmap mismatch for {case:?}"
+            );
+        }
+        // Still lazy after all read queries!
+        assert!(restored.postings[nid_high as usize].as_lazy().is_some());
+
+        let mut sorted_50 = Vec::new();
+        let _ = restored.try_for_each_label_value_sorted("high", |v, _, _| {
+            sorted_50.push(v.to_owned());
+            if sorted_50.len() == 50 {
+                Ok(ControlFlow::Break(()))
+            } else {
+                Ok(ControlFlow::Continue(()))
+            }
+        })?;
+        assert_eq!(sorted_50.len(), 50);
+        assert!(sorted_50.windows(2).all(|w| w[0] < w[1]));
+
+        // Live append + trailing recovery matches fresh `src` key_crc & query results identically!
+        for i in n..n + 30 {
+            let mut k = Vec::new();
+            let high = if i == n + 5 {
+                "aaa-live-deadbeef".to_owned()
+            } else {
+                format!("zzz-live-{i}")
+            };
+            model::encode_key(
+                &mut [(model::NAME, "m_one"), ("high", &high), ("zone", "a")],
+                &mut k,
+            )?;
+            let h = fingerprint(&k);
+            src.insert(h, &k)?;
+            restored.insert(h, &k)?;
+        }
+        assert_eq!(restored.key_crc_digest(), src.key_crc_digest());
+        let f_sub = [Matcher {
+            name: "high".into(),
+            op: 2,
+            value: ".*deadbeef.*".into(),
+        }
+        .compile()?];
+        assert_eq!(
+            restored.matching(&f_sub, restored.len()),
+            src.matching(&f_sub, src.len())
+        );
+
+        // Wrong prefix CRC rejects restore_catalog cleanly.
+        let wrong = IndexImage::open(&idx_path).expect("open");
+        assert!(wrong.restore_catalog(expected_crc ^ 1).is_err());
+
+        // Single-bit corruption in header, directory, shard, trigram, or catalog snapshot fails open().
+        let len = image.bytes.len();
+        for pos in [12usize, 20, 48, len / 3, (len * 2) / 3, len - 8] {
+            let mut bad = image.bytes.clone();
+            bad[pos] ^= 0x42;
+            std::fs::write(&idx_path, &bad)?;
+            assert!(
+                IndexImage::open(&idx_path).is_none(),
+                "corruption at byte {pos}/{len} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_file(&idx_path);
+        Ok(())
+    }
+
+    #[test]
+    fn q92_uncompressed_presence_disjointness_at_1m_series() -> Result<()> {
+        // Reproduce exact Q92 container-boundary geometry at 1,000,000 series:
+        // Series [0..300_000) belong to metric A (sharing container #4 at 262,144..327,679),
+        // Series [300_000..1_000_000) belong to metric B with 15 distinct labels.
+        let mut metric_a = RoaringBitmap::new();
+        metric_a.insert_range(0..300_000u32);
+        // Keep metric_a as uncompressed BitmapStore (like Postings::Large).
+
+        // Build 15 disjoint presence bitmaps (series 300_000..1_000_000) serialized with
+        // optimize() on disk and decompressed via remove_run_compression() on load.
+        let mut loaded_presence = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let mut bmp = RoaringBitmap::new();
+            bmp.insert_range(300_000..1_000_000u32);
+            bmp.optimize();
+            let mut buf = Vec::new();
+            bmp.serialize_into(&mut buf)?;
+            let mut restored = RoaringBitmap::deserialize_from(&buf[..])?;
+            restored.remove_run_compression();
+            loaded_presence.push(restored);
+        }
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for p in &loaded_presence {
+            if !p.is_disjoint(&metric_a) {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(hits, 0);
+        // Even in debug builds, uncompressed BitmapStore word-AND disjointness across 15
+        // 700k-series bitmaps finishes in microseconds (vs >5ms with IntervalStore).
+        assert!(
+            elapsed.as_millis() < 20,
+            "15x 1M-series presence disjointness took {elapsed:?} (expected sub-ms in release)"
+        );
         Ok(())
     }
 }

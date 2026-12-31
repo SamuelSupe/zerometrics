@@ -3554,6 +3554,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
  "libc",
+ "lz4_flex",
  "memchr",
  "parking_lot",
  "prost",

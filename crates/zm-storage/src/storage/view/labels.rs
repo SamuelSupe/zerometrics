@@ -669,7 +669,9 @@ impl Snapshot {
             (true, MatchedSet::All) => None, // Every series < visible is included!
             (true, MatchedSet::Posting(p)) => Some(p.as_ref()),
             (false, MatchedSet::All) => {
-                owned_effective = Some(Postings::Large(Box::new(contained.clone())));
+                let mut bmp = contained.clone();
+                bmp.remove_run_compression();
+                owned_effective = Some(Postings::Large(Box::new(bmp)));
                 owned_effective.as_ref()
             }
             (false, MatchedSet::Posting(p)) => {
@@ -678,6 +680,7 @@ impl Snapshot {
                 if bmp.is_empty() {
                     return Ok(Vec::new());
                 }
+                bmp.remove_run_compression();
                 owned_effective = Some(Postings::Large(Box::new(bmp)));
                 owned_effective.as_ref()
             }
@@ -839,10 +842,8 @@ impl Snapshot {
             Some(b) => Some(b),
             None => matched
                 .map(|ids| {
-                    let mut b = RoaringBitmap::from_sorted_iter(ids.iter().copied())
-                        .map_err(|_| anyhow::anyhow!("matched series must be sorted and unique"))?;
-                    b.optimize();
-                    Ok::<_, anyhow::Error>(b)
+                    RoaringBitmap::from_sorted_iter(ids.iter().copied())
+                        .map_err(|_| anyhow::anyhow!("matched series must be sorted and unique"))
                 })
                 .transpose()?,
         };
@@ -850,6 +851,11 @@ impl Snapshot {
             && !contained.is_empty()
         {
             *contained.to_mut() &= m;
+        }
+        // Avoid roaring::IntervalStore bit-by-bit `is_disjoint_bitmap` scans when
+        // segment `present_ids()` bitmaps contain run-compressed containers.
+        if !contained.is_empty() {
+            contained.to_mut().remove_run_compression();
         }
         let visible = self.state.series;
         let has_partial = !partial_segs.is_empty() || !partial_heads.is_empty();
@@ -1441,10 +1447,8 @@ impl Snapshot {
             Some(b) => Some(b),
             None => matched
                 .map(|ids| {
-                    let mut b = RoaringBitmap::from_sorted_iter(ids.iter().copied())
-                        .map_err(|_| anyhow::anyhow!("matched series must be sorted and unique"))?;
-                    b.optimize();
-                    Ok::<_, anyhow::Error>(b)
+                    RoaringBitmap::from_sorted_iter(ids.iter().copied())
+                        .map_err(|_| anyhow::anyhow!("matched series must be sorted and unique"))
                 })
                 .transpose()?,
         };
@@ -1452,6 +1456,11 @@ impl Snapshot {
             && !contained.is_empty()
         {
             *contained.to_mut() &= m;
+        }
+        // Avoid roaring::IntervalStore bit-by-bit `is_disjoint_bitmap` scans when
+        // segment `present_ids()` bitmaps contain run-compressed containers.
+        if !contained.is_empty() {
+            contained.to_mut().remove_run_compression();
         }
         let visible = self.state.series;
         let has_partial = !partial_segs.is_empty() || !partial_heads.is_empty();
@@ -1728,7 +1737,9 @@ impl Snapshot {
             (true, MatchedSet::All) => None,
             (true, MatchedSet::Posting(p)) => Some(p.as_ref()),
             (false, MatchedSet::All) => {
-                owned_filter = Some(Postings::Large(Box::new(contained.clone())));
+                let mut bmp = contained.clone();
+                bmp.remove_run_compression();
+                owned_filter = Some(Postings::Large(Box::new(bmp)));
                 owned_filter.as_ref()
             }
             (false, MatchedSet::Posting(p)) => {
@@ -1737,6 +1748,7 @@ impl Snapshot {
                 if bmp.is_empty() {
                     return Vec::new();
                 }
+                bmp.remove_run_compression();
                 owned_filter = Some(Postings::Large(Box::new(bmp)));
                 owned_filter.as_ref()
             }
@@ -1793,7 +1805,8 @@ impl Snapshot {
         if hi < lo || self.state.series == 0 {
             return Ok(Some(b"{\"status\":\"success\",\"data\":[]}".to_vec()));
         }
-        let Some((contained, partial_segs, partial_heads)) = self.partition_sources_cached(lo, hi)
+        let Some((mut contained, partial_segs, partial_heads)) =
+            self.partition_sources_cached(lo, hi)
         else {
             return Ok(None);
         };
@@ -1828,6 +1841,9 @@ impl Snapshot {
 
         if !selectors.is_empty() {
             return Ok(None);
+        }
+        if !all_visible && !contained.is_empty() {
+            contained.to_mut().remove_run_compression();
         }
         let head_bound = partial_heads
             .iter()
