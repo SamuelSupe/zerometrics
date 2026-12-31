@@ -68,6 +68,7 @@ compat: build
 	python3 tests/compat/compare.py --binary "$(BIN)/zerometrics" --corpus "$(REPORTS)/corpus.jsonl" --features "$(REPORTS)/features.json" --report "$(REPORTS)/diff.jsonl"
 	bash tests/compat/compliance.sh "$(ZMBASE)/sources/compliance" "$(BIN)/zerometrics" > "$(REPORTS)/compliance.log" || { tail -50 "$(REPORTS)/compliance.log"; exit 1; }
 	tail -2 "$(REPORTS)/compliance.log"
+	python3 tests/compat/differential.py --binary "$(BIN)/zerometrics" --prom-src "$(ZMBASE)/sources/prometheus"
 
 verify: lint leaves unit linked api faults compat
 
@@ -138,7 +139,7 @@ verify-05: verify cluster-check cluster-compat cluster-compat-async cluster-comp
 	cd bench && go run -mod=readonly ../tests/compat/inputs.go "$(abspath $(REPORTS))"/{,cluster/,cluster-async/,cluster-handoff/}corpus.jsonl
 
 cluster-compat: build
-	bash tests/cluster/compat.sh "$(BIN)/zerometrics"
+	bash tests/cluster/compat.sh "$(BIN)/zerometrics" "$(REPORTS)/cluster"
 
 cluster-compat-async: build
 	ZM_COMPAT_WRITE_MODE=async ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 \
