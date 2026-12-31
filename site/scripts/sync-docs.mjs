@@ -22,6 +22,12 @@ const DEST_DOCS_DIR = path.join(SITE_DIR, 'docs');
 const DEST_REPORTS_DIR = path.join(SITE_DIR, 'public', 'reports');
 
 const GITHUB_BLOB_BASE = 'https://github.com/SamuelSupe/zerometrics/blob/main';
+// GitHub drops dots in numbered headings. VitePress replaces them with dashes
+// and prefixes IDs that start with a digit. Leave the source manuals unchanged.
+const NUMBERED_SECTIONS = new Map([
+  ['testing-0.3.md#030-多租户冷热混合负载', 'testing-0.3.md#_0-3-0-多租户冷热混合负载'],
+  ['multi-tenant-object-storage.md#132-正确性验收', 'multi-tenant-object-storage.md#_13-2-正确性验收'],
+]);
 
 // Standard HTML5 & SVG tag names that Vue 3 template compiler handles safely.
 const ALLOWED_HTML_TAGS = new Set([
@@ -135,6 +141,8 @@ function rewriteLinks(segment) {
 
     // 2. Local PDF report links inside docs/ -> VitePress public/reports/
     const cleanTarget = targetPath.replace(/^\.\//, '');
+    const section = NUMBERED_SECTIONS.get(cleanTarget + hash);
+    if (section) return `[${label}](${section})`;
     if (cleanTarget.toLowerCase().endsWith('.pdf')) {
       const pdfName = path.basename(cleanTarget);
       return `[${label}](/reports/${pdfName}${hash})`;
@@ -180,7 +188,8 @@ function escapeVueTemplateHazards(segment) {
 }
 
 function transformMarkdown(source) {
-  const lines = source.split(/\r?\n/);
+  // The site layout supplies one archive notice with current links for all old manuals.
+  const lines = source.replace(/^> 历史材料，保留原版本的设计、操作或验证条件。当前版本请查阅 .*验证说明.*$/m, '').split(/\r?\n/);
   const output = [];
   let inFence = false;
   let fenceChar = '';

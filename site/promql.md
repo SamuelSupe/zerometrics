@@ -1,81 +1,95 @@
-# Prometheus 3.17.0 标准 PromQL 100% 兼容
+# PromQL 查询与兼容性
 
-ZeroMetrics 0.6.0 的 PromQL 引擎由纯叶 crate `crates/zm-promql` 原生实现（**零 Go 运行时 / 零 CGO 依赖**），以 **Prometheus 3.17.0** 默认标准特性为基线，在单机和 Shared Nothing 分布式集群的所有写入确认模式下均实现 100% 标准兼容与 0-ULP 精度对齐。
+先用 `vector(1)` 检查租户凭据和查询入口，再用 `up` 检查 Prometheus 写入的数据。ZeroMetrics 0.6.0 在进程内用 Rust 解析和执行 PromQL，查询语义以 Prometheus 3.17.0 的默认功能为基线。
 
-<div class="zm-kpi-grid">
-  <div class="zm-kpi-card">
-    <div class="zm-kpi-label">官方差分语料 (compare.py)</div>
-    <div class="zm-kpi-value">2,977 / 2,977</div>
-    <div class="zm-kpi-sub">2,559 结果一致 + 418 等价错误一致 · 零差异</div>
-  </div>
-  <div class="zm-kpi-card">
-    <div class="zm-kpi-label">上游合规测试 (compliance.sh)</div>
-    <div class="zm-kpi-value">660 / 660</div>
-    <div class="zm-kpi-sub">0 跳过 (skipped=0) · 单机与集群全量通过</div>
-  </div>
-  <div class="zm-kpi-card">
-    <div class="zm-kpi-label">实时进程差分 (differential.py)</div>
-    <div class="zm-kpi-value">681 / 681</div>
-    <div class="zm-kpi-sub">上游解析 428 + DoS 4 + 严格求值 223 + Start TS 26</div>
-  </div>
-  <div class="zm-kpi-card">
-    <div class="zm-kpi-label">集群 3 模式 × 3 路径</div>
-    <div class="zm-kpi-value">100% 全通</div>
-    <div class="zm-kpi-sub">quorum / async / handoff × 下推 / 原始 / 纯 Rust 回退</div>
-  </div>
-</div>
+## 执行即时查询
 
-## 原生 Rust 引擎核心能力
-
-`crates/zm-promql` 在进程内完成词法分析、语法解析、静态类型检查、求值、表达式格式化与 Remote Read 编解码，彻底消除跨语言桥接与内存拷贝：
-
-| 能力领域 | 实现细节与协议覆盖 |
-| --- | --- |
-| **HTTP API v1 完整接口** | `GET` / `POST /api/v1/query`、`/api/v1/query_range`、`/api/v1/format_query`、`/api/v1/parse_query`、`/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/metadata` |
-| **Prometheus 3.x UTF-8 与 `U__` 解码** | 完整支持 UTF-8 引号指标与标签名语法（`{"metric.name", "utf8.label"="val"}`）以及 `/api/v1/label/U__.../values` 路径中的 Prometheus 3.x `U__` 编码标签解码 |
-| **Start Timestamps 支持** | 完整支持 Remote Write v2 Start Timestamp 写入与存储，以及查询请求头 `X-Prometheus-Use-Start-Timestamps: true`（覆盖单样本 `rate`/`increase`、OTel 未知 ST、Delta 计数器、重叠告警、`irate`/`resets` 与 `anchored`/`smoothed`） |
-| **范围修饰符与子查询** | 完整支持 `@` 修饰符、负 `offset`、`anchored` / `smoothed` 修饰符、任意嵌套子查询与严格边界外推语义 |
-| **原生指数直方图** | 完整支持原生 FloatHistogram 算术（加减乘除与标量缩放）、`rate`/`increase`、重置检测、`histogram_quantile` / `histogram_fraction` / `histogram_avg` / `histogram_sum` / `histogram_count` 与自定义桶 |
-| **Remote Read 协议** | `POST /api/v1/read` 同时支持 Snappy 压缩 `SAMPLES` 与带长度及 CRC32C 校验的 `STREAMED_XOR_CHUNKS`（支持原生直方图与 StaleNaN） |
-| **精度与安全防线** | 4 路锁步 `kahan_sum` / `welford_var4` / `linear_regression` 保持 0-ULP 与 Prometheus 3.17.0 位级一致；解析器强制 `MAX_AST_DEPTH = 128`，抵御数千层深度嵌套表达式导致的栈溢出 DoS |
-
-## 四层兼容性验证矩阵
-
-ZeroMetrics 的兼容性并非抽样测试，而是直接拉起真实 **Prometheus 3.17.0** 二进制作为实时 Oracle 进行全量比对：
-
-| 验证套件 | 对应命令 | 规模与覆盖范围 | 实测结果 |
-| --- | --- | --- | --- |
-| **1. 官方测试语料回放** | `tests/compat/compare.py` | 回放 Prometheus 3.17.0 官方全量测试夹具（含补充窗口、函数与错误语义），比对 HTTP 状态码、结果集合、浮点精度、告警/提示与样本统计 | <span class="zm-badge zm-badge-win">2,977 / 2,977 PASS</span><br>（2,559 match + 418 matching_error） |
-| **2. 上游 PromQL 合规套件** | `tests/compat/compliance.sh` | 运行上游 Prometheus PromQL Compliance 套件，先核对实际抓取输入，再逐条校验 660 条标准合规查询，禁止任何跳过 | <span class="zm-badge zm-badge-win">660 / 660 PASS</span><br>（skipped = 0） |
-| **3. 实时 Prometheus 差分** | `tests/compat/differential.py` | 直接对照实时 Prometheus 3.17.0 进程：上游 `parse_test.go` & `unquoted_utf8_test.go`（428 项）、深度嵌套 DoS 探测（4 项）、严格精确浮点串核心求值（223 项）与 `--enable-feature=st-storage` Start Timestamps（26 项） | <span class="zm-badge zm-badge-win">681 / 681 PASS</span><br>（failures = 0） |
-| **4. 分布式集群三模式** | `make cluster-compat`<br>`make cluster-compat-async`<br>`make cluster-compat-handoff` | 覆盖 `quorum` 同步多数、`async + grouped_log + indexed_log` 异步与 `all` 单机故障动态替补三种集群模式；每种模式下依次对 **原生窗口下推**、**禁止下推原始扫描** 与 **纯 Rust 回退** 三条路径执行全量 2,977 语料 + 3×660 = 1,980 合规查询，并校验输入等价性（`inputs.go`） | <span class="zm-badge zm-badge-win">3 模式 × 3 路径全通</span><br>（0 差异 · 0 跳过） |
-
-## 实验性特性透明声明（与 Prometheus 默认行为对齐）
-
-Prometheus 3.17.0 将若干尚在演进中的函数与语法置于显式 `--enable-feature=...` 开关之后，**在默认配置下保持关闭**。ZeroMetrics 0.6.0 与 Prometheus 3.17.0 默认模式保持 100% 行为对齐——在解析阶段显式识别并拒绝未启用的实验性特性，避免出现静默语义偏差。
-
-| 上游 Prometheus Feature Flag | 涉及语法 / 函数 | 默认状态（Prometheus 3.17.0 & ZeroMetrics 0.6.0） | 说明 |
-| --- | --- | --- | --- |
-| `--enable-feature=promql-experimental-functions` | 聚合器：`limitk`、`limit_ratio`<br>函数：`info`、`integral`、`histogram_quantiles`、`min_of`、`max_of`、`mad_over_time`、`sort_by_label`、`sort_by_label_desc`、`end`、`start`、`range`、`step`、`double_exponential_smoothing`、`holt_winters`、`ts_of_first_over_time`、`ts_of_last_over_time`、`ts_of_max_over_time`、`ts_of_min_over_time`、`start_timestamp` | <span class="zm-badge zm-badge-rust">默认禁用</span> | 按 Prometheus 默认模式返回标准 400 错误并明确提示需启用实验性特性 |
-| `--enable-feature=promql-binop-fill-modifiers` | 二元运算填充修饰符：`fill(...)`、`fill_left(...)`、`fill_right(...)` | <span class="zm-badge zm-badge-rust">默认禁用</span> | 仅拒绝作为修饰符的 `fill(...)` 形式；普通裸指标名（如 `other + fill`）保持完全合法 |
-| 非核心存储/告警范围 | 内置告警/记录规则评估器、Exemplar 存储 | <span class="zm-badge zm-badge-info">不内置</span> | `/api/v1/rules` 与 `/api/v1/query_exemplars` 返回兼容的空结果集以配合 Grafana 自动探测 |
-
-::: tip 关于历史降采样查询
-ZeroMetrics 始终保证使用**原始指标名**执行 PromQL 时只读取原始精度样本，不做静默降采样替代；物化后的历史汇总通过显式命名空间 `<原名>:zm:<层名>:<统计量>` 查询，兼顾 100% 语义可预测性与长周期查询效率。详见 [单机运维手册 · 分级与降采样](/docs/operations#分级与降采样)。
-:::
-
-## 本地复验命令
-
-在 OrbStack Linux 开发环境中，可通过以下目标一键复跑全量单机与三模式集群 PromQL 兼容性验证：
+按[快速开始](./start.md)启动单机后，在项目根目录或发行包目录执行。下文的命令共用 `base` 和 `auth` 两个变量。
 
 ```bash
-# 单机：2,977 官方语料 + 660 合规（0 跳过）+ 681 实时 Prometheus 3.17.0 差分
-make compat
+base=http://127.0.0.1:8428
+auth=run/local/auth/101.read.headers
+curl -fsSG -H @"$auth" "$base/api/v1/query" \
+  --data-urlencode 'query=vector(1)'
+```
 
-# 集群：三模式（同步多数 / 异步分组日志 / 单机离线动态替补）× 三路径全量验证
+响应中的 `status` 应为 `success`，`data.resultType` 为 `vector`，第一个样本的值为字符串 `"1"`。这个表达式无需写入任何样本。省略 `time` 时，服务端使用当前时间求值。
+
+使用[本地集群](./docs/cluster.md)时，把 `base` 改为 `http://127.0.0.1:8429`，把 `auth` 改为 `run/v05/cluster/auth/101.read.headers`。业务查询发给 `zm-select`，每次请求使用一个租户的 `read` 凭据。
+
+## 查询最近 15 分钟
+
+按[接入指标与看板](./connect.md)配置 Prometheus 后，查询示例抓取任务 `zerometrics` 的状态。这个请求每 30 秒求值一次，起点和终点都在求值序列内，共 31 个时刻。
+
+```bash
+end=$(date +%s)
+curl -fsSG -H @"$auth" "$base/api/v1/query_range" \
+  --data-urlencode 'query=up{job="zerometrics"}' \
+  --data-urlencode "start=$((end - 900))" \
+  --data-urlencode "end=$end" \
+  --data-urlencode 'step=30s'
+```
+
+范围查询返回 `matrix`，每条序列的 `values` 按时间排列。值为 `1` 表示抓取成功，`0` 表示抓取失败。刚启动采集时，前几个时刻可能没有样本。若 `result` 为空，可先去掉 `job` 条件，再检查写入和查询使用的租户是否一致。
+
+- `start` 和 `end` 支持 Unix 秒或 RFC 3339 时间。正数 `step` 决定相邻求值时刻的间隔。
+- `rate(http_requests_total[5m])` 中的 `[5m]` 决定每次计算读取的样本窗口。即使 `step=30s`，每次仍会回看 5 分钟。
+- 即时向量选择器默认回看 5 分钟。子查询省略步长时默认使用 60 秒。若查询触发租户配额，参见[查询分析与资源治理](./docs/queries.md)。
+
+## 选择原始数据或汇总数据
+
+**原始指标名始终读取原始样本。** 拉长 Grafana 时间范围或增大步长都不会切换数据层。原始样本过期后，使用 `<原名>:zm:<层名>:<统计量>` 显式查询已保留的汇总。
+
+例如，[tiers.yaml](https://github.com/SamuelSupe/zerometrics/blob/main/examples/tiers.yaml) 为租户 101 保留 72 小时原始样本，另用 `five` 层保存 30 天的 5 分钟汇总。已配置该层并写入相应指标后，可以这样选取数据。
+
+| 要查的数据 | PromQL |
+| --- | --- |
+| 最近 1 小时原始 CPU 使用率的最大值 | `max_over_time(cpu_usage[1h])` |
+| 最近 7 天各个已结束窗口中最高的 CPU 使用率 | `max_over_time(cpu_usage:zm:five:max[7d])` |
+| 按服务汇总最近一个 5 分钟窗口的请求增量 | `sum by (service) (requests_total:zm:five:increase)` |
+| 从最近一个窗口的原生直方图估算 P95 | `histogram_quantile(0.95, latency_seconds:zm:five:histogram)` |
+
+汇总窗口按 UTC 对齐，结果时间戳取窗口右端点。计数器的 `:increase` 保存实际增量，PromQL 的 `increase()` 还会向窗口边界外推，两者可能不同。查询比默认回看时间更长的汇总窗口时，建议对齐求值时间和步长，或显式使用范围选择器。详见[分级与降采样](./docs/operations.md#分级与降采样)。
+
+## 查询接口
+
+下表中的路径均以 `/api/v1` 开头。表达式可通过 GET 的查询参数或 POST 的表单字段传入。
+
+| 任务 | 方法与路径 | 用法 |
+| --- | --- | --- |
+| 求值 | GET / POST `/query`、`/query_range` | 传入 `query` 和相应的时间参数 |
+| 调试表达式 | GET / POST `/format_query`、`/parse_query` | 分别取得格式化文本和抽象语法树 |
+| 查找序列和标签 | GET / POST `/series`、`/labels`、`/label/<name>/values` | 标签名支持 Prometheus 3.x 的 `U__` 转义 |
+| 查找指标元信息 | GET `/metadata` | 查看指标类型、帮助文本和单位 |
+| Remote Read | POST `/read` | 支持 Snappy 压缩的 `SAMPLES` 以及带 CRC32C 校验的 `STREAMED_XOR_CHUNKS`，见[协议说明](./docs/queries.md#prometheus-remote-read) |
+
+## 兼容范围
+
+引擎支持 UTF-8 引号语法，例如 `{"metric.name", "utf8.label"="val"}`，也支持 `@`、负 `offset`、子查询和原生直方图运算。表达式解析的最大嵌套深度为 128。
+
+- **计数器起始时间**。对于带起始时间的样本，可在请求中添加 `-H 'X-Prometheus-Use-Start-Timestamps: true'`，让 `rate`、`increase` 等运算使用这项信息。可通过 Remote Write v2 写入起始时间。
+- **范围修饰符**。`smoothed` 可用于 `delta`、`increase`、`rate`，`anchored` 还可用于 `changes`、`resets`。两者不能同时使用，也不适用于直方图样本。
+- **实验语法**。0.6.0 拒绝 `limitk`、`limit_ratio` 等实验聚合器，`info()`、`mad_over_time()`、`sort_by_label()` 等[实验函数](https://github.com/SamuelSupe/zerometrics/blob/main/crates/zm-promql/src/parser.rs)，以及二元运算的 `fill(...)`、`fill_left(...)`、`fill_right(...)` 修饰符。普通指标名 `fill` 仍可查询。
+- **规则与 exemplar**。ZeroMetrics 不执行告警或记录规则，也不存储 exemplar。`/api/v1/rules` 和 `/api/v1/query_exemplars` 对合法请求返回空结果，供客户端探测。
+
+## 复验兼容性
+
+[0.6.0 验证记录](./docs/testing.md#promql-正确性)列出三组单机检查。它们分别覆盖语料、合规查询和实时进程对照，结果只适用于相应基线和测试范围。
+
+| 检查 | 记录结果 | 核对内容 |
+| --- | --- | --- |
+| [语料回放](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compare.py) | 2,977 项 | 2,559 项结果一致，418 项返回等价错误 |
+| [上游合规测试](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compliance.sh) | 660 项，零跳过 | 先核对抓取输入，再比较查询结果 |
+| [实时差分](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/differential.py) | 681 项，零失败 | 对照 Prometheus 3.17.0 的解析、深层表达式、浮点求值、直方图与起始时间行为 |
+
+按[构建与验证](./docs/testing.md)准备本地 OrbStack Linux 环境后，在仓库根目录依次执行。
+
+```bash
+make cluster-setup
+make compat
 make cluster-compat
 make cluster-compat-async
 make cluster-compat-handoff
 ```
 
-相关文档：[查询分析、取消与资源治理](/docs/queries) · [构建与全量验证](/docs/testing) · [数据路径与 Zerolang 内核](/docs/architecture)
+最后三项分别验证 `quorum`、启用分组和索引日志的 `async`，以及一台存储离线时采用动态替补的 `all`。每种场景先由三个工作进程分担 2,977 项语料，再分别用原生下推、原始扫描、Rust 回退三条路径各跑 660 项合规查询。
