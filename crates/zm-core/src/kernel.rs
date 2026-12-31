@@ -65,6 +65,8 @@ pub mod profile {
         BUCKET_DELTAS,
         XOR_DELTA_DECODE,
         TS_DELTA_ENCODE,
+        TS_DELTA_DECODE,
+        SAMPLE_TS_DELTA,
         JSON_SAFE,
         WELFORD_VAR4,
         POINT24_EXTREMA,

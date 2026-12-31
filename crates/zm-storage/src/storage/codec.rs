@@ -154,14 +154,7 @@ fn encode_body(
     varint(out, input.len() as u64);
     out.extend_from_slice(&first.to_le_bytes());
     if flags & IRREGULAR != 0 {
-        if input.len() >= 17 && kernel::enabled() {
-            let ts_vals: Vec<i64> = input.iter().map(|p| p.ts).collect();
-            kernel::codec::ts_delta_encode(&ts_vals, out);
-        } else {
-            for pair in input.windows(2) {
-                varint(out, pair[1].ts.wrapping_sub(pair[0].ts) as u64);
-            }
-        }
+        kernel::codec::sample_ts_delta(input, out);
     } else if input.len() > 1 {
         varint(out, step)
     }
@@ -172,27 +165,7 @@ fn encode_body(
         out.push(((offset << 4) | width) as u8);
         kernel::pack(out, &words[1..], base, offset, width);
     } else if flags & CONSTANT == 0 {
-        // Pre-reserve max 9B per transition + 8B tail padding so each nonzero XOR
-        // writes its payload in a single 8-byte store (2.12x faster than slice push).
-        let transitions = words.len().saturating_sub(1);
-        let base_len = out.len();
-        out.resize(base_len + transitions * 9 + 8, 0);
-        let mut pos = base_len;
-        for pair in words.windows(2) {
-            let xor = pair[0] ^ pair[1];
-            if xor == 0 {
-                out[pos] = 0;
-                pos += 1;
-                continue;
-            }
-            let start = (xor.trailing_zeros() >> 3) as usize;
-            let end = 8 - (xor.leading_zeros() >> 3) as usize;
-            let w = end - start;
-            out[pos] = ((start << 4) | w) as u8;
-            out[pos + 1..pos + 9].copy_from_slice(&(xor >> (start * 8)).to_le_bytes());
-            pos += 1 + w;
-        }
-        out.truncate(pos);
+        kernel::codec::xor_delta_encode(words, out);
     }
     if flags & FIXED_DETAIL != 0 {
         varint(out, input[0].detail.len() as u64);
@@ -287,6 +260,7 @@ struct Header<'a> {
     first: i64,
     stride: u64,
     stamps: &'a [u8],
+    times: Vec<i64>,
     data: &'a [u8],
 }
 
@@ -346,9 +320,20 @@ fn header(data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
     }
     let stamps = data;
     let mut stride = 0;
+    let mut times = Vec::new();
     if flags & IRREGULAR != 0 {
-        for _ in 1..n {
-            read_var(&mut data)?;
+        if n >= 33 {
+            times = vec![0i64; n];
+            times[0] = first;
+            let consumed = kernel::codec::ts_delta_decode(data, first, &mut times[1..])?;
+            data = &data[consumed..];
+            if *times.last().unwrap() < lo {
+                return Ok(None);
+            }
+        } else {
+            for _ in 1..n {
+                read_var(&mut data)?;
+            }
         }
     } else if n > 1 {
         stride = read_var(&mut data)?;
@@ -363,6 +348,7 @@ fn header(data: &[u8], lo: i64, hi: i64) -> Result<Option<Header<'_>>> {
         first,
         stride,
         stamps,
+        times,
         data,
     }))
 }
@@ -517,16 +503,9 @@ pub(super) fn read_stamps(data: &[u8]) -> Result<StampSpan> {
             len: n as u32,
         });
     }
-    let mut times = Vec::with_capacity(n);
-    let mut ts = first;
-    times.push(ts);
-    for _ in 1..n {
-        let delta = read_var(&mut data)?;
-        let next = ts.wrapping_add(delta as i64);
-        ensure!(next > ts, "invalid timestamp delta");
-        ts = next;
-        times.push(ts);
-    }
+    let mut times = vec![0i64; n];
+    times[0] = first;
+    let _ = kernel::codec::ts_delta_decode(data, first, &mut times[1..])?;
     Ok(StampSpan::Irregular(times.into_boxed_slice()))
 }
 
@@ -557,7 +536,23 @@ pub(super) fn has_point_in(data: &[u8], lo: i64, hi: i64) -> Result<bool> {
         return Ok(ts <= hi as i128);
     }
     let mut ts = first;
-    for _ in 1..n {
+    let mut rem = n - 1;
+    if rem >= 32 {
+        let mut buf = [0i64; 64];
+        while rem > 0 {
+            let k = rem.min(buf.len());
+            let consumed = kernel::codec::ts_delta_decode(data, ts, &mut buf[..k])?;
+            data = &data[consumed..];
+            ts = buf[k - 1];
+            if ts >= lo {
+                let pos = buf[..k].partition_point(|&t| t < lo);
+                return Ok(buf[pos] <= hi);
+            }
+            rem -= k;
+        }
+        return Ok(false);
+    }
+    for _ in 0..rem {
         let delta = read_var(&mut data)?;
         let next = ts.wrapping_add(delta as i64);
         ensure!(next > ts, "invalid timestamp delta");
@@ -582,6 +577,7 @@ fn decode_body<T: Value>(
         first,
         stride,
         mut stamps,
+        times,
         mut data,
     } = h;
     ensure!(data.len() >= 8, "truncated sample bits");
@@ -678,19 +674,41 @@ fn decode_body<T: Value>(
         }
         return Ok(());
     }
+    if flags & (CONSTANT | DETAIL) == 0 && !times.is_empty() {
+        let mut decoded = vec![0u64; n - 1];
+        let consumed = kernel::codec::xor_delta_decode(data, bits, &mut decoded)?;
+        ensure!(consumed == data.len(), "trailing column bytes");
+        let mut begin = times.partition_point(|&t| t < lo);
+        let end = times.partition_point(|&t| t <= hi);
+        if last_only && begin < end {
+            begin = end - 1;
+        }
+        if begin < end {
+            out.reserve(end - begin);
+            for i in begin..end {
+                let word = if i == 0 { bits } else { decoded[i - 1] };
+                out.push(T::pair(times[i], word));
+            }
+        }
+        return Ok(());
+    }
     let mut ts = first;
     let start = out.len();
     let mut skip = 0;
     for i in 0..n {
         if i != 0 {
-            let delta = if flags & IRREGULAR != 0 {
-                read_var(&mut stamps)?
+            if !times.is_empty() {
+                ts = times[i];
             } else {
-                stride
-            };
-            let next = ts.wrapping_add(delta as i64);
-            ensure!(next > ts, "invalid timestamp delta");
-            ts = next;
+                let delta = if flags & IRREGULAR != 0 {
+                    read_var(&mut stamps)?
+                } else {
+                    stride
+                };
+                let next = ts.wrapping_add(delta as i64);
+                ensure!(next > ts, "invalid timestamp delta");
+                ts = next;
+            }
             if flags & CONSTANT == 0 {
                 let Some((&desc, rest)) = data.split_first() else {
                     bail!("truncated value column")
@@ -984,6 +1002,87 @@ mod tests {
         ] {
             out.clear();
             assert!(decode(&bad, i64::MIN, i64::MAX, &mut out).is_err());
+        }
+    }
+
+    #[test]
+    fn irregular_columns_parity_across_encode_decode_stamps_and_has_point_in() {
+        for n in [2usize, 16, 17, 32, 33, 64, 128, 256, 513] {
+            for kind in 0..3 {
+                let mut cur_ts = 1_700_000_000_000i64;
+                let samples: Vec<_> = (0..n)
+                    .map(|i| {
+                        if i > 0 {
+                            cur_ts += match kind {
+                                0 => 14_500 + (i as i64 * 37) % 1000,
+                                1 => 55_000 + (i as i64 * 997) % 10_000,
+                                _ => 50 + (i as i64 * 13) % 70,
+                            };
+                        }
+                        let bits = if kind == 1 {
+                            42.5f64.to_bits()
+                        } else {
+                            ((i as f64) * 0.12345).sin().to_bits()
+                        };
+                        SampleRef {
+                            ts: cur_ts,
+                            bits,
+                            detail: &[],
+                        }
+                    })
+                    .collect();
+                let mut buf = Vec::new();
+                encode(&samples, &mut buf, &mut Vec::new()).unwrap();
+                let span = read_stamps(&buf).unwrap();
+                if n >= 3 {
+                    assert_ne!(buf[0] & IRREGULAR, 0);
+                    let StampSpan::Irregular(ref times) = span else {
+                        panic!("expected irregular stamp span");
+                    };
+                    assert_eq!(times.len(), n);
+                    for (t, s) in times.iter().zip(&samples) {
+                        assert_eq!(*t, s.ts);
+                    }
+                }
+
+                let first = samples[0].ts;
+                let mid = samples[n / 2].ts;
+                let last = samples[n - 1].ts;
+                for (lo, hi) in [
+                    (i64::MIN, i64::MAX),
+                    (first - 10, first - 1),
+                    (first, first),
+                    (mid - 1, mid),
+                    (mid + 1, last - 1),
+                    (last, last + 10),
+                    (last + 1, last + 100),
+                ] {
+                    let expected: Vec<Point> = samples
+                        .iter()
+                        .copied()
+                        .filter(|p| p.ts >= lo && p.ts <= hi)
+                        .map(SampleRef::to_owned)
+                        .collect();
+                    assert_eq!(
+                        has_point_in(&buf, lo, hi).unwrap(),
+                        !expected.is_empty(),
+                        "has_point_in n={n} kind={kind} [{lo}, {hi}]"
+                    );
+                    assert_eq!(span.has_point_in(lo, hi), !expected.is_empty());
+
+                    let mut out = Vec::new();
+                    decode(&buf, lo, hi, &mut out).unwrap();
+                    assert_eq!(out, expected, "decode n={n} kind={kind} [{lo}, {hi}]");
+
+                    out.clear();
+                    decode_selected(&buf, lo, hi, &mut out, true).unwrap();
+                    assert_eq!(
+                        out.as_slice(),
+                        &expected[expected.len().saturating_sub(1)..],
+                        "last_only n={n} kind={kind} [{lo}, {hi}]"
+                    );
+                }
+            }
         }
     }
 }

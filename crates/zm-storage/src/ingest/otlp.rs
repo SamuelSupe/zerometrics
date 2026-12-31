@@ -82,6 +82,7 @@ fn attributes(attrs: &[KeyValue], depth: usize) -> Result<BTreeMap<&str, Cow<'_,
 struct Stream<'a> {
     name: &'a str,
     common: &'a [(String, String)],
+    empty_key: Option<Key>,
 }
 
 impl Stream<'_> {
@@ -116,7 +117,19 @@ impl Stream<'_> {
         }
         b.key(&mut labels)
     }
-    fn number(&self, b: &mut Batch, p: NumberDataPoint, temporality: i32) -> Result<()> {
+    #[inline]
+    fn metric_key(&mut self, b: &mut Batch, attrs: &[KeyValue]) -> Result<Key> {
+        if attrs.is_empty() {
+            if let Some(key) = self.empty_key {
+                return Ok(key);
+            }
+            let key = self.key(b, &[], self.name, None)?;
+            self.empty_key = Some(key);
+            return Ok(key);
+        }
+        self.key(b, attrs, self.name, None)
+    }
+    fn number(&mut self, b: &mut Batch, p: NumberDataPoint, temporality: i32) -> Result<()> {
         let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temporality)?;
         let v = if p.flags & 1 != 0 {
             f64::from_bits(STALE_BITS)
@@ -126,10 +139,10 @@ impl Stream<'_> {
                 number_data_point::Value::AsInt(n) => n as f64,
             }
         };
-        let key = self.key(b, &p.attributes, self.name, None)?;
+        let key = self.metric_key(b, &p.attributes)?;
         b.push_timed(key, ts, v, p.start_time_unix_nano, sub, flags, &[])
     }
-    fn histogram(&self, b: &mut Batch, p: HistogramDataPoint, temporality: i32) -> Result<()> {
+    fn histogram(&mut self, b: &mut Batch, p: HistogramDataPoint, temporality: i32) -> Result<()> {
         let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temporality)?;
         let stale = p.flags & 1 != 0;
         ensure!(
@@ -149,7 +162,7 @@ impl Stream<'_> {
             ..Default::default()
         };
         super::histogram::validate(&h)?;
-        let key = self.key(b, &p.attributes, self.name, None)?;
+        let key = self.metric_key(b, &p.attributes)?;
         b.push_timed(
             key,
             ts,
@@ -161,7 +174,7 @@ impl Stream<'_> {
         )
     }
     fn exponential(
-        &self,
+        &mut self,
         b: &mut Batch,
         p: ExponentialHistogramDataPoint,
         temporality: i32,
@@ -186,7 +199,7 @@ impl Stream<'_> {
             ..Default::default()
         };
         super::histogram::validate(&h)?;
-        let key = self.key(b, &p.attributes, self.name, None)?;
+        let key = self.metric_key(b, &p.attributes)?;
         b.push_timed(
             key,
             ts,
@@ -366,13 +379,19 @@ pub fn convert(req: Request) -> Result<Converted> {
                     Data::Histogram(_) | Data::ExponentialHistogram(_) => MetricKind::Histogram,
                     Data::Summary(_) => MetricKind::Summary,
                 };
-                let stream = Stream {
+                let mut stream = Stream {
                     name: &metric.name,
                     common: &common,
+                    empty_key: None,
                 };
                 let n = out.batch.len();
                 macro_rules! ingest {($method:ident,$values:expr $(,$t:expr)?)=>{
-                    for p in $values {
+                    let vals = $values;
+                    let reserve = vals
+                        .len()
+                        .min(model::MAX_POINTS.saturating_sub(out.batch.len()));
+                    out.batch.points.reserve(reserve);
+                    for p in vals {
                         let result=stream.$method(&mut out.batch,p $(,$t)?);
                         out.add(result);
                     }
@@ -497,5 +516,45 @@ mod tests {
         .unwrap();
         assert_eq!(spans.len(), 2);
         assert_eq!(deltas, vec![3, 2]);
+    }
+
+    #[test]
+    fn empty_attribute_number_batch_reuses_canonical_key() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, ResourceMetrics, ScopeMetrics,
+        };
+        let points: Vec<NumberDataPoint> = (0..32u64)
+            .map(|i| NumberDataPoint {
+                start_time_unix_nano: 1_700_000_000_000_000_000,
+                time_unix_nano: 1_700_000_000_000_000_123 + i * 15_000_000_000,
+                value: Some(number_data_point::Value::AsDouble(i as f64 * 1.5)),
+                ..Default::default()
+            })
+            .collect();
+        let req = Request {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "otlp_cached_key_gauge".into(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: points,
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let conv = convert(req).unwrap();
+        assert_eq!(conv.rejected, 0);
+        assert_eq!(conv.batch.len(), 32);
+        let first_key = conv.batch.points[0].key;
+        for (i, p) in conv.batch.points.iter().enumerate() {
+            assert_eq!(p.key, first_key);
+            let sr = conv.batch.sample(p);
+            assert_eq!(sr.ts, 1_700_000_000_000 + (i as i64) * 15_000);
+            assert_eq!(sr.bits, (i as f64 * 1.5).to_bits());
+        }
     }
 }

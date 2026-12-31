@@ -115,6 +115,8 @@ fn main() {
             "bucket_deltas",
             "xor_delta_decode",
             "ts_delta_encode",
+            "ts_delta_decode",
+            "sample_ts_delta",
             "json_safe",
             "welford_var4",
             "point24_extrema",
