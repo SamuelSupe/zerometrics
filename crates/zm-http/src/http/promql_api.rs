@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use zm_promql::{
     ast::{
         BinOp, DurNode, DurOp, DurationExpr, Expr, MatchCardinality, MatrixSelector, StartOrEnd,
-        SubqueryExpr, UnaryOp, VectorMatching, VectorSelector, lookup_function,
+        SubqueryExpr, UnaryOp, ValueType, VectorMatching, VectorSelector, lookup_function,
     },
     format::format_float_go,
     matcher::{MatchOp, Matcher},
@@ -205,14 +205,14 @@ fn format_dur_node(node: &DurNode) -> String {
         DurNode::Range => "range()".into(),
         DurNode::Neg(inner) => format!("-{}", format_dur_node(inner)),
         DurNode::MinOf(args) => format!(
-            "min({})",
+            "min_of({})",
             args.iter()
                 .map(format_dur_node)
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         DurNode::MaxOf(args) => format!(
-            "max({})",
+            "max_of({})",
             args.iter()
                 .map(format_dur_node)
                 .collect::<Vec<_>>()
@@ -254,7 +254,7 @@ fn format_modifiers(
         });
     } else if let Some(ts) = timestamp_ms {
         use std::fmt::Write;
-        let _ = write!(out, " @ {}", format_float_go(ts as f64 / 1000.0));
+        let _ = write!(out, " @ {:.3}", ts as f64 / 1000.0);
     }
     if has_offset || offset_ms != 0 || offset_expr.is_some() {
         out.push_str(" offset ");
@@ -273,7 +273,11 @@ fn format_vector_selector_core(vs: &VectorSelector) -> String {
         parts.push(quote_promql_string(&vs.name));
     }
     for m in &vs.matchers {
-        if m.name == crate::model::NAME && m.op == MatchOp::Equal as u8 && m.value == vs.name {
+        if m.name == crate::model::NAME
+            && m.op == MatchOp::Equal as u8
+            && !m.value.is_empty()
+            && m.value == vs.name
+        {
             continue;
         }
         let op = MatchOp::from_u8(m.op).map_or("=", MatchOp::as_str);
@@ -291,12 +295,28 @@ fn format_vector_selector_core(vs: &VectorSelector) -> String {
     out
 }
 
+fn prints_with_sign(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(v, _) => v.is_sign_negative() || (*v == f64::INFINITY),
+        Expr::Unary { .. } => true,
+        _ => false,
+    }
+}
+
 pub(super) fn format_expr(expr: &Expr) -> String {
     match expr {
         Expr::NumberLiteral(v, _) => format_float_go(*v),
         Expr::StringLiteral(s, _, _) => quote_promql_string(s),
         Expr::Paren(inner, _) => format!("({})", format_expr(inner)),
         Expr::Unary { op, expr, .. } => {
+            if let Expr::NumberLiteral(v, _) = expr.as_ref()
+                && *v == f64::INFINITY
+            {
+                return match op {
+                    UnaryOp::Add => "+Inf".into(),
+                    UnaryOp::Sub => "-Inf".into(),
+                };
+            }
             let sym = match op {
                 UnaryOp::Add => "+",
                 UnaryOp::Sub => "-",
@@ -386,7 +406,12 @@ pub(super) fn format_expr(expr: &Expr) -> String {
             return_bool,
             ..
         } => {
-            let mut out = format!("{} {}", format_expr(lhs), op.as_str());
+            let lhs_str = if *op == BinOp::Pow && prints_with_sign(lhs) {
+                format!("({})", format_expr(lhs))
+            } else {
+                format_expr(lhs)
+            };
+            let mut out = format!("{lhs_str} {}", op.as_str());
             if *return_bool {
                 out.push_str(" bool");
             }
@@ -403,10 +428,15 @@ pub(super) fn format_expr(expr: &Expr) -> String {
                     .map(|l| format_label_name(l).into_owned())
                     .collect::<Vec<_>>()
                     .join(", ");
-                if *on {
-                    out.push_str(&format!(" on ({labels_str})"));
-                } else if !matching_labels.is_empty() {
-                    out.push_str(&format!(" ignoring ({labels_str})"));
+                if *on
+                    || !matching_labels.is_empty()
+                    || matches!(
+                        card,
+                        MatchCardinality::ManyToOne | MatchCardinality::OneToMany
+                    )
+                {
+                    let clause = if *on { "on" } else { "ignoring" };
+                    out.push_str(&format!(" {clause} ({labels_str})"));
                 }
                 let inc_str = include
                     .iter()
@@ -509,12 +539,12 @@ fn translate_dur_node(node: &DurNode) -> Value {
         }),
         DurNode::MinOf(args) => json!({
             "type": "call",
-            "func": {"name": "min", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
+            "func": {"name": "min_of", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
             "args": args.iter().map(translate_dur_node).collect::<Vec<_>>(),
         }),
         DurNode::MaxOf(args) => json!({
             "type": "call",
-            "func": {"name": "max", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
+            "func": {"name": "max_of", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
             "args": args.iter().map(translate_dur_node).collect::<Vec<_>>(),
         }),
         DurNode::Bin { op, lhs, rhs } => {
@@ -595,16 +625,25 @@ pub(super) fn translate_ast(expr: &Expr) -> Value {
                         "rhs": Value::Null,
                     },
                 }),
-                None if matches!(op, BinOp::And | BinOp::Or | BinOp::Unless) => json!({
-                    "card": "many-to-many",
-                    "labels": [],
-                    "on": false,
-                    "include": [],
-                    "fillValues": {
-                        "lhs": Value::Null,
-                        "rhs": Value::Null,
-                    },
-                }),
+                None if lhs.value_type() == ValueType::Vector
+                    && rhs.value_type() == ValueType::Vector =>
+                {
+                    let card = if matches!(op, BinOp::And | BinOp::Or | BinOp::Unless) {
+                        "many-to-many"
+                    } else {
+                        "one-to-one"
+                    };
+                    json!({
+                        "card": card,
+                        "labels": [],
+                        "on": false,
+                        "include": [],
+                        "fillValues": {
+                            "lhs": Value::Null,
+                            "rhs": Value::Null,
+                        },
+                    })
+                }
                 None => Value::Null,
             };
             json!({

@@ -214,6 +214,13 @@ fn format_and_parse_query_roundtrip_all_ast_shapes() {
         r#"vector(1) or up"#,
         r#"scalar(up) + 1"#,
         r#"label_replace(up, "dst", "$1", "src", "(.*)")"#,
+        r#"{__name__="", job="a"}"#,
+        r#"a / ignoring () group_left b"#,
+        r#"(-2) ^ 2"#,
+        r#"(+Inf) ^ 2"#,
+        r#"(-Inf) ^ 2"#,
+        r#"+Inf"#,
+        r#"-Inf"#,
     ];
     for q in queries {
         let parsed = zm_promql::parse_expr(q).unwrap();
@@ -231,6 +238,82 @@ fn format_and_parse_query_roundtrip_all_ast_shapes() {
             "ast for {q}: {ast}"
         );
     }
+
+    // Specific Prometheus 3.17.0 parity assertions
+    let empty_name = zm_promql::parse_expr(r#"{__name__="", job="a"}"#).unwrap();
+    assert!(format_expr(&empty_name).contains(r#"__name__="""#));
+
+    let ign_gl = zm_promql::parse_expr("a / ignoring () group_left b").unwrap();
+    let ign_gl_str = format_expr(&ign_gl);
+    assert!(
+        ign_gl_str.contains("ignoring () group_left ()"),
+        "{ign_gl_str}"
+    );
+    assert!(zm_promql::parse_expr(&ign_gl_str).is_ok());
+
+    let at_ts = zm_promql::parse_expr("up @ 1700000000").unwrap();
+    assert_eq!(format_expr(&at_ts), "up @ 1700000000.000");
+
+    // Binary ^ with signed NumberLiteral / Unary LHS parenthesizes the base
+    for (lhs, expected) in [
+        (zm_promql::ast::Expr::NumberLiteral(-2.0, 0), "(-2) ^ 2"),
+        (
+            zm_promql::ast::Expr::NumberLiteral(f64::INFINITY, 0),
+            "(+Inf) ^ 2",
+        ),
+    ] {
+        let pow = zm_promql::ast::Expr::Binary {
+            op: zm_promql::ast::BinOp::Pow,
+            lhs: Box::new(lhs),
+            rhs: Box::new(zm_promql::ast::Expr::NumberLiteral(2.0, 0)),
+            matching: None,
+            return_bool: false,
+            pos: 0,
+        };
+        assert_eq!(format_expr(&pow), expected);
+    }
+
+    // Dynamic duration min_of / max_of formatting and AST translation
+    let dyn_ms = zm_promql::ast::Expr::MatrixSelector(zm_promql::ast::MatrixSelector {
+        vector: zm_promql::ast::VectorSelector {
+            name: "up".into(),
+            matchers: vec![],
+            pos: 0,
+            offset_ms: 0,
+            offset_expr: None,
+            has_offset: false,
+            timestamp_ms: None,
+            start_or_end: None,
+            anchored: false,
+            smoothed: false,
+        },
+        range_ms: 0,
+        range_expr: Some(zm_promql::ast::DurationExpr::Dynamic(Box::new(
+            zm_promql::ast::DurNode::MinOf(vec![
+                zm_promql::ast::DurNode::Step,
+                zm_promql::ast::DurNode::MaxOf(vec![
+                    zm_promql::ast::DurNode::Range,
+                    zm_promql::ast::DurNode::ConstSecs(60.0),
+                ]),
+            ]),
+        ))),
+        has_duration_expr: true,
+    });
+    assert_eq!(
+        format_expr(&dyn_ms),
+        "up[min_of(step(), max_of(range(), 1m))]"
+    );
+    let dyn_ast = translate_ast(&dyn_ms);
+    assert_eq!(dyn_ast["rangeExpr"]["func"]["name"], "min_of");
+    assert_eq!(dyn_ast["rangeExpr"]["args"][1]["func"]["name"], "max_of");
+
+    // AST matching: vector-vector gets one-to-one (many-to-many for set ops), vector-scalar gets null
+    let vv = translate_ast(&zm_promql::parse_expr("up + up").unwrap());
+    assert_eq!(vv["matching"]["card"], "one-to-one");
+    let vset = translate_ast(&zm_promql::parse_expr("up or up").unwrap());
+    assert_eq!(vset["matching"]["card"], "many-to-many");
+    let vs = translate_ast(&zm_promql::parse_expr("up + 1").unwrap());
+    assert!(vs["matching"].is_null());
 }
 
 #[test]
