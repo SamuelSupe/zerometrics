@@ -304,8 +304,75 @@ fn format_and_parse_query_roundtrip_all_ast_shapes() {
         "up[min_of(step(), max_of(range(), 1m))]"
     );
     let dyn_ast = translate_ast(&dyn_ms);
-    assert_eq!(dyn_ast["rangeExpr"]["func"]["name"], "min_of");
-    assert_eq!(dyn_ast["rangeExpr"]["args"][1]["func"]["name"], "max_of");
+    assert_eq!(dyn_ast["rangeExpr"]["type"], "durationExpr");
+    assert_eq!(dyn_ast["rangeExpr"]["op"], "min_of");
+    assert_eq!(dyn_ast["rangeExpr"]["lhs"]["type"], "durationExpr");
+    assert_eq!(dyn_ast["rangeExpr"]["lhs"]["op"], "step");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["type"], "durationExpr");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["op"], "max_of");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["lhs"]["type"], "durationExpr");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["lhs"]["op"], "range");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["rhs"]["type"], "numberLiteral");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["rhs"]["val"], "60");
+    assert_eq!(dyn_ast["rangeExpr"]["rhs"]["rhs"]["duration"], true);
+
+    // Fixed-format floats ('f') for /format_query and /parse_query
+    for (input, expected) in [("1e-7", "0.0000001"), ("1e21", "1000000000000000000000")] {
+        let e = zm_promql::parse_expr(input).unwrap();
+        assert_eq!(format_expr(&e), expected);
+        assert_eq!(translate_ast(&e)["val"], expected);
+    }
+
+    // Zero offset is omitted on vector/matrix selectors
+    assert_eq!(
+        format_expr(&zm_promql::parse_expr("m offset 0s").unwrap()),
+        "m"
+    );
+    assert_eq!(
+        format_expr(&zm_promql::parse_expr("m[5m] offset 0s").unwrap()),
+        "m[5m]"
+    );
+
+    // Non-vector-vector binary expressions omit matching clause and emit matching: null
+    for (expr_str, expected_fmt) in [
+        ("1 + on() 2", "1 + 2"),
+        ("1 + ignoring() group_left 2", "1 + 2"),
+        ("a + on() 2", "a + 2"),
+        ("a + ignoring() group_left 2", "a + 2"),
+    ] {
+        let e = zm_promql::parse_expr(expr_str).unwrap();
+        assert_eq!(format_expr(&e), expected_fmt, "format {expr_str}");
+        assert!(
+            translate_ast(&e)["matching"].is_null(),
+            "matching must be null for {expr_str}"
+        );
+    }
+
+    // Parsed DurationExpr cases: m[range()], m[max_of(1m, step())], m[1m + step()], m offset (step())
+    for (q, expected_fmt, expected_op) in [
+        ("m[range()]", "m[range()]", "range"),
+        ("m[max_of(1m, step())]", "m[max_of(1m, step())]", "max_of"),
+        ("m[1m + step()]", "m[1m + step()]", "+"),
+        ("m[1m - (2m - step())]", "m[1m - (2m - step())]", "-"),
+        ("m offset (step())", "m offset step()", "step"),
+        ("m offset (-step())", "m offset -step()", "-"),
+        ("m offset (1m + step())", "m offset (1m + step())", "+"),
+    ] {
+        let parsed = zm_promql::parse_expr(q).unwrap();
+        let formatted = format_expr(&parsed);
+        assert_eq!(formatted, expected_fmt, "format {q}");
+        let reparsed = zm_promql::parse_expr(&formatted)
+            .unwrap_or_else(|e| panic!("reparse failed for {formatted:?}: {e}"));
+        assert_eq!(format_expr(&reparsed), formatted, "idempotent {q}");
+        let ast = translate_ast(&parsed);
+        let dur = if ast["rangeExpr"].is_object() {
+            &ast["rangeExpr"]
+        } else {
+            &ast["offsetExpr"]
+        };
+        assert_eq!(dur["type"], "durationExpr", "q={q}: {ast}");
+        assert_eq!(dur["op"], expected_op, "q={q}: {ast}");
+    }
 
     // AST matching: vector-vector gets one-to-one (many-to-many for set ops), vector-scalar gets null
     let vv = translate_ast(&zm_promql::parse_expr("up + up").unwrap());

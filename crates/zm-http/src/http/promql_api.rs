@@ -10,7 +10,7 @@ use zm_promql::{
         BinOp, DurNode, DurOp, DurationExpr, Expr, MatchCardinality, MatrixSelector, StartOrEnd,
         SubqueryExpr, UnaryOp, ValueType, VectorMatching, VectorSelector, lookup_function,
     },
-    format::format_float_go,
+    format::format_float_fixed_go,
     matcher::{MatchOp, Matcher},
 };
 
@@ -195,7 +195,15 @@ fn format_duration_ms(ms: i64) -> String {
     out
 }
 
-fn format_dur_node(node: &DurNode) -> String {
+fn dur_op_prec(op: DurOp) -> u8 {
+    match op {
+        DurOp::Add | DurOp::Sub => 1,
+        DurOp::Mul | DurOp::Div | DurOp::Mod => 2,
+        DurOp::Pow => 3,
+    }
+}
+
+fn format_dur_node(node: &DurNode, outer_prec: u8) -> String {
     match node {
         DurNode::ConstSecs(v) => {
             let ms = (*v * 1000.0).round() as i64;
@@ -203,22 +211,26 @@ fn format_dur_node(node: &DurNode) -> String {
         }
         DurNode::Step => "step()".into(),
         DurNode::Range => "range()".into(),
-        DurNode::Neg(inner) => format!("-{}", format_dur_node(inner)),
+        DurNode::Neg(inner) => match inner.as_ref() {
+            DurNode::Bin { .. } | DurNode::Neg(_) => format!("-({})", format_dur_node(inner, 0)),
+            _ => format!("-{}", format_dur_node(inner, 0)),
+        },
         DurNode::MinOf(args) => format!(
             "min_of({})",
             args.iter()
-                .map(format_dur_node)
+                .map(|a| format_dur_node(a, 0))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         DurNode::MaxOf(args) => format!(
             "max_of({})",
             args.iter()
-                .map(format_dur_node)
+                .map(|a| format_dur_node(a, 0))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         DurNode::Bin { op, lhs, rhs } => {
+            let prec = dur_op_prec(*op);
             let op_s = match op {
                 DurOp::Add => "+",
                 DurOp::Sub => "-",
@@ -227,14 +239,28 @@ fn format_dur_node(node: &DurNode) -> String {
                 DurOp::Mod => "%",
                 DurOp::Pow => "^",
             };
-            format!("({} {op_s} {})", format_dur_node(lhs), format_dur_node(rhs))
+            let lhs_prec = if *op == DurOp::Pow { prec + 1 } else { prec };
+            let rhs_prec = match op {
+                DurOp::Sub | DurOp::Div | DurOp::Mod => prec + 1,
+                _ => prec,
+            };
+            let body = format!(
+                "{} {op_s} {}",
+                format_dur_node(lhs, lhs_prec),
+                format_dur_node(rhs, rhs_prec)
+            );
+            if prec < outer_prec {
+                format!("({body})")
+            } else {
+                body
+            }
         }
     }
 }
 
-fn format_duration_expr(ms: i64, expr: Option<&DurationExpr>) -> String {
+fn format_duration_expr(ms: i64, expr: Option<&DurationExpr>, is_offset: bool) -> String {
     match expr {
-        Some(DurationExpr::Dynamic(node)) => format_dur_node(node),
+        Some(DurationExpr::Dynamic(node)) => format_dur_node(node, if is_offset { 4 } else { 0 }),
         _ => format_duration_ms(ms),
     }
 }
@@ -243,7 +269,6 @@ fn format_modifiers(
     out: &mut String,
     timestamp_ms: Option<i64>,
     start_or_end: Option<StartOrEnd>,
-    has_offset: bool,
     offset_ms: i64,
     offset_expr: Option<&DurationExpr>,
 ) {
@@ -256,9 +281,9 @@ fn format_modifiers(
         use std::fmt::Write;
         let _ = write!(out, " @ {:.3}", ts as f64 / 1000.0);
     }
-    if has_offset || offset_ms != 0 || offset_expr.is_some() {
+    if offset_ms != 0 || offset_expr.is_some() {
         out.push_str(" offset ");
-        out.push_str(&format_duration_expr(offset_ms, offset_expr));
+        out.push_str(&format_duration_expr(offset_ms, offset_expr, true));
     }
 }
 
@@ -305,7 +330,7 @@ fn prints_with_sign(expr: &Expr) -> bool {
 
 pub(super) fn format_expr(expr: &Expr) -> String {
     match expr {
-        Expr::NumberLiteral(v, _) => format_float_go(*v),
+        Expr::NumberLiteral(v, _) => format_float_fixed_go(*v),
         Expr::StringLiteral(s, _, _) => quote_promql_string(s),
         Expr::Paren(inner, _) => format!("({})", format_expr(inner)),
         Expr::Unary { op, expr, .. } => {
@@ -335,7 +360,6 @@ pub(super) fn format_expr(expr: &Expr) -> String {
                 &mut out,
                 vs.timestamp_ms,
                 vs.start_or_end,
-                vs.has_offset,
                 vs.offset_ms,
                 vs.offset_expr.as_ref(),
             );
@@ -349,7 +373,7 @@ pub(super) fn format_expr(expr: &Expr) -> String {
         }) => {
             let mut out = format_vector_selector_core(vector);
             out.push('[');
-            out.push_str(&format_duration_expr(*range_ms, range_expr.as_ref()));
+            out.push_str(&format_duration_expr(*range_ms, range_expr.as_ref(), false));
             out.push(']');
             if vector.anchored {
                 out.push_str(" anchored");
@@ -361,7 +385,6 @@ pub(super) fn format_expr(expr: &Expr) -> String {
                 &mut out,
                 vector.timestamp_ms,
                 vector.start_or_end,
-                vector.has_offset,
                 vector.offset_ms,
                 vector.offset_expr.as_ref(),
             );
@@ -382,17 +405,16 @@ pub(super) fn format_expr(expr: &Expr) -> String {
             let mut out = format!(
                 "{}[{}:",
                 format_expr(expr),
-                format_duration_expr(*range_ms, range_expr.as_ref())
+                format_duration_expr(*range_ms, range_expr.as_ref(), false)
             );
             if *step_ms != 0 || step_expr.is_some() {
-                out.push_str(&format_duration_expr(*step_ms, step_expr.as_ref()));
+                out.push_str(&format_duration_expr(*step_ms, step_expr.as_ref(), false));
             }
             out.push(']');
             format_modifiers(
                 &mut out,
                 *timestamp_ms,
                 *start_or_end,
-                false,
                 *offset_ms,
                 offset_expr.as_ref(),
             );
@@ -415,13 +437,15 @@ pub(super) fn format_expr(expr: &Expr) -> String {
             if *return_bool {
                 out.push_str(" bool");
             }
-            if let Some(VectorMatching {
-                card,
-                matching_labels,
-                on,
-                include,
-                ..
-            }) = matching
+            if lhs.value_type() == ValueType::Vector
+                && rhs.value_type() == ValueType::Vector
+                && let Some(VectorMatching {
+                    card,
+                    matching_labels,
+                    on,
+                    include,
+                    ..
+                }) = matching
             {
                 let labels_str = matching_labels
                     .iter()
@@ -519,34 +543,32 @@ fn translate_dur_node(node: &DurNode) -> Value {
     match node {
         DurNode::ConstSecs(v) => json!({
             "type": "numberLiteral",
-            "val": format_float_go(*v),
+            "val": format_float_fixed_go(*v),
             "duration": true,
         }),
         DurNode::Step => json!({
-            "type": "call",
-            "func": {"name": "step", "argTypes": [], "variadic": 0, "returnType": "scalar"},
-            "args": [],
+            "type": "durationExpr",
+            "op": "step",
+            "lhs": Value::Null,
+            "rhs": Value::Null,
+            "wrapped": false,
         }),
         DurNode::Range => json!({
-            "type": "call",
-            "func": {"name": "range", "argTypes": [], "variadic": 0, "returnType": "scalar"},
-            "args": [],
+            "type": "durationExpr",
+            "op": "range",
+            "lhs": Value::Null,
+            "rhs": Value::Null,
+            "wrapped": false,
         }),
         DurNode::Neg(inner) => json!({
-            "type": "unaryExpr",
+            "type": "durationExpr",
             "op": "-",
-            "expr": translate_dur_node(inner),
+            "lhs": Value::Null,
+            "rhs": translate_dur_node(inner),
+            "wrapped": false,
         }),
-        DurNode::MinOf(args) => json!({
-            "type": "call",
-            "func": {"name": "min_of", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
-            "args": args.iter().map(translate_dur_node).collect::<Vec<_>>(),
-        }),
-        DurNode::MaxOf(args) => json!({
-            "type": "call",
-            "func": {"name": "max_of", "argTypes": ["scalar"], "variadic": -1, "returnType": "scalar"},
-            "args": args.iter().map(translate_dur_node).collect::<Vec<_>>(),
-        }),
+        DurNode::MinOf(args) => translate_dur_minmax("min_of", args),
+        DurNode::MaxOf(args) => translate_dur_minmax("max_of", args),
         DurNode::Bin { op, lhs, rhs } => {
             let op_s = match op {
                 DurOp::Add => "+",
@@ -565,6 +587,46 @@ fn translate_dur_node(node: &DurNode) -> Value {
             })
         }
     }
+}
+
+fn translate_dur_minmax(op: &str, args: &[DurNode]) -> Value {
+    let mut it = args.iter().map(translate_dur_node);
+    let Some(first) = it.next() else {
+        return json!({
+            "type": "durationExpr",
+            "op": op,
+            "lhs": Value::Null,
+            "rhs": Value::Null,
+            "wrapped": false,
+        });
+    };
+    let Some(second) = it.next() else {
+        return json!({
+            "type": "durationExpr",
+            "op": op,
+            "lhs": first,
+            "rhs": Value::Null,
+            "wrapped": false,
+        });
+    };
+    it.fold(
+        json!({
+            "type": "durationExpr",
+            "op": op,
+            "lhs": first,
+            "rhs": second,
+            "wrapped": false,
+        }),
+        |acc, next| {
+            json!({
+                "type": "durationExpr",
+                "op": op,
+                "lhs": acc,
+                "rhs": next,
+                "wrapped": false,
+            })
+        },
+    )
 }
 
 fn translate_duration_expr(expr: Option<&DurationExpr>) -> Value {
@@ -608,44 +670,46 @@ pub(super) fn translate_ast(expr: &Expr) -> Value {
             return_bool,
             ..
         } => {
-            let matching_json = match matching {
-                Some(VectorMatching {
-                    card,
-                    matching_labels,
-                    on,
-                    include,
-                    ..
-                }) => json!({
-                    "card": cardinality_str(*card),
-                    "labels": matching_labels,
-                    "on": on,
-                    "include": include,
-                    "fillValues": {
-                        "lhs": Value::Null,
-                        "rhs": Value::Null,
-                    },
-                }),
-                None if lhs.value_type() == ValueType::Vector
-                    && rhs.value_type() == ValueType::Vector =>
-                {
-                    let card = if matches!(op, BinOp::And | BinOp::Or | BinOp::Unless) {
-                        "many-to-many"
-                    } else {
-                        "one-to-one"
-                    };
-                    json!({
-                        "card": card,
-                        "labels": [],
-                        "on": false,
-                        "include": [],
-                        "fillValues": {
-                            "lhs": Value::Null,
-                            "rhs": Value::Null,
-                        },
-                    })
-                }
-                None => Value::Null,
-            };
+            let matching_json =
+                if lhs.value_type() == ValueType::Vector && rhs.value_type() == ValueType::Vector {
+                    match matching {
+                        Some(VectorMatching {
+                            card,
+                            matching_labels,
+                            on,
+                            include,
+                            ..
+                        }) => json!({
+                            "card": cardinality_str(*card),
+                            "labels": matching_labels,
+                            "on": on,
+                            "include": include,
+                            "fillValues": {
+                                "lhs": Value::Null,
+                                "rhs": Value::Null,
+                            },
+                        }),
+                        None => {
+                            let card = if matches!(op, BinOp::And | BinOp::Or | BinOp::Unless) {
+                                "many-to-many"
+                            } else {
+                                "one-to-one"
+                            };
+                            json!({
+                                "card": card,
+                                "labels": [],
+                                "on": false,
+                                "include": [],
+                                "fillValues": {
+                                    "lhs": Value::Null,
+                                    "rhs": Value::Null,
+                                },
+                            })
+                        }
+                    }
+                } else {
+                    Value::Null
+                };
             json!({
                 "type": "binaryExpr",
                 "op": op.as_str(),
@@ -720,7 +784,7 @@ pub(super) fn translate_ast(expr: &Expr) -> Value {
         }),
         Expr::NumberLiteral(v, _) => json!({
             "type": "numberLiteral",
-            "val": format_float_go(*v),
+            "val": format_float_fixed_go(*v),
         }),
         Expr::Paren(inner, _) => json!({
             "type": "parenExpr",
