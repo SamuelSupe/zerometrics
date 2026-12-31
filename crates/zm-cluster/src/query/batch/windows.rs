@@ -1,7 +1,7 @@
 //! Reuse a time grid across series with the same regular sampling interval.
 //! The first point in every window is strictly after the lower endpoint.
 mod stats;
-use super::{Aggregate, Group, Plan, Slot, SlotExt, add};
+use super::{Aggregate, Group, Plan, SlotExt, add};
 use crate::kernel::packed::Stat;
 use crate::storage::floats::Span;
 use anyhow::{Result, ensure};
@@ -56,6 +56,7 @@ pub(crate) struct Windows {
     bounds: Vec<Bounds>,
     input: Vec<u64>,
     pts: Vec<zm_core::kernel::promql::Point24>,
+    var4: Vec<Option<f64>>,
     events: Vec<usize>,
     dense: bool,
     bin_width: Option<usize>,
@@ -110,6 +111,7 @@ impl Windows {
             bounds: vec![Bounds::default(); steps as usize],
             input: vec![],
             pts: vec![],
+            var4: vec![],
             events: vec![],
             dense: false,
             bin_width: None,
@@ -193,6 +195,7 @@ impl Windows {
             bounds: vec![Bounds::default(); steps],
             input: vec![],
             pts: vec![],
+            var4: vec![],
             events: vec![],
             dense: false,
             bin_width: None,
@@ -305,28 +308,23 @@ impl Windows {
             .then_some(width)
     }
 
-    pub(super) fn evaluate(
+    /// Prepare step window bounds for `s` and return `true` iff every step `0..steps` is
+    /// guaranteed to emit a value in strict ascending step order `0, 1, ..., steps - 1`.
+    #[inline]
+    pub fn prepare_span(&mut self, s: &Span) -> bool {
+        self.prepare(s);
+        self.dense && !matches!(self.function, Function::Irate | Function::Idelta)
+    }
+
+    /// Evaluate all active steps for an already-prepared `Span`, invoking `emit(step_idx, val)`
+    /// directly without allocating intermediate `Group` / `Slot` / per-series `Vec` buffers.
+    pub fn eval_prepared_with(
         &mut self,
         s: &Span,
-        group: &mut Group,
         check: impl Fn() -> Result<()>,
+        mut emit: impl FnMut(usize, f64),
     ) -> Result<()> {
         use Function::*;
-        self.prepare(s);
-        if !self.dense && group.counts.is_empty() {
-            group.counts.resize(group.slots.len(), group.uniform);
-        }
-        let accumulate = group.counts.is_empty()
-            && group.uniform > 0
-            && matches!(self.op, Aggregate::Sum | Aggregate::Avg)
-            && group.slots.len() >= 64;
-        if group.counts.is_empty() {
-            group.uniform += 1;
-        }
-        if accumulate {
-            self.row.clear();
-            self.row.reserve(group.slots.len());
-        }
         self.events.clear();
         let op = self.function;
         let exact_sum = matches!(op, SumOverTime | AvgOverTime) && s.exact_sum(&mut self.input);
@@ -381,34 +379,79 @@ impl Windows {
         if op == Changes || (!s.ascending() && matches!(op, Rate | Increase | Resets)) {
             crate::kernel::steps::events(bits, op == Changes, &mut self.events);
         }
-        let pts_base = if matches!(op, Deriv | PredictLinear) {
+        let use_var4 = matches!(op, StddevOverTime | StdvarOverTime)
+            && self.bounds.len() >= 4
+            && zm_core::kernel::enabled()
+            && !bits.is_empty();
+        let pts_base = if matches!(op, Deriv | PredictLinear) || use_var4 {
             self.pts.clear();
             let lo0 = self.bounds.first().map_or(0, |b| b.lo);
-            let hi_end = self.bounds.last().map_or(0, |b| b.hi);
+            let hi_end = self.bounds.last().map_or(0, |b| b.hi).min(bits.len());
             self.pts.reserve(hi_end.saturating_sub(lo0));
-            for (k, &word) in bits
-                .iter()
-                .enumerate()
-                .take(hi_end.min(bits.len()))
-                .skip(lo0)
-            {
-                self.pts.push(zm_core::kernel::promql::Point24 {
-                    ts: s.time(k),
-                    val: f64::from_bits(word),
-                    st: 0,
-                });
+            if use_var4 {
+                for &word in &bits[lo0..hi_end] {
+                    self.pts.push(zm_core::kernel::promql::Point24 {
+                        ts: 0,
+                        val: f64::from_bits(word),
+                        st: 0,
+                    });
+                }
+            } else {
+                for (k, &word) in bits.iter().enumerate().take(hi_end).skip(lo0) {
+                    self.pts.push(zm_core::kernel::promql::Point24 {
+                        ts: s.time(k),
+                        val: f64::from_bits(word),
+                        st: 0,
+                    });
+                }
             }
             lo0
         } else {
             0
         };
+        // 0-ULP bit-exact 4-step lockstep SIMD Welford+Kahan variance for equal-length windows!
+        if use_var4 {
+            let nsteps = self.bounds.len();
+            self.var4.clear();
+            self.var4.resize(nsteps, None);
+            let mut i = 0;
+            while i + 4 <= nsteps {
+                let b0 = self.bounds[i];
+                let b1 = self.bounds[i + 1];
+                let b2 = self.bounds[i + 2];
+                let b3 = self.bounds[i + 3];
+                let w = b0.hi - b0.lo;
+                if w >= 4 && b1.hi - b1.lo == w && b2.hi - b2.lo == w && b3.hi - b3.lo == w {
+                    let res = zm_core::kernel::promql::welford_var4(
+                        &self.pts[b0.lo - pts_base..b0.hi - pts_base],
+                        &self.pts[b1.lo - pts_base..b1.hi - pts_base],
+                        &self.pts[b2.lo - pts_base..b2.hi - pts_base],
+                        &self.pts[b3.lo - pts_base..b3.hi - pts_base],
+                    );
+                    let wf = w as f64;
+                    for (k, aux_opt) in res.into_iter().enumerate() {
+                        if let Some(aux_total) = aux_opt {
+                            let var = (aux_total / wf).max(0.0);
+                            self.var4[i + k] = Some(if op == StddevOverTime {
+                                var.sqrt()
+                            } else {
+                                var
+                            });
+                        }
+                    }
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+        }
         let (mut first, mut end) = (0, 0);
         self.extrema.clear();
         let (mut front, mut next, mut cut) = (0, 0, 0);
         let (mut prev_lo, mut prev_hi, mut running) = (0, 0, 0.);
         let mut sorted_valid = false;
         let multi_step = self.bounds.len() >= 2;
-        for (i, (slot, b)) in group.slots.iter_mut().zip(&self.bounds).enumerate() {
+        for (i, b) in self.bounds.iter().enumerate() {
             if i > 0 && i % 256 == 0 {
                 check()?;
             }
@@ -585,7 +628,13 @@ impl Windows {
                     };
                     linreg_float(&self.pts[lo - pts_base..hi - pts_base], predict_t)
                 }
-                StddevOverTime | StdvarOverTime => var_float(bits, lo, hi, op == StddevOverTime)?,
+                StddevOverTime | StdvarOverTime => {
+                    if use_var4 && let Some(v) = self.var4[i] {
+                        v
+                    } else {
+                        var_float(bits, lo, hi, op == StddevOverTime)?
+                    }
+                }
                 QuantileOverTime => {
                     let q = self.param.ok_or(crate::storage::floats::Unsupported)?;
                     let next_disjoint = self.bounds.get(i + 1).is_none_or(|nb| nb.lo >= hi);
@@ -603,51 +652,51 @@ impl Windows {
                 }
             };
             ensure!(f.is_finite(), crate::storage::floats::Unsupported);
-            if accumulate {
-                self.row.push(f);
-            } else {
+            emit(i, f);
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        s: &Span,
+        group: &mut Group,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.prepare(s);
+        if !self.dense && group.counts.is_empty() {
+            group.counts.resize(group.slots.len(), group.uniform);
+        }
+        let accumulate = group.counts.is_empty()
+            && group.uniform > 0
+            && matches!(self.op, Aggregate::Sum | Aggregate::Avg)
+            && group.slots.len() >= 8;
+        if group.counts.is_empty() {
+            group.uniform += 1;
+        }
+        if accumulate {
+            let mut row = std::mem::take(&mut self.row);
+            row.clear();
+            row.reserve(group.slots.len());
+            let res = self.eval_prepared_with(s, check, |_i, f| {
+                row.push(f);
+            });
+            if res.is_ok() {
+                crate::kernel::steps::accumulate(&mut group.slots, &row);
+            }
+            self.row = row;
+            res
+        } else {
+            let agg_op = self.op;
+            self.eval_prepared_with(s, check, |i, f| {
                 let n = if group.counts.is_empty() {
                     group.uniform
                 } else {
                     group.counts[i] += 1;
                     group.counts[i]
                 };
-                slot.push(self.op, f, n);
-            }
+                group.slots[i].push(agg_op, f, n);
+            })
         }
-        if accumulate {
-            crate::kernel::steps::accumulate(&mut group.slots, &self.row);
-        }
-        Ok(())
-    }
-
-    /// Evaluate all time steps for a single `Span`, pushing active `(step_idx, val)` pairs into `out`.
-    /// Returns `Ok(all_safe_finite)` where `all_safe_finite` is true iff every emitted value has `|v| < 1e290`.
-    pub fn evaluate_span_steps(
-        &mut self,
-        s: &Span,
-        out: &mut Vec<(u32, f64)>,
-        check: impl Fn() -> Result<()>,
-    ) -> Result<bool> {
-        out.clear();
-        let steps = self.bounds.len();
-        let mut single = Group {
-            key: Vec::new(),
-            slots: vec![Slot::default(); steps],
-            uniform: 0,
-            counts: Vec::new(),
-        };
-        self.evaluate(s, &mut single, check)?;
-        let mut all_safe = true;
-        for (i, slot) in single.slots.into_iter().enumerate() {
-            let n = single.counts.get(i).copied().unwrap_or(single.uniform);
-            if n > 0 {
-                if !slot.value.is_finite() || slot.value.abs() >= 1e290 {
-                    all_safe = false;
-                }
-                out.push((i as u32, slot.value));
-            }
-        }
-        Ok(all_safe)
     }
 }

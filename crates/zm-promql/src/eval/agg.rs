@@ -329,28 +329,38 @@ impl FastFloatGroup {
         self.had_unsafe = true;
     }
 
+    /// Fold a contiguous step slice `[start .. start + row.len()]`, dispatching directly to
+    /// SIMD `zm_core::kernel::steps::accumulate` on both full rows AND contiguous suffixes/windows
+    /// (`len >= 8`, e.g. 60-step 1h and 120-step 2h queries even when steps `0..2` are empty!).
     #[inline]
-    fn fold_dense_row(&mut self, op: AggOp, row: &[f64], row_safe_finite: bool) {
+    fn fold_contiguous_slice(
+        &mut self,
+        op: AggOp,
+        start: usize,
+        row: &[f64],
+        row_safe_finite: bool,
+    ) {
+        let len = row.len();
+        if len == 0 {
+            return;
+        }
+        let end = start + len;
         if self.had_unsafe || !row_safe_finite {
             if !self.had_unsafe {
                 self.promote_to_fallback(op);
             }
-            for (acc, &v) in self.fallback.iter_mut().zip(row) {
+            for (acc, &v) in self.fallback[start..end].iter_mut().zip(row) {
                 acc.push_float(op, v);
             }
             return;
         }
         let steps = self.slots.len();
-        if self.counts.is_empty()
-            && self.uniform > 0
-            && matches!(op, AggOp::Sum | AggOp::Avg)
-            && steps >= 64
-        {
-            self.uniform += 1;
-            zm_core::kernel::steps::accumulate(&mut self.slots, row);
-            return;
-        }
-        if self.counts.is_empty() {
+        if start == 0 && len == steps && self.counts.is_empty() {
+            if self.uniform > 0 && matches!(op, AggOp::Sum | AggOp::Avg) && len >= 8 {
+                self.uniform += 1;
+                zm_core::kernel::steps::accumulate(&mut self.slots, row);
+                return;
+            }
             self.uniform += 1;
             let n = self.uniform;
             if n == 1 {
@@ -382,22 +392,38 @@ impl FastFloatGroup {
                     _ => unreachable!(),
                 }
             }
-        } else {
-            for (s, &v) in row.iter().enumerate() {
-                self.counts[s] += 1;
-                let n = self.counts[s];
-                let sl = &mut self.slots[s];
-                if n == 1 {
-                    sl.value = v;
-                } else {
-                    match op {
-                        AggOp::Sum | AggOp::Avg => {
-                            zm_core::kernel::steps::add(&mut sl.value, &mut sl.correction, v);
-                        }
-                        AggOp::Min if v < sl.value => sl.value = v,
-                        AggOp::Max if v > sl.value => sl.value = v,
-                        _ => {}
+            return;
+        }
+        if self.counts.is_empty() {
+            self.counts.resize(steps, self.uniform);
+        }
+        let cnt_slice = &mut self.counts[start..end];
+        let slot_slice = &mut self.slots[start..end];
+        if matches!(op, AggOp::Sum | AggOp::Avg) && len >= 8 && cnt_slice.iter().all(|&c| c > 0) {
+            zm_core::kernel::steps::accumulate(slot_slice, row);
+            for c in cnt_slice.iter_mut() {
+                *c += 1;
+            }
+            return;
+        }
+        if matches!(op, AggOp::Count | AggOp::Group) {
+            for c in cnt_slice.iter_mut() {
+                *c += 1;
+            }
+            return;
+        }
+        for ((c, sl), &v) in cnt_slice.iter_mut().zip(slot_slice.iter_mut()).zip(row) {
+            *c += 1;
+            if *c == 1 {
+                sl.value = v;
+            } else {
+                match op {
+                    AggOp::Sum | AggOp::Avg => {
+                        zm_core::kernel::steps::add(&mut sl.value, &mut sl.correction, v);
                     }
+                    AggOp::Min if v < sl.value => sl.value = v,
+                    AggOp::Max if v > sl.value => sl.value = v,
+                    _ => {}
                 }
             }
         }
@@ -1069,7 +1095,8 @@ impl<'a> Evaluator<'a> {
 
         let steps = grid.count;
         let req = build_morsel_req(self, spec, grid, pinned_ts);
-        let (chunk_size, parallel) = morsel_schedule(total, steps, self.db.active_concurrency());
+        let (chunk_size, parallel) =
+            morsel_schedule(total, steps, spec.op, self.db.active_concurrency());
         let catalog = source.catalog();
 
         let mut sorted_by: Vec<&str> = if without {
@@ -1093,17 +1120,14 @@ impl<'a> Evaluator<'a> {
         );
         let associative_op = matches!(op, AggOp::Min | AggOp::Max | AggOp::Count | AggOp::Group);
 
-        // Choose Super-Morsel size so peak live morsel buffers stay strictly small (~8–16 MiB)
-        // even for 1M–10M series × 721 steps!
+        // Choose Super-Morsel size by live sample-slot budget (~32 MiB ceiling) so peak RAM
+        // stays bounded even for 1M–10M series × 721 steps while maximizing batch parallelism!
+        let slots_per_morsel = chunk_size.saturating_mul(steps).max(1);
         let morsels_per_super = if associative_op {
             // Associative ops fold INSIDE each Rayon worker thread -> zero raw morsel retention!
             64
-        } else if steps <= 4 {
-            32
-        } else if steps <= 128 {
-            8
         } else {
-            4
+            (4_000_000 / slots_per_morsel).clamp(2, 32)
         };
 
         let all_ranges: Vec<std::ops::Range<usize>> = (0..total)
@@ -1185,8 +1209,8 @@ impl<'a> Evaluator<'a> {
                     let safe = morsel.all_safe_finite;
                     for (si, &lg) in grouped.series_group.iter().enumerate() {
                         let g = &mut local_groups[lg as usize];
-                        if let Some(row) = morsel.values.dense_full_row(si) {
-                            g.fold_dense_row(op, row, safe);
+                        if let Some((start, row)) = morsel.values.contiguous_row(si) {
+                            g.fold_contiguous_slice(op, start, row, safe);
                         } else {
                             morsel.values.for_each_present(si, |sidx, v| {
                                 g.fold_sparse_step(op, sidx as usize, v, safe);
@@ -1397,7 +1421,7 @@ impl<'a> Evaluator<'a> {
                 if !use_general {
                     // Pure-float `Sum` / `Avg` deterministic ordered fold!
                     let ng = fast_groups.len();
-                    if parallel && ng >= 4 && super_active >= 2048 {
+                    if parallel && ng >= 2 && super_active.saturating_mul(steps) >= 8_192 {
                         // Parallel group-partitioned fold: build per-group index lists across morsels
                         // in strict ascending `(morsel_idx, local_si)` order, then fold each group in parallel!
                         let mut by_group: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ng];
@@ -1413,8 +1437,10 @@ impl<'a> Evaluator<'a> {
                                 for &(mi, si) in entries {
                                     let morsel = &prepared[mi as usize].morsel;
                                     let safe = morsel.all_safe_finite;
-                                    if let Some(row) = morsel.values.dense_full_row(si as usize) {
-                                        g.fold_dense_row(op, row, safe);
+                                    if let Some((start, row)) =
+                                        morsel.values.contiguous_row(si as usize)
+                                    {
+                                        g.fold_contiguous_slice(op, start, row, safe);
                                     } else {
                                         morsel.values.for_each_present(si as usize, |sidx, v| {
                                             g.fold_sparse_step(op, sidx as usize, v, safe);
@@ -1424,8 +1450,8 @@ impl<'a> Evaluator<'a> {
                             });
                     } else if parallel
                         && ng == 1
-                        && steps >= 32
-                        && super_active >= 2048
+                        && steps >= 16
+                        && super_active.saturating_mul(steps) >= 16_384
                         && prepared.iter().all(|pm| pm.morsel.all_safe_finite)
                         && !fast_groups[0].had_unsafe
                     {
@@ -1453,7 +1479,7 @@ impl<'a> Evaluator<'a> {
                                             steps: s_cnt,
                                         } if present.is_empty() => {
                                             let all_nz = cnt_tile.iter().all(|&c| c > 0);
-                                            if all_nz && sl_tile.len() >= 64 {
+                                            if all_nz && sl_tile.len() >= 8 {
                                                 for si in 0..n {
                                                     let base = si * *s_cnt;
                                                     zm_core::kernel::steps::accumulate(
@@ -1515,8 +1541,8 @@ impl<'a> Evaluator<'a> {
                             let safe = pm.morsel.all_safe_finite;
                             for (si, &lg) in pm.grouped.series_group.iter().enumerate() {
                                 let g = &mut fast_groups[gmap[lg as usize]];
-                                if let Some(row) = pm.morsel.values.dense_full_row(si) {
-                                    g.fold_dense_row(op, row, safe);
+                                if let Some((start, row)) = pm.morsel.values.contiguous_row(si) {
+                                    g.fold_contiguous_slice(op, start, row, safe);
                                 } else {
                                     pm.morsel.values.for_each_present(si, |sidx, v| {
                                         g.fold_sparse_step(op, sidx as usize, v, safe);
@@ -1630,7 +1656,8 @@ impl<'a> Evaluator<'a> {
 
         let steps = grid.count;
         let req = build_morsel_req(self, spec, grid, pinned_ts);
-        let (chunk_size, parallel) = morsel_schedule(total, steps, self.db.active_concurrency());
+        let (chunk_size, parallel) =
+            morsel_schedule(total, steps, spec.op, self.db.active_concurrency());
         let catalog = source.catalog();
         let drop_name = !spec.op.keeps_name();
 
@@ -1905,7 +1932,7 @@ impl<'a> Evaluator<'a> {
                 .map(|gi| FastFloatGroup::new(gi as u32, steps))
                 .collect();
             let safe = child.all_safe_finite;
-            let use_par = ng >= 4 && n.saturating_mul(steps) >= 8_192;
+            let use_par = ng >= 2 && n.saturating_mul(steps) >= 8_192;
             if use_par {
                 let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); ng];
                 for (si, &gi) in series_group.iter().enumerate() {
@@ -1916,8 +1943,8 @@ impl<'a> Evaluator<'a> {
                     .zip(by_group.par_iter())
                     .for_each(|(g, members)| {
                         for &si in members {
-                            if let Some(row) = child.values.dense_full_row(si) {
-                                g.fold_dense_row(op, row, safe);
+                            if let Some((start, row)) = child.values.contiguous_row(si) {
+                                g.fold_contiguous_slice(op, start, row, safe);
                             } else {
                                 child.values.for_each_present(si, |sidx, v| {
                                     g.fold_sparse_step(op, sidx as usize, v, safe);
@@ -1928,8 +1955,8 @@ impl<'a> Evaluator<'a> {
             } else {
                 for (si, &gi) in series_group.iter().enumerate() {
                     let g = &mut fast_groups[gi];
-                    if let Some(row) = child.values.dense_full_row(si) {
-                        g.fold_dense_row(op, row, safe);
+                    if let Some((start, row)) = child.values.contiguous_row(si) {
+                        g.fold_contiguous_slice(op, start, row, safe);
                     } else {
                         child.values.for_each_present(si, |sidx, v| {
                             g.fold_sparse_step(op, sidx as usize, v, safe);

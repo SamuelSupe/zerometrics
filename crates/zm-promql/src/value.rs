@@ -1022,6 +1022,39 @@ impl BatchValues {
             _ => None,
         }
     }
+
+    /// O(1) check returning `(start_step, &[f64])` whenever series `si`'s active steps form a
+    /// contiguous range `[start_step .. start_step + len]` (works for BOTH `Dense` and `Sparse`,
+    /// unlocking SIMD `steps::accumulate` on full rows AND contiguous suffixes like `rate` step `2..N`!).
+    #[inline]
+    pub fn contiguous_row(&self, si: usize) -> Option<(usize, &[f64])> {
+        match self {
+            Self::Dense {
+                vals,
+                present,
+                steps,
+            } if present.is_empty() => {
+                let base = si * *steps;
+                (*steps > 0).then_some((0, &vals[base..base + *steps]))
+            }
+            Self::Sparse {
+                offsets,
+                step_idx,
+                vals,
+            } => {
+                let lo = offsets[si] as usize;
+                let hi = offsets[si + 1] as usize;
+                let len = hi - lo;
+                if len == 0 {
+                    return None;
+                }
+                let first = step_idx[lo] as usize;
+                let last = step_idx[hi - 1] as usize;
+                (last - first + 1 == len).then_some((first, &vals[lo..hi]))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Sparse Native Histogram overlay keyed by `(series_idx, Vec<(step_idx, HPoint)>)`, sorted by `series_idx`.

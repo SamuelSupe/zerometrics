@@ -494,8 +494,13 @@ impl<'a> LocalMorselSource<'a> {
 
         let steps = req.grid.count;
         let mut active_ids = Vec::with_capacity(morsel_ids.len());
-        let mut rows: Vec<Vec<(u32, f64)>> = Vec::with_capacity(morsel_ids.len());
-        let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(steps.min(256));
+        let mut all_dense = true;
+        let mut dense_vals: Vec<f64> = Vec::new();
+        let mut csr_offsets: Vec<u32> = Vec::new();
+        let mut csr_steps: Vec<u32> = Vec::new();
+        let mut csr_vals: Vec<f64> = Vec::new();
+        let mut tmp_steps: Vec<u32> = Vec::new();
+        let mut tmp_vals: Vec<f64> = Vec::new();
         let mut all_safe = true;
         let mut total_pts = 0usize;
         let mut max_win = 0usize;
@@ -508,17 +513,114 @@ impl<'a> LocalMorselSource<'a> {
                 continue;
             };
             max_win = max_win.max(span.len());
-            match win_eval.evaluate_span_steps(span, &mut row_buf, || self.ctx.check()) {
-                Ok(safe) => {
-                    all_safe &= safe;
-                    if !row_buf.is_empty() {
-                        total_pts += row_buf.len();
-                        active_ids.push(id);
-                        rows.push(std::mem::take(&mut row_buf));
-                    }
+            let dense_row = win_eval.prepare_span(span);
+
+            if all_dense && dense_row {
+                if dense_vals.is_empty() {
+                    dense_vals.reserve(morsel_ids.len().saturating_mul(steps).min(512_000));
                 }
-                Err(e) if e.is::<Unsupported>() => return Ok(None),
-                Err(e) => return Err(e),
+                let start_len = dense_vals.len();
+                match win_eval.eval_prepared_with(
+                    span,
+                    || self.ctx.check(),
+                    |_sidx, v| {
+                        if !v.is_finite() || v.abs() >= 1e290 {
+                            all_safe = false;
+                        }
+                        dense_vals.push(v);
+                    },
+                ) {
+                    Ok(()) => {
+                        let emitted = dense_vals.len() - start_len;
+                        debug_assert_eq!(emitted, steps);
+                        total_pts += emitted;
+                        active_ids.push(id);
+                    }
+                    Err(e) if e.is::<Unsupported>() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            } else if all_dense {
+                // First potentially sparse span: collect into reused scratch so inactive spans
+                // don't needlessly force CSR conversion.
+                tmp_steps.clear();
+                tmp_vals.clear();
+                match win_eval.eval_prepared_with(
+                    span,
+                    || self.ctx.check(),
+                    |sidx, v| {
+                        if !v.is_finite() || v.abs() >= 1e290 {
+                            all_safe = false;
+                        }
+                        tmp_steps.push(sidx as u32);
+                        tmp_vals.push(v);
+                    },
+                ) {
+                    Ok(()) => {
+                        if tmp_vals.is_empty() {
+                            continue;
+                        }
+                        if tmp_vals.len() == steps {
+                            // Emitted every step in order — stay in zero-overhead Dense mode!
+                            if dense_vals.is_empty() {
+                                dense_vals
+                                    .reserve(morsel_ids.len().saturating_mul(steps).min(512_000));
+                            }
+                            dense_vals.extend_from_slice(&tmp_vals);
+                            total_pts += steps;
+                            active_ids.push(id);
+                        } else {
+                            // Promote prior dense rows into flat CSR ONCE, then append this series.
+                            let prior_series = active_ids.len();
+                            let prior_pts = dense_vals.len();
+                            csr_offsets.reserve(morsel_ids.len() + 1);
+                            csr_offsets.push(0);
+                            csr_steps.reserve(prior_pts + tmp_steps.len());
+                            csr_vals.reserve(prior_pts + tmp_vals.len());
+                            for si in 0..prior_series {
+                                for s in 0..steps {
+                                    csr_steps.push(s as u32);
+                                }
+                                let base = si * steps;
+                                csr_vals.extend_from_slice(&dense_vals[base..base + steps]);
+                                csr_offsets.push(csr_vals.len() as u32);
+                            }
+                            dense_vals = Vec::new();
+                            all_dense = false;
+                            csr_steps.extend_from_slice(&tmp_steps);
+                            csr_vals.extend_from_slice(&tmp_vals);
+                            csr_offsets.push(csr_vals.len() as u32);
+                            total_pts += tmp_vals.len();
+                            active_ids.push(id);
+                        }
+                    }
+                    Err(e) if e.is::<Unsupported>() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                // Already in flat CSR mode: write active `(sidx, v)` directly — ZERO alloc/copy!
+                let start_len = csr_vals.len();
+                match win_eval.eval_prepared_with(
+                    span,
+                    || self.ctx.check(),
+                    |sidx, v| {
+                        if !v.is_finite() || v.abs() >= 1e290 {
+                            all_safe = false;
+                        }
+                        csr_steps.push(sidx as u32);
+                        csr_vals.push(v);
+                    },
+                ) {
+                    Ok(()) => {
+                        let emitted = csr_vals.len() - start_len;
+                        if emitted > 0 {
+                            csr_offsets.push(csr_vals.len() as u32);
+                            total_pts += emitted;
+                            active_ids.push(id);
+                        }
+                    }
+                    Err(e) if e.is::<Unsupported>() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -526,7 +628,21 @@ impl<'a> LocalMorselSource<'a> {
         let key_est = active_ids.len().saturating_mul(24);
         self.charge_bytes(read_bytes.saturating_add(key_est))?;
 
-        let values = pack_morsel_values(steps, &rows, total_pts);
+        let values = if active_ids.is_empty() {
+            BatchValues::empty_dense(steps)
+        } else if all_dense {
+            BatchValues::Dense {
+                vals: dense_vals,
+                present: Vec::new(),
+                steps,
+            }
+        } else {
+            BatchValues::Sparse {
+                offsets: csr_offsets,
+                step_idx: csr_steps,
+                vals: csr_vals,
+            }
+        };
         Ok(Some(MorselEval {
             active_ids,
             values,

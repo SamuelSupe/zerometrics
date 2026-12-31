@@ -1361,4 +1361,107 @@ mod tests {
             .sum();
         assert_eq!(total2, expected_needle, "{doc2}");
     }
+
+    #[tokio::test]
+    async fn welford_var4_and_contiguous_suffix_simd_match_raw_bit_for_bit() {
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_r = tempfile::tempdir().unwrap();
+        let db_b = Database::open(Config {
+            data_dir: dir_b.path().into(),
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_r = Database::open(Config {
+            data_dir: dir_r.path().into(),
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 160 series x 80 samples (15s interval) across 3 regions:
+        // - `stddev_over_time` / `stdvar_over_time` over 25 range steps (triggers 4-step `welford_var4`
+        //   SIMD + parallel heavy-window morsels + SIMD `accumulate` over 3-group parallel fold!).
+        // - `rate` starting right at `base` so steps 0..2 are empty -> contiguous suffix `2..25`
+        //   in CSR `Sparse` hitting `contiguous_row` + SIMD `accumulate`!
+        let base = 1_704_067_200_000i64;
+        let step_ms = 15_000i64;
+        let seed = |b: &mut Batch| {
+            for i in 0..160usize {
+                let host = format!("node-{i:03}");
+                let reg = format!("r-{}", i % 3);
+                let k_mem = b
+                    .key(&mut [(NAME, "mem_bytes"), ("host", &host), ("region", &reg)])
+                    .unwrap();
+                let k_cnt = b
+                    .key(&mut [(NAME, "rpc_total"), ("host", &host), ("region", &reg)])
+                    .unwrap();
+                for s in 0..80i64 {
+                    let v = 1e9
+                        + ((s * 37 + i as i64 * 13) % 997) as f64 * 1024.375
+                        + (s as f64) * 0.125;
+                    b.push(k_mem, SampleRef::float(base + s * step_ms, v))
+                        .unwrap();
+                    let c = (s as f64) * ((i % 7 + 1) as f64) * 1.5;
+                    // Start counter at step 2 so query steps 0..2 have < 2 samples (contiguous suffix!).
+                    if s >= 2 {
+                        b.push(k_cnt, SampleRef::float(base + s * step_ms, c))
+                            .unwrap();
+                    }
+                }
+            }
+        };
+        let mut b1 = Batch::default();
+        let mut b2 = Batch::default();
+        seed(&mut b1);
+        seed(&mut b2);
+        db_b.write_at(b1, base + 80 * step_ms).await.unwrap();
+        db_r.write_at(b2, base + 80 * step_ms).await.unwrap();
+        db_b.checkpoint().await.unwrap();
+        db_r.checkpoint().await.unwrap();
+
+        // Range over 25 steps for stddev/stdvar (`[10m]` = 40 samples/window -> 4-step welford_var4)
+        let s_var = ((base + 45 * step_ms) / 1000).to_string();
+        let e_var = ((base + 69 * step_ms) / 1000).to_string();
+        let opts_var = [
+            ("start", s_var.as_str()),
+            ("end", e_var.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+
+        // Range starting right at `base` so steps 0..3 of `rate(rpc_total[2m])` are empty -> CSR contiguous suffix!
+        let s_rate = (base / 1000).to_string();
+        let e_rate = ((base + 24 * step_ms) / 1000).to_string();
+        let opts_rate = [
+            ("start", s_rate.as_str()),
+            ("end", e_rate.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+
+        for (expr, opts) in [
+            (
+                "avg by (region) (stddev_over_time(mem_bytes[10m]))",
+                &opts_var,
+            ),
+            (
+                "sum by (region) (stdvar_over_time(mem_bytes[10m]))",
+                &opts_var,
+            ),
+            ("sum by (region) (rate(rpc_total[2m]))", &opts_rate),
+            ("avg by (region) (rate(rpc_total[2m]))", &opts_rate),
+            ("sum(rate(rpc_total[2m]))", &opts_rate),
+        ] {
+            let q = Query::from_http(expr, opts, true, base + 80 * step_ms, "").unwrap();
+            let (sb, bb) = evaluate(db_b.snapshot(), q.clone(), Arc::default()).unwrap();
+            let (sr, br) = evaluate(db_r.snapshot(), q, Arc::default()).unwrap();
+            assert_eq!(sb, sr, "status mismatch on `{expr}`");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bb).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(&br).unwrap(),
+                "0-ULP mismatch on `{expr}`"
+            );
+        }
+    }
 }

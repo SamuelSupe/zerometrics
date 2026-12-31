@@ -230,24 +230,50 @@ pub(super) fn build_morsel_req(
 }
 
 /// Adaptive Morsel chunk size & parallelism decision.
+/// Balances multi-core CPU saturation against `Blocks::visit` per-morsel page-lookup overhead:
+/// - Heavy per-window math (`stddev/stdvar/quantile/deriv/predict_linear`) fans out even on
+///   moderate series counts (`>= 64` series).
+/// - High-cardinality scans (`65k–1M+` series) size morsels proportionally to Rayon thread count
+///   so every core stays busy while cutting repeated page visits 8–15×!
 #[inline]
 pub(super) fn morsel_schedule(
     total_series: usize,
     steps: usize,
+    op: WindowOp,
     active_concurrency: usize,
 ) -> (usize, bool) {
-    let chunk_size = if total_series >= 65_536 && steps <= 4 {
-        4096
-    } else if total_series >= 8192 {
-        2048
-    } else {
-        1024
-    };
+    let heavy_window = matches!(
+        op,
+        WindowOp::StddevOverTime
+            | WindowOp::StdvarOverTime
+            | WindowOp::QuantileOverTime(_)
+            | WindowOp::Deriv
+            | WindowOp::PredictLinear(_)
+    );
     let work = total_series.saturating_mul(steps);
-    let parallel = active_concurrency <= 4
-        && total_series > chunk_size
-        && (total_series >= 2048 || work >= 8192);
-    (chunk_size, parallel)
+    let should_par = active_concurrency <= 4
+        && total_series >= 64
+        && (total_series >= 2048 || work >= 8_192 || (heavy_window && work >= 2_048));
+    if !should_par {
+        return (total_series.max(1), false);
+    }
+    let threads = rayon::current_num_threads().clamp(2, 16);
+    let chunk_size = if total_series >= 65_536 {
+        if steps <= 4 {
+            (total_series / (threads * 2)).clamp(4096, 32_768)
+        } else if steps <= 40 {
+            (total_series / (threads * 3)).clamp(4096, 32_768)
+        } else {
+            (total_series / (threads * 2)).clamp(4096, 16_384)
+        }
+    } else if total_series >= 4096 {
+        (total_series / (threads * 2)).clamp(1024, 4096)
+    } else if heavy_window {
+        (total_series / threads).clamp(64, 512)
+    } else {
+        (total_series / (threads * 2)).clamp(256, 1024)
+    };
+    (chunk_size, total_series > chunk_size)
 }
 
 impl<'a> Evaluator<'a> {
@@ -361,7 +387,7 @@ impl<'a> Evaluator<'a> {
         self.series_touched += total;
         let req = build_morsel_req(self, spec, grid, pinned_ts);
         let (chunk_size, parallel) =
-            morsel_schedule(total, grid.count, self.db.active_concurrency());
+            morsel_schedule(total, grid.count, spec.op, self.db.active_concurrency());
 
         let ranges: Vec<std::ops::Range<usize>> = (0..total)
             .step_by(chunk_size)
