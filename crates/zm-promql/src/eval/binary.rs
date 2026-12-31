@@ -7,11 +7,11 @@ use crate::{
 };
 use hashbrown::HashMap;
 
-struct BinOpElem {
-    value: Option<SampleValue>,
+pub(super) struct BinOpElem {
+    pub(super) value: Option<SampleValue>,
     /// True when the operation failed due to incompatible types or bucket schemas
     /// (matching Prometheus `vectorElemBinop` returning a non-nil `err`, which skips duplicate checks).
-    incompatible: bool,
+    pub(super) incompatible: bool,
 }
 
 impl BinOpElem {
@@ -273,7 +273,7 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-fn should_drop_metric_name(op: BinOp, return_bool: bool) -> bool {
+pub(super) fn should_drop_metric_name(op: BinOp, return_bool: bool) -> bool {
     return_bool || !op.is_comparison() && !op.is_set() && !op.is_trim()
 }
 
@@ -299,7 +299,7 @@ fn bitwise_binop(op: BinOp, lhs: f64, rhs: f64) -> f64 {
     }
 }
 
-fn scalar_binop(op: BinOp, lhs: f64, rhs: f64) -> f64 {
+pub(super) fn scalar_binop(op: BinOp, lhs: f64, rhs: f64) -> f64 {
     match op {
         BinOp::Add => lhs + rhs,
         BinOp::Sub => lhs - rhs,
@@ -319,7 +319,7 @@ fn scalar_binop(op: BinOp, lhs: f64, rhs: f64) -> f64 {
     }
 }
 
-fn vector_elem_binop(
+pub(super) fn vector_elem_binop(
     op: BinOp,
     lhs: SampleValue,
     rhs: SampleValue,

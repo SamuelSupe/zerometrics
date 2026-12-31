@@ -1,13 +1,12 @@
-//! Conservative execution of a single float selector and optional grouping.
-//! Directly emits Prometheus JSON without crossing any CGO boundary.
+//! Distributed cluster window pushdown (`Scan::Window` RPC) and shared `Span` window evaluator.
+//! Local single-node execution no longer uses `batch_direct_rows` — all local PromQL queries
+//! run through the unified general-purpose physical engine (`zm-promql` + `morsel.rs`).
 use super::{Context, Matcher, append_pairs};
 use crate::{
     kernel::steps::{Slot, add},
     model,
 };
 use anyhow::{Result, ensure};
-use hashbrown::HashMap;
-use rayon::prelude::*;
 use serde::Deserialize;
 use std::sync::atomic::Ordering::Relaxed;
 use zm_promql::{BatchMatrix, BatchPlan, CompiledSelector, FPoint, Labels, Series};
@@ -21,7 +20,8 @@ pub(super) use distributed::push;
 pub use distributed::{plan_partial_fold_eligible, window_bounds};
 pub use fold::combine_partial;
 pub use memo::WindowCache;
-use windows::{Function, Windows};
+use windows::Function;
+pub(super) use windows::Windows;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -196,335 +196,63 @@ fn rows_to_series(rows: Vec<BatchRow>) -> Result<Vec<Series>> {
 }
 
 impl Context {
-    fn batch_direct_rows(
-        &self,
-        snapshot: &crate::storage::Snapshot,
-        p: Plan,
-        selector: &CompiledSelector,
-    ) -> Result<(Vec<BatchRow>, usize, usize)> {
-        self.check()?;
-        let config = snapshot.config();
-        let ids = snapshot.try_matching(
-            &p.matchers,
-            config.query_max_series,
-            |i, v| selector.matches(i, v),
-            || self.check(),
-        )?;
-        let low = p
-            .start
-            .checked_sub(p.window)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| anyhow::anyhow!("invalid window bounds"))?;
-        let mut windows = Windows::new(&p)?;
-        let steps = windows.steps();
-        let intermediate = ids.len().saturating_mul(steps).saturating_mul(8);
-        ensure!(intermediate <= p.max_samples, "intermediate sample budget");
-        let already = self.bytes.load(Relaxed);
-        let budget = (config.query_memory_mib * 1024 * 1024)
-            .saturating_sub(already)
-            .min((p.max_samples - intermediate) * 16);
-        let mut remaining = budget
-            .checked_sub(5)
-            .ok_or_else(|| anyhow::anyhow!("selection budget"))?;
-        let mut groups: Vec<Group> = vec![];
-        let mut by_key = HashMap::<Vec<u8>, usize>::new();
-        let mut projected = Vec::new();
-        let mut series = 0usize;
-        let mut group_bytes = steps * size_of::<f64>();
-        let mut indexes = Vec::new();
-        let plain_agg = p.aggregate == Aggregate::Plain;
-        let drop_name = !matches!(p.function, Function::LastOverTime | Function::Selector);
-        struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        let active_now = snapshot.query_stats().active_batch.fetch_add(1, Relaxed) + 1;
-        let _active_guard = ActiveGuard(&snapshot.query_stats().active_batch);
-        // High-cardinality instant/short-range aggregation under low concurrency:
-        // fetch spans and evaluate per-series values in parallel across chunks, then fold
-        // deterministically in exact series order to preserve 0-ULP Neumaier rounding.
-        if ids.len() >= 8192 && steps <= 4 && active_now <= 2 && !plain_agg {
-            let chunk_sz = (ids.len() / 4).clamp(1024, 4096);
-            let chunks: Vec<&[u32]> = ids.chunks(chunk_sz).collect();
-            let per_chunk_budget = (remaining / chunks.len().max(1)).max(1024 * 1024);
-            type ChunkEval = (Vec<(u32, Vec<f64>)>, usize);
-            let chunk_results: Vec<ChunkEval> = chunks
-                .par_iter()
-                .map(|chunk| -> Result<ChunkEval> {
-                    let mut local_rem = per_chunk_budget;
-                    let mut local_win = Windows::new(&p)?;
-                    let mut out = Vec::new();
-                    for sub in chunk.chunks(1024) {
-                        self.check()?;
-                        let spans =
-                            snapshot
-                                .float_spans(sub, low, p.end, &mut local_rem, || self.check())?;
-                        for (&id, span) in sub.iter().zip(&spans) {
-                            let Some(span) = span else { continue };
-                            let mut row = Vec::with_capacity(steps);
-                            local_win.evaluate_row(span, &mut row, || self.check())?;
-                            out.push((id, row));
-                        }
-                    }
-                    Ok((out, per_chunk_budget - local_rem))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (chunk_rows, used_bytes) in chunk_results {
-                remaining = remaining
-                    .checked_sub(used_bytes)
-                    .ok_or_else(|| anyhow::anyhow!("selection budget"))?;
-                if chunk_rows.is_empty() {
-                    continue;
-                }
-                indexes.clear();
-                snapshot.with_catalog(|cat| -> Result<()> {
-                    for (id, _) in &chunk_rows {
-                        series += 1;
-                        let key_len = cat.project_key(
-                            *id,
-                            p.grouping.as_deref(),
-                            p.without,
-                            plain_agg,
-                            drop_name,
-                            &mut projected,
-                        )?;
-                        remaining = remaining
-                            .checked_sub(12 + key_len)
-                            .ok_or_else(|| anyhow::anyhow!("key budget"))?;
-                        let group = if let Some(i) = by_key.get(&projected) {
-                            *i
-                        } else {
-                            group_bytes += steps * (size_of::<Slot>() + size_of::<u32>())
-                                + 2 * projected.len()
-                                + 160;
-                            ensure!(group_bytes <= budget.min(64 * 1024 * 1024), "large result");
-                            let i = groups.len();
-                            groups.push(Group {
-                                key: projected.clone(),
-                                slots: vec![Slot::default(); steps],
-                                uniform: 0,
-                                counts: Vec::new(),
-                            });
-                            by_key.insert(projected.clone(), i);
-                            i
-                        };
-                        indexes.push(group);
-                    }
-                    Ok(())
-                })?;
-                for ((_, row), &idx) in chunk_rows.iter().zip(&indexes) {
-                    let group = &mut groups[idx];
-                    let dense = row.iter().all(|v| !v.is_nan());
-                    if !dense && group.counts.is_empty() {
-                        group.counts.resize(steps, group.uniform);
-                    }
-                    if group.counts.is_empty() {
-                        group.uniform += 1;
-                    }
-                    for (i, (slot, &v)) in group.slots.iter_mut().zip(row).enumerate() {
-                        if v.is_nan() {
-                            continue;
-                        }
-                        let n = if group.counts.is_empty() {
-                            group.uniform
-                        } else {
-                            group.counts[i] += 1;
-                            group.counts[i]
-                        };
-                        slot.push(p.aggregate, v, n);
-                    }
-                }
-            }
-        } else {
-            for batch in ids.chunks(1024) {
-                self.check()?;
-                let spans =
-                    snapshot.float_spans(batch, low, p.end, &mut remaining, || self.check())?;
-                indexes.clear();
-                snapshot.with_catalog(|cat| -> Result<()> {
-                    for (&id, span) in batch.iter().zip(&spans) {
-                        if span.is_none() {
-                            continue;
-                        }
-                        series += 1;
-                        let key_len = cat.project_key(
-                            id,
-                            p.grouping.as_deref(),
-                            p.without,
-                            plain_agg,
-                            drop_name,
-                            &mut projected,
-                        )?;
-                        remaining = remaining
-                            .checked_sub(12 + key_len)
-                            .ok_or_else(|| anyhow::anyhow!("key budget"))?;
-                        let group = if let Some(i) = by_key.get(&projected) {
-                            ensure!(p.aggregate != Aggregate::Plain, "duplicate result");
-                            *i
-                        } else {
-                            group_bytes += steps * (size_of::<Slot>() + size_of::<u32>())
-                                + 2 * projected.len()
-                                + 160;
-                            ensure!(group_bytes <= budget.min(64 * 1024 * 1024), "large result");
-                            let i = groups.len();
-                            groups.push(Group {
-                                key: projected.clone(),
-                                slots: vec![Slot::default(); steps],
-                                uniform: 0,
-                                counts: Vec::new(),
-                            });
-                            by_key.insert(projected.clone(), i);
-                            i
-                        };
-                        indexes.push(group);
-                    }
-                    Ok(())
-                })?;
-                let present_spans: Vec<&_> = spans.iter().flatten().collect();
-                if windows.is_heavy() && present_spans.len() >= 32 && steps >= 16 {
-                    // Evaluate heavy per-series windows in parallel, then fold into groups
-                    // in exact deterministic series order to preserve 0-ULP Neumaier rounding.
-                    let chunk_sz = (present_spans.len() / 8).clamp(8, 64);
-                    let evaluated: Vec<Vec<f64>> = present_spans
-                        .par_chunks(chunk_sz)
-                        .map(|chunk| -> Result<Vec<Vec<f64>>> {
-                            let mut local = Windows::new(&p)?;
-                            let mut out = Vec::with_capacity(chunk.len());
-                            for (j, span) in chunk.iter().enumerate() {
-                                if j % 8 == 0 {
-                                    self.check()?;
-                                }
-                                let mut row = Vec::with_capacity(steps);
-                                local.evaluate_row(span, &mut row, || self.check())?;
-                                out.push(row);
-                            }
-                            Ok(out)
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    for (row, &idx) in evaluated.iter().zip(&indexes) {
-                        let group = &mut groups[idx];
-                        let dense = row.iter().all(|v| !v.is_nan());
-                        if !dense && group.counts.is_empty() {
-                            group.counts.resize(steps, group.uniform);
-                        }
-                        let fast_acc = dense
-                            && group.counts.is_empty()
-                            && group.uniform > 0
-                            && matches!(p.aggregate, Aggregate::Sum | Aggregate::Avg)
-                            && steps >= 64;
-                        if group.counts.is_empty() {
-                            group.uniform += 1;
-                        }
-                        if fast_acc {
-                            crate::kernel::steps::accumulate(&mut group.slots, row);
-                        } else {
-                            for (i, (slot, &v)) in group.slots.iter_mut().zip(row).enumerate() {
-                                if v.is_nan() {
-                                    continue;
-                                }
-                                let n = if group.counts.is_empty() {
-                                    group.uniform
-                                } else {
-                                    group.counts[i] += 1;
-                                    group.counts[i]
-                                };
-                                slot.push(p.aggregate, v, n);
-                            }
-                        }
-                    }
-                } else {
-                    for (i, (span, &idx)) in present_spans.into_iter().zip(&indexes).enumerate() {
-                        if i % 32 == 0 {
-                            self.check()?;
-                        }
-                        windows.evaluate(span, &mut groups[idx], || self.check())?;
-                    }
-                }
-            }
-        }
-        let mut rows = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut pairs = Vec::with_capacity(steps);
-            for (i, slot) in group.slots.into_iter().enumerate() {
-                let n = group.counts.get(i).copied().unwrap_or(group.uniform);
-                if n > 0 {
-                    let v = slot.finish(p.aggregate, n);
-                    ensure!(v.is_finite(), "non-finite result");
-                    pairs.push([(p.start + i as i64 * p.step) as u64, v.to_bits()]);
-                }
-            }
-            if !pairs.is_empty() {
-                rows.push((group.key, pairs));
-            }
-        }
-        self.check()?;
-        let used = budget - remaining;
-        Ok((rows, used, series))
-    }
-
-    fn execute_batch_rows(
+    /// Execute a distributed cluster `Scan::Window` RPC pushdown ONLY when `self.snapshot` is
+    /// `Source::Cluster`. Returns `None` immediately for `Source::Local`!
+    fn execute_cluster_window_rows(
         &self,
         plan: &BatchPlan,
-        selector: &CompiledSelector,
+        _selector: &CompiledSelector,
     ) -> Option<Result<(Vec<BatchRow>, usize, usize)>> {
-        if !self.snapshot.config().batch_queries
-            || self.snapshot.config().quotas.query_max_samples.is_some()
+        let super::Source::Cluster(reader) = &self.snapshot else {
+            return None;
+        };
+        if !reader.gateway.config.batch_queries
+            || reader.gateway.config.quotas.query_max_samples.is_some()
         {
             return None;
         }
         let req = serde_json::to_vec(plan).ok()?;
         let stats = self.snapshot.query_stats();
-        let result = match &self.snapshot {
-            super::Source::Local(s) => serde_json::from_slice::<Plan>(&req)
-                .map_err(anyhow::Error::from)
-                .and_then(|p| self.batch_direct_rows(s, p, selector)),
-            super::Source::Cluster(reader) => {
-                use crate::cluster::wire::Scan;
-                use crate::storage::floats::Unsupported;
-                let remaining = (reader.gateway.config.query_memory_mib << 20)
-                    .saturating_sub(self.bytes.load(Relaxed))
-                    .saturating_sub(5);
-                let scan_res = reader.blocking_scan(
-                    Scan::Window {
-                        version: crate::cluster::wire::WINDOW_VERSION,
-                        plan: req.clone(),
-                    },
-                    remaining,
-                );
-                scan_res.and_then(|result| {
-                    let charge = result.charge as usize;
-                    let count = result
-                        .fold
-                        .as_ref()
-                        .map_or(result.rows.len(), |f| f.rows as usize);
-                    let output = if result.fallback {
-                        Err(Unsupported.into())
-                    } else if let Some(fold) = result.fold {
-                        self.check()?;
-                        decode_bridge_rows(&fold.data)
-                    } else {
-                        distributed::merge(&req, result, || self.check())
-                            .and_then(|raw| decode_bridge_rows(&raw))
-                    };
-                    let metrics = reader.gateway.metrics();
-                    match &output {
-                        Ok(_) => {
-                            metrics.pushdowns.fetch_add(1, Relaxed);
-                        }
-                        Err(e) if e.is::<Unsupported>() => {
-                            metrics.fallbacks.fetch_add(1, Relaxed);
-                        }
-                        Err(e) => reader.fail(e.to_string()),
-                    }
-                    output.map(|rows| (rows, charge + 5, count))
-                })
+        use crate::cluster::wire::Scan;
+        use crate::storage::floats::Unsupported;
+        let remaining = (reader.gateway.config.query_memory_mib << 20)
+            .saturating_sub(self.bytes.load(Relaxed))
+            .saturating_sub(5);
+        let scan_res = reader.blocking_scan(
+            Scan::Window {
+                version: crate::cluster::wire::WINDOW_VERSION,
+                plan: req.clone(),
+            },
+            remaining,
+        );
+        let result = scan_res.and_then(|result| {
+            let charge = result.charge as usize;
+            let count = result
+                .fold
+                .as_ref()
+                .map_or(result.rows.len(), |f| f.rows as usize);
+            let output = if result.fallback {
+                Err(Unsupported.into())
+            } else if let Some(fold) = result.fold {
+                self.check()?;
+                decode_bridge_rows(&fold.data)
+            } else {
+                distributed::merge(&req, result, || self.check())
+                    .and_then(|raw| decode_bridge_rows(&raw))
+            };
+            let metrics = reader.gateway.metrics();
+            match &output {
+                Ok(_) => {
+                    metrics.pushdowns.fetch_add(1, Relaxed);
+                }
+                Err(e) if e.is::<Unsupported>() => {
+                    metrics.fallbacks.fetch_add(1, Relaxed);
+                }
+                Err(e) => reader.fail(e.to_string()),
             }
-        };
+            output.map(|rows| (rows, charge + 5, count))
+        });
+
         match result {
             Ok((rows, used, count)) => {
                 let limit = self.snapshot.config().query_memory_mib << 20;
@@ -550,22 +278,22 @@ impl Context {
         }
     }
 
-    pub(super) fn try_batch_json(
+    pub(super) fn try_cluster_window_json(
         &self,
         plan: &BatchPlan,
         selector: &CompiledSelector,
     ) -> Option<Result<Vec<u8>>> {
         let matrix = plan.step > 0;
-        let (mut rows, _, _) = self.execute_batch_rows(plan, selector)?.ok()?;
+        let (mut rows, _, _) = self.execute_cluster_window_rows(plan, selector)?.ok()?;
         Some(zm_promql::encode_batch_floats_json(&mut rows, matrix))
     }
 
-    pub(super) fn try_batch_matrix(
+    pub(super) fn try_cluster_window(
         &self,
         plan: &BatchPlan,
         selector: &CompiledSelector,
     ) -> Option<Result<BatchMatrix>> {
-        let (rows, _, count) = self.execute_batch_rows(plan, selector)?.ok()?;
+        let (rows, _, count) = self.execute_cluster_window_rows(plan, selector)?.ok()?;
         Some(rows_to_series(rows).map(|series| BatchMatrix {
             series,
             series_touched: count,

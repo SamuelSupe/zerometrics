@@ -244,7 +244,7 @@ pub(crate) fn eval_histogram_quantile(
     Ok(out)
 }
 
-fn parse_le(s: &str) -> Result<f64, std::num::ParseFloatError> {
+pub(crate) fn parse_le(s: &str) -> Result<f64, std::num::ParseFloatError> {
     match s {
         "+Inf" | "Inf" | "+inf" | "inf" => Ok(f64::INFINITY),
         "-Inf" | "-inf" => Ok(f64::NEG_INFINITY),

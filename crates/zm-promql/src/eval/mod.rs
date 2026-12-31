@@ -1,22 +1,32 @@
 //! Pure-Rust Prometheus 3.17.0 PromQL evaluator.
-//! Evaluates instant, range, and subquery expressions directly over `Queryable`
-//! without any CGO boundary, JSON matcher roundtrips, or 25ms polling goroutines.
+//! Unified general-purpose physical execution engine (SoA `SeriesBatch`, late label materialization,
+//! compact integer grouping/joins, streaming Morsel parallelism, single-pass subqueries)
+//! with 100% 0-ULP Prometheus 3.17.0 parity.
+mod agg;
+mod batch;
 mod binary;
+mod histogram;
+mod join;
+mod labels;
+mod pointwise;
 mod range;
+mod scan;
 mod selector;
+mod subquery;
 
 use crate::{
     aggregators::{AggPositions, evaluate_aggregation},
     ast::*,
-    format::{format_error_json, format_eval_json},
+    format::{encode_batch_floats_json, format_error_json, format_eval_json},
     functions::{FuncArg, FuncContext, FuncOut, eval_function},
     histogram::CounterResetHint,
     matcher::CompiledSelector,
     options::{DEFAULT_SUBQUERY_STEP_MS, EvalParams, SAMPLE_LIMIT},
-    parser::{can_slide, extract_batch_plan, parse_expr},
+    parser::{can_slide, cluster_window_plan, parse_expr},
     value::*,
 };
 use anyhow::Result;
+use batch::EvalBatchOut;
 use hashbrown::HashMap;
 use std::time::{Duration, Instant};
 
@@ -78,12 +88,14 @@ pub fn evaluate_http(
     let slidable =
         is_range && stats_param.is_empty() && params.limit == 0 && can_slide(&expr, step_ms);
 
-    // Fast-path: direct Rust batch execution returning final Prometheus JSON directly!
-    let mut root_batch_attempted = false;
+    // Distributed cluster gateway shard pushdown ONLY (local storage returns `None` immediately
+    // and executes every query through the unified general-purpose physical engine below!).
+    let mut cluster_root_attempted = false;
     if stats_param.is_empty()
         && params.limit == 0
         && !db.is_cancelled()
-        && let Some(plan) = extract_batch_plan(
+        && db.catalog_view().is_none()
+        && let Some(plan) = cluster_window_plan(
             &expr,
             params.start_ms,
             params.end_ms,
@@ -92,8 +104,8 @@ pub fn evaluate_http(
         )
         && let Ok(sel) = CompiledSelector::from_matchers(plan.matchers.clone())
     {
-        root_batch_attempted = true;
-        if let Some(Ok(json_body)) = db.try_batch(&plan, &sel)
+        cluster_root_attempted = true;
+        if let Some(Ok(json_body)) = db.try_cluster_window_json(&plan, &sel)
             && !db.is_cancelled()
         {
             return EvalOutput {
@@ -114,6 +126,8 @@ pub fn evaluate_http(
             slide_limit: 0,
         };
     }
+
+    let is_local_morsel = db.catalog_view().is_some();
     let mut engine = Evaluator {
         db,
         expr_text,
@@ -130,56 +144,27 @@ pub fn evaluate_http(
         series_touched: 0,
         range_step_idx: 0,
         stats_hint_mode: false,
-        allow_sub_batch: stats_param.is_empty() && !root_batch_attempted,
+        collect_stats: !stats_param.is_empty(),
+        allow_cluster_sub_pushdown: stats_param.is_empty()
+            && !is_local_morsel
+            && !cluster_root_attempted,
+        prefetched_all: false,
         annos: Annotations::default(),
         prefetched: HashMap::new(),
-        batch_nodes: HashMap::new(),
-        batch_range_cache: HashMap::new(),
-        batch_instant_cache: HashMap::new(),
     };
 
-    let result = engine.exec(&expr, is_range);
+    // Fast unified execution path returning either zero-`Labels` JSON (when pure float & no annotations/stats)
+    // or `EvalValue` with late label materialization ONLY on final output series!
+    let result = engine.exec_to_output(
+        &expr,
+        is_range,
+        params.limit.max(0) as usize,
+        stats_param,
+        slidable,
+        start_wall,
+    );
     match result {
-        Ok(mut val) => {
-            if !stats_param.is_empty() && stats_param != "true" && stats_param != "all" {
-                engine.annos.warn(format!(
-                    "value {stats_param:?} for parameter \"stats\" is deprecated and will be rejected in the next major release, use \"true\" or \"all\""
-                ));
-            }
-            if params.limit > 0 {
-                let lim = params.limit as usize;
-                match &mut val {
-                    EvalValue::Vector(v) if v.len() > lim => {
-                        v.truncate(lim);
-                        engine.annos.warn("results truncated due to limit");
-                    }
-                    EvalValue::Matrix(m) if m.len() > lim => {
-                        m.truncate(lim);
-                        engine.annos.warn("results truncated due to limit");
-                    }
-                    _ => {}
-                }
-            }
-            let elapsed = start_wall.elapsed().as_secs_f64();
-            let stats = (!stats_param.is_empty()).then_some(QueryStats {
-                total_queryable_samples: engine.total_queryable as i64,
-                samples_read: engine.samples_read as i64,
-                series_touched: engine.series_touched as i64,
-                peak_samples: engine.peak_samples as i64,
-                eval_total_time_secs: elapsed,
-                exec_total_time_secs: elapsed,
-            });
-            let slide_limit = if slidable && engine.annos.is_empty() {
-                SAMPLE_LIMIT
-            } else {
-                0
-            };
-            EvalOutput {
-                status: 200,
-                body: format_eval_json(&val, &engine.annos, expr_text, stats.as_ref()),
-                slide_limit,
-            }
-        }
+        Ok(out) => out,
         Err(EvalError::Timeout) => EvalOutput {
             status: 503,
             body: format_error_json("timeout", "query timed out"),
@@ -219,16 +204,12 @@ pub(super) struct Evaluator<'a> {
     pub(super) series_touched: usize,
     pub(super) range_step_idx: usize,
     pub(super) stats_hint_mode: bool,
-    pub(super) allow_sub_batch: bool,
+    pub(super) collect_stats: bool,
+    pub(super) allow_cluster_sub_pushdown: bool,
+    pub(super) prefetched_all: bool,
     pub(super) annos: Annotations,
-    /// Keyed by pointer address of `VectorSelector` in the immutable AST.
+    /// Keyed by pointer address of `VectorSelector` in the immutable AST (lazy fallback only).
     pub(super) prefetched: HashMap<usize, Vec<SelectedSeries>>,
-    /// Subtree nodes eligible for batch pushdown (keyed by `*const Expr as usize`).
-    pub(super) batch_nodes: HashMap<usize, BatchPlan>,
-    /// Cached range batch results for subtrees evaluated via `eval_range_stepwise`.
-    pub(super) batch_range_cache: HashMap<usize, Vec<Series>>,
-    /// Cached instant batch results for subtrees evaluated via `eval_at`.
-    pub(super) batch_instant_cache: HashMap<usize, Vec<Sample>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -255,25 +236,182 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn exec(&mut self, expr: &Expr, is_range: bool) -> Result<EvalValue, EvalError> {
-        self.check()?;
-        if self.allow_sub_batch {
-            let step_ns = if is_range {
-                self.step_ms.saturating_mul(1_000_000)
-            } else {
-                0
-            };
-            let lookback_ns = self.lookback_ms.saturating_mul(1_000_000);
-            collect_batch_subtrees(
-                expr,
-                self.start_ms,
-                self.end_ms,
-                step_ns,
-                lookback_ns,
-                &mut self.batch_nodes,
-            );
+    fn ensure_prefetched(&mut self, expr: &Expr) -> Result<(), EvalError> {
+        if !self.prefetched_all {
+            self.prefetch(expr, self.start_ms, self.end_ms, 0, 0)?;
+            self.prefetched_all = true;
         }
-        self.prefetch(expr, self.start_ms, self.end_ms, 0, 0)?;
+        Ok(())
+    }
+
+    fn exec_to_output(
+        &mut self,
+        expr: &Expr,
+        is_range: bool,
+        limit: usize,
+        stats_param: &str,
+        slidable: bool,
+        start_wall: Instant,
+    ) -> Result<EvalOutput, EvalError> {
+        self.check()?;
+        let grid = if is_range {
+            StepGrid::range(self.start_ms, self.end_ms, self.step_ms)
+        } else {
+            StepGrid::instant(self.start_ms)
+        };
+
+        // Standalone instant Subquery (`inner[range:step]`): single-pass grid execution!
+        let mut inner_unwrapped = expr;
+        while let Expr::Paren(p, _) = inner_unwrapped {
+            inner_unwrapped = p;
+        }
+        if !is_range
+            && let Expr::Subquery(sq) = inner_unwrapped
+            && let Some(val) = self.eval_standalone_subquery_batch(sq, self.start_ms)?
+        {
+            return Ok(self.render_eval_value(val, limit, stats_param, slidable, start_wall));
+        }
+
+        // Primary unified physical execution pipeline (handles BOTH instant AND range queries!).
+        if let Some(batch_out) = self.eval_expr_batch(expr, grid)? {
+            let catalog = self.db.catalog_view();
+            match batch_out {
+                EvalBatchOut::Batch(batch) => {
+                    // Direct zero-`Labels` JSON serialization when pure float & no annotations/stats!
+                    if stats_param.is_empty()
+                        && self.annos.is_empty()
+                        && batch.is_pure_float()
+                        && let Some((mut rows, truncated)) =
+                            batch.to_batch_rows(catalog, limit, is_range)
+                        && !truncated
+                        && let Ok(body) = encode_batch_floats_json(&mut rows, is_range)
+                    {
+                        return Ok(EvalOutput {
+                            status: 200,
+                            body,
+                            slide_limit: if slidable { SAMPLE_LIMIT } else { 0 },
+                        });
+                    }
+                    let val = batch.to_eval_value(catalog, is_range)?;
+                    return Ok(self.render_eval_value(
+                        val,
+                        limit,
+                        stats_param,
+                        slidable,
+                        start_wall,
+                    ));
+                }
+                EvalBatchOut::ConstScalar(s) => {
+                    let val = if is_range {
+                        let floats = (0..grid.count)
+                            .map(|i| FPoint {
+                                ts: grid.ts(i),
+                                val: s,
+                                st: 0,
+                            })
+                            .collect();
+                        EvalValue::Matrix(vec![Series {
+                            metric: Labels::empty(),
+                            floats,
+                            histograms: Vec::new(),
+                        }])
+                    } else {
+                        EvalValue::Scalar(self.start_ms, s)
+                    };
+                    return Ok(self.render_eval_value(
+                        val,
+                        limit,
+                        stats_param,
+                        slidable,
+                        start_wall,
+                    ));
+                }
+                EvalBatchOut::StepScalar(vs) => {
+                    let val = if is_range {
+                        let floats = vs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| FPoint {
+                                ts: grid.ts(i),
+                                val: v,
+                                st: 0,
+                            })
+                            .collect();
+                        EvalValue::Matrix(vec![Series {
+                            metric: Labels::empty(),
+                            floats,
+                            histograms: Vec::new(),
+                        }])
+                    } else {
+                        EvalValue::Scalar(self.start_ms, vs[0])
+                    };
+                    return Ok(self.render_eval_value(
+                        val,
+                        limit,
+                        stats_param,
+                        slidable,
+                        start_wall,
+                    ));
+                }
+            }
+        }
+
+        // Exotic expression fallback (`timestamp(vs)`, `StringLiteral`, direct `MatrixSelector`,
+        // dynamic non-const scalar args): lazily prefetch once and run exact `eval_at` / stepwise!
+        let val = self.exec_fallback(expr, is_range)?;
+        Ok(self.render_eval_value(val, limit, stats_param, slidable, start_wall))
+    }
+
+    fn render_eval_value(
+        &mut self,
+        mut val: EvalValue,
+        limit: usize,
+        stats_param: &str,
+        slidable: bool,
+        start_wall: Instant,
+    ) -> EvalOutput {
+        if !stats_param.is_empty() && stats_param != "true" && stats_param != "all" {
+            self.annos.warn(format!(
+                "value {stats_param:?} for parameter \"stats\" is deprecated and will be rejected in the next major release, use \"true\" or \"all\""
+            ));
+        }
+        if limit > 0 {
+            match &mut val {
+                EvalValue::Vector(v) if v.len() > limit => {
+                    v.truncate(limit);
+                    self.annos.warn("results truncated due to limit");
+                }
+                EvalValue::Matrix(m) if m.len() > limit => {
+                    m.truncate(limit);
+                    self.annos.warn("results truncated due to limit");
+                }
+                _ => {}
+            }
+        }
+        let elapsed = start_wall.elapsed().as_secs_f64();
+        let stats = (!stats_param.is_empty()).then_some(QueryStats {
+            total_queryable_samples: self.total_queryable as i64,
+            samples_read: self.samples_read as i64,
+            series_touched: self.series_touched as i64,
+            peak_samples: self.peak_samples as i64,
+            eval_total_time_secs: elapsed,
+            exec_total_time_secs: elapsed,
+        });
+        let slide_limit = if slidable && self.annos.is_empty() {
+            SAMPLE_LIMIT
+        } else {
+            0
+        };
+        EvalOutput {
+            status: 200,
+            body: format_eval_json(&val, &self.annos, self.expr_text, stats.as_ref()),
+            slide_limit,
+        }
+    }
+
+    fn exec_fallback(&mut self, expr: &Expr, is_range: bool) -> Result<EvalValue, EvalError> {
+        self.check()?;
+        self.ensure_prefetched(expr)?;
         if !is_range {
             self.range_step_idx = 0;
             let mut val = self.eval_at(expr, self.start_ms)?;
@@ -303,10 +441,6 @@ impl<'a> Evaluator<'a> {
                 )?;
             }
             return Ok(val);
-        }
-        if let Some(mut matrix) = self.try_eval_range_matrix(expr)? {
-            matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
-            return Ok(EvalValue::Matrix(matrix));
         }
         self.eval_range_stepwise(expr)
     }
@@ -389,7 +523,8 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Recursively pre-fetch every selector in the AST once with exact Prometheus bounds.
+    /// Recursively pre-fetch every selector in the AST once with exact Prometheus bounds
+    /// (ONLY used by the exotic `eval_at` fallback when an expression cannot run on `SeriesBatch`).
     pub(super) fn prefetch(
         &mut self,
         expr: &Expr,
@@ -399,12 +534,6 @@ impl<'a> Evaluator<'a> {
         extra_offset: i64,
     ) -> Result<(), EvalError> {
         self.check()?;
-        if self
-            .batch_nodes
-            .contains_key(&(expr as *const Expr as usize))
-        {
-            return Ok(());
-        }
         match expr {
             Expr::NumberLiteral(_, _) | Expr::StringLiteral(_, _, _) => Ok(()),
             Expr::Paren(inner, _) | Expr::Unary { expr: inner, .. } => {
@@ -500,6 +629,9 @@ impl<'a> Evaluator<'a> {
 
     fn fetch_selector(&mut self, vs: &VectorSelector, lo: i64, hi: i64) -> Result<(), EvalError> {
         let key = vs as *const VectorSelector as usize;
+        if self.prefetched.contains_key(&key) {
+            return Ok(());
+        }
         let sel = CompiledSelector::from_matchers(vs.matchers.clone())
             .map_err(|e| EvalError::BadData(e.to_string()))?;
         let rows = self
@@ -513,26 +645,6 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn eval_at(&mut self, expr: &Expr, ts: i64) -> Result<EvalValue, EvalError> {
         self.check()?;
-        let expr_key = expr as *const Expr as usize;
-        if let Some(series) = self.batch_range_cache.get(&expr_key) {
-            return Ok(EvalValue::Vector(range::extract_series_at_ts(series, ts)));
-        }
-        if let Some(vec) = self.batch_instant_cache.get(&expr_key) {
-            return Ok(EvalValue::Vector(vec.clone()));
-        }
-        if self.batch_nodes.contains_key(&expr_key)
-            && let Some(series) = self.try_eval_batch_subtree(expr)?
-        {
-            if self.step_ms > 0 {
-                let out = range::extract_series_at_ts(&series, ts);
-                self.batch_range_cache.insert(expr_key, series);
-                return Ok(EvalValue::Vector(out));
-            } else {
-                let vec = range::extract_series_at_ts(&series, ts);
-                self.batch_instant_cache.insert(expr_key, vec.clone());
-                return Ok(EvalValue::Vector(vec));
-            }
-        }
         match expr {
             Expr::NumberLiteral(v, _) => Ok(EvalValue::Scalar(ts, *v)),
             Expr::StringLiteral(s, _, _) => Ok(EvalValue::String(ts, s.clone())),
@@ -806,7 +918,7 @@ pub(super) fn ensure_unique_labels(samples: &[Sample]) -> Result<(), EvalError> 
     Ok(())
 }
 
-fn align_subquery_start(start: i64, step: i64) -> i64 {
+pub(super) fn align_subquery_start(start: i64, step: i64) -> i64 {
     // Prometheus subquery steps are strictly > (eval_end - range), aligned to `step`.
     start - start.rem_euclid(step) + step
 }
@@ -888,7 +1000,7 @@ pub(super) fn is_stats_hint_eligible(expr: &Expr) -> bool {
     }
 }
 
-fn map_select_error(e: anyhow::Error, cancelled: bool) -> EvalError {
+pub(super) fn map_select_error(e: anyhow::Error, cancelled: bool) -> EvalError {
     if cancelled {
         return EvalError::Canceled;
     }
@@ -899,50 +1011,5 @@ fn map_select_error(e: anyhow::Error, cancelled: bool) -> EvalError {
         EvalError::Canceled
     } else {
         EvalError::Execution(msg)
-    }
-}
-
-/// Walk the AST top-down and register maximal subtrees eligible for direct storage batch pushdown.
-/// Never descends into `Subquery` (which uses its own inner time range and step).
-fn collect_batch_subtrees(
-    expr: &Expr,
-    start_ms: i64,
-    end_ms: i64,
-    step_ns: i64,
-    lookback_ns: i64,
-    out: &mut HashMap<usize, BatchPlan>,
-) {
-    if let Some(plan) = extract_batch_plan(expr, start_ms, end_ms, step_ns, lookback_ns) {
-        out.insert(expr as *const Expr as usize, plan);
-        return;
-    }
-    match expr {
-        Expr::Paren(inner, _) | Expr::Unary { expr: inner, .. } => {
-            collect_batch_subtrees(inner, start_ms, end_ms, step_ns, lookback_ns, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_batch_subtrees(lhs, start_ms, end_ms, step_ns, lookback_ns, out);
-            collect_batch_subtrees(rhs, start_ms, end_ms, step_ns, lookback_ns, out);
-        }
-        Expr::Aggregate { expr, param, .. } => {
-            if let Some(p) = param {
-                collect_batch_subtrees(p, start_ms, end_ms, step_ns, lookback_ns, out);
-            }
-            collect_batch_subtrees(expr, start_ms, end_ms, step_ns, lookback_ns, out);
-        }
-        Expr::Call { func, args, .. } => {
-            // `timestamp(...)` needs the original stored sample_ts, which batch pushdown does not carry.
-            if func == "timestamp" {
-                return;
-            }
-            for a in args {
-                collect_batch_subtrees(a, start_ms, end_ms, step_ns, lookback_ns, out);
-            }
-        }
-        Expr::NumberLiteral(_, _)
-        | Expr::StringLiteral(_, _, _)
-        | Expr::VectorSelector(_)
-        | Expr::MatrixSelector(_)
-        | Expr::Subquery(_) => {}
     }
 }

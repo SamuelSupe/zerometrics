@@ -17,15 +17,18 @@ mod tests;
 
 pub use ast::BatchPlan;
 pub use eval::{EvalOutput, evaluate_http};
-pub use format::{encode_batch_floats_json, format_expr};
+pub use format::{compare_canonical_keys, encode_batch_floats_json, format_expr};
 pub use histogram::{CounterResetHint, FloatHistogram};
 pub use matcher::{CompiledMatcher, CompiledSelector, MatchOp, Matcher};
 pub use options::{EvalParams, SAMPLE_LIMIT};
 pub use parser::{parse_expr, parse_metric_selector};
 pub use remote_read::{RemoteReadStatus, execute_remote_read};
 pub use value::{
-    BatchMatrix, FPoint, HPoint, Labels, Queryable, STALE_NAN_BITS, SelectedSeries, Series,
-    is_stale_nan,
+    BatchMatrix, BatchValues, CatalogView, ExtractedLabels, FPoint, HPoint, HistOverlay, KeyArena,
+    Labels, MorselEval, MorselSource, MorselStats, Queryable, STALE_NAN_BITS, SelectedSeries,
+    Series, SeriesKey, StepGrid, WindowMorselReq, WindowOp, canonical_drop_name,
+    canonical_format_prom, canonical_from_labels, canonical_has_metadata_labels, canonical_iter,
+    canonical_label, canonical_project, canonical_set_label, is_stale_nan, push_canonical_entry,
 };
 
 /// Validate PromQL expression syntax and static types.

@@ -6,6 +6,24 @@ use crate::{
 };
 use anyhow::Result;
 
+pub(crate) fn maybe_warn_not_counter_name(name: &str, pos: usize, annos: &mut Annotations) {
+    if name.is_empty()
+        || name.ends_with("_total")
+        || name.ends_with("_sum")
+        || name.ends_with("_count")
+        || name.ends_with("_bucket")
+    {
+        return;
+    }
+    annos.info_at(
+        format!(
+            "PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: {}",
+            go_quote_bytes(name.as_bytes())
+        ),
+        pos,
+    );
+}
+
 pub(crate) fn maybe_warn_not_counter(arg: &Expr, metric: &Labels, annos: &mut Annotations) {
     let name = metric.get("__name__");
     if name.is_empty()
@@ -26,13 +44,7 @@ pub(crate) fn maybe_warn_not_counter(arg: &Expr, metric: &Labels, annos: &mut An
         Expr::Subquery(_) => 0,
         _ => return,
     };
-    annos.info_at(
-        format!(
-            "PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: {}",
-            go_quote_bytes(name.as_bytes())
-        ),
-        pos,
-    );
+    maybe_warn_not_counter_name(name, pos, annos);
 }
 
 /// Exact port of Prometheus 3.17.0 `isStartTimestampReset` (`promql/functions.go:975-1005`).
@@ -504,7 +516,7 @@ pub(crate) fn extended_float_rate(
     Some(result)
 }
 
-pub(crate) fn interpolate_histograms(
+pub fn interpolate_histograms(
     h1: &FloatHistogram,
     t1: i64,
     h2: &FloatHistogram,

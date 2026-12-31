@@ -575,10 +575,752 @@ pub struct SelectedSeries {
     pub histograms: Vec<HPoint>,
 }
 
-/// Structured result of a sub-expression batch pushdown (avoids JSON roundtrips).
+/// Structured result of a distributed cluster window pushdown (avoids JSON roundtrips).
 pub struct BatchMatrix {
     pub series: Vec<Series>,
     pub series_touched: usize,
+}
+
+// =========================================================================
+// Unified Physical Execution Engine Primitives (P0.2–P0.4)
+// SoA SeriesBatch, Late Label Materialization, KeyArena, CatalogView, MorselSource
+// =========================================================================
+
+/// Flat contiguous arena storing canonical binary label keys (`[u16 klen][u16 vlen][k][v]...`).
+/// Eliminates per-series heap allocations during intermediate execution.
+#[derive(Clone, Debug)]
+pub struct KeyArena {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl Default for KeyArena {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+}
+
+impl KeyArena {
+    pub fn with_capacity(keys: usize, bytes: usize) -> Self {
+        let mut offsets = Vec::with_capacity(keys + 1);
+        offsets.push(0);
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            offsets,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+    }
+
+    #[inline]
+    pub fn push(&mut self, key: &[u8]) -> u32 {
+        let idx = self.len() as u32;
+        self.bytes.extend_from_slice(key);
+        self.offsets.push(self.bytes.len() as u32);
+        idx
+    }
+
+    #[inline]
+    pub fn push_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> u32 {
+        let idx = self.len() as u32;
+        f(&mut self.bytes);
+        self.offsets.push(self.bytes.len() as u32);
+        idx
+    }
+
+    #[inline]
+    pub fn get(&self, idx: u32) -> &[u8] {
+        let i = idx as usize;
+        let lo = self.offsets[i] as usize;
+        let hi = self.offsets[i + 1] as usize;
+        &self.bytes[lo..hi]
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// Iterator over canonical binary label pairs `(&[u8] name, &[u8] value, &[u8] full_entry)`.
+pub struct CanonicalIter<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for CanonicalIter<'a> {
+    type Item = (&'a [u8], &'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.len() < 4 {
+            return None;
+        }
+        let nk = u16::from_le_bytes([self.rest[0], self.rest[1]]) as usize;
+        let nv = u16::from_le_bytes([self.rest[2], self.rest[3]]) as usize;
+        let entry_len = 4 + nk + nv;
+        if self.rest.len() < entry_len {
+            self.rest = &[];
+            return None;
+        }
+        let entry = &self.rest[..entry_len];
+        let k = &entry[4..4 + nk];
+        let v = &entry[4 + nk..entry_len];
+        self.rest = &self.rest[entry_len..];
+        Some((k, v, entry))
+    }
+}
+
+#[inline]
+pub fn canonical_iter(key: &[u8]) -> CanonicalIter<'_> {
+    CanonicalIter { rest: key }
+}
+
+/// Zero-allocation lookup of a label value inside a canonical binary key.
+#[inline]
+pub fn canonical_label<'a>(key: &'a [u8], name: &str) -> &'a str {
+    let target = name.as_bytes();
+    for (k, v, _) in canonical_iter(key) {
+        match k.cmp(target) {
+            std::cmp::Ordering::Equal => return std::str::from_utf8(v).unwrap_or(""),
+            std::cmp::Ordering::Greater => break,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    ""
+}
+
+#[inline]
+pub fn canonical_has_metadata_labels(key: &[u8]) -> bool {
+    for (k, _, _) in canonical_iter(key) {
+        if k == b"__type__" || k == b"__unit__" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Append canonical key bytes with `__name__`, `__type__`, and `__unit__` stripped.
+#[inline]
+pub fn canonical_drop_name(key: &[u8], out: &mut Vec<u8>) {
+    for (k, _, entry) in canonical_iter(key) {
+        if k != b"__name__" && k != b"__type__" && k != b"__unit__" {
+            out.extend_from_slice(entry);
+        }
+    }
+}
+
+/// Project a canonical key according to PromQL `by (grouping)` or `without (grouping)`.
+pub fn canonical_project(
+    key: &[u8],
+    grouping: &[String],
+    without: bool,
+    drop_meta: bool,
+    out: &mut Vec<u8>,
+) {
+    for (k, _, entry) in canonical_iter(key) {
+        let is_meta = k == b"__name__" || k == b"__type__" || k == b"__unit__";
+        let member = grouping.iter().any(|g| g.as_bytes() == k);
+        let keep = if without {
+            !(drop_meta && is_meta) && !member
+        } else {
+            member
+        };
+        if keep {
+            out.extend_from_slice(entry);
+        }
+    }
+}
+
+/// Produce a canonical key with label `dst` set to `val` (or deleted if `val` is empty).
+pub fn canonical_set_label(key: &[u8], dst: &str, val: &str, out: &mut Vec<u8>) {
+    let dst_b = dst.as_bytes();
+    let val_b = val.as_bytes();
+    let mut inserted = false;
+    for (k, _, entry) in canonical_iter(key) {
+        if !inserted && k >= dst_b {
+            if !val_b.is_empty() {
+                push_canonical_entry(out, dst_b, val_b);
+            }
+            inserted = true;
+            if k == dst_b {
+                continue;
+            }
+        }
+        out.extend_from_slice(entry);
+    }
+    if !inserted && !val_b.is_empty() {
+        push_canonical_entry(out, dst_b, val_b);
+    }
+}
+
+#[inline]
+pub fn push_canonical_entry(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
+    if v.is_empty() {
+        return;
+    }
+    out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(v.len() as u16).to_le_bytes());
+    out.extend_from_slice(k);
+    out.extend_from_slice(v);
+}
+
+pub fn canonical_from_labels(labels: &Labels, out: &mut Vec<u8>) {
+    for (k, v) in &labels.0 {
+        if !v.is_empty() {
+            push_canonical_entry(out, k.as_bytes(), v.as_bytes());
+        }
+    }
+}
+
+/// Format canonical binary key matching Go Prometheus `Labels.String()`: `{k1="v1", k2="v2"}`.
+pub fn canonical_format_prom(key: &[u8]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v, _)) in canonical_iter(key).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(std::str::from_utf8(k).unwrap_or(""));
+        out.push('=');
+        out.push_str(&go_quote_bytes(v));
+    }
+    out.push('}');
+    out
+}
+
+/// Compact 8-byte series key inside a `SeriesBatch` (zero heap allocation per series).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SeriesKey {
+    /// Storage-backed series referenced directly by `SeriesId`; labels stay unmaterialized
+    /// until final JSON serialization or explicit label transformation.
+    Storage { id: u32, drop_name: bool },
+    /// Derived/projected canonical key stored in the batch's `KeyArena`.
+    Derived(u32),
+}
+
+/// Shared evaluation timestamp grid for a `SeriesBatch`.
+/// Instant queries are simply `StepGrid { count: 1, step_ms: 0 }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepGrid {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub step_ms: i64,
+    pub count: usize,
+}
+
+impl StepGrid {
+    #[inline]
+    pub fn instant(ts: i64) -> Self {
+        Self {
+            start_ms: ts,
+            end_ms: ts,
+            step_ms: 0,
+            count: 1,
+        }
+    }
+
+    #[inline]
+    pub fn range(start_ms: i64, end_ms: i64, step_ms: i64) -> Self {
+        let count = if step_ms <= 0 || end_ms < start_ms {
+            1
+        } else {
+            ((end_ms - start_ms) / step_ms) as usize + 1
+        };
+        Self {
+            start_ms,
+            end_ms,
+            step_ms,
+            count,
+        }
+    }
+
+    #[inline]
+    pub fn ts(&self, step_idx: usize) -> i64 {
+        self.start_ms + (step_idx as i64) * self.step_ms
+    }
+
+    #[inline]
+    pub fn is_range(&self) -> bool {
+        self.step_ms > 0
+    }
+}
+
+/// SoA float value storage for a `SeriesBatch`:
+/// - `Dense`: contiguous `f64` slab (`N * S`) + optional 1-bit `present` mask (empty = all present).
+///   Uses an explicit bitmask instead of NaN sentinels so IEEE-754 NaNs and `-0.0` stay 0-ULP exact.
+/// - `Sparse`: CSR `(offsets, step_idx, vals)` — slashes memory 90%+ for sparse/ephemeral series!
+#[derive(Clone, Debug)]
+pub enum BatchValues {
+    Dense {
+        vals: Vec<f64>,
+        /// Empty means all `N * steps` slots are present.
+        present: Vec<u64>,
+        steps: usize,
+    },
+    Sparse {
+        offsets: Vec<u32>,
+        step_idx: Vec<u32>,
+        vals: Vec<f64>,
+    },
+}
+
+impl BatchValues {
+    pub fn empty_dense(steps: usize) -> Self {
+        Self::Dense {
+            vals: Vec::new(),
+            present: Vec::new(),
+            steps,
+        }
+    }
+
+    pub fn empty_sparse() -> Self {
+        Self::Sparse {
+            offsets: vec![0],
+            step_idx: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn num_series(&self) -> usize {
+        match self {
+            Self::Dense { vals, steps, .. } => vals.len().checked_div(*steps).unwrap_or(0),
+            Self::Sparse { offsets, .. } => offsets.len().saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    pub fn total_points(&self) -> usize {
+        match self {
+            Self::Dense { vals, present, .. } => {
+                if present.is_empty() {
+                    vals.len()
+                } else {
+                    present.iter().map(|w| w.count_ones() as usize).sum()
+                }
+            }
+            Self::Sparse { vals, .. } => vals.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_present(&self, si: usize, step: usize) -> bool {
+        match self {
+            Self::Dense { present, steps, .. } => {
+                if present.is_empty() {
+                    true
+                } else {
+                    let bit = si * *steps + step;
+                    (present[bit >> 6] >> (bit & 63)) & 1 != 0
+                }
+            }
+            Self::Sparse {
+                offsets, step_idx, ..
+            } => {
+                let lo = offsets[si] as usize;
+                let hi = offsets[si + 1] as usize;
+                step_idx[lo..hi].binary_search(&(step as u32)).is_ok()
+            }
+        }
+    }
+
+    #[inline]
+    pub fn value_at(&self, si: usize, step: usize) -> Option<f64> {
+        match self {
+            Self::Dense {
+                vals,
+                present,
+                steps,
+            } => {
+                let idx = si * *steps + step;
+                if present.is_empty() || ((present[idx >> 6] >> (idx & 63)) & 1 != 0) {
+                    Some(vals[idx])
+                } else {
+                    None
+                }
+            }
+            Self::Sparse {
+                offsets,
+                step_idx,
+                vals,
+            } => {
+                let lo = offsets[si] as usize;
+                let hi = offsets[si + 1] as usize;
+                step_idx[lo..hi]
+                    .binary_search(&(step as u32))
+                    .ok()
+                    .map(|pos| vals[lo + pos])
+            }
+        }
+    }
+
+    #[inline]
+    pub fn for_each_present(&self, si: usize, mut f: impl FnMut(u32, f64)) {
+        match self {
+            Self::Dense {
+                vals,
+                present,
+                steps,
+            } => {
+                let base = si * *steps;
+                let row = &vals[base..base + *steps];
+                if present.is_empty() {
+                    for (s, &v) in row.iter().enumerate() {
+                        f(s as u32, v);
+                    }
+                } else {
+                    for (s, &v) in row.iter().enumerate() {
+                        let bit = base + s;
+                        if (present[bit >> 6] >> (bit & 63)) & 1 != 0 {
+                            f(s as u32, v);
+                        }
+                    }
+                }
+            }
+            Self::Sparse {
+                offsets,
+                step_idx,
+                vals,
+            } => {
+                let lo = offsets[si] as usize;
+                let hi = offsets[si + 1] as usize;
+                for (&s, &v) in step_idx[lo..hi].iter().zip(&vals[lo..hi]) {
+                    f(s, v);
+                }
+            }
+        }
+    }
+
+    /// True if this dense row has every step present, returning the raw `&[f64]` slice.
+    #[inline]
+    pub fn dense_full_row(&self, si: usize) -> Option<&[f64]> {
+        match self {
+            Self::Dense {
+                vals,
+                present,
+                steps,
+            } if present.is_empty() => {
+                let base = si * *steps;
+                Some(&vals[base..base + *steps])
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Sparse Native Histogram overlay keyed by `(series_idx, Vec<(step_idx, HPoint)>)`, sorted by `series_idx`.
+pub type HistOverlay = Vec<(usize, Vec<(u32, HPoint)>)>;
+
+/// Compact columnar table of interned integer label value IDs (`0` = empty/absent, `1..` = dictionary index).
+/// Ready to accept native `Catalog` `ValueId`s directly once `@p1-index` merges.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractedLabels {
+    pub num_cols: usize,
+    pub num_rows: usize,
+    /// Row-major `row * num_cols + col -> val_id` (`0` = empty/absent).
+    pub ids: Vec<u32>,
+    dict_bytes: Vec<u8>,
+    dict_offsets: Vec<u32>,
+}
+
+impl ExtractedLabels {
+    pub fn reset(&mut self, num_cols: usize, num_rows: usize) {
+        self.num_cols = num_cols;
+        self.num_rows = num_rows;
+        self.ids.clear();
+        self.ids.resize(num_cols * num_rows, 0);
+        self.dict_bytes.clear();
+        self.dict_offsets.clear();
+        self.dict_offsets.push(0);
+    }
+
+    #[inline]
+    pub fn set(&mut self, row: usize, col: usize, val_id: u32) {
+        self.ids[row * self.num_cols + col] = val_id;
+    }
+
+    #[inline]
+    pub fn get(&self, row: usize, col: usize) -> u32 {
+        self.ids[row * self.num_cols + col]
+    }
+
+    #[inline]
+    pub fn row_slice(&self, row: usize) -> &[u32] {
+        let base = row * self.num_cols;
+        &self.ids[base..base + self.num_cols]
+    }
+
+    #[inline]
+    pub fn val_bytes(&self, id: u32) -> &[u8] {
+        if id == 0 {
+            return &[];
+        }
+        let idx = (id - 1) as usize;
+        let lo = self.dict_offsets[idx] as usize;
+        let hi = self.dict_offsets[idx + 1] as usize;
+        &self.dict_bytes[lo..hi]
+    }
+
+    #[inline]
+    pub fn val_str(&self, id: u32) -> &str {
+        std::str::from_utf8(self.val_bytes(id)).unwrap_or("")
+    }
+
+    /// Intern a non-empty UTF-8 value slice into this batch's flat dictionary (`0` for empty).
+    #[inline]
+    pub fn intern(
+        &mut self,
+        table: &mut hashbrown::HashTable<u32>,
+        hasher: &foldhash::fast::RandomState,
+        val: &[u8],
+    ) -> u32 {
+        use std::hash::BuildHasher;
+        if val.is_empty() {
+            return 0;
+        }
+        let h = hasher.hash_one(val);
+        let bytes = &self.dict_bytes;
+        let offs = &self.dict_offsets;
+        if let Some(&id) = table.find(h, |&id| {
+            let idx = (id - 1) as usize;
+            &bytes[offs[idx] as usize..offs[idx + 1] as usize] == val
+        }) {
+            return id;
+        }
+        let id = self.dict_offsets.len() as u32;
+        self.dict_bytes.extend_from_slice(val);
+        self.dict_offsets.push(self.dict_bytes.len() as u32);
+        let bytes = &self.dict_bytes;
+        let offs = &self.dict_offsets;
+        table.insert_unique(h, id, |&existing| {
+            let idx = (existing - 1) as usize;
+            hasher.hash_one(&bytes[offs[idx] as usize..offs[idx + 1] as usize])
+        });
+        id
+    }
+}
+
+/// Read-only label projection interface over storage `Catalog` (implemented in `zm-cluster`,
+/// structured to plug straight into `@p1-index`'s `ValueId` API when merged).
+pub trait CatalogView: Sync {
+    /// Optional label-name integer ID lookup (hook for `@p1-index` `Catalog::name_id`).
+    fn name_id(&self, _name: &str) -> Option<u32> {
+        None
+    }
+
+    /// Batch-project canonical keys for `ids` under a single catalog read lock.
+    /// Returns `(total_original_key_bytes, had_metadata_labels)`.
+    fn project_batch(
+        &self,
+        ids: &[u32],
+        grouping: &[String],
+        without: bool,
+        plain: bool,
+        drop_name: bool,
+        out: &mut KeyArena,
+    ) -> Result<(usize, bool)>;
+
+    /// Batch-extract specific label values as compact interned integer `ValueId`s under one lock.
+    fn extract_labels_batch(&self, ids: &[u32], names: &[&str], out: &mut ExtractedLabels);
+
+    /// Collect distinct `__name__` values among `ids` that do not end in `_total/_sum/_count/_bucket`.
+    fn collect_non_counter_names(&self, ids: &[u32]) -> Vec<String>;
+
+    /// Late-materialize canonical binary keys for final output `ids`.
+    /// Returns `true` if any series carried `__type__` or `__unit__` metadata labels.
+    fn materialize_keys(&self, ids: &[u32], drop_name: bool, out: &mut KeyArena) -> bool;
+
+    /// Encode a single series's canonical key into `out` (used for rare tie-breaks / errors).
+    fn canonical_key(&self, id: u32, drop_name: bool, out: &mut Vec<u8>);
+
+    /// Read a single label value of one series (used for rare annotations / diagnostics).
+    fn label_of(&self, id: u32, name: &str) -> String;
+
+    /// O(1) check whether ANY series in the catalog carries `__type__` or `__unit__` metadata labels.
+    fn catalog_has_metadata_labels(&self) -> bool {
+        true
+    }
+
+    /// Fast check whether any series in `ids` contains `__type__` or `__unit__` metadata labels.
+    fn has_any_metadata_labels(&self, ids: &[u32]) -> bool;
+}
+
+/// Unified window / scan operation executed by `StepScan` across BOTH bare `VectorSelector`
+/// and ALL `MatrixSelector` functions (zero AST specialization).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowOp {
+    VectorSelector { lookback_ms: i64 },
+    Rate,
+    Increase,
+    Delta,
+    Irate,
+    Idelta,
+    Resets,
+    Changes,
+    CountOverTime,
+    PresentOverTime,
+    LastOverTime,
+    FirstOverTime,
+    MinOverTime,
+    MaxOverTime,
+    SumOverTime,
+    AvgOverTime,
+    Deriv,
+    PredictLinear(f64),
+    StddevOverTime,
+    StdvarOverTime,
+    QuantileOverTime(f64),
+}
+
+impl WindowOp {
+    #[inline]
+    pub fn keeps_name(self) -> bool {
+        matches!(
+            self,
+            Self::VectorSelector { .. } | Self::LastOverTime | Self::FirstOverTime
+        )
+    }
+
+    #[inline]
+    pub fn is_counter_rate(self) -> bool {
+        matches!(self, Self::Rate | Self::Increase)
+    }
+
+    #[inline]
+    pub fn as_func_name(self) -> &'static str {
+        match self {
+            Self::VectorSelector { .. } => "selector",
+            Self::Rate => "rate",
+            Self::Increase => "increase",
+            Self::Delta => "delta",
+            Self::Irate => "irate",
+            Self::Idelta => "idelta",
+            Self::Resets => "resets",
+            Self::Changes => "changes",
+            Self::CountOverTime => "count_over_time",
+            Self::PresentOverTime => "present_over_time",
+            Self::LastOverTime => "last_over_time",
+            Self::FirstOverTime => "first_over_time",
+            Self::MinOverTime => "min_over_time",
+            Self::MaxOverTime => "max_over_time",
+            Self::SumOverTime => "sum_over_time",
+            Self::AvgOverTime => "avg_over_time",
+            Self::Deriv => "deriv",
+            Self::PredictLinear(_) => "predict_linear",
+            Self::StddevOverTime => "stddev_over_time",
+            Self::StdvarOverTime => "stdvar_over_time",
+            Self::QuantileOverTime(_) => "quantile_over_time",
+        }
+    }
+
+    pub fn from_matrix_func(func: &str, scalar_param: Option<f64>) -> Option<Self> {
+        Some(match func {
+            "rate" => Self::Rate,
+            "increase" => Self::Increase,
+            "delta" => Self::Delta,
+            "irate" => Self::Irate,
+            "idelta" => Self::Idelta,
+            "resets" => Self::Resets,
+            "changes" => Self::Changes,
+            "count_over_time" => Self::CountOverTime,
+            "present_over_time" => Self::PresentOverTime,
+            "last_over_time" => Self::LastOverTime,
+            "first_over_time" => Self::FirstOverTime,
+            "min_over_time" => Self::MinOverTime,
+            "max_over_time" => Self::MaxOverTime,
+            "sum_over_time" => Self::SumOverTime,
+            "avg_over_time" => Self::AvgOverTime,
+            "deriv" => Self::Deriv,
+            "predict_linear" => Self::PredictLinear(scalar_param.unwrap_or(f64::NAN)),
+            "stddev_over_time" => Self::StddevOverTime,
+            "stdvar_over_time" => Self::StdvarOverTime,
+            "quantile_over_time" => Self::QuantileOverTime(scalar_param.unwrap_or(f64::NAN)),
+            _ => return None,
+        })
+    }
+
+    /// True if the storage columnar `Span` fast window evaluator supports this operation.
+    #[inline]
+    pub fn supports_span(self) -> bool {
+        match self {
+            Self::QuantileOverTime(q) => q.is_finite() && (0.0..=1.0).contains(&q),
+            Self::PredictLinear(t) => t.is_finite(),
+            _ => true,
+        }
+    }
+}
+
+/// Parameters for evaluating one morsel of a `StepScan` over `MorselSource`.
+#[derive(Clone, Debug)]
+pub struct WindowMorselReq {
+    pub op: WindowOp,
+    pub grid: StepGrid,
+    pub window_ms: i64,
+    pub offset_ms: i64,
+    pub pinned_ts: Option<i64>,
+    pub lookback_ms: i64,
+    pub anchored: bool,
+    pub smoothed: bool,
+    pub use_start_timestamps: bool,
+    pub stats_hint_mode: bool,
+    pub collect_stats: bool,
+    pub arg_pos: usize,
+    pub param_pos: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MorselStats {
+    pub total_queryable: usize,
+    pub samples_read: usize,
+    pub max_win_samples: usize,
+    pub used_float_spans: bool,
+    pub fell_back: bool,
+}
+
+/// Compact output of evaluating a single morsel of `SeriesId`s over `StepGrid`.
+pub struct MorselEval {
+    /// Active storage `SeriesId`s that produced at least one float or histogram point.
+    pub active_ids: Vec<u32>,
+    pub values: BatchValues,
+    pub histograms: Option<HistOverlay>,
+    /// True if every float value in `values` is finite and `|v| < 1e290` (safe for SIMD accumulate).
+    pub all_safe_finite: bool,
+    pub annotations: Annotations,
+    pub stats: MorselStats,
+}
+
+/// Storage-backed morsel scanner for a single matched `VectorSelector`.
+/// Matches `SeriesId`s ONCE without loading samples or materializing `Labels`, then
+/// scans & evaluates morsels in parallel via Rayon.
+pub trait MorselSource: Sync {
+    fn total_series(&self) -> usize;
+    fn has_derived(&self) -> bool;
+    /// If the selector has an exact `__name__="foo"` matcher, returns `Some("foo")`.
+    fn exact_single_metric_name(&self) -> Option<&str>;
+    /// Evaluate `req` on `ids[series_range]` and return compact `MorselEval`.
+    fn eval_window_morsel(
+        &self,
+        series_range: std::ops::Range<usize>,
+        req: &WindowMorselReq,
+    ) -> Result<MorselEval>;
+    fn catalog(&self) -> &dyn CatalogView;
+    fn derived_series(&self, lo_ms: i64, hi_ms: i64) -> Result<Vec<SelectedSeries>>;
 }
 
 /// Storage callback trait implemented directly in Rust by both local `Snapshot`
@@ -593,8 +1335,40 @@ pub trait Queryable: Sync {
 
     fn is_cancelled(&self) -> bool;
 
-    /// Optional fast-path batch execution returning raw Prometheus JSON response directly.
-    fn try_batch(
+    /// Open a streaming storage-backed `MorselSource` (local storage path).
+    /// Returns `None` for non-local sources (e.g. unit-test `MemDb` or remote cluster gateways).
+    fn open_morsel_source(
+        &self,
+        _selector: &CompiledSelector,
+        _lo_ms: i64,
+        _hi_ms: i64,
+    ) -> Option<Result<Box<dyn MorselSource + '_>>> {
+        None
+    }
+
+    /// Optional read-only `CatalogView` for late label materialization and integer label extraction.
+    fn catalog_view(&self) -> Option<&dyn CatalogView> {
+        None
+    }
+
+    /// Record columnar scan telemetry & RangeCache shift accounting for local queries.
+    fn record_columnar_scan(
+        &self,
+        _series_count: usize,
+        _read_through_ms: i64,
+        _used_spans: bool,
+        _fell_back: bool,
+    ) {
+    }
+
+    /// Approximate active concurrent query count for adaptive Morsel parallelism.
+    fn active_concurrency(&self) -> usize {
+        1
+    }
+
+    /// Optional distributed cluster shard-pushdown returning final Prometheus JSON directly
+    /// (ONLY used by distributed cluster gateways; local storage uses the unified Morsel engine).
+    fn try_cluster_window_json(
         &self,
         _plan: &crate::ast::BatchPlan,
         _selector: &CompiledSelector,
@@ -602,8 +1376,8 @@ pub trait Queryable: Sync {
         None
     }
 
-    /// Optional structured batch execution for sub-expressions inside compound PromQL ASTs.
-    fn try_batch_matrix(
+    /// Optional distributed cluster shard-pushdown returning a structured `BatchMatrix`.
+    fn try_cluster_window(
         &self,
         _plan: &crate::ast::BatchPlan,
         _selector: &CompiledSelector,

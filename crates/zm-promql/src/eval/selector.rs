@@ -4,12 +4,8 @@ use crate::{
     ast::{MatrixSelector, VectorSelector},
     functions::{interpolate_histograms, pick_or_interpolate_left, pick_or_interpolate_right},
     histogram::CounterResetHint,
-    value::{
-        EvalValue, FPoint, HPoint, Labels, Sample, SampleValue, Series, go_quote_bytes,
-        is_stale_nan,
-    },
+    value::{EvalValue, FPoint, HPoint, Sample, SampleValue, Series, go_quote_bytes, is_stale_nan},
 };
-use hashbrown::HashMap;
 
 /// Compute `[lo, hi)` slice bounds for a sorted point slice under standard `(range_start, eval_ts]`,
 /// `anchored`, or `smoothed` modifiers, enforcing both `anchor_min = range_start - lookback_ms`
@@ -45,79 +41,6 @@ pub(super) fn matrix_window_bounds<T>(
         let last = slice.partition_point(|p| ts_of(p) <= eval_ts);
         (first, last)
     }
-}
-
-/// Exact port of Prometheus 3.17.0 `mergeSeriesWithSameLabelset` (`promql/engine.go:5266-5338`).
-/// Merges series in a range matrix sharing the same labelset across non-overlapping timestamps,
-/// and returns an error only if two samples for the same labelset share a timestamp.
-pub(super) fn merge_matrix_same_labelset(mat: Vec<Series>) -> Result<Vec<Series>, EvalError> {
-    if mat.len() <= 1 {
-        return Ok(mat);
-    }
-    let mut has_dup = false;
-    {
-        let mut seen: HashMap<&Labels, ()> = HashMap::with_capacity(mat.len());
-        for s in &mat {
-            if seen.insert(&s.metric, ()).is_some() {
-                has_dup = true;
-                break;
-            }
-        }
-    }
-    if !has_dup {
-        return Ok(mat);
-    }
-
-    let mut groups: HashMap<Labels, usize> = HashMap::with_capacity(mat.len());
-    let mut merged: Vec<Series> = Vec::with_capacity(mat.len());
-    let mut touched: Vec<bool> = Vec::with_capacity(mat.len());
-    for s in mat {
-        if let Some(&idx) = groups.get(&s.metric) {
-            merged[idx].floats.extend(s.floats);
-            merged[idx].histograms.extend(s.histograms);
-            touched[idx] = true;
-        } else {
-            let idx = merged.len();
-            groups.insert(s.metric.clone(), idx);
-            merged.push(s);
-            touched.push(false);
-        }
-    }
-
-    for (idx, s) in merged.iter_mut().enumerate() {
-        if !touched[idx] {
-            continue;
-        }
-        s.floats.sort_by_key(|p| p.ts);
-        s.histograms.sort_by_key(|p| p.ts);
-        for w in s.floats.windows(2) {
-            if w[0].ts == w[1].ts {
-                return Err(EvalError::Execution(
-                    "vector cannot contain metrics with the same labelset".into(),
-                ));
-            }
-        }
-        for w in s.histograms.windows(2) {
-            if w[0].ts == w[1].ts {
-                return Err(EvalError::Execution(
-                    "vector cannot contain metrics with the same labelset".into(),
-                ));
-            }
-        }
-        let (mut fi, mut hi) = (0usize, 0usize);
-        while fi < s.floats.len() && hi < s.histograms.len() {
-            match s.floats[fi].ts.cmp(&s.histograms[hi].ts) {
-                std::cmp::Ordering::Equal => {
-                    return Err(EvalError::Execution(
-                        "vector cannot contain metrics with the same labelset".into(),
-                    ));
-                }
-                std::cmp::Ordering::Less => fi += 1,
-                std::cmp::Ordering::Greater => hi += 1,
-            }
-        }
-    }
-    Ok(merged)
 }
 
 /// Extend a top-level `MatrixSelector` with `anchored` or `smoothed` modifier for instant queries.

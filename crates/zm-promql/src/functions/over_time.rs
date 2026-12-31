@@ -1,51 +1,15 @@
 //! `*_over_time`, `deriv`, `predict_linear`, and zero-copy borrowed pure-float range kernels.
-use super::rate::{
-    extended_float_rate, is_st_reset, maybe_warn_not_counter, pick_first_float_index,
-    standard_float_rate,
-};
+use super::rate::{extended_float_rate, is_st_reset, pick_first_float_index, standard_float_rate};
 use crate::{
     aggregators::{calc_quantile, kahan_add},
-    ast::Expr,
-    value::{
-        Annotations, FPoint, Labels, Sample, SampleValue, Series, format_go_g, go_quote_bytes,
-    },
+    value::{Annotations, FPoint, Sample, SampleValue, Series, format_go_g, go_quote_bytes},
 };
 use hashbrown::HashMap;
 
 /// Reusable per-series scratch buffers for zero-allocation borrowed range evaluation.
 #[derive(Default)]
-pub(crate) struct BorrowedRangeScratch {
+pub struct BorrowedRangeScratch {
     vals: Vec<f64>,
-}
-
-pub(crate) fn can_eval_range_float_borrowed(func: &str) -> bool {
-    matches!(
-        func,
-        "deriv"
-            | "predict_linear"
-            | "stddev_over_time"
-            | "stdvar_over_time"
-            | "sum_over_time"
-            | "avg_over_time"
-            | "min_over_time"
-            | "max_over_time"
-            | "count_over_time"
-            | "present_over_time"
-            | "last_over_time"
-            | "first_over_time"
-            | "quantile_over_time"
-            | "rate"
-            | "increase"
-            | "delta"
-            | "irate"
-            | "idelta"
-            | "resets"
-            | "changes"
-    )
-}
-
-pub(crate) fn range_func_keeps_name(func: &str) -> bool {
-    matches!(func, "last_over_time" | "first_over_time")
 }
 
 /// Shared linear regression kernel matching Prometheus `linearRegression` (`promql/functions.go:2275`).
@@ -500,15 +464,15 @@ pub(crate) fn eval_quantile_over_time(
     out
 }
 
-/// Zero-copy, zero-label-clone range function evaluation over a borrowed pure-float window `&[FPoint]`.
-/// Shares the exact same numerical kernels and annotation logic as the general matrix path.
+/// Zero-copy, zero-label window evaluation for `WindowOp` over a borrowed pure-float slice `&[FPoint]`.
+/// Single source of truth shared by both local `MorselSource` detailed fallback and `zm-promql` `StepScan`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_range_float_borrowed(
-    func: &str,
+pub fn eval_window_float_slice(
+    op: crate::value::WindowOp,
     floats: &[FPoint],
-    metric: &Labels,
-    raw_matrix_arg: &Expr,
-    scalar_arg: Option<(f64, usize)>,
+    metric_name: &str,
+    arg_pos: usize,
+    param_pos: usize,
     ts: i64,
     range_start: i64,
     range_end: i64,
@@ -520,55 +484,56 @@ pub(crate) fn eval_range_float_borrowed(
     scratch: &mut BorrowedRangeScratch,
     annos: &mut Annotations,
 ) -> Option<f64> {
+    use crate::value::WindowOp;
     if floats.is_empty() {
         return None;
     }
-    match func {
-        "count_over_time" => Some(floats.len() as f64),
-        "present_over_time" => Some(1.0),
-        "last_over_time" => Some(floats.last().unwrap().val),
-        "first_over_time" => Some(floats[0].val),
-        "deriv" => {
+    match op {
+        WindowOp::VectorSelector { .. } => Some(floats.last().unwrap().val),
+        WindowOp::CountOverTime => Some(floats.len() as f64),
+        WindowOp::PresentOverTime => Some(1.0),
+        WindowOp::LastOverTime => Some(floats.last().unwrap().val),
+        WindowOp::FirstOverTime => Some(floats[0].val),
+        WindowOp::Deriv => {
             if floats.len() < 2 {
                 return None;
             }
             Some(linear_regression_floats(floats, floats[0].ts).0)
         }
-        "predict_linear" => {
+        WindowOp::PredictLinear(t) => {
             if floats.len() < 2 {
                 return None;
             }
-            let t = scalar_arg.map_or(f64::NAN, |(v, _)| v);
             let (slope, intercept) = linear_regression_floats(floats, ts);
             Some(slope * t + intercept)
         }
-        "stddev_over_time" | "stdvar_over_time" => Some(stddev_var_over_time_floats(
+        WindowOp::StddevOverTime | WindowOp::StdvarOverTime => Some(stddev_var_over_time_floats(
             floats,
-            func == "stddev_over_time",
+            op == WindowOp::StddevOverTime,
         )),
-        "min_over_time" | "max_over_time" => {
-            Some(min_max_over_time_floats(floats, func == "max_over_time"))
-        }
-        "sum_over_time" => Some(sum_over_time_floats(floats)),
-        "avg_over_time" => Some(avg_over_time_floats(floats)),
-        "quantile_over_time" => {
-            let (q, q_pos) = scalar_arg.unwrap_or((f64::NAN, 0));
+        WindowOp::MinOverTime | WindowOp::MaxOverTime => Some(min_max_over_time_floats(
+            floats,
+            op == WindowOp::MaxOverTime,
+        )),
+        WindowOp::SumOverTime => Some(sum_over_time_floats(floats)),
+        WindowOp::AvgOverTime => Some(avg_over_time_floats(floats)),
+        WindowOp::QuantileOverTime(q) => {
             if q.is_nan() || !(0.0..=1.0).contains(&q) {
                 annos.warn_at(
                     format!(
                         "PromQL warning: quantile value should be between 0 and 1, got {}",
                         format_go_g(q)
                     ),
-                    q_pos,
+                    param_pos,
                 );
             }
             scratch.vals.clear();
             scratch.vals.extend(floats.iter().map(|p| p.val));
             Some(calc_quantile(q, &mut scratch.vals))
         }
-        "rate" | "increase" | "delta" => {
-            let is_counter = func != "delta";
-            let is_rate = func == "rate";
+        WindowOp::Rate | WindowOp::Increase | WindowOp::Delta => {
+            let is_counter = op != WindowOp::Delta;
+            let is_rate = op == WindowOp::Rate;
             let val = if anchored || smoothed {
                 extended_float_rate(
                     floats,
@@ -583,8 +548,8 @@ pub(crate) fn eval_range_float_borrowed(
             } else {
                 standard_float_rate(
                     floats,
-                    metric.get("__name__"),
-                    raw_matrix_arg.pos(),
+                    metric_name,
+                    arg_pos,
                     range_start,
                     range_end,
                     is_counter,
@@ -595,11 +560,11 @@ pub(crate) fn eval_range_float_borrowed(
             };
             if val.is_some() && is_counter && !*warned_counter {
                 *warned_counter = true;
-                maybe_warn_not_counter(raw_matrix_arg, metric, annos);
+                super::rate::maybe_warn_not_counter_name(metric_name, arg_pos, annos);
             }
             val
         }
-        "irate" | "idelta" => {
+        WindowOp::Irate | WindowOp::Idelta => {
             if floats.len() < 2 {
                 return None;
             }
@@ -609,7 +574,7 @@ pub(crate) fn eval_range_float_borrowed(
             if sampled_interval == 0 {
                 return None;
             }
-            let is_rate = func == "irate";
+            let is_rate = op == WindowOp::Irate;
             let mut v = if is_rate
                 && (last.val < prev.val
                     || (use_st && is_st_reset(prev.st, prev.ts, last.st, last.ts)))
@@ -624,7 +589,7 @@ pub(crate) fn eval_range_float_borrowed(
             }
             Some(v)
         }
-        "resets" => {
+        WindowOp::Resets => {
             let start_i = pick_first_float_index(floats, range_start, lookback_ms, anchored)?;
             let slice = &floats[start_i..];
             let mut resets = 0u64;
@@ -638,7 +603,7 @@ pub(crate) fn eval_range_float_borrowed(
             }
             Some(resets as f64)
         }
-        "changes" => {
+        WindowOp::Changes => {
             let start_i = pick_first_float_index(floats, range_start, lookback_ms, anchored)?;
             let slice = &floats[start_i..];
             let mut changes = 0u64;
@@ -652,6 +617,5 @@ pub(crate) fn eval_range_float_borrowed(
             }
             Some(changes as f64)
         }
-        _ => None,
     }
 }

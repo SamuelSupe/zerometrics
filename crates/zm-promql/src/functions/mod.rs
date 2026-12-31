@@ -4,13 +4,12 @@ mod histogram;
 mod over_time;
 mod rate;
 
-pub(crate) use over_time::{
-    BorrowedRangeScratch, avg_over_time_floats, can_eval_range_float_borrowed,
-    eval_range_float_borrowed, range_func_keeps_name, stddev_var_over_time_floats,
-    sum_over_time_floats,
-};
+pub(crate) use histogram::parse_le;
+pub use over_time::{BorrowedRangeScratch, eval_window_float_slice};
+pub use rate::interpolate_histograms as interpolate_histograms_pub;
 pub(crate) use rate::{
-    interpolate_histograms, pick_or_interpolate_left, pick_or_interpolate_right,
+    interpolate_histograms, maybe_warn_not_counter_name, pick_or_interpolate_left,
+    pick_or_interpolate_right,
 };
 
 use crate::{
@@ -76,7 +75,7 @@ pub(crate) fn as_str(arg: FuncArg) -> String {
     }
 }
 
-fn raw_string_bytes(expr: Option<&Expr>) -> Option<&[u8]> {
+pub(crate) fn raw_string_bytes(expr: Option<&Expr>) -> Option<&[u8]> {
     let mut e = expr?;
     while let Expr::Paren(inner, _) = e {
         e = inner;
@@ -87,7 +86,7 @@ fn raw_string_bytes(expr: Option<&Expr>) -> Option<&[u8]> {
     }
 }
 
-fn is_valid_utf8_label_name(s: &str, raw: Option<&[u8]>) -> bool {
+pub(crate) fn is_valid_utf8_label_name(s: &str, raw: Option<&[u8]>) -> bool {
     if s.is_empty() {
         return false;
     }
@@ -99,7 +98,7 @@ fn is_valid_utf8_label_name(s: &str, raw: Option<&[u8]>) -> bool {
 
 /// Go `math.Max` semantics: `+Inf` wins over `NaN`; `NaN` propagates; `+0.0` wins over `-0.0`.
 #[inline]
-fn go_max(x: f64, y: f64) -> f64 {
+pub(crate) fn go_max(x: f64, y: f64) -> f64 {
     if (x.is_infinite() && x.is_sign_positive()) || (y.is_infinite() && y.is_sign_positive()) {
         return f64::INFINITY;
     }
@@ -114,7 +113,7 @@ fn go_max(x: f64, y: f64) -> f64 {
 
 /// Go `math.Min` semantics: `-Inf` wins over `NaN`; `NaN` propagates; `-0.0` wins over `+0.0`.
 #[inline]
-fn go_min(x: f64, y: f64) -> f64 {
+pub(crate) fn go_min(x: f64, y: f64) -> f64 {
     if (x.is_infinite() && x.is_sign_negative()) || (y.is_infinite() && y.is_sign_negative()) {
         return f64::NEG_INFINITY;
     }
@@ -726,7 +725,7 @@ fn eval_calendar(name: &str, arg: Option<FuncArg>, ts: i64) -> Result<FuncOut> {
     }
 }
 
-fn calendar_field_from_unix_secs(name: &str, secs: i64) -> f64 {
+pub(crate) fn calendar_field_from_unix_secs(name: &str, secs: i64) -> f64 {
     // Go `time.Unix(math.MinInt64, 0)` wraps `uint64(sec) + unixToInternal + internalToAbsolute`
     // to 1 second past `math.MaxInt64` (292277026596-12-04 15:30:08 UTC).
     let secs_i128 = if secs == i64::MIN {
@@ -786,7 +785,7 @@ fn civil_from_days(days: i128) -> (i128, u32, u32) {
 
 /// Matches Prometheus `createLabelsForAbsentFunction` (including outer paren stripping
 /// from `PreprocessExpr` and exact `has` map semantics).
-fn absent_labels(expr: Option<&Expr>) -> Labels {
+pub(crate) fn absent_labels(expr: Option<&Expr>) -> Labels {
     let Some(mut e) = expr else {
         return Labels::empty();
     };
@@ -815,7 +814,7 @@ fn absent_labels(expr: Option<&Expr>) -> Labels {
     labels
 }
 
-fn expand_go_replacement(template: &str, caps: &regex::Captures<'_>) -> String {
+pub(crate) fn expand_go_replacement(template: &str, caps: &regex::Captures<'_>) -> String {
     let mut out = String::new();
     let bytes = template.as_bytes();
     let mut i = 0;

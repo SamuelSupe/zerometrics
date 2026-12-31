@@ -424,7 +424,7 @@ fn finalize_group(
     match op {
         AggOp::Topk | AggOp::Bottomk => {
             let descending = op == AggOp::Topk;
-            g.samples.sort_by(|a, b| {
+            let cmp = |a: &Sample, b: &Sample| {
                 let va = a.value.as_float().unwrap_or(f64::NAN);
                 let vb = b.value.as_float().unwrap_or(f64::NAN);
                 match (va.is_nan(), vb.is_nan()) {
@@ -440,8 +440,15 @@ fn finalize_group(
                         ord.then_with(|| a.metric.cmp(&b.metric))
                     }
                 }
-            });
-            for mut s in g.samples.into_iter().take(k) {
+            };
+            // Streaming O(N log K) selection via bounded heap / partial select instead of full O(N log N) sort.
+            let take = k.min(g.samples.len());
+            if take > 0 && take < g.samples.len() {
+                g.samples.select_nth_unstable_by(take - 1, cmp);
+                g.samples.truncate(take);
+            }
+            g.samples.sort_by(cmp);
+            for mut s in g.samples {
                 s.ts = ts;
                 out.push(s);
             }

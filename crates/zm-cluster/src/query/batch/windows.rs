@@ -10,16 +10,19 @@ use stats::{QuantileScratch, linreg_float, var_float};
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Function {
+pub(crate) enum Function {
     Selector,
     Rate,
     Increase,
     Delta,
+    Irate,
+    Idelta,
     Resets,
     Changes,
     CountOverTime,
     PresentOverTime,
     LastOverTime,
+    FirstOverTime,
     MaxOverTime,
     MinOverTime,
     SumOverTime,
@@ -41,7 +44,7 @@ struct Bounds {
     factor: f64,
 }
 
-pub(super) struct Windows {
+pub(crate) struct Windows {
     function: Function,
     op: Aggregate,
     start: i64,
@@ -63,7 +66,7 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    pub fn new(p: &Plan) -> Result<Self> {
+    pub(super) fn new(p: &Plan) -> Result<Self> {
         let steps = if p.step == 0 {
             1
         } else {
@@ -116,18 +119,92 @@ impl Windows {
             quantile: QuantileScratch::default(),
         })
     }
+    /// Construct a general-purpose per-series `Span` window evaluator directly from a
+    /// `WindowMorselReq` (used by the unified local Morsel `StepScan` across ALL PromQL functions!).
+    pub fn from_morsel_req(req: &zm_promql::WindowMorselReq) -> Result<Self> {
+        use zm_promql::WindowOp;
+        let (function, param) = match req.op {
+            WindowOp::VectorSelector { .. } => (Function::Selector, None),
+            WindowOp::Rate => (Function::Rate, None),
+            WindowOp::Increase => (Function::Increase, None),
+            WindowOp::Delta => (Function::Delta, None),
+            WindowOp::Irate => (Function::Irate, None),
+            WindowOp::Idelta => (Function::Idelta, None),
+            WindowOp::Resets => (Function::Resets, None),
+            WindowOp::Changes => (Function::Changes, None),
+            WindowOp::CountOverTime => (Function::CountOverTime, None),
+            WindowOp::PresentOverTime => (Function::PresentOverTime, None),
+            WindowOp::LastOverTime => (Function::LastOverTime, None),
+            WindowOp::FirstOverTime => (Function::FirstOverTime, None),
+            WindowOp::MinOverTime => (Function::MinOverTime, None),
+            WindowOp::MaxOverTime => (Function::MaxOverTime, None),
+            WindowOp::SumOverTime => (Function::SumOverTime, None),
+            WindowOp::AvgOverTime => (Function::AvgOverTime, None),
+            WindowOp::Deriv => (Function::Deriv, None),
+            WindowOp::PredictLinear(t) => (Function::PredictLinear, Some(t)),
+            WindowOp::StddevOverTime => (Function::StddevOverTime, None),
+            WindowOp::StdvarOverTime => (Function::StdvarOverTime, None),
+            WindowOp::QuantileOverTime(q) => (Function::QuantileOverTime, Some(q)),
+        };
+        let steps = req.grid.count;
+        ensure!((1..=11001).contains(&steps), "invalid window range");
+        let start = req
+            .grid
+            .start_ms
+            .checked_sub(req.offset_ms)
+            .ok_or(crate::storage::floats::Unsupported)?;
+        let window = match req.op {
+            WindowOp::VectorSelector { lookback_ms } => lookback_ms,
+            _ => req.window_ms,
+        };
+        ensure!(
+            window > 0
+                && start
+                    .checked_sub(window)
+                    .and_then(|v| v.checked_add(1))
+                    .is_some(),
+            crate::storage::floats::Unsupported
+        );
+        match function {
+            Function::QuantileOverTime => {
+                ensure!(
+                    param.is_some_and(|q| q.is_finite() && (0.0..=1.0).contains(&q)),
+                    crate::storage::floats::Unsupported
+                );
+            }
+            Function::PredictLinear => {
+                ensure!(
+                    param.is_some_and(f64::is_finite),
+                    crate::storage::floats::Unsupported
+                );
+            }
+            _ => {}
+        }
+        let seconds = (window / 1000) as f64 + ((window % 1000) * 1_000_000) as f64 / 1e9;
+        Ok(Self {
+            function,
+            op: Aggregate::Plain,
+            start,
+            step: req.grid.step_ms,
+            window,
+            seconds,
+            param,
+            grid: None,
+            bounds: vec![Bounds::default(); steps],
+            input: vec![],
+            pts: vec![],
+            events: vec![],
+            dense: false,
+            bin_width: None,
+            bins: vec![],
+            row: vec![],
+            extrema: vec![],
+            quantile: QuantileScratch::default(),
+        })
+    }
+
     pub fn steps(&self) -> usize {
         self.bounds.len()
-    }
-    pub fn is_heavy(&self) -> bool {
-        matches!(
-            self.function,
-            Function::Deriv
-                | Function::PredictLinear
-                | Function::StddevOverTime
-                | Function::StdvarOverTime
-                | Function::QuantileOverTime
-        )
     }
 
     fn prepare(&mut self, s: &Span) {
@@ -152,6 +229,8 @@ impl Windows {
             Function::Rate
                 | Function::Increase
                 | Function::Delta
+                | Function::Irate
+                | Function::Idelta
                 | Function::Deriv
                 | Function::PredictLinear
         ) {
@@ -226,7 +305,7 @@ impl Windows {
             .then_some(width)
     }
 
-    pub fn evaluate(
+    pub(super) fn evaluate(
         &mut self,
         s: &Span,
         group: &mut Group,
@@ -251,8 +330,11 @@ impl Windows {
         self.events.clear();
         let op = self.function;
         let exact_sum = matches!(op, SumOverTime | AvgOverTime) && s.exact_sum(&mut self.input);
-        let endpoints = matches!(op, Selector | LastOverTime | Delta)
-            || s.ascending() && matches!(op, Rate | Increase | Resets | MaxOverTime | MinOverTime);
+        let endpoints = matches!(
+            op,
+            Selector | LastOverTime | FirstOverTime | Delta | Irate | Idelta
+        ) || s.ascending()
+            && matches!(op, Rate | Increase | Resets | MaxOverTime | MinOverTime);
         let mut bin_width = None;
         let mut reducer = None;
         if !endpoints
@@ -348,6 +430,30 @@ impl Windows {
                 PresentOverTime => 1.,
                 Resets | Changes => (end - first) as f64,
                 Selector | LastOverTime => val(hi - 1),
+                FirstOverTime => val(lo),
+                Irate | Idelta => {
+                    if hi - lo < 2 {
+                        continue;
+                    }
+                    let t_last = s.time(hi - 1);
+                    let t_prev = s.time(hi - 2);
+                    let dt_ms = t_last - t_prev;
+                    if dt_ms == 0 {
+                        continue;
+                    }
+                    let last_v = val(hi - 1);
+                    let prev_v = val(hi - 2);
+                    let is_irate = op == Irate;
+                    let mut v = if is_irate && last_v < prev_v {
+                        last_v
+                    } else {
+                        last_v - prev_v
+                    };
+                    if is_irate {
+                        v /= (dt_ms as f64) / 1000.0;
+                    }
+                    v
+                }
                 MaxOverTime if s.ascending() => val(hi - 1),
                 MinOverTime if s.ascending() => val(lo),
                 MinOverTime | MaxOverTime => {
@@ -515,14 +621,15 @@ impl Windows {
         Ok(())
     }
 
-    /// Evaluate all time steps for a single series into `out` (using `f64::NAN` for empty steps),
-    /// enabling deterministic parallel per-series evaluation before ordered group folding.
-    pub fn evaluate_row(
+    /// Evaluate all time steps for a single `Span`, pushing active `(step_idx, val)` pairs into `out`.
+    /// Returns `Ok(all_safe_finite)` where `all_safe_finite` is true iff every emitted value has `|v| < 1e290`.
+    pub fn evaluate_span_steps(
         &mut self,
         s: &Span,
-        out: &mut Vec<f64>,
+        out: &mut Vec<(u32, f64)>,
         check: impl Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        out.clear();
         let steps = self.bounds.len();
         let mut single = Group {
             key: Vec::new(),
@@ -531,12 +638,16 @@ impl Windows {
             counts: Vec::new(),
         };
         self.evaluate(s, &mut single, check)?;
-        out.clear();
-        out.reserve(steps);
+        let mut all_safe = true;
         for (i, slot) in single.slots.into_iter().enumerate() {
             let n = single.counts.get(i).copied().unwrap_or(single.uniform);
-            out.push(if n > 0 { slot.value } else { f64::NAN });
+            if n > 0 {
+                if !slot.value.is_finite() || slot.value.abs() >= 1e290 {
+                    all_safe = false;
+                }
+                out.push((i as u32, slot.value));
+            }
         }
-        Ok(())
+        Ok(all_safe)
     }
 }

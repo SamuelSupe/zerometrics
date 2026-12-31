@@ -1470,8 +1470,10 @@ pub fn can_slide(expr: &Expr, step_ms: i64) -> bool {
         && !vs.smoothed
 }
 
-/// Matches `promql/batch.go:batchQuery` plan extraction.
-pub fn extract_batch_plan(
+/// Build a `BatchPlan` wire payload ONLY for distributed cluster `Scan::Window` RPC pushdown
+/// (`Source::Cluster` gateway -> storage shard replicas). Never invoked on local storage, which
+/// executes every PromQL expression through the unified general-purpose physical engine.
+pub(crate) fn cluster_window_plan(
     expr: &Expr,
     start_ms: i64,
     end_ms: i64,

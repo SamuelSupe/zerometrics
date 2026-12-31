@@ -23,6 +23,7 @@ pub(crate) use batch::check_window_sample_budget;
 pub use batch::{WindowCache, combine_partial, plan_partial_fold_eligible, window_bounds};
 mod cache;
 pub mod distributed;
+mod morsel;
 pub mod remote;
 #[cfg(test)]
 mod rollup_tests;
@@ -115,12 +116,21 @@ impl Source {
 struct Context {
     profile: Arc<Profile>,
     snapshot: Source,
+    local_catalog: Option<morsel::LocalCatalogView>,
     until: Instant,
     cancelled: Arc<AtomicBool>,
     selections: AtomicUsize,
     bytes: AtomicUsize,
     plain_series: AtomicUsize,
     read_through: AtomicI64,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Source::Local(s) = &self.snapshot {
+            s.query_stats().active_batch.fetch_sub(1, Relaxed);
+        }
+    }
 }
 
 impl Context {
@@ -130,9 +140,17 @@ impl Context {
         cancelled: Arc<AtomicBool>,
         profile: Arc<Profile>,
     ) -> Self {
+        let local_catalog = match &snapshot {
+            Source::Local(s) => {
+                s.query_stats().active_batch.fetch_add(1, Relaxed);
+                Some(morsel::LocalCatalogView::new(s.clone()))
+            }
+            Source::Cluster(_) => None,
+        };
         Self {
             profile,
             snapshot,
+            local_catalog,
             until,
             cancelled,
             selections: AtomicUsize::new(0),
@@ -321,20 +339,81 @@ impl Queryable for Context {
         self.cancelled.load(Relaxed)
     }
 
-    fn try_batch(
+    fn open_morsel_source(
+        &self,
+        selector: &CompiledSelector,
+        _lo_ms: i64,
+        hi_ms: i64,
+    ) -> Option<Result<Box<dyn zm_promql::MorselSource + '_>>> {
+        let Source::Local(snapshot) = &self.snapshot else {
+            return None;
+        };
+        let catalog = self.local_catalog.as_ref()?;
+        Some(
+            morsel::LocalMorselSource::open(self, snapshot, catalog, selector, hi_ms)
+                .map(|src| Box::new(src) as Box<dyn zm_promql::MorselSource + '_>),
+        )
+    }
+
+    fn catalog_view(&self) -> Option<&dyn zm_promql::CatalogView> {
+        self.local_catalog
+            .as_ref()
+            .map(|c| c as &dyn zm_promql::CatalogView)
+    }
+
+    fn record_columnar_scan(
+        &self,
+        series_count: usize,
+        read_through_ms: i64,
+        used_spans: bool,
+        fell_back: bool,
+    ) {
+        self.selections.fetch_add(1, Relaxed);
+        self.profile.selectors.fetch_add(1, Relaxed);
+        self.profile
+            .selected_series
+            .fetch_add(series_count, Relaxed);
+        self.read_through.fetch_max(read_through_ms, Relaxed);
+        let batch_enabled = self.snapshot.config().batch_queries;
+        if used_spans && batch_enabled {
+            self.plain_series.fetch_add(series_count, Relaxed);
+            self.snapshot
+                .query_stats()
+                .batch_queries
+                .fetch_add(1, Relaxed);
+        } else if !fell_back {
+            self.plain_series.fetch_add(series_count, Relaxed);
+        }
+        if fell_back && batch_enabled {
+            self.snapshot
+                .query_stats()
+                .batch_fallbacks
+                .fetch_add(1, Relaxed);
+        }
+    }
+
+    fn active_concurrency(&self) -> usize {
+        self.snapshot
+            .query_stats()
+            .active_batch
+            .load(Relaxed)
+            .max(1)
+    }
+
+    fn try_cluster_window_json(
         &self,
         plan: &zm_promql::BatchPlan,
         selector: &CompiledSelector,
     ) -> Option<Result<Vec<u8>>> {
-        self.try_batch_json(plan, selector)
+        self.try_cluster_window_json(plan, selector)
     }
 
-    fn try_batch_matrix(
+    fn try_cluster_window(
         &self,
         plan: &zm_promql::BatchPlan,
         selector: &CompiledSelector,
     ) -> Option<Result<zm_promql::BatchMatrix>> {
-        self.try_batch_matrix(plan, selector)
+        self.try_cluster_window(plan, selector)
     }
 }
 
@@ -999,5 +1078,164 @@ mod tests {
         .unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["data"]["result"][0]["value"][1], "0.1");
+    }
+
+    #[tokio::test]
+    async fn unified_morsel_streaming_parity_and_no_batch_flag() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let db_batch = Database::open(Config {
+            data_dir: dir1.path().into(),
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_raw = Database::open(Config {
+            data_dir: dir2.path().into(),
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Seed 2,500 series across 3 morsels (exceeding parallel morsel threshold 2048!)
+        // plus duplicate-key regex metrics and wide-label info series.
+        let base = 1_704_067_200_000i64;
+        let step_ms = 15_000i64;
+        let seed = |b: &mut Batch| {
+            for i in 0..2_500usize {
+                let inst = format!("h-{i:04}");
+                let grp = format!("g-{}", i % 16);
+                let zone = format!("z-{}", i % 4);
+                let k = b
+                    .key(&mut [
+                        (NAME, "morsel_req_total"),
+                        ("group", &grp),
+                        ("instance", &inst),
+                        ("zone", &zone),
+                    ])
+                    .unwrap();
+                for s in 0..12i64 {
+                    let v = (s as f64) * ((i % 13 + 1) as f64) * 0.3 + (i as f64) * 0.01;
+                    b.push(k, SampleRef::float(base + s * step_ms, v)).unwrap();
+                }
+            }
+            for g in 0..16usize {
+                let grp = format!("g-{g}");
+                let owner = format!("team-{}", g % 3);
+                let k = b
+                    .key(&mut [
+                        (NAME, "morsel_group_info"),
+                        ("group", &grp),
+                        ("owner", &owner),
+                    ])
+                    .unwrap();
+                for s in 0..12i64 {
+                    b.push(k, SampleRef::float(base + s * step_ms, 1.0))
+                        .unwrap();
+                }
+            }
+            // Two distinct gauge metrics sharing the same non-name labels (must 422 on sum(rate({__name__=~"..."})))
+            for name in ["dup_gauge_a", "dup_gauge_b"] {
+                let k = b.key(&mut [(NAME, name), ("job", "shared")]).unwrap();
+                for s in 0..6i64 {
+                    b.push(k, SampleRef::float(base + s * step_ms, (s + 1) as f64))
+                        .unwrap();
+                }
+            }
+        };
+        let mut b1 = Batch::default();
+        let mut b2 = Batch::default();
+        seed(&mut b1);
+        seed(&mut b2);
+        db_batch.write_at(b1, base + 12 * step_ms).await.unwrap();
+        db_raw.write_at(b2, base + 12 * step_ms).await.unwrap();
+        db_batch.checkpoint().await.unwrap();
+        db_raw.checkpoint().await.unwrap();
+
+        let start_s = ((base + 4 * step_ms) / 1000).to_string();
+        let end_s = ((base + 11 * step_ms) / 1000).to_string();
+        let range_opts = [
+            ("start", start_s.as_str()),
+            ("end", end_s.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+
+        let queries = [
+            // Bare VectorSelector range & fused parallel morsel aggregations (deterministic 0-ULP!)
+            "sum by (group) (morsel_req_total)",
+            "avg by (zone) (morsel_req_total)",
+            "min by (zone) (morsel_req_total)",
+            "max by (zone) (morsel_req_total)",
+            "count by (zone) (morsel_req_total)",
+            "stddev by (zone) (morsel_req_total)",
+            "quantile by (zone) (0.9, morsel_req_total)",
+            // Fused parallel morsel window + agg across 2,500 series (zero AST specialization)
+            "sum by (group) (rate(morsel_req_total[1m]))",
+            "avg by (zone) (avg_over_time(morsel_req_total[1m]))",
+            // Fused streaming O(N log K) TopK / BottomK over 2,500 series
+            "topk(5, rate(morsel_req_total[1m]))",
+            "bottomk by (zone) (3, morsel_req_total)",
+            // Nested agg + topology-reused wide-label group_left join
+            "sum by (owner) (sum by (group) (rate(morsel_req_total[1m])) * on(group) group_left(owner) morsel_group_info)",
+            // Single-pass unified-grid Subquery over 2,500-series fused agg
+            "max_over_time(sum by (zone) (rate(morsel_req_total[1m]))[1m:15s])",
+            // Empty selector must keep batch_queries == 0 when --no-batch-queries is set
+            "sum(nonexistent_metric_total)",
+            // Regex __name__ duplicate-labelset must return 422 even inside sum(rate(...))!
+            r#"sum(rate({__name__=~"dup_gauge_a|dup_gauge_b"}[1m]))"#,
+            // Non-counter regex __name__ must annotate ALL distinct non-counter names!
+            r#"rate({__name__=~"dup_gauge_a|dup_gauge_b",job="shared"}[1m])"#,
+        ];
+
+        for expr in queries {
+            let q = Query::from_http(expr, &range_opts, true, base + 12 * step_ms, "").unwrap();
+            let (sb, bb) = evaluate(db_batch.snapshot(), q.clone(), Arc::default()).unwrap();
+            let (sr, br) = evaluate(db_raw.snapshot(), q, Arc::default()).unwrap();
+            assert_eq!(sb, sr, "status mismatch on `{expr}`");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bb).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(&br).unwrap(),
+                "0-ULP mismatch on `{expr}`"
+            );
+        }
+
+        // Verify `--no-batch-queries` NEVER increments `batch_queries` or `batch_fallbacks`!
+        assert_eq!(
+            db_raw
+                .snapshot()
+                .query_stats()
+                .batch_queries
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            db_raw
+                .snapshot()
+                .query_stats()
+                .batch_fallbacks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        // Verify batch-enabled instance hit columnar spans across the Morsel queries!
+        assert!(
+            db_batch
+                .snapshot()
+                .query_stats()
+                .batch_queries
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 8
+        );
+        // Verify 422 duplicate-labelset detection on `sum(rate({__name__=~"dup_gauge_a|dup_gauge_b"}[1m]))`
+        let q_dup = Query::from_http(
+            r#"sum(rate({__name__=~"dup_gauge_a|dup_gauge_b"}[1m]))"#,
+            &range_opts,
+            true,
+            base + 12 * step_ms,
+            "",
+        )
+        .unwrap();
+        let (st_dup, body_dup) = evaluate(db_batch.snapshot(), q_dup, Arc::default()).unwrap();
+        assert_eq!(st_dup, 422, "{}", String::from_utf8_lossy(&body_dup));
     }
 }

@@ -1004,3 +1004,181 @@ fn remote_read_samples_and_streamed_xor_chunks() {
         }
     }
 }
+
+// =========================================================================
+// 7. Unified General Physical Execution Engine (P0.2-P0.4) Operator Tests
+// =========================================================================
+
+#[test]
+fn unified_engine_join_histogram_subquery_topk_labels_parity() {
+    let base = 1_704_067_200_000i64;
+    let steps = 10usize;
+    let step_ms = 60_000i64;
+    let end = base + ((steps - 1) as i64) * step_ms;
+
+    let mut series = Vec::new();
+    // 1. Wide-label info series + counter series for topology-reused VectorizedHashJoin (`group_left`)
+    for pod in 0..8 {
+        let pod_name = format!("pod-{pod}");
+        let node_name = format!("node-{}", pod % 2);
+        let ns_name = format!("ns-{}", pod % 3);
+        let mut pts = Vec::new();
+        for s in 0..steps + 5 {
+            pts.push((
+                base - 300_000 + (s as i64) * step_ms,
+                (s * (pod + 1) * 10) as f64,
+            ));
+        }
+        series.push(fseries(
+            &[
+                ("__name__", "req_total"),
+                ("pod", &pod_name),
+                ("namespace", &ns_name),
+            ],
+            &pts,
+        ));
+        let info_pts: Vec<(i64, f64)> = (0..steps)
+            .map(|s| (base + (s as i64) * step_ms, 1.0))
+            .collect();
+        series.push(fseries(
+            &[
+                ("__name__", "pod_info"),
+                ("pod", &pod_name),
+                ("namespace", &ns_name),
+                ("node", &node_name),
+                ("owner", "deploy-a"),
+                ("team", "core"),
+            ],
+            &info_pts,
+        ));
+    }
+
+    // 2. Classic histogram buckets for topology-reused HistogramQuantile & HistogramFraction
+    for svc in ["api", "web"] {
+        let mul = if svc == "api" { 1.0 } else { 2.0 };
+        for (le, cnt) in [("0.1", 10.0), ("0.5", 40.0), ("1", 90.0), ("+Inf", 100.0)] {
+            let pts: Vec<(i64, f64)> = (0..steps + 5)
+                .map(|s| {
+                    (
+                        base - 300_000 + (s as i64) * step_ms,
+                        (s as f64) * cnt * mul,
+                    )
+                })
+                .collect();
+            series.push(fseries(
+                &[("__name__", "lat_bucket"), ("service", svc), ("le", le)],
+                &pts,
+            ));
+        }
+    }
+
+    // 3. Sparse ephemeral series (active on only 2 steps each) for sparse CSR & TopK tie-breaking
+    for i in 0..20 {
+        let inst = format!("ephem-{i:02}");
+        let s0 = i % steps;
+        let s1 = (i + 1) % steps;
+        let mut pts = vec![
+            (base + (s0 as i64) * step_ms, (i % 5 + 1) as f64),
+            (base + (s1 as i64) * step_ms, (i % 5 + 2) as f64),
+        ];
+        pts.sort_by_key(|p| p.0);
+        pts.dedup_by_key(|p| p.0);
+        series.push(fseries(
+            &[("__name__", "ephem_gauge"), ("instance", &inst)],
+            &pts,
+        ));
+    }
+
+    let db = MemDb::new(series);
+
+    // Wide-label group_left join across full range -> single topology build!
+    let (st, v) = eval_range(
+        &db,
+        "sum by (node) (rate(req_total[2m]) * on(pod, namespace) group_left(node, owner) pod_info)",
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        v.contains(r#""node":"node-0""#) && v.contains(r#""node":"node-1""#),
+        "{v}"
+    );
+
+    // Topology-reused histogram_quantile + histogram_fraction over range
+    let (st, v) = eval_range(
+        &db,
+        "histogram_quantile(0.95, sum by (service, le) (rate(lat_bucket[2m])))",
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        v.contains(r#""service":"api""#) && v.contains(r#""service":"web""#),
+        "{v}"
+    );
+
+    let (st, v) = eval_range(
+        &db,
+        "histogram_fraction(0.1, 0.5, sum by (service, le) (rate(lat_bucket[2m])))",
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(v.contains(r#""0.3""#), "{v}");
+
+    // Single-pass unified-grid Subquery over range & instant
+    let (st, v) = eval_range(
+        &db,
+        "max_over_time(sum by (namespace) (rate(req_total[2m]))[4m:1m])",
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(v.contains(r#""namespace":"ns-0""#), "{v}");
+
+    let (st, v) = eval_instant(
+        &db,
+        "avg_over_time(sum by (namespace) (rate(req_total[2m]))[5m:1m])",
+        end,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(v.contains(r#""namespace":"ns-1""#), "{v}");
+
+    // Streaming O(N log K) TopK / BottomK over sparse ephemeral series with ties
+    let (st, v) = eval_range(&db, "topk(3, ephem_gauge)", base, end, step_ms);
+    assert_eq!(st, 200, "{v}");
+    assert!(v.contains(r#""resultType":"matrix""#), "{v}");
+
+    let (st, v) = eval_instant(&db, "bottomk(2, ephem_gauge)", base + 2 * step_ms);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v.matches(r#""metric":"#).count(), 2, "{v}");
+
+    // Deduplicated label_replace (memoized by source value) & label_join + nested agg
+    let (st, v) = eval_range(
+        &db,
+        r#"sum by (bucket) (label_replace(label_join(req_total, "joined", ":", "namespace", "pod"), "bucket", "$1", "namespace", "ns-([0-9]+)"))"#,
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        v.contains(r#""bucket":"0""#) && v.contains(r#""bucket":"2""#),
+        "{v}"
+    );
+
+    // Nested aggregation (`avg(sum by (namespace) (rate(req_total[2m])))`)
+    let (st, v) = eval_range(
+        &db,
+        "avg(sum by (namespace) (rate(req_total[2m])))",
+        base,
+        end,
+        step_ms,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v.matches(r#""metric":"#).count(), 1, "{v}");
+}
