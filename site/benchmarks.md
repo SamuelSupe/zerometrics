@@ -14,6 +14,7 @@ const reports = ref([
     title: 'ZeroMetrics 0.7.0 vs VictoriaMetrics v1.159.0 全量裸机 ninedb-bench 报告',
     desc: '三档规模（medium 68q / highcard-500k 92q / highcard-1.14m 92q）、252 条查询冷热对比、原生 io_uring 遥测、Prometheus 3.17.0 0-ULP 正确性核验与 v0.6.0 架构演进。',
     url: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf'),
+    enUrl: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf'),
     open: false,
   },
   {
@@ -22,6 +23,7 @@ const reports = ref([
     title: 'Zerolang SIMD 原生内核优化与性能评估',
     desc: 'ARM64 与 x86_64 共 122 个静态验证 Zerolang 叶函数（每架构 61 个）的三组构建对照、微基准加速比与零特化回退验证。',
     url: withBase('/reports/zerolang-optimization-report.pdf'),
+    enUrl: withBase('/reports/zerolang-optimization-report-en.pdf'),
     open: false,
   },
 ])
@@ -44,6 +46,7 @@ const reports = ref([
     <div class="report-card-actions">
       <a class="report-btn primary" :href="report.url" target="_blank" rel="noopener">在新窗口打开 PDF</a>
       <a class="report-btn secondary" :href="report.url" download>下载 PDF</a>
+      <a class="report-btn secondary" :href="report.enUrl" target="_blank" rel="noopener">English PDF</a>
     </div>
   </div>
 </div>
@@ -271,7 +274,7 @@ ZeroMetrics 0.7.0 在 Linux ARM64 与 x86_64 双架构均默认启用 **61 个**
 ## 在线预览完整 PDF 报告 {#preview}
 
 <div v-for="report in reports" :key="report.url + '-preview'" style="margin-bottom: 18px;">
-  <p><strong>{{ report.title }}</strong>（{{ report.tag }}） · <a :href="report.url" target="_blank" rel="noopener">新窗口打开</a> · <a :href="report.url" download>下载 PDF</a></p>
+  <p><strong>{{ report.title }}</strong>（{{ report.tag }}） · <a :href="report.url" target="_blank" rel="noopener">新窗口打开</a> · <a :href="report.url" download>下载 PDF</a> · <a :href="report.enUrl" target="_blank" rel="noopener">English PDF</a></p>
   <details class="details custom-block" @toggle="report.open = $event.target.open">
     <summary>展开在线预览</summary>
     <iframe v-if="report.open" :title="report.title" :src="report.url" loading="lazy" style="display:block;width:100%;height:min(74vh,780px);border:0;margin-top:10px;border-radius:6px"></iframe>

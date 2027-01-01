@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useData } from 'vitepress'
 
-const { isDark } = useData()
+const { isDark, lang } = useData()
+const isEn = computed(() => lang.value.startsWith('en'))
 const surface = ref<HTMLCanvasElement>()
 const minute = ref(37)
 const width = 720
@@ -116,9 +117,9 @@ watch(isDark, draw)
       <output aria-hidden="true"><span>{{ cursor.time }}</span><strong>{{ cursor.rate }} req/s</strong></output>
     </div>
     <input type="range" min="0" max="60" v-model.number="minute"
-      aria-label="请求速率示例，按左右键查看不同时间的样本"
-      :aria-valuetext="cursor.time + '，每秒 ' + cursor.rate + ' 个请求'" />
-    <div class="legend"><i />请求速率示例</div>
+      :aria-label="isEn ? 'Sample request rate chart, press Left or Right arrow keys to inspect timestamps' : '请求速率示例，按左右键查看不同时间的样本'"
+      :aria-valuetext="isEn ? `${cursor.time}, ${cursor.rate} requests per second` : `${cursor.time}，每秒 ${cursor.rate} 个请求`" />
+    <div class="legend"><i />{{ isEn ? 'Sample request rate' : '请求速率示例' }}</div>
   </div>
 </template>
 

@@ -26,6 +26,9 @@
   --zm-bar: #a8b6cd;
   --zm-content: 1220px;
 }
+:root:lang(en) {
+  --vp-code-copy-copied-text-content: 'Copied';
+}
 .dark {
   --vp-c-bg: #0b1220;
   --vp-c-bg-alt: #101b2e;
