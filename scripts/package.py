@@ -175,27 +175,55 @@ def discover_binaries(primary: Path, arch: str) -> dict[str, Path]:
     return found
 
 
-def stage_payload(root: Path, binaries: dict[str, Path], arch: str, version: str) -> list[str]:
+def strip_debug(binary: Path, arch: str) -> None:
+    """Strip DWARF debug info from a staged ELF copy while preserving .symtab."""
+    candidates = [f"{arch}-linux-gnu-strip"]
+    host = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
+    if host == arch:
+        candidates.append("strip")
+    candidates.append("llvm-strip")
+    for tool in candidates:
+        strip_bin = shutil.which(tool)
+        if strip_bin:
+            subprocess.run([strip_bin, "--strip-debug", str(binary)], check=True)
+            return
+    sys.exit(
+        f"cannot strip debug info from {arch} binary {binary}: "
+        f"tried {', '.join(candidates)}"
+    )
+
+
+def stage_payload(
+    root: Path,
+    binaries: dict[str, Path],
+    arch: str,
+    version: str,
+    *,
+    strip_binaries: bool = True,
+) -> list[str]:
     root.mkdir(parents=True, exist_ok=True)
     installed_bins: list[str] = []
     for name, src in binaries.items():
         dst = root / name
         shutil.copy2(src, dst)
+        if strip_binaries:
+            strip_debug(dst, arch)
         dst.chmod(0o755)
         installed_bins.append(name)
 
     migrate = root / "zmmigrate"
+    go_cmd = [
+        "go",
+        "build",
+        "-mod=readonly",
+        "-buildvcs=false",
+        "-trimpath",
+    ]
+    if strip_binaries:
+        go_cmd.append("-ldflags=-s -w")
+    go_cmd.extend(["-o", str(migrate.resolve()), "./cmd/zmmigrate"])
     subprocess.run(
-        [
-            "go",
-            "build",
-            "-mod=readonly",
-            "-buildvcs=false",
-            "-trimpath",
-            "-o",
-            str(migrate.resolve()),
-            "./cmd/zmmigrate",
-        ],
+        go_cmd,
         cwd="bench",
         check=True,
         env=dict(
@@ -245,9 +273,10 @@ def stage_payload(root: Path, binaries: dict[str, Path], arch: str, version: str
         binaries=bin_digests,
         rust=output("rustc", "--version"),
         go=output("go", "version"),
-        zero=output("zero", "version"),
+        zero=output("zero", "version") if shutil.which("zero") else "disabled",
         prometheus="3.17.0",
         protoc=output("protoc", "--version"),
+        stripped_debug=strip_binaries,
         inputs={
             p: digest(Path(p))
             for p in ("Cargo.lock", "proto/cluster/v1/cluster.proto", "bench/go.mod", "bench/go.sum")
@@ -765,6 +794,11 @@ def main() -> None:
         help="Package format to emit (default: tar)",
     )
     parser.add_argument("--release", default="1", help="RPM package release number (default: 1)")
+    parser.add_argument(
+        "--no-strip",
+        action="store_true",
+        help="Keep DWARF debug info in staged release binaries (default: strip debug info on staged copies)",
+    )
     a = parser.parse_args()
 
     if sys.platform != "linux":
@@ -781,7 +815,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(dir=a.out, prefix=".package-") as tmp_str:
         tmp = Path(tmp_str)
         root = tmp / name
-        installed_bins = stage_payload(root, binaries, arch, version)
+        installed_bins = stage_payload(
+            root, binaries, arch, version, strip_binaries=not a.no_strip
+        )
         if "tar" in formats:
             build_tar(root, name, a.out, tmp)
         if "deb" in formats:

@@ -1,13 +1,18 @@
 name: Release ZeroMetrics
 
+# Manually triggered via workflow_dispatch so pushing release tags never
+# conflicts with or overwrites locally verified dual-arch Zerolang builds,
+# attached PDF reports, or Homebrew SHA-256 digests.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
+      tag:
+        description: "Release tag to publish (leave empty to build & verify artifacts only)"
+        required: false
+        type: string
+        default: ""
       draft:
-        description: "Create a draft GitHub Release (workflow_dispatch only)"
+        description: "Create a draft GitHub Release when tag is set"
         required: false
         type: boolean
         default: true
@@ -16,7 +21,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -49,6 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            binutils \
             protobuf-compiler \
             dpkg-dev \
             cpio
@@ -71,7 +77,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: bench/go.mod
           cache-dependency-path: bench/go.sum
 
       - name: Install pinned Zerolang tool
@@ -157,39 +163,58 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Assemble Checksums & Optional Release
     needs: [build-linux, build-helm]
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS
-        working-directory: release-assets
+      - name: Include PDF reports and generate unified SHA256SUMS
         run: |
           set -euo pipefail
+          for pdf in docs/*.pdf; do
+            [ -f "$pdf" ] && cp "$pdf" release-assets/
+          done
+          cd release-assets
           sha256sum -c ./*.sha256
-          LC_ALL=C ls -1 zerometrics-*.tar.gz zerometrics_*.deb zerometrics-*.rpm zerometrics-*.tgz \
+          LC_ALL=C ls -1 zerometrics-*.tar.gz zerometrics_*.deb zerometrics-*.rpm zerometrics-*.tgz *.pdf \
             | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
-            release-assets/zerometrics-*.tar.gz
-            release-assets/zerometrics-*.tar.gz.sha256
-            release-assets/zerometrics_*.deb
-            release-assets/zerometrics_*.deb.sha256
-            release-assets/zerometrics-*.rpm
-            release-assets/zerometrics-*.rpm.sha256
-            release-assets/zerometrics-*.tgz
-            release-assets/zerometrics-*.tgz.sha256
+      - name: Create GitHub Release (non-clobbering)
+        if: ${{ inputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; refusing to clobber existing assets."
+            exit 0
+          fi
+          flags=(--generate-notes)
+          if [ "$RELEASE_DRAFT" = "true" ]; then
+            flags+=(--draft)
+          fi
+          case "$RELEASE_TAG" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$RELEASE_TAG" "${flags[@]}" \
+            release-assets/zerometrics-*.tar.gz \
+            release-assets/zerometrics-*.tar.gz.sha256 \
+            release-assets/zerometrics_*.deb \
+            release-assets/zerometrics_*.deb.sha256 \
+            release-assets/zerometrics-*.rpm \
+            release-assets/zerometrics-*.rpm.sha256 \
+            release-assets/zerometrics-*.tgz \
+            release-assets/zerometrics-*.tgz.sha256 \
+            release-assets/*.pdf \
             release-assets/SHA256SUMS
