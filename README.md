@@ -1,3 +1,5 @@
+简体中文 | [English](README.en.md)
+
 # ZeroMetrics 0.7.0
 
 [![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-2356eb.svg)](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.7.0)
@@ -6,13 +8,13 @@
 [![Linux io_uring](https://img.shields.io/badge/Linux-native%20io__uring-1e3a8a.svg)](https://samuelsupe.github.io/zerometrics/deploy.html#io-uring-ops)
 [![Docs](https://img.shields.io/badge/docs-samuelsupe.github.io%2Fzerometrics-2356eb.svg)](https://samuelsupe.github.io/zerometrics/)
 
-> **[官方网站与文档](https://samuelsupe.github.io/zerometrics/)** · **[与 VictoriaMetrics 全量对比](https://samuelsupe.github.io/zerometrics/benchmarks.html)** · **[PDF 完整对比报告 (9 页)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf)** · **[运维打包与部署](https://samuelsupe.github.io/zerometrics/deploy.html)** · **[快速开始](https://samuelsupe.github.io/zerometrics/start.html)** · **[PromQL 兼容性](https://samuelsupe.github.io/zerometrics/promql.html)**
+> **[官方网站与文档](https://samuelsupe.github.io/zerometrics/)** · **[与 VictoriaMetrics 全量对比](https://samuelsupe.github.io/zerometrics/benchmarks.html)** · **[PDF 完整对比报告 (9 页)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf)** ([English PDF](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)) · **[运维打包与部署](https://samuelsupe.github.io/zerometrics/deploy.html)** · **[快速开始](https://samuelsupe.github.io/zerometrics/start.html)** · **[PromQL 兼容性](https://samuelsupe.github.io/zerometrics/promql.html)**
 
 ZeroMetrics 是用 **Rust** 构建的高性能多租户时序数据库（零 Go / 零 CGO），内置纯 `libc` 原生 Linux **`io_uring`** 异步 I/O 与 **61 个**双架构静态验证 [zerolang](https://github.com/vercel-labs/zerolang) 原生内核。单机与 Shared Nothing 分布式集群共用同一套多租户接口与 **Prometheus 3.17.0 0-ULP 兼容**的统一 SoA 向量化 PromQL 引擎，支持 Prometheus Remote Write / Read、OpenTelemetry (OTLP HTTP/gRPC)、多租户配额、UTC 降采样层（`<原名>:zm:<层名>:<统计量>`）与 OpenDAL 对象存储冷热分层。
 
 ## ZeroMetrics 0.7.0 vs VictoriaMetrics v1.159.0 裸机实测
 
-基于未修改的裸机 **`ninedb-bench`** 套件（OrbStack Linux `7.2.12-orbstack` aarch64，17 vCPU / 31.36 GiB RAM，同机背靠背运行，每次冷查类别前执行进程重启与真实 `sync && echo 3 > /proc/sys/vm/drop_caches`）。完整图表、14 条代表查询与复现细节见 **[9 页 PDF 完整对比报告](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf)** 与 **[在线交互对比页](https://samuelsupe.github.io/zerometrics/benchmarks.html)**。
+基于未修改的裸机 **`ninedb-bench`** 套件（OrbStack Linux `7.2.12-orbstack` aarch64，17 vCPU / 31.36 GiB RAM，同机背靠背运行，每次冷查类别前执行进程重启与真实 `sync && echo 3 > /proc/sys/vm/drop_caches`）。完整图表、14 条代表查询与复现细节见 **[9 页 PDF 完整对比报告](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf)**（[English PDF](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)）与 **[在线交互对比页](https://samuelsupe.github.io/zerometrics/benchmarks.html)**。
 
 | 指标 | `medium`（78.6k 序列 / 58.8M 点 / 68q） | `highcard-500k`（541k 序列 / 57.4M 点 / 92q） | `highcard-1.14m`（1.14M 序列 / 42.9M 点 / 92q） |
 | --- | --- | --- | --- |
@@ -70,11 +72,11 @@ make pkg-all && make pkg-helm
 | 任务 | 文档与示例 |
 | --- | --- |
 | 运维打包、Docker、Helm 与 `io_uring` 调优 | [部署与打包方案](https://samuelsupe.github.io/zerometrics/deploy.html) · [单机运维](docs/operations.md) · [基础配置](examples/standalone.yaml) · [本地分级](examples/tiers.yaml) |
-| 性能对比与架构演进 | [ZeroMetrics vs VictoriaMetrics 在线对比](https://samuelsupe.github.io/zerometrics/benchmarks.html) · [9 页对比报告 (PDF)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf) · [v0.7.0 架构与验证摘要](docs/vs-victoriametrics.md) |
+| 性能对比与架构演进 | [ZeroMetrics vs VictoriaMetrics 在线对比](https://samuelsupe.github.io/zerometrics/benchmarks.html) · [9 页对比报告 (PDF)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf) ([English PDF](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)) · [v0.7.0 架构与验证摘要](docs/vs-victoriametrics.md) |
 | 创建租户、配额、授权、备份、删除 | [租户与冷热分层运维](docs/tenancy.md) · [S3 / MinIO 配置](examples/object-storage.yaml) |
 | 部署、故障恢复和扩缩容 | [架构与一致性](docs/cluster-design.md) · [集群运维](docs/cluster.md) · [故障隔离与在线变更](docs/cluster-publication.md) · [64 范围示例](examples/cluster.yaml) · [六节点三故障域](examples/cluster-indexed.yaml) |
 | 运维工具与查询治理 | [数据导入导出](docs/migration.md) · [滚动升级与回退](docs/upgrade.md) · [慢查询、取消和资源治理](docs/queries.md) |
-| 实现内核与复验测试 | [存储与 Zerolang](docs/architecture.md) · [构建与测试](docs/testing.md) · [Zerolang SIMD 评估报告 (PDF)](docs/zerolang-optimization-report.pdf) |
+| 实现内核与复验测试 | [存储与 Zerolang](docs/architecture.md) · [构建与测试](docs/testing.md) · [Zerolang SIMD 评估报告 (PDF)](docs/zerolang-optimization-report.pdf) ([English PDF](docs/zerolang-optimization-report-en.pdf)) |
 
 ## 启动单机演练（便携 `.tar.gz` 或源码）
 
