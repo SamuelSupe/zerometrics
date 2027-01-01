@@ -28,6 +28,64 @@ use rayon::prelude::*;
 use std::{cmp::Ordering, collections::BinaryHeap};
 use zm_core::kernel::steps::Slot;
 
+const WAVE_MEM_CAP_BYTES: usize = 64 << 20;
+const WAVE_BYTES_PER_POINT: usize = 12;
+const WAVE_MIN_PARALLEL_CHUNK: usize = 512;
+const WAVE_MAX_PER_SUPER: usize = 256;
+
+/// Compute `(chunk_size, per_super)` for fused morsel aggregation:
+/// - Derives a safe wave point budget from `query_memory_bytes / 4` (capped at 64 MiB).
+/// - When `parallel`, ensures `per_super >= threads` by smoothly shrinking `chunk_size`
+///   (down to `WAVE_MIN_PARALLEL_CHUNK = 512`) if `threads * base_chunk * steps` exceeds
+///   the wave point budget.
+/// - Under tight memory budgets where even `threads * 512 * steps` exceeds the wave budget,
+///   strictly honors the wave memory budget so peak wave memory stays bounded.
+pub(super) fn fused_morsel_wave_plan(
+    total: usize,
+    steps: usize,
+    base_chunk: usize,
+    parallel: bool,
+    threads: usize,
+    query_memory_bytes: usize,
+) -> (usize, usize) {
+    let total = total.max(1);
+    let steps = steps.max(1);
+    let base_chunk = base_chunk.clamp(1, total);
+    let wave_bytes = (query_memory_bytes / 4).min(WAVE_MEM_CAP_BYTES);
+    let wave_pts = (wave_bytes / WAVE_BYTES_PER_POINT).max(1);
+    let max_series_in_wave = (wave_pts / steps).max(1);
+
+    if !parallel {
+        let chunk = base_chunk.min(max_series_in_wave).max(1);
+        return (chunk, 1);
+    }
+
+    let t = threads.max(2);
+    let mut chunk = base_chunk;
+    let max_chunk_for_t = max_series_in_wave / t;
+    if chunk > max_chunk_for_t {
+        if max_chunk_for_t >= WAVE_MIN_PARALLEL_CHUNK {
+            chunk = max_chunk_for_t;
+        } else if max_series_in_wave >= WAVE_MIN_PARALLEL_CHUNK {
+            chunk = WAVE_MIN_PARALLEL_CHUNK.min(base_chunk);
+        } else {
+            chunk = max_series_in_wave.min(base_chunk).max(1);
+        }
+    }
+    let morsel_pts = chunk.saturating_mul(steps).max(1);
+    let fit = (wave_pts / morsel_pts).max(1);
+    let total_morsels = total.div_ceil(chunk);
+    let max_super = WAVE_MAX_PER_SUPER.max(t);
+    let per_super = if fit >= t {
+        let capped = fit.min(max_super);
+        let mult = (capped / t).max(1) * t;
+        mult.min(total_morsels.max(t))
+    } else {
+        fit.min(total_morsels).max(1)
+    };
+    (chunk, per_super)
+}
+
 #[inline]
 fn fold_slot(op: AggOp, sl: &mut Slot, c: &mut u32, v: f64) {
     *c += 1;
@@ -613,11 +671,18 @@ impl<'a> Evaluator<'a> {
             self.db.record_columnar_scan(0, hi, true, false);
             return Ok(SeriesBatch::empty(grid));
         }
-        let (chunk_size, parallel) =
+        let (base_chunk, parallel) =
             morsel_schedule(total, steps, req.op, self.db.active_concurrency());
+        let (chunk_size, per_super) = fused_morsel_wave_plan(
+            total,
+            steps,
+            base_chunk,
+            parallel,
+            rayon::current_num_threads(),
+            self.db.query_memory_bytes(),
+        );
         let catalog = source.catalog();
         let sorted_by = sorted_by_cols(agg.grouping, agg.without, !req.op.keeps_name());
-        let per_super = (4_000_000 / chunk_size.saturating_mul(steps).max(1)).clamp(2, 32);
         let all_ranges: Vec<_> = (0..total)
             .step_by(chunk_size)
             .map(|s| s..(s + chunk_size).min(total))
@@ -920,5 +985,73 @@ impl<'a> Evaluator<'a> {
             acc.push_f(SeriesKey::Derived(gi as u32), row);
         }
         Ok(acc.finish(grid, out_map.arena, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{eval::scan::morsel_schedule_for_threads, value::WindowOp};
+
+    #[test]
+    fn fused_wave_plan_saturates_all_cores_with_bounded_memory_on_800k_x_61() {
+        let query_mem = 256 << 20;
+        let max_wave_bytes = (query_mem / 4).min(WAVE_MEM_CAP_BYTES);
+        for threads in [4usize, 17, 32, 64] {
+            let (base_chunk, parallel) =
+                morsel_schedule_for_threads(800_000, 61, WindowOp::CountOverTime, 1, threads);
+            assert!(parallel);
+            let (chunk, per_super) =
+                fused_morsel_wave_plan(800_000, 61, base_chunk, parallel, threads, query_mem);
+            assert!(
+                per_super >= threads,
+                "threads={threads}: per_super={per_super} < threads (chunk={chunk})"
+            );
+            assert!(
+                chunk >= WAVE_MIN_PARALLEL_CHUNK,
+                "threads={threads}: chunk={chunk} below floor"
+            );
+            let wave_bytes = per_super * chunk * 61 * WAVE_BYTES_PER_POINT;
+            assert!(
+                wave_bytes <= max_wave_bytes,
+                "threads={threads}: wave_bytes={wave_bytes} > cap={max_wave_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_wave_plan_shrinks_strictly_under_tight_memory_budgets() {
+        // 1 MiB query memory (matching prop_b3_p7): wave budget = 256 KiB.
+        let tight = 1 << 20;
+        let (chunk, per_super) = fused_morsel_wave_plan(2_500, 120, 256, true, 17, tight);
+        let wave_bytes = per_super * chunk * 120 * WAVE_BYTES_PER_POINT;
+        assert!(
+            wave_bytes <= tight / 4,
+            "1 MiB budget exceeded: chunk={chunk} per_super={per_super} bytes={wave_bytes}"
+        );
+        assert_eq!(per_super, 1);
+
+        // 8 MiB query memory: wave budget = 2 MiB; shrinks chunk to floor and caps per_super.
+        let mid = 8 << 20;
+        let (chunk_m, per_super_m) = fused_morsel_wave_plan(800_000, 61, 4_297, true, 17, mid);
+        let wave_bytes_m = per_super_m * chunk_m * 61 * WAVE_BYTES_PER_POINT;
+        assert!(
+            wave_bytes_m <= mid / 4,
+            "8 MiB budget exceeded: chunk={chunk_m} per_super={per_super_m} bytes={wave_bytes_m}"
+        );
+        assert!(per_super_m < 17);
+
+        // 32 MiB query memory: wave budget = 8 MiB; shrinks chunk smoothly and keeps per_super == 17.
+        let med = 32 << 20;
+        let (chunk_d, per_super_d) = fused_morsel_wave_plan(800_000, 61, 4_297, true, 17, med);
+        let wave_bytes_d = per_super_d * chunk_d * 61 * WAVE_BYTES_PER_POINT;
+        assert_eq!(per_super_d, 17);
+        assert!((WAVE_MIN_PARALLEL_CHUNK..4_297).contains(&chunk_d));
+        assert!(wave_bytes_d <= med / 4);
+
+        // Serial mode always uses per_super == 1 and stays within wave budget.
+        let (chunk_s, per_super_s) = fused_morsel_wave_plan(10_000, 120, 10_000, false, 17, tight);
+        assert_eq!(per_super_s, 1);
+        assert!(chunk_s * 120 * WAVE_BYTES_PER_POINT <= tight / 4);
     }
 }

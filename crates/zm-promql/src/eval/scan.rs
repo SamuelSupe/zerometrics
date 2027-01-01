@@ -230,12 +230,27 @@ pub(super) fn warn_morsel_non_counters(
     }
 }
 
+const MORSEL_TARGET_POINTS: usize = 262_144;
+const MORSEL_HEAVY_TARGET_POINTS: usize = 65_536;
+const MORSEL_MAX_SERIES: usize = 32_768;
+
 #[inline]
 pub(super) fn morsel_schedule(
     total: usize,
     steps: usize,
     op: WindowOp,
     active_conc: usize,
+) -> (usize, bool) {
+    morsel_schedule_for_threads(total, steps, op, active_conc, rayon::current_num_threads())
+}
+
+#[inline]
+pub(super) fn morsel_schedule_for_threads(
+    total: usize,
+    steps: usize,
+    op: WindowOp,
+    active_conc: usize,
+    threads: usize,
 ) -> (usize, bool) {
     let heavy = matches!(
         op,
@@ -245,6 +260,7 @@ pub(super) fn morsel_schedule(
             | WindowOp::Deriv
             | WindowOp::PredictLinear(_)
     );
+    let steps = steps.max(1);
     let work = total.saturating_mul(steps);
     if !(active_conc <= 4
         && total >= 64
@@ -252,17 +268,16 @@ pub(super) fn morsel_schedule(
     {
         return (total.max(1), false);
     }
-    let t = rayon::current_num_threads().clamp(2, 16);
-    let chunk = if total >= 65_536 {
-        (total / (t * if (5..=40).contains(&steps) { 3 } else { 2 }))
-            .clamp(4096, if steps > 40 { 16_384 } else { 32_768 })
-    } else if total >= 4096 {
-        (total / (t * 2)).clamp(1024, 4096)
-    } else if heavy {
-        (total / t).clamp(64, 512)
+    let t = threads.max(2);
+    let min_chunk = if heavy { 64 } else { 256 };
+    let target_pts = if heavy {
+        MORSEL_HEAVY_TARGET_POINTS
     } else {
-        (total / (t * 2)).clamp(256, 1024)
+        MORSEL_TARGET_POINTS
     };
+    let by_cores = total / t.saturating_mul(2);
+    let by_steps = target_pts / steps;
+    let chunk = by_cores.min(by_steps).clamp(min_chunk, MORSEL_MAX_SERIES);
     (chunk, total > chunk)
 }
 
@@ -473,8 +488,9 @@ impl<'a> Evaluator<'a> {
             }
             Ok(m)
         };
+        let wave_size = rayon::current_num_threads().max(16);
         let mut morsels = Vec::with_capacity(ranges.len());
-        for wave in ranges.chunks(16) {
+        for wave in ranges.chunks(wave_size) {
             self.check()?;
             let mut bm: Vec<_> = if parallel {
                 wave.par_iter().map(run_one).collect::<Result<_, _>>()?
@@ -800,5 +816,40 @@ fn concat_batches(mut a: SeriesBatch, b: SeriesBatch) -> SeriesBatch {
         histograms: (!hists.is_empty()).then_some(hists),
         keys_guaranteed_unique: false,
         all_safe_finite: a.all_safe_finite && b.all_safe_finite,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morsel_schedule_scales_smoothly_beyond_16_cores_without_step_cliffs() {
+        let op = WindowOp::Rate;
+        // Core scaling beyond 16 threads: 64 threads produces smaller chunks than 16 threads.
+        let (c16, p16) = morsel_schedule_for_threads(800_000, 1, op, 1, 16);
+        let (c32, p32) = morsel_schedule_for_threads(800_000, 1, op, 1, 32);
+        let (c64, p64) = morsel_schedule_for_threads(800_000, 1, op, 1, 64);
+        assert!(p16 && p32 && p64);
+        assert!(c16 > c32 && c32 > c64, "c16={c16} c32={c32} c64={c64}");
+
+        // Smooth monotonic non-increasing chunk size across steps (no 5..=40 / >40 cliffs).
+        let mut prev = usize::MAX;
+        for steps in [1, 4, 5, 10, 30, 40, 41, 61, 121, 241] {
+            let (chunk, par) = morsel_schedule_for_threads(800_000, steps, op, 1, 17);
+            assert!(par);
+            assert!(
+                chunk <= prev,
+                "chunk increased at steps={steps}: {chunk} > {prev}"
+            );
+            prev = chunk;
+        }
+        // Adjacent step counts across old cliff boundaries (4->5, 40->41) change smoothly.
+        let (c40, _) = morsel_schedule_for_threads(800_000, 40, op, 1, 17);
+        let (c41, _) = morsel_schedule_for_threads(800_000, 41, op, 1, 17);
+        assert!(
+            c40.abs_diff(c41) * 20 <= c40,
+            "cliff between 40 and 41 steps: c40={c40}, c41={c41}"
+        );
     }
 }

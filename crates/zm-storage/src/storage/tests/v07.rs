@@ -1709,3 +1709,84 @@ async fn io_uring_linked_sync_wal_defs_commits_and_async_flush_one() {
         assert_eq!(row[0].value(), (s as f64) * 2.0);
     }
 }
+
+#[tokio::test]
+async fn min2_byte_budgeted_pages_and_standard_overflow_preserve_exact_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        expected_series: 256,
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let mut expected: Vec<Vec<(i64, u64)>> = Vec::new();
+    {
+        let mut b = Batch::default();
+        // 1. 64-point constant regular series (18 B <= 512 B => MIN2 page).
+        for s in 0..16u32 {
+            let lbl = format!("const-{s:02}");
+            let k = b.key(&mut [(NAME, "min2_parity"), ("kind", &lbl)]).unwrap();
+            let mut pts = Vec::new();
+            for p in 0..64i64 {
+                let ts = base_ts + p * 15_000;
+                let v = (s as f64) * 10.0 + 1.0;
+                b.push(k, SampleRef::float(ts, v)).unwrap();
+                pts.push((ts, v.to_bits()));
+            }
+            expected.push(pts);
+        }
+        // 2. 62-point varying regular series (506 B <= 512 B => MIN2 page).
+        for s in 0..16u32 {
+            let lbl = format!("vary62-{s:02}");
+            let k = b.key(&mut [(NAME, "min2_parity"), ("kind", &lbl)]).unwrap();
+            let mut pts = Vec::new();
+            for p in 0..62i64 {
+                let ts = base_ts + p * 15_000;
+                let v = (s as f64) + (p as f64) * 0.125;
+                b.push(k, SampleRef::float(ts, v)).unwrap();
+                pts.push((ts, v.to_bits()));
+            }
+            expected.push(pts);
+        }
+        // 3. 64-point varying regular series (522 B > 512 B => Standard page even though n <= 64).
+        for s in 0..16u32 {
+            let lbl = format!("over512-{s:02}");
+            let k = b.key(&mut [(NAME, "min2_parity"), ("kind", &lbl)]).unwrap();
+            let mut pts = Vec::new();
+            for p in 0..64i64 {
+                let ts = base_ts + p * 15_000;
+                let v = (s as f64) * 3.0 + (p as f64) * 0.75;
+                b.push(k, SampleRef::float(ts, v)).unwrap();
+                pts.push((ts, v.to_bits()));
+            }
+            expected.push(pts);
+        }
+        db.write_at(b, base_ts + 2_000_000).await.unwrap();
+    }
+    db.checkpoint().await.unwrap();
+    drop(db);
+
+    let reopened = Database::open(cfg).unwrap();
+    let snap = reopened.snapshot();
+    assert_eq!(snap.series_count(), 48);
+    let ids: Vec<u32> = (0..48).collect();
+    let rows = snap
+        .query_rows(&ids, base_ts, base_ts + 2_000_000, 16 << 20, || Ok(()))
+        .unwrap();
+    let mut budget = 16 << 20;
+    let spans = snap
+        .float_spans(&ids, base_ts, base_ts + 2_000_000, &mut budget, || Ok(()))
+        .unwrap();
+    for (idx, want) in expected.iter().enumerate() {
+        match &rows[idx] {
+            Selected::Plain(got) => {
+                let pairs: Vec<(i64, u64)> = got.iter().map(|&[t, b]| (t as i64, b)).collect();
+                assert_eq!(&pairs, want, "query_rows parity mismatch on series {idx}");
+            }
+            Selected::Detailed(_) => panic!("expected plain float rows"),
+        }
+        let sp = spans[idx].as_ref().expect("span present");
+        assert_eq!(sp.len(), want.len());
+    }
+}

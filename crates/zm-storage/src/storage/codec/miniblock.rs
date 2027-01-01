@@ -1,4 +1,4 @@
-//! General-purpose MiniBlock short-series page format (`<= 16` plain float samples/series).
+//! General-purpose MiniBlock short-series page format (`<= 64` plain float samples/series, byte-budgeted).
 use super::Value;
 use crate::{
     model::{SampleRef, SeriesId},
@@ -7,16 +7,38 @@ use crate::{
 use anyhow::{Result, ensure};
 use hashbrown::HashMap;
 
-pub(in crate::storage) const MINI_MAGIC: u32 = 0x4D49_4E49; // "MINI"
-pub(in crate::storage) const MINI_MAX_POINTS: usize = 16;
+pub(in crate::storage) const MINI_MAGIC: u32 = 0x4D49_4E32; // "MIN2"
+pub(in crate::storage) const MINI_MAX_POINTS: usize = 64;
 pub(in crate::storage) const MINI_MAX_SERIES: usize = 8192;
+pub(in crate::storage) const MINI_MAX_SERIES_BYTES: usize = 512;
 const HEADER_LEN: usize = 28;
+const SERIES_OVERHEAD: usize = 10; // 4B series_id + 1B count + 1B meta + 4B first_ts_rel
 const BLOCK_SIZE: usize = 64;
 
-const MINI_STEP_HINT: u8 = 0x10;
-const MINI_CONST_VAL: u8 = 0x20;
-const MINI_CUSTOM_STEP: u8 = 0x40;
-const MINI_RESERVED: u8 = 0x80;
+const MINI_STEP_HINT: u8 = 0x01;
+const MINI_CONST_VAL: u8 = 0x02;
+const MINI_CUSTOM_STEP: u8 = 0x04;
+const MINI_VALID_FLAGS: u8 = MINI_STEP_HINT | MINI_CONST_VAL | MINI_CUSTOM_STEP;
+
+#[inline]
+pub(in crate::storage) fn estimated_series_bytes(points: &[SampleRef<'_>]) -> usize {
+    let n = points.len();
+    if n == 0 {
+        return 0;
+    }
+    let regular_ts = n <= 1 || {
+        let step0 = (points[1].ts as i128) - (points[0].ts as i128);
+        step0 > 0
+            && points
+                .windows(2)
+                .all(|w| (w[1].ts as i128) - (w[0].ts as i128) == step0)
+    };
+    let ts_bytes = if regular_ts { 0 } else { (n - 1) * 4 };
+    let base = points[0].bits;
+    let const_val = n == 1 || points[1..].iter().all(|p| p.bits == base);
+    let val_bytes = if const_val { 8 } else { n * 8 };
+    SERIES_OVERHEAD + ts_bytes + val_bytes
+}
 
 #[inline]
 pub(in crate::storage) fn eligible(points: &[SampleRef<'_>]) -> bool {
@@ -28,11 +50,21 @@ pub(in crate::storage) fn eligible(points: &[SampleRef<'_>]) -> bool {
         && points
             .windows(2)
             .all(|w| w[1].detail.is_empty() && w[1].ts > w[0].ts)
+        && estimated_series_bytes(points) <= MINI_MAX_SERIES_BYTES
 }
 
 #[inline]
-fn ts_delta_count(meta: u8) -> usize {
-    let count = (meta & 0x0f) as usize + 1;
+fn validate_meta(count_m1: u8, meta: u8, step_hint: u32) -> bool {
+    (count_m1 as usize) < MINI_MAX_POINTS
+        && (meta & !MINI_VALID_FLAGS == 0)
+        && !((meta & MINI_STEP_HINT != 0) && (meta & MINI_CUSTOM_STEP != 0))
+        && (meta & MINI_STEP_HINT == 0 || step_hint > 0)
+        && (count_m1 > 0 || meta & (MINI_STEP_HINT | MINI_CUSTOM_STEP) == 0)
+}
+
+#[inline]
+fn ts_delta_count(count_m1: u8, meta: u8) -> usize {
+    let count = count_m1 as usize + 1;
     if count <= 1 || meta & MINI_STEP_HINT != 0 {
         0
     } else if meta & MINI_CUSTOM_STEP != 0 {
@@ -42,11 +74,11 @@ fn ts_delta_count(meta: u8) -> usize {
     }
 }
 #[inline]
-fn val_count(meta: u8) -> usize {
+fn val_count(count_m1: u8, meta: u8) -> usize {
     if meta & MINI_CONST_VAL != 0 {
         1
     } else {
-        (meta & 0x0f) as usize + 1
+        count_m1 as usize + 1
     }
 }
 
@@ -68,6 +100,7 @@ pub(in crate::storage) struct MiniPageBuilder {
     min_ts: i64,
     max_ts: i64,
     est_bytes: usize,
+    counts: Vec<u8>,
     metas: Vec<u8>,
     first_ts_rel: Vec<u32>,
     ts_delta_prefix: Vec<u32>,
@@ -116,7 +149,7 @@ impl MiniPageBuilder {
         self.points.extend(points.iter().map(|p| (p.ts, p.bits)));
         self.min_ts = self.min_ts.min(points[0].ts);
         self.max_ts = self.max_ts.max(points[points.len() - 1].ts);
-        let extra = 9 + points.len() * 8 + points.len().saturating_sub(1) * 2;
+        let extra = estimated_series_bytes(points);
         self.est_bytes = if self.entries.len() == 1 {
             HEADER_LEN + extra
         } else {
@@ -161,6 +194,7 @@ impl MiniPageBuilder {
             .max_by_key(|&(s, c)| (*c, std::cmp::Reverse(*s)))
             .map_or(0, |(&s, _)| s);
         let n_blocks = n_series.div_ceil(BLOCK_SIZE);
+        self.counts.clear();
         self.metas.clear();
         self.first_ts_rel.clear();
         self.ts_delta_prefix.clear();
@@ -176,7 +210,7 @@ impl MiniPageBuilder {
             let count = pts.len();
             self.first_ts_rel
                 .push(((pts[0].0 as i128) - (page_min_ts as i128)) as u32);
-            let mut meta = (count - 1) as u8;
+            let mut meta = 0u8;
             if count > 1 {
                 let step0 = (pts[1].0 as i128 - pts[0].0 as i128) as u32;
                 let regular = pts
@@ -205,10 +239,11 @@ impl MiniPageBuilder {
                     prev = bits;
                 }
             }
+            self.counts.push((count - 1) as u8);
             self.metas.push(meta);
         }
         let (n_ts, n_val) = (self.ts_deltas.len(), self.values.len());
-        let total = HEADER_LEN + n_series * 9 + n_blocks * 8 + n_ts * 4 + n_val * 8;
+        let total = HEADER_LEN + n_series * SERIES_OVERHEAD + n_blocks * 8 + n_ts * 4 + n_val * 8;
         out.clear();
         out.reserve(total);
         for w in [
@@ -224,6 +259,7 @@ impl MiniPageBuilder {
         self.entries
             .iter()
             .for_each(|e| out.extend_from_slice(&e.0.to_le_bytes()));
+        out.extend_from_slice(&self.counts);
         out.extend_from_slice(&self.metas);
         push_transposed_u32(out, &self.first_ts_rel);
         self.ts_delta_prefix
@@ -272,7 +308,7 @@ impl MiniHeader {
         let expected = HEADER_LEN
             .checked_add(
                 n_series
-                    .checked_mul(9)
+                    .checked_mul(SERIES_OVERHEAD)
                     .ok_or_else(|| anyhow::anyhow!("overflow"))?,
             )
             .and_then(|v| v.checked_add(n_blocks.checked_mul(8)?))
@@ -280,6 +316,17 @@ impl MiniHeader {
             .and_then(|v| v.checked_add(n_values.checked_mul(8)?))
             .ok_or_else(|| anyhow::anyhow!("miniblock size overflow"))?;
         ensure!(raw.len() == expected, "miniblock page length mismatch");
+        let counts_start = HEADER_LEN + n_series * 4;
+        let metas_start = counts_start + n_series;
+        let counts = &raw[counts_start..metas_start];
+        let metas = &raw[metas_start..metas_start + n_series];
+        ensure!(
+            counts
+                .iter()
+                .zip(metas)
+                .all(|(&c, &m)| validate_meta(c, m, step_hint)),
+            "corrupt miniblock series metadata"
+        );
         Ok(Self {
             n_series,
             n_ts_deltas,
@@ -302,6 +349,7 @@ pub(in crate::storage) struct MiniCursor {
 pub(in crate::storage) struct MiniPageView<'a> {
     h: MiniHeader,
     series_ids: &'a [u8],
+    counts: &'a [u8],
     metas: &'a [u8],
     first_ts_planes: &'a [u8],
     ts_delta_prefix: &'a [u8],
@@ -317,26 +365,24 @@ impl<'a> MiniPageView<'a> {
     #[inline]
     pub(in crate::storage) fn from_header(raw: &'a [u8], h: MiniHeader) -> Self {
         let nb = h.n_series.div_ceil(BLOCK_SIZE);
-        let (p0, p1, p2) = (
-            HEADER_LEN,
-            HEADER_LEN + h.n_series * 4,
-            HEADER_LEN + h.n_series * 5,
-        );
-        let (p3, p4, p5) = (
-            p2 + h.n_series * 4,
-            p2 + h.n_series * 4 + nb * 4,
-            p2 + h.n_series * 4 + nb * 8,
-        );
-        let p6 = p5 + h.n_ts_deltas * 4;
+        let p0 = HEADER_LEN;
+        let p1 = p0 + h.n_series * 4;
+        let p2 = p1 + h.n_series;
+        let p3 = p2 + h.n_series;
+        let p4 = p3 + h.n_series * 4;
+        let p5 = p4 + nb * 4;
+        let p6 = p5 + nb * 4;
+        let p7 = p6 + h.n_ts_deltas * 4;
         Self {
             h,
             series_ids: &raw[p0..p1],
-            metas: &raw[p1..p2],
-            first_ts_planes: &raw[p2..p3],
-            ts_delta_prefix: &raw[p3..p4],
-            val_prefix: &raw[p4..p5],
-            ts_delta_planes: &raw[p5..p6],
-            val_planes: &raw[p6..p6 + h.n_values * 8],
+            counts: &raw[p1..p2],
+            metas: &raw[p2..p3],
+            first_ts_planes: &raw[p3..p4],
+            ts_delta_prefix: &raw[p4..p5],
+            val_prefix: &raw[p5..p6],
+            ts_delta_planes: &raw[p6..p7],
+            val_planes: &raw[p7..p7 + h.n_values * 8],
         }
     }
     #[inline]
@@ -361,11 +407,9 @@ impl<'a> MiniPageView<'a> {
         ])
     }
     #[inline]
-    fn check_meta(&self, meta: u8) -> Result<()> {
+    fn check_meta(&self, count_m1: u8, meta: u8) -> Result<()> {
         ensure!(
-            meta & MINI_RESERVED == 0
-                && !((meta & MINI_STEP_HINT != 0) && (meta & MINI_CUSTOM_STEP != 0))
-                && (meta & MINI_STEP_HINT == 0 || self.h.step_hint > 0),
+            validate_meta(count_m1, meta, self.h.step_hint),
             "corrupt miniblock series metadata"
         );
         Ok(())
@@ -376,6 +420,10 @@ impl<'a> MiniPageView<'a> {
         idx: usize,
         cur: Option<&mut MiniCursor>,
     ) -> Result<(usize, usize)> {
+        ensure!(
+            idx < self.h.n_series,
+            "miniblock series index out of bounds"
+        );
         let block = idx / BLOCK_SIZE;
         let bstart = block * BLOCK_SIZE;
         let (start, mut ts_off, mut val_off) = match cur.as_deref() {
@@ -386,16 +434,17 @@ impl<'a> MiniPageView<'a> {
                 le_u32(&self.val_prefix[block * 4..]) as usize,
             ),
         };
-        for &m in &self.metas[start..idx] {
-            self.check_meta(m)?;
-            ts_off += ts_delta_count(m);
-            val_off += val_count(m);
+        for (&c, &m) in self.counts[start..idx].iter().zip(&self.metas[start..idx]) {
+            self.check_meta(c, m)?;
+            ts_off = ts_off.saturating_add(ts_delta_count(c, m));
+            val_off = val_off.saturating_add(val_count(c, m));
         }
-        let meta = self.metas[idx];
-        self.check_meta(meta)?;
-        let (td, vc) = (ts_delta_count(meta), val_count(meta));
+        let (count_m1, meta) = (self.counts[idx], self.metas[idx]);
+        self.check_meta(count_m1, meta)?;
+        let (td, vc) = (ts_delta_count(count_m1, meta), val_count(count_m1, meta));
         ensure!(
-            ts_off + td <= self.h.n_ts_deltas && val_off + vc <= self.h.n_values,
+            ts_off.saturating_add(td) <= self.h.n_ts_deltas
+                && val_off.saturating_add(vc) <= self.h.n_values,
             "miniblock stream offset out of bounds"
         );
         if let Some(c) = cur {
@@ -411,11 +460,13 @@ impl<'a> MiniPageView<'a> {
     fn decode_times(
         &self,
         idx: usize,
+        count_m1: u8,
         meta: u8,
         ts_off: usize,
         times: &mut [i64; MINI_MAX_POINTS],
     ) -> Result<usize> {
-        let count = (meta & 0x0f) as usize + 1;
+        let count = count_m1 as usize + 1;
+        ensure!(count <= MINI_MAX_POINTS, "corrupt miniblock point count");
         let mut cur = self.h.page_min_ts as i128
             + Self::read_u32_plane(self.first_ts_planes, self.h.n_series, idx) as i128;
         ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
@@ -444,15 +495,19 @@ impl<'a> MiniPageView<'a> {
         if lo > hi {
             return Ok(false);
         }
-        let meta = self.metas[idx];
-        let ts_off = if (meta & 0x0f) == 0 || meta & MINI_STEP_HINT != 0 {
-            self.check_meta(meta)?;
+        ensure!(
+            idx < self.h.n_series,
+            "miniblock series index out of bounds"
+        );
+        let (count_m1, meta) = (self.counts[idx], self.metas[idx]);
+        let ts_off = if count_m1 == 0 || meta & MINI_STEP_HINT != 0 {
+            self.check_meta(count_m1, meta)?;
             0
         } else {
             self.offsets_with_cursor(idx, None)?.0
         };
         let mut times = [0i64; MINI_MAX_POINTS];
-        let count = self.decode_times(idx, meta, ts_off, &mut times)?;
+        let count = self.decode_times(idx, count_m1, meta, ts_off, &mut times)?;
         Ok(times[..count].iter().any(|&t| t >= lo && t <= hi))
     }
     pub(in crate::storage) fn decode_series_cursor<T: Value>(
@@ -468,9 +523,9 @@ impl<'a> MiniPageView<'a> {
             return Ok(());
         }
         let (ts_off, val_off) = self.offsets_with_cursor(idx, cur)?;
-        let meta = self.metas[idx];
+        let (count_m1, meta) = (self.counts[idx], self.metas[idx]);
         let mut times = [0i64; MINI_MAX_POINTS];
-        let count = self.decode_times(idx, meta, ts_off, &mut times)?;
+        let count = self.decode_times(idx, count_m1, meta, ts_off, &mut times)?;
         if times[0] > hi || times[count - 1] < lo {
             return Ok(());
         }
@@ -710,6 +765,132 @@ mod tests {
                     let _ = v.decode_series(i, 0, 10_000, &mut out, false);
                 }
             }
+        }
+        // Old "MINI" magic is strictly rejected.
+        let mut old_magic = raw.clone();
+        old_magic[0..4].copy_from_slice(&0x4D49_4E49u32.to_le_bytes());
+        assert!(MiniPageView::parse(&old_magic).is_err());
+
+        // count_m1 >= MINI_MAX_POINTS (e.g. 64 => 65 points) is strictly rejected on parse.
+        let mut bad_count = raw.clone();
+        bad_count[HEADER_LEN + 4] = MINI_MAX_POINTS as u8;
+        assert!(MiniPageView::parse(&bad_count).is_err());
+
+        // Reserved/unknown meta flag bits are strictly rejected on parse.
+        for bit in [0x08u8, 0x10, 0x20, 0x40, 0x80] {
+            let mut bad_meta = raw.clone();
+            bad_meta[HEADER_LEN + 5] |= bit;
+            assert!(
+                MiniPageView::parse(&bad_meta).is_err(),
+                "reserved bit {bit:#x} must fail parse"
+            );
+        }
+    }
+
+    #[test]
+    fn min2_expanded_1_to_64_roundtrip_and_byte_budget_gate() {
+        let base_ts = 1_700_000_000_000i64;
+        // 1. Byte-budget eligibility checks even when n <= 64.
+        let const_64: Vec<_> = (0..64i64)
+            .map(|k| SampleRef::float(base_ts + k * 15_000, 7.5))
+            .collect();
+        assert_eq!(estimated_series_bytes(&const_64), 18);
+        assert!(eligible(&const_64));
+
+        let irreg_const_64: Vec<_> = (0..64i64)
+            .map(|k| SampleRef::float(base_ts + k * 10_000 + k * k * 7, 9.0))
+            .collect();
+        assert_eq!(estimated_series_bytes(&irreg_const_64), 10 + 63 * 4 + 8);
+        assert!(eligible(&irreg_const_64));
+
+        let reg_vary_62: Vec<_> = (0..62i64)
+            .map(|k| SampleRef::float(base_ts + k * 15_000, k as f64 * 1.5))
+            .collect();
+        assert_eq!(estimated_series_bytes(&reg_vary_62), 10 + 62 * 8);
+        assert!(eligible(&reg_vary_62));
+
+        // 63 varying points with regular ts => 10 + 63 * 8 = 514 > 512 => rejected!
+        let reg_vary_63: Vec<_> = (0..63i64)
+            .map(|k| SampleRef::float(base_ts + k * 15_000, k as f64 * 1.5))
+            .collect();
+        assert_eq!(estimated_series_bytes(&reg_vary_63), 514);
+        assert!(!eligible(&reg_vary_63));
+
+        // 43 varying points with irregular ts => 10 + 42 * 4 + 43 * 8 = 522 > 512 => rejected!
+        let irreg_vary_43: Vec<_> = (0..43i64)
+            .map(|k| SampleRef::float(base_ts + k * 10_000 + k * k * 3, k as f64 * 2.25))
+            .collect();
+        assert_eq!(estimated_series_bytes(&irreg_vary_43), 522);
+        assert!(!eligible(&irreg_vary_43));
+
+        // 65 constant points => > MINI_MAX_POINTS => rejected!
+        let const_65: Vec<_> = (0..65i64)
+            .map(|k| SampleRef::float(base_ts + k * 15_000, 1.0))
+            .collect();
+        assert!(!eligible(&const_65));
+
+        // 2. Round-trip 1..=64 points (constant regular, constant irregular, regular varying,
+        //    custom-step varying, irregular varying up to budget) + cursor scan + bit-parity.
+        let mut b = MiniPageBuilder::new();
+        let mut cases: Vec<(u32, Vec<(i64, u64)>)> = Vec::new();
+        for n in 1..=64usize {
+            let sid = n as u32 * 10;
+            let pts: Vec<_> = (0..n as i64)
+                .map(|k| (base_ts + k * 15_000, (n as f64).to_bits()))
+                .collect();
+            cases.push((sid, pts));
+        }
+        cases.push((
+            1000,
+            irreg_const_64.iter().map(|p| (p.ts, p.bits)).collect(),
+        ));
+        cases.push((1001, reg_vary_62.iter().map(|p| (p.ts, p.bits)).collect()));
+        cases.push((
+            1002,
+            (0..42i64)
+                .map(|k| {
+                    (
+                        base_ts + k * 10_000 + k * k * 13,
+                        ((k as f64) * 3.125 - 4.0).to_bits(),
+                    )
+                })
+                .collect(),
+        ));
+        cases.push((
+            1003,
+            (0..62i64)
+                .map(|k| (base_ts + k * 7_500, ((k as f64) * -0.5).to_bits()))
+                .collect(),
+        ));
+
+        for (id, pts) in &cases {
+            let refs: Vec<_> = pts
+                .iter()
+                .map(|&(ts, bits)| SampleRef {
+                    ts,
+                    bits,
+                    detail: &[],
+                })
+                .collect();
+            assert!(
+                eligible(&refs),
+                "id={id} len={} should be eligible",
+                pts.len()
+            );
+            b.push(*id, &refs);
+        }
+        let (mut raw, mut ids) = (Vec::new(), Vec::new());
+        b.finish(&mut raw, &mut ids).unwrap();
+        assert_eq!(le_u32(&raw), MINI_MAGIC);
+        let view = MiniPageView::parse(&raw).unwrap();
+        assert_eq!(view.series_count(), cases.len());
+        let mut cur = MiniCursor::default();
+        let mut got = Vec::new();
+        for (i, (id, pts)) in cases.iter().enumerate() {
+            assert_eq!(view.id(i), *id);
+            view.decode_all_pairs_cursor(i, &mut cur, &mut got).unwrap();
+            let want: Vec<[u64; 2]> = pts.iter().map(|&(t, b)| [t as u64, b]).collect();
+            assert_eq!(got, want, "mismatch for id={id} len={}", pts.len());
         }
     }
 }

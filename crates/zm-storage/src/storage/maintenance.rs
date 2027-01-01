@@ -123,6 +123,7 @@ const L0_COMPACT_ALL_CAP: usize = 16;
 const L0_SIZE_MERGE_BYTES: u64 = 512 * 1024 * 1024;
 const L0_IDLE_TRANSCODE_BYTES: u64 = 512 * 1024;
 const IDLE_COMPACT_MS: i64 = 3_000;
+const L0_MAX_AGE_MS: i64 = 30_000;
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 fn eligible(s: &Segment, level: u8, late: bool) -> bool {
@@ -133,11 +134,14 @@ fn should_compact_l0(
     total: u64,
     first: &Segment,
     compact_l0: bool,
+    allow_age: bool,
+    oldest_age_ms: i64,
     allow_zstd: bool,
 ) -> bool {
+    let eager = compact_l0 || (allow_age && oldest_age_ms >= L0_MAX_AGE_MS);
     count >= L0_FAN_IN
         || (count >= 2 && total >= L0_SIZE_MERGE_BYTES)
-        || (compact_l0
+        || (eager
             && (count >= 2
                 || (allow_zstd
                     && count == 1
@@ -146,21 +150,36 @@ fn should_compact_l0(
 }
 
 pub(super) fn backlog_for(core: &Core, state: &super::view::Published) -> (u64, u64) {
-    let (parts, now, allow_zstd) = (
-        &state.segments,
-        super::now_ms(),
-        core.config.segment_compression.use_zstd(1),
-    );
-    let compact_l0 = core.compact_l0_epoch.load(Acquire) > core.compact_l0_done.load(Acquire);
+    backlog_for_at(core, state, super::now_ms())
+}
+
+fn backlog_for_at(core: &Core, state: &super::view::Published, now: i64) -> (u64, u64) {
+    let (parts, allow_zstd) = (&state.segments, core.config.segment_compression.use_zstd(1));
+    let has_frozen = !state.frozen.is_empty();
+    let last_write = core.stats.last_write_ms.load(Relaxed);
+    let idle = last_write > 0 && now.saturating_sub(last_write) >= IDLE_COMPACT_MS;
+    let compact_l0 = core.compact_l0_epoch.load(Acquire) > core.compact_l0_done.load(Acquire)
+        || (!has_frozen && idle);
+    let allow_age = !has_frozen;
     let (mut oldest, mut bytes) = (now, 0u64);
     for late in [false, true] {
         let l0s: Vec<_> = parts.iter().filter(|s| eligible(s, 0, late)).collect();
         let total: u64 = l0s.iter().map(|s| s.part.size).sum();
-        if let Some(first) = l0s.first()
-            && should_compact_l0(l0s.len(), total, first, compact_l0, allow_zstd)
-        {
-            bytes += total;
-            oldest = oldest.min(l0s.iter().map(|s| s.created_ms).max().unwrap_or(now));
+        if let Some(first) = l0s.first() {
+            let oldest_created = l0s.iter().map(|s| s.created_ms).min().unwrap_or(now);
+            let oldest_age = now.saturating_sub(oldest_created);
+            if should_compact_l0(
+                l0s.len(),
+                total,
+                first,
+                compact_l0,
+                allow_age,
+                oldest_age,
+                allow_zstd,
+            ) {
+                bytes += total;
+                oldest = oldest.min(l0s.iter().map(|s| s.created_ms).max().unwrap_or(now));
+            }
         }
         for level in 1..4 {
             let (mut count, mut size, mut created) = (0, 0, 0);
@@ -178,12 +197,20 @@ pub(super) fn backlog_for(core: &Core, state: &super::view::Published) -> (u64, 
 }
 
 pub(super) fn next_group(parts: &[Arc<Segment>]) -> Option<Vec<Arc<Segment>>> {
-    next_group_with(parts, false, false)
+    next_group_with(parts, false, false, 0, false)
 }
 
 pub(super) fn next_group_for(
     core: &Core,
     state: &super::view::Published,
+) -> Option<Vec<Arc<Segment>>> {
+    next_group_for_at(core, state, super::now_ms())
+}
+
+fn next_group_for_at(
+    core: &Core,
+    state: &super::view::Published,
+    now: i64,
 ) -> Option<Vec<Arc<Segment>>> {
     let (has_frozen, epoch, done, last_write) = (
         !state.frozen.is_empty(),
@@ -191,10 +218,12 @@ pub(super) fn next_group_for(
         core.compact_l0_done.load(Acquire),
         core.stats.last_write_ms.load(Relaxed),
     );
-    let idle = last_write > 0 && super::now_ms().saturating_sub(last_write) >= IDLE_COMPACT_MS;
+    let idle = last_write > 0 && now.saturating_sub(last_write) >= IDLE_COMPACT_MS;
     let group = next_group_with(
         &state.segments,
         !has_frozen && (epoch > done || idle),
+        !has_frozen,
+        now,
         core.config.segment_compression.use_zstd(1),
     );
     if group.is_none() && !has_frozen && epoch > done {
@@ -206,14 +235,22 @@ pub(super) fn next_group_for(
 fn next_group_with(
     parts: &[Arc<Segment>],
     compact_l0: bool,
+    allow_age: bool,
+    now_ms: i64,
     allow_zstd: bool,
 ) -> Option<Vec<Arc<Segment>>> {
-    let cap = if compact_l0 {
-        L0_COMPACT_ALL_CAP
-    } else {
-        FAN_IN
-    };
     for late in [false, true] {
+        let Some(oldest_created) = parts
+            .iter()
+            .filter(|s| eligible(s, 0, late))
+            .map(|s| s.created_ms)
+            .min()
+        else {
+            continue;
+        };
+        let oldest_age = now_ms.saturating_sub(oldest_created);
+        let eager = compact_l0 || (allow_age && oldest_age >= L0_MAX_AGE_MS);
+        let cap = if eager { L0_COMPACT_ALL_CAP } else { FAN_IN };
         let g: Vec<_> = parts
             .iter()
             .filter(|s| eligible(s, 0, late))
@@ -226,6 +263,8 @@ fn next_group_with(
                 g.iter().map(|s| s.part.size).sum(),
                 first,
                 compact_l0,
+                allow_age,
+                oldest_age,
                 allow_zstd,
             )
         {
@@ -330,4 +369,153 @@ pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Resul
         "merged segments"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Config, SegmentCompression},
+        model::SampleRef,
+        storage::Database,
+    };
+
+    fn make_l0_segment(
+        dir: &std::path::Path,
+        name: &str,
+        late: bool,
+        series: u32,
+        points: i64,
+        zstd: bool,
+    ) -> Arc<Segment> {
+        let mut head = Head::new();
+        let mut latest = LatestSummary::default();
+        latest.resize(series as usize);
+        let base_ts = 1_700_000_000_000i64;
+        for s in 0..series {
+            for p in 0..points {
+                let ts = base_ts + p * 15_000;
+                let v =
+                    ((s.wrapping_mul(2654435761) ^ (p as u32).wrapping_mul(40503)) & 0x7fff) as f64;
+                head.append(s, SampleRef::float(ts, v), late);
+            }
+        }
+        segment::seal(dir, name.into(), &head, late, &mut latest, None, 0, zstd).unwrap()
+    }
+
+    #[test]
+    fn continuous_writes_trigger_age_based_l0_compaction_only_at_max_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().into(),
+            segment_compression: SegmentCompression::Auto,
+            expected_series: 64,
+            ..Default::default()
+        };
+        let db = Database::open(cfg).unwrap();
+        let core = &db.inner.core;
+
+        let s1 = make_l0_segment(
+            dir.path(),
+            "part-0000000000000001-0.zms",
+            false,
+            8,
+            4,
+            false,
+        );
+        let s2 = make_l0_segment(
+            dir.path(),
+            "part-0000000000000002-0.zms",
+            false,
+            8,
+            4,
+            false,
+        );
+        let oldest_created = s1.created_ms.min(s2.created_ms);
+        let mut state = core.view.read().clone();
+        state.segments = vec![s1, s2];
+
+        // Continuous writes: last_write_ms == now at every check.
+        let before = oldest_created + L0_MAX_AGE_MS - 1;
+        core.stats.last_write_ms.store(before, Relaxed);
+        assert!(next_group_for_at(core, &state, before).is_none());
+        assert_eq!(backlog_for_at(core, &state, before).0, 0);
+
+        let at_age = oldest_created + L0_MAX_AGE_MS;
+        core.stats.last_write_ms.store(at_age, Relaxed);
+        let grp = next_group_for_at(core, &state, at_age).expect("aged L0 pair must compact");
+        assert_eq!(grp.len(), 2);
+        let (pending_bytes, _) = backlog_for_at(core, &state, at_age);
+        assert_eq!(
+            pending_bytes,
+            state.segments.iter().map(|s| s.part.size).sum::<u64>()
+        );
+
+        // Frozen head suppresses age-based compaction until sealing finishes.
+        let mut with_frozen = state.clone();
+        with_frozen
+            .frozen
+            .push((99, Arc::new(RwLock::new(Head::new()))));
+        assert!(next_group_for_at(core, &with_frozen, at_age + 60_000).is_none());
+        assert_eq!(backlog_for_at(core, &with_frozen, at_age + 60_000).0, 0);
+    }
+
+    #[test]
+    fn continuous_writes_age_based_single_l0_zstd_transcode_respects_size_and_late_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().into(),
+            segment_compression: SegmentCompression::Auto,
+            expected_series: 2048,
+            ..Default::default()
+        };
+        let db = Database::open(cfg).unwrap();
+        let core = &db.inner.core;
+
+        // Small single LZ4 L0 (< L0_IDLE_TRANSCODE_BYTES) never triggers even when aged.
+        let small = make_l0_segment(
+            dir.path(),
+            "part-0000000000000001-0.zms",
+            false,
+            8,
+            4,
+            false,
+        );
+        assert!(small.part.size < L0_IDLE_TRANSCODE_BYTES);
+        let mut state = core.view.read().clone();
+        state.segments = vec![small.clone()];
+        let far = small.created_ms + L0_MAX_AGE_MS * 3;
+        core.stats.last_write_ms.store(far, Relaxed);
+        assert!(next_group_for_at(core, &state, far).is_none());
+        assert_eq!(backlog_for_at(core, &state, far).0, 0);
+
+        // Large single LZ4 L0 (>= L0_IDLE_TRANSCODE_BYTES) in late=true lane triggers at L0_MAX_AGE_MS.
+        let large = make_l0_segment(
+            dir.path(),
+            "part-0000000000000002-1.zms",
+            true,
+            1024,
+            256,
+            false,
+        );
+        assert!(
+            large.part.size >= L0_IDLE_TRANSCODE_BYTES,
+            "size={}",
+            large.part.size
+        );
+        assert!(!large.is_zstd());
+        state.segments = vec![large.clone()];
+
+        let before = large.created_ms + L0_MAX_AGE_MS - 1;
+        core.stats.last_write_ms.store(before, Relaxed);
+        assert!(next_group_for_at(core, &state, before).is_none());
+
+        let at_age = large.created_ms + L0_MAX_AGE_MS;
+        core.stats.last_write_ms.store(at_age, Relaxed);
+        let grp = next_group_for_at(core, &state, at_age)
+            .expect("aged large LZ4 L0 segment must transcode under continuous writes");
+        assert_eq!(grp.len(), 1);
+        assert!(grp[0].part.late);
+        assert_eq!(backlog_for_at(core, &state, at_age).0, large.part.size);
+    }
 }

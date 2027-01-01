@@ -118,7 +118,7 @@ fn prop_i3_codec_and_miniblock_zero_ulp_roundtrip() {
             let mut series = Vec::with_capacity(n_series);
             let (mut min_t, mut max_t) = (i64::MAX, i64::MIN);
             for _ in 0..n_series {
-                let max_pts = if r.bool() { MINI_MAX_POINTS } else { 40 };
+                let max_pts = if r.bool() { MINI_MAX_POINTS } else { 80 };
                 let pts = gen_sorted_points(r, max_pts);
                 min_t = min_t.min(pts[0].0);
                 max_t = max_t.max(pts.last().unwrap().0);
@@ -213,35 +213,35 @@ fn prop_i3_codec_and_miniblock_zero_ulp_roundtrip() {
                 }
             }
             let mut mb = MiniPageBuilder::new();
-            let mut eligible = Vec::new();
+            let mut eligible_rows = Vec::new();
             for (idx, pts) in c.series.iter().enumerate() {
-                if pts.len() <= MINI_MAX_POINTS {
-                    let refs: Vec<SampleRef<'_>> = pts
-                        .iter()
-                        .map(|&(ts, bits)| SampleRef {
-                            ts,
-                            bits,
-                            detail: &[],
-                        })
-                        .collect();
+                let refs: Vec<SampleRef<'_>> = pts
+                    .iter()
+                    .map(|&(ts, bits)| SampleRef {
+                        ts,
+                        bits,
+                        detail: &[],
+                    })
+                    .collect();
+                if codec::miniblock::eligible(&refs) {
                     let sid = idx as SeriesId * 3 + 1;
                     if mb.can_fit(sid, &refs, usize::MAX) {
                         mb.push(sid, &refs);
-                        eligible.push((sid, pts));
+                        eligible_rows.push((sid, pts));
                     }
                 }
             }
-            if !eligible.is_empty() {
+            if !eligible_rows.is_empty() {
                 let (mut raw, mut ids_out) = (Vec::new(), Vec::new());
                 mb.finish(&mut raw, &mut ids_out)?;
                 let hdr = MiniHeader::parse(&raw)?;
                 let view = MiniPageView::from_header(&raw, hdr);
                 ensure!(
-                    view.series_count() == eligible.len(),
+                    view.series_count() == eligible_rows.len(),
                     "miniblock count mismatch"
                 );
                 let mut cur = MiniCursor::default();
-                for (i, &(sid, pts)) in eligible.iter().enumerate() {
+                for (i, &(sid, pts)) in eligible_rows.iter().enumerate() {
                     ensure!(
                         view.id(i) == sid && view.find_id(sid) == Some(i),
                         "miniblock id mismatch"

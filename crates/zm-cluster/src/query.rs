@@ -337,6 +337,10 @@ impl Queryable for Context {
     fn active_concurrency(&self) -> usize {
         self.snapshot.meta().1.active_batch.load(Relaxed).max(1)
     }
+    fn query_memory_bytes(&self) -> usize {
+        let limit = self.snapshot.meta().0.query_memory_mib << 20;
+        limit.saturating_sub(self.bytes.load(Relaxed))
+    }
     fn try_cluster_window_json(&self, p: &BatchPlan, _: &Sel) -> Option<Result<Vec<u8>>> {
         self.try_cluster_window_json(p)
     }

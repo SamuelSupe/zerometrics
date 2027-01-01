@@ -794,6 +794,9 @@ pub trait Queryable: Sync {
     fn active_concurrency(&self) -> usize {
         1
     }
+    fn query_memory_bytes(&self) -> usize {
+        256 << 20
+    }
     fn try_cluster_window_json(&self, _p: &Bp, _s: &Sel) -> Option<Result<Vec<u8>>> {
         None
     }
