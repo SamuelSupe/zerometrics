@@ -1,10 +1,10 @@
-//! Pure-Rust RE2-compatible label matchers with fast-path optimizations and
-//! structured [`MatcherPlan`] required-literal extraction.
-use anyhow::{Result, bail, ensure};
+//! Pure-Rust RE2-compatible label matchers backed directly by [`MatcherPlan`].
+use anyhow::{Result, anyhow, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub use zm_core::catalog::MatcherPlan;
+use zm_core::catalog::{analyze_regex_plan, contains_bytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -14,41 +14,28 @@ pub enum MatchOp {
     Regexp = 2,
     NotRegexp = 3,
 }
-
 impl MatchOp {
     pub fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(Self::Equal),
-            1 => Ok(Self::NotEqual),
-            2 => Ok(Self::Regexp),
-            3 => Ok(Self::NotRegexp),
-            _ => bail!("invalid match operator {v}"),
-        }
+        use MatchOp as O;
+        let all = [O::Equal, O::NotEqual, O::Regexp, O::NotRegexp];
+        all.get(v as usize)
+            .copied()
+            .ok_or_else(|| anyhow!("invalid match operator {v}"))
     }
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Equal => "=",
-            Self::NotEqual => "!=",
-            Self::Regexp => "=~",
-            Self::NotRegexp => "!~",
-        }
+        ["=", "!=", "=~", "!~"][self as usize]
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Matcher {
     pub name: String,
     pub op: u8,
     pub value: String,
 }
-
 impl Matcher {
     pub fn new(name: impl Into<String>, op: MatchOp, value: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            op: op as u8,
-            value: value.into(),
-        }
+        let (name, op, value) = (name.into(), op as u8, value.into());
+        Self { name, op, value }
     }
     pub fn match_op(&self) -> Result<MatchOp> {
         MatchOp::from_u8(self.op)
@@ -57,90 +44,35 @@ impl Matcher {
         CompiledMatcher::new(self.clone())
     }
 }
-
-#[derive(Clone, Debug)]
-enum FastRegex {
-    MatchAll,
-    Exact(String),
-    ExactSet(Vec<String>),
-    Prefix(String),
-    Suffix(String),
-    Substring(String),
-    Filtered {
-        prefix: Option<String>,
-        suffix: Option<String>,
-        required: Vec<String>,
-        re: Arc<Regex>,
-    },
-    Full(Arc<Regex>),
-}
-
 #[derive(Clone, Debug)]
 pub struct CompiledMatcher {
     pub matcher: Matcher,
     op: MatchOp,
-    re: Option<FastRegex>,
+    re: Option<Arc<Regex>>,
     plan: MatcherPlan,
     matches_empty: bool,
 }
-
-/// Normalize Go RE2 regex syntax quirks to Rust `regex` (linear-time NFA).
-/// PromQL anchors every regexp matcher as `^(?s:<pattern>)$`.
 pub(crate) fn normalize_re2_pattern(pattern: &str) -> String {
     zm_core::catalog::normalize_re2_pattern(pattern)
 }
-
-fn compile_fast_regex(pattern: &str) -> Result<(FastRegex, MatcherPlan)> {
-    let plan = zm_core::catalog::analyze_regex_plan(pattern);
-    let fast = match &plan {
-        MatcherPlan::MatchAll => FastRegex::MatchAll,
-        MatcherPlan::Exact(s) => FastRegex::Exact(s.clone()),
-        MatcherPlan::ExactSet(set) => FastRegex::ExactSet(set.clone()),
-        MatcherPlan::Prefix(p) => FastRegex::Prefix(p.clone()),
-        MatcherPlan::Suffix(s) => FastRegex::Suffix(s.clone()),
-        MatcherPlan::Substring(s) => FastRegex::Substring(s.clone()),
-        MatcherPlan::Filtered {
-            prefix,
-            suffix,
-            required,
-            ..
-        } => {
-            let normalized = normalize_re2_pattern(pattern);
-            let re = Regex::new(&normalized)
-                .map_err(|e| anyhow::anyhow!("error parsing regexp `{pattern}`: {e}"))?;
-            if prefix.is_some() || suffix.is_some() || !required.is_empty() {
-                FastRegex::Filtered {
-                    prefix: prefix.clone(),
-                    suffix: suffix.clone(),
-                    required: required.clone(),
-                    re: Arc::new(re),
-                }
-            } else {
-                FastRegex::Full(Arc::new(re))
-            }
-        }
-        MatcherPlan::Full => {
-            let normalized = normalize_re2_pattern(pattern);
-            let re = Regex::new(&normalized)
-                .map_err(|e| anyhow::anyhow!("error parsing regexp `{pattern}`: {e}"))?;
-            FastRegex::Full(Arc::new(re))
-        }
-    };
-    Ok((fast, plan))
-}
-
 impl CompiledMatcher {
     pub fn new(matcher: Matcher) -> Result<Self> {
+        use MatchOp as O;
         ensure!(!matcher.name.is_empty(), "empty label name in matcher");
         let op = MatchOp::from_u8(matcher.op)?;
-        let (re, plan) = match op {
-            MatchOp::Equal | MatchOp::NotEqual => (None, MatcherPlan::Exact(matcher.value.clone())),
-            MatchOp::Regexp | MatchOp::NotRegexp => {
-                let (fast, plan) = compile_fast_regex(&matcher.value)?;
-                (Some(fast), plan)
-            }
+        let plan = match op {
+            O::Equal | O::NotEqual => MatcherPlan::Exact(matcher.value.clone()),
+            O::Regexp | O::NotRegexp => analyze_regex_plan(&matcher.value),
         };
-        let matches_empty = Self::eval(op, &matcher.value, re.as_ref(), "");
+        let re = match plan {
+            MatcherPlan::Filtered { .. } | MatcherPlan::Full => {
+                let pat = normalize_re2_pattern(&matcher.value);
+                let msg = |e| anyhow!("error parsing regexp `{}`: {e}", matcher.value);
+                Some(Arc::new(Regex::new(&pat).map_err(msg)?))
+            }
+            _ => None,
+        };
+        let matches_empty = Self::eval(op, &plan, re.as_deref(), "");
         Ok(Self {
             matcher,
             op,
@@ -149,90 +81,67 @@ impl CompiledMatcher {
             matches_empty,
         })
     }
-
-    #[inline]
-    fn eval(op: MatchOp, raw: &str, re: Option<&FastRegex>, v: &str) -> bool {
-        let eq = match re {
-            None => raw == v,
-            Some(FastRegex::MatchAll) => true,
-            Some(FastRegex::Exact(s)) => s == v,
-            Some(FastRegex::ExactSet(set)) => set.iter().any(|s| s == v),
-            Some(FastRegex::Prefix(p)) => v.starts_with(p.as_str()),
-            Some(FastRegex::Suffix(s)) => v.ends_with(s.as_str()),
-            Some(FastRegex::Substring(s)) => {
-                zm_core::catalog::contains_bytes(v.as_bytes(), s.as_bytes())
-            }
-            Some(FastRegex::Filtered {
+    fn eval(op: MatchOp, plan: &MatcherPlan, re: Option<&Regex>, v: &str) -> bool {
+        use MatcherPlan as P;
+        let eq = match plan {
+            P::MatchAll => true,
+            P::Exact(s) => s == v,
+            P::ExactSet(set) => set.iter().any(|s| s == v),
+            P::Prefix(p) => v.starts_with(p.as_str()),
+            P::Suffix(s) => v.ends_with(s.as_str()),
+            P::Substring(s) => contains_bytes(v.as_bytes(), s.as_bytes()),
+            P::Filtered {
                 prefix,
                 suffix,
                 required,
-                re,
-            }) => {
+                ..
+            } => {
                 let vb = v.as_bytes();
-                prefix
-                    .as_deref()
-                    .is_none_or(|p| vb.starts_with(p.as_bytes()))
-                    && suffix.as_deref().is_none_or(|s| vb.ends_with(s.as_bytes()))
-                    && required
-                        .iter()
-                        .all(|lit| zm_core::catalog::contains_bytes(vb, lit.as_bytes()))
-                    && re.is_match(v)
+                prefix.as_deref().is_none_or(|x| v.starts_with(x))
+                    && suffix.as_deref().is_none_or(|x| v.ends_with(x))
+                    && required.iter().all(|l| contains_bytes(vb, l.as_bytes()))
+                    && re.is_some_and(|r| r.is_match(v))
             }
-            Some(FastRegex::Full(r)) => r.is_match(v),
+            P::Full => re.is_some_and(|r| r.is_match(v)),
         };
-        match op {
-            MatchOp::Equal | MatchOp::Regexp => eq,
-            MatchOp::NotEqual | MatchOp::NotRegexp => !eq,
-        }
+        matches!(op, MatchOp::Equal | MatchOp::Regexp) == eq
     }
-
     #[inline]
     pub fn matches(&self, v: &str) -> bool {
-        Self::eval(self.op, &self.matcher.value, self.re.as_ref(), v)
+        Self::eval(self.op, &self.plan, self.re.as_deref(), v)
     }
-
-    #[inline]
     pub fn matches_empty(&self) -> bool {
         self.matches_empty
     }
-
-    #[inline]
     pub fn plan(&self) -> &MatcherPlan {
         &self.plan
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct CompiledSelector {
     pub matchers: Vec<Matcher>,
     compiled: Vec<CompiledMatcher>,
 }
-
 impl CompiledSelector {
     pub fn from_matchers(matchers: Vec<Matcher>) -> Result<Self> {
-        let compiled = matchers
-            .iter()
-            .map(|m| CompiledMatcher::new(m.clone()))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self { matchers, compiled })
+        let cs: Result<_> = matchers.iter().map(Matcher::compile).collect();
+        Ok(Self {
+            matchers,
+            compiled: cs?,
+        })
     }
-
     #[inline]
     pub fn matches(&self, i: usize, v: &str) -> bool {
         self.compiled[i].matches(v)
     }
-
-    #[inline]
     pub fn plan(&self, i: usize) -> &MatcherPlan {
         self.compiled[i].plan()
     }
-
     pub fn matches_all(&self, mut lookup: impl FnMut(&str) -> &str) -> bool {
         self.compiled
             .iter()
             .all(|m| m.matches(lookup(&m.matcher.name)))
     }
-
     pub fn has_non_empty_matcher(&self) -> bool {
         self.compiled.iter().any(|m| !m.matches_empty())
     }

@@ -1,5 +1,7 @@
 //! PromQL 3.17.0 AST, operator definitions, and built-in function registry.
 use crate::matcher::Matcher;
+use ValueType as V;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,25 +12,16 @@ pub enum ValueType {
     Matrix,
     String,
 }
-
 impl ValueType {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Vector => "vector",
-            Self::Scalar => "scalar",
-            Self::Matrix => "matrix",
-            Self::String => "string",
-        }
+        ["none", "vector", "scalar", "matrix", "string"][self as usize]
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Add,
     Sub,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -47,19 +40,15 @@ pub enum BinOp {
     Lte,
     Gt,
     Gte,
-    TrimLower, // >/
-    TrimUpper, // </
+    TrimLower,
+    TrimUpper,
     And,
     Or,
     Unless,
 }
-
 impl BinOp {
     pub fn is_comparison(self) -> bool {
-        matches!(
-            self,
-            Self::Eq | Self::Neq | Self::Lt | Self::Lte | Self::Gt | Self::Gte
-        )
+        (self as u8) >= (Self::Eq as u8) && (self as u8) <= (Self::Gte as u8)
     }
     pub fn is_set(self) -> bool {
         matches!(self, Self::And | Self::Or | Self::Unless)
@@ -68,59 +57,27 @@ impl BinOp {
         matches!(self, Self::TrimLower | Self::TrimUpper)
     }
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "*",
-            Self::Div => "/",
-            Self::Mod => "%",
-            Self::Pow => "^",
-            Self::Atan2 => "atan2",
-            Self::BitAnd => "bitand",
-            Self::BitOr => "bitor",
-            Self::BitXor => "bitxor",
-            Self::Eq => "==",
-            Self::Neq => "!=",
-            Self::Lt => "<",
-            Self::Lte => "<=",
-            Self::Gt => ">",
-            Self::Gte => ">=",
-            Self::TrimLower => ">/",
-            Self::TrimUpper => "</",
-            Self::And => "and",
-            Self::Or => "or",
-            Self::Unless => "unless",
-        }
+        [
+            "+", "-", "*", "/", "%", "^", "atan2", "bitand", "bitor", "bitxor", "==", "!=", "<",
+            "<=", ">", ">=", ">/", "</", "and", "or", "unless",
+        ][self as usize]
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatchCardinality {
+    #[default]
     OneToOne,
     ManyToOne,
     OneToMany,
     ManyToMany,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VectorMatching {
     pub card: MatchCardinality,
     pub matching_labels: Vec<String>,
     pub on: bool,
     pub include: Vec<String>,
 }
-
-impl Default for VectorMatching {
-    fn default() -> Self {
-        Self {
-            card: MatchCardinality::OneToOne,
-            matching_labels: Vec::new(),
-            on: false,
-            include: Vec::new(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggOp {
     Sum,
@@ -136,51 +93,37 @@ pub enum AggOp {
     Topk,
     Quantile,
 }
-
 impl AggOp {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sum => "sum",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::Avg => "avg",
-            Self::Group => "group",
-            Self::Stddev => "stddev",
-            Self::Stdvar => "stdvar",
-            Self::Count => "count",
-            Self::CountValues => "count_values",
-            Self::Bottomk => "bottomk",
-            Self::Topk => "topk",
-            Self::Quantile => "quantile",
+        if matches!(self, Self::CountValues) {
+            return "count_values";
         }
+        [
+            "sum", "min", "max", "avg", "group", "stddev", "stdvar", "count", "", "bottomk",
+            "topk", "quantile",
+        ][self as usize]
     }
     pub fn takes_param(self) -> bool {
-        matches!(
-            self,
-            Self::Topk | Self::Bottomk | Self::Quantile | Self::CountValues
-        )
+        (self as u8) >= (Self::CountValues as u8)
     }
     pub fn param_type(self) -> ValueType {
         match self {
-            Self::CountValues => ValueType::String,
-            Self::Topk | Self::Bottomk | Self::Quantile => ValueType::Scalar,
-            _ => ValueType::None,
+            Self::CountValues => V::String,
+            Self::Topk | Self::Bottomk | Self::Quantile => V::Scalar,
+            _ => V::None,
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartOrEnd {
     Start,
     End,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum DurationExpr {
     ConstMs(i64),
     Dynamic(Box<DurNode>),
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum DurNode {
     ConstSecs(f64),
@@ -195,7 +138,6 @@ pub enum DurNode {
         rhs: Box<DurNode>,
     },
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurOp {
     Add,
@@ -205,107 +147,57 @@ pub enum DurOp {
     Mod,
     Pow,
 }
-
 pub const MAX_DURATION_SECS: f64 = (1u64 << 63) as f64 / 1e9;
-
 impl DurNode {
-    pub fn eval_secs(&self, step_ms: i64, range_ms: i64) -> anyhow::Result<f64> {
+    pub fn eval_secs(&self, step_ms: i64, range_ms: i64) -> Result<f64> {
+        let ev = |n: &Self| n.eval_secs(step_ms, range_ms);
         match self {
             Self::ConstSecs(v) => Ok(*v),
-            Self::Step => Ok((step_ms as f64) / 1000.0),
-            Self::Range => Ok((range_ms as f64) / 1000.0),
-            Self::Neg(inner) => Ok(-inner.eval_secs(step_ms, range_ms)?),
-            Self::MinOf(args) => {
+            Self::Step => Ok(step_ms as f64 / 1000.0),
+            Self::Range => Ok(range_ms as f64 / 1000.0),
+            Self::Neg(i) => Ok(-ev(i)?),
+            Self::MinOf(args) | Self::MaxOf(args) => {
+                let min = matches!(self, Self::MinOf(_));
                 let mut best: Option<f64> = None;
                 for a in args {
-                    let v = a.eval_secs(step_ms, range_ms)?;
-                    if v.is_nan() {
-                        continue;
+                    let v = ev(a)?;
+                    if !v.is_nan() && best.is_none_or(|b| if min { v < b } else { v > b }) {
+                        best = Some(v);
                     }
-                    best = Some(match best {
-                        Some(b) if b <= v => b,
-                        _ => v,
-                    });
-                }
-                Ok(best.unwrap_or(f64::NAN))
-            }
-            Self::MaxOf(args) => {
-                let mut best: Option<f64> = None;
-                for a in args {
-                    let v = a.eval_secs(step_ms, range_ms)?;
-                    if v.is_nan() {
-                        continue;
-                    }
-                    best = Some(match best {
-                        Some(b) if b >= v => b,
-                        _ => v,
-                    });
                 }
                 Ok(best.unwrap_or(f64::NAN))
             }
             Self::Bin { op, lhs, rhs } => {
-                let l = lhs.eval_secs(step_ms, range_ms)?;
-                let r = rhs.eval_secs(step_ms, range_ms)?;
+                let (l, r) = (ev(lhs)?, ev(rhs)?);
                 match op {
                     DurOp::Add => Ok(l + r),
                     DurOp::Sub => Ok(l - r),
                     DurOp::Mul => Ok(l * r),
-                    DurOp::Div => {
-                        anyhow::ensure!(r != 0.0, "division by zero");
-                        Ok(l / r)
-                    }
-                    DurOp::Mod => {
-                        anyhow::ensure!(r != 0.0, "modulo by zero");
-                        Ok(l % r)
-                    }
+                    DurOp::Div if r == 0.0 => bail!("division by zero"),
+                    DurOp::Mod if r == 0.0 => bail!("modulo by zero"),
+                    DurOp::Div => Ok(l / r),
+                    DurOp::Mod => Ok(l % r),
                     DurOp::Pow => Ok(l.powf(r)),
                 }
             }
         }
     }
 }
-
-impl Drop for DurNode {
-    fn drop(&mut self) {
-        let mut stack: Vec<DurNode> = Vec::new();
-        let push_children = |node: &mut DurNode, stack: &mut Vec<DurNode>| match node {
-            DurNode::Neg(inner) => {
-                stack.push(std::mem::replace(inner.as_mut(), DurNode::Step));
-            }
-            DurNode::MinOf(args) | DurNode::MaxOf(args) => {
-                stack.append(args);
-            }
-            DurNode::Bin { lhs, rhs, .. } => {
-                stack.push(std::mem::replace(lhs.as_mut(), DurNode::Step));
-                stack.push(std::mem::replace(rhs.as_mut(), DurNode::Step));
-            }
-            DurNode::ConstSecs(_) | DurNode::Step | DurNode::Range => {}
-        };
-        push_children(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            push_children(&mut node, &mut stack);
-        }
-    }
-}
-
 impl DurationExpr {
-    pub fn eval_ms(&self, step_ms: i64, range_ms: i64) -> anyhow::Result<i64> {
+    pub fn eval_ms(&self, step_ms: i64, range_ms: i64) -> Result<i64> {
         match self {
             Self::ConstMs(ms) => Ok(*ms),
-            Self::Dynamic(node) => {
-                let secs = node.eval_secs(step_ms, range_ms)?;
-                anyhow::ensure!(secs.is_finite(), "duration is NaN or infinite");
-                anyhow::ensure!(
-                    (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs),
-                    "duration out of range"
-                );
-                Ok((secs * 1000.0) as i64)
+            Self::Dynamic(n) => {
+                let s = n.eval_secs(step_ms, range_ms)?;
+                ensure!(s.is_finite(), "duration is NaN or infinite");
+                let ok = (-MAX_DURATION_SECS..=MAX_DURATION_SECS).contains(&s);
+                ensure!(ok, "duration out of range");
+                Ok((s * 1000.0) as i64)
             }
         }
     }
 }
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VectorSelector {
     pub name: String,
     pub matchers: Vec<Matcher>,
@@ -318,7 +210,6 @@ pub struct VectorSelector {
     pub anchored: bool,
     pub smoothed: bool,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatrixSelector {
     pub vector: VectorSelector,
@@ -326,13 +217,12 @@ pub struct MatrixSelector {
     pub range_expr: Option<DurationExpr>,
     pub has_duration_expr: bool,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubqueryExpr {
     pub expr: Box<Expr>,
     pub range_ms: i64,
     pub range_expr: Option<DurationExpr>,
-    pub step_ms: i64, // 0 means default (60s)
+    pub step_ms: i64,
     pub step_expr: Option<DurationExpr>,
     pub offset_ms: i64,
     pub offset_expr: Option<DurationExpr>,
@@ -340,7 +230,6 @@ pub struct SubqueryExpr {
     pub timestamp_ms: Option<i64>,
     pub start_or_end: Option<StartOrEnd>,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     NumberLiteral(f64, usize),
@@ -376,7 +265,6 @@ pub enum Expr {
         pos: usize,
     },
 }
-
 impl Expr {
     pub fn pos(&self) -> usize {
         match self {
@@ -390,533 +278,122 @@ impl Expr {
             | Self::Call { pos, .. } => *pos,
         }
     }
-
     pub fn value_type(&self) -> ValueType {
         match self {
-            Self::NumberLiteral(_, _) => ValueType::Scalar,
-            Self::StringLiteral(_, _, _) => ValueType::String,
-            Self::VectorSelector(_) => ValueType::Vector,
-            Self::MatrixSelector(_) | Self::Subquery(_) => ValueType::Matrix,
-            Self::Paren(inner, _) | Self::Unary { expr: inner, .. } => inner.value_type(),
+            Self::NumberLiteral(..) => V::Scalar,
+            Self::StringLiteral(..) => V::String,
+            Self::VectorSelector(_) | Self::Aggregate { .. } => V::Vector,
+            Self::MatrixSelector(_) | Self::Subquery(_) => V::Matrix,
+            Self::Paren(i, _) | Self::Unary { expr: i, .. } => i.value_type(),
             Self::Binary { lhs, rhs, .. } => {
-                if lhs.value_type() == ValueType::Scalar && rhs.value_type() == ValueType::Scalar {
-                    ValueType::Scalar
-                } else {
-                    ValueType::Vector
-                }
+                let both_s = lhs.value_type() == V::Scalar && rhs.value_type() == V::Scalar;
+                if both_s { V::Scalar } else { V::Vector }
             }
-            Self::Aggregate { .. } => ValueType::Vector,
-            Self::Call { func, .. } => lookup_function(func)
-                .map(|f| f.return_type)
-                .unwrap_or(ValueType::Vector),
+            Self::Call { func, .. } => lookup_function(func).map_or(V::Vector, |f| f.return_type),
         }
     }
 }
-
-impl Drop for Expr {
-    fn drop(&mut self) {
-        let mut stack: Vec<Expr> = Vec::new();
-        let push_children = |node: &mut Expr, stack: &mut Vec<Expr>| match node {
-            Expr::Paren(inner, _) | Expr::Unary { expr: inner, .. } => {
-                stack.push(std::mem::replace(
-                    inner.as_mut(),
-                    Expr::NumberLiteral(0.0, 0),
-                ));
-            }
-            Expr::Subquery(sq) => {
-                stack.push(std::mem::replace(
-                    sq.expr.as_mut(),
-                    Expr::NumberLiteral(0.0, 0),
-                ));
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                stack.push(std::mem::replace(lhs.as_mut(), Expr::NumberLiteral(0.0, 0)));
-                stack.push(std::mem::replace(rhs.as_mut(), Expr::NumberLiteral(0.0, 0)));
-            }
-            Expr::Aggregate { expr, param, .. } => {
-                stack.push(std::mem::replace(
-                    expr.as_mut(),
-                    Expr::NumberLiteral(0.0, 0),
-                ));
-                if let Some(p) = param {
-                    stack.push(std::mem::replace(p.as_mut(), Expr::NumberLiteral(0.0, 0)));
-                }
-            }
-            Expr::Call { args, .. } => {
-                stack.append(args);
-            }
-            Expr::NumberLiteral(_, _)
-            | Expr::StringLiteral(_, _, _)
-            | Expr::VectorSelector(_)
-            | Expr::MatrixSelector(_) => {}
-        };
-        push_children(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            push_children(&mut node, &mut stack);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct FuncSpec {
     pub name: &'static str,
     pub arg_types: &'static [ValueType],
-    /// 0 = exact, >0 = last arg optional up to N times (or 1 = optional), -1 = unlimited variadic last arg
+    /// 0 = exact, >0 = last arg optional up to N times, -1 = unlimited variadic last arg.
     pub variadic: i32,
     pub return_type: ValueType,
 }
-
-use ValueType as V;
-
-pub const FUNCTIONS: &[FuncSpec] = &[
-    FuncSpec {
-        name: "abs",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "absent",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "absent_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "acos",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "acosh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "asin",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "asinh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "atan",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "atanh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "avg_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "ceil",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "changes",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "clamp",
-        arg_types: &[V::Vector, V::Scalar, V::Scalar],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "clamp_max",
-        arg_types: &[V::Vector, V::Scalar],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "clamp_min",
-        arg_types: &[V::Vector, V::Scalar],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "cos",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "cosh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "count_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "day_of_month",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "day_of_week",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "day_of_year",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "days_in_month",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "deg",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "delta",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "deriv",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "exp",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "first_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "floor",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_avg",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_count",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_fraction",
-        arg_types: &[V::Scalar, V::Scalar, V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_quantile",
-        arg_types: &[V::Scalar, V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_stddev",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_stdvar",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "histogram_sum",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "hour",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "idelta",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "increase",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "irate",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "label_join",
-        arg_types: &[V::Vector, V::String, V::String, V::String],
-        variadic: -1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "label_replace",
-        arg_types: &[V::Vector, V::String, V::String, V::String, V::String],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "last_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "ln",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "log10",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "log2",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "max_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "min_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "minute",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "month",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "pi",
-        arg_types: &[],
-        variadic: 0,
-        return_type: V::Scalar,
-    },
-    FuncSpec {
-        name: "predict_linear",
-        arg_types: &[V::Matrix, V::Scalar],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "present_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "quantile_over_time",
-        arg_types: &[V::Scalar, V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "rad",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "rate",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "resets",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "round",
-        arg_types: &[V::Vector, V::Scalar],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "scalar",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Scalar,
-    },
-    FuncSpec {
-        name: "sgn",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sin",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sinh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sort",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sort_desc",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sqrt",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "stddev_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "stdvar_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "sum_over_time",
-        arg_types: &[V::Matrix],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "tan",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "tanh",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "time",
-        arg_types: &[],
-        variadic: 0,
-        return_type: V::Scalar,
-    },
-    FuncSpec {
-        name: "timestamp",
-        arg_types: &[V::Vector],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "vector",
-        arg_types: &[V::Scalar],
-        variadic: 0,
-        return_type: V::Vector,
-    },
-    FuncSpec {
-        name: "year",
-        arg_types: &[V::Vector],
-        variadic: 1,
-        return_type: V::Vector,
-    },
-];
-
-pub fn lookup_function(name: &str) -> Option<&'static FuncSpec> {
-    FUNCTIONS
-        .binary_search_by_key(&name, |f| f.name)
-        .ok()
-        .map(|i| &FUNCTIONS[i])
+const V1: &[V] = &[V::Vector];
+const M1: &[V] = &[V::Matrix];
+const VS: &[V] = &[V::Vector, V::Scalar];
+const SS: &[V] = &[V::Scalar, V::Scalar, V::Vector];
+const LJ: &[V] = &[V::Vector, V::String, V::String, V::String];
+const LR: &[V] = &[V::Vector, V::String, V::String, V::String, V::String];
+const fn fs(name: &'static str, args: &'static [V], variadic: i32, ret: V) -> FuncSpec {
+    FuncSpec {
+        name,
+        arg_types: args,
+        variadic,
+        return_type: ret,
+    }
 }
-
-/// Fast-path batch plan extracted directly from the parsed AST.
+pub const FUNCTIONS: &[FuncSpec] = &[
+    fs("abs", V1, 0, V::Vector),
+    fs("absent", V1, 0, V::Vector),
+    fs("absent_over_time", M1, 0, V::Vector),
+    fs("acos", V1, 0, V::Vector),
+    fs("acosh", V1, 0, V::Vector),
+    fs("asin", V1, 0, V::Vector),
+    fs("asinh", V1, 0, V::Vector),
+    fs("atan", V1, 0, V::Vector),
+    fs("atanh", V1, 0, V::Vector),
+    fs("avg_over_time", M1, 0, V::Vector),
+    fs("ceil", V1, 0, V::Vector),
+    fs("changes", M1, 0, V::Vector),
+    fs("clamp", &[V::Vector, V::Scalar, V::Scalar], 0, V::Vector),
+    fs("clamp_max", VS, 0, V::Vector),
+    fs("clamp_min", VS, 0, V::Vector),
+    fs("cos", V1, 0, V::Vector),
+    fs("cosh", V1, 0, V::Vector),
+    fs("count_over_time", M1, 0, V::Vector),
+    fs("day_of_month", V1, 1, V::Vector),
+    fs("day_of_week", V1, 1, V::Vector),
+    fs("day_of_year", V1, 1, V::Vector),
+    fs("days_in_month", V1, 1, V::Vector),
+    fs("deg", V1, 0, V::Vector),
+    fs("delta", M1, 0, V::Vector),
+    fs("deriv", M1, 0, V::Vector),
+    fs("exp", V1, 0, V::Vector),
+    fs("first_over_time", M1, 0, V::Vector),
+    fs("floor", V1, 0, V::Vector),
+    fs("histogram_avg", V1, 0, V::Vector),
+    fs("histogram_count", V1, 0, V::Vector),
+    fs("histogram_fraction", SS, 0, V::Vector),
+    fs("histogram_quantile", &[V::Scalar, V::Vector], 0, V::Vector),
+    fs("histogram_stddev", V1, 0, V::Vector),
+    fs("histogram_stdvar", V1, 0, V::Vector),
+    fs("histogram_sum", V1, 0, V::Vector),
+    fs("hour", V1, 1, V::Vector),
+    fs("idelta", M1, 0, V::Vector),
+    fs("increase", M1, 0, V::Vector),
+    fs("irate", M1, 0, V::Vector),
+    fs("label_join", LJ, -1, V::Vector),
+    fs("label_replace", LR, 0, V::Vector),
+    fs("last_over_time", M1, 0, V::Vector),
+    fs("ln", V1, 0, V::Vector),
+    fs("log10", V1, 0, V::Vector),
+    fs("log2", V1, 0, V::Vector),
+    fs("max_over_time", M1, 0, V::Vector),
+    fs("min_over_time", M1, 0, V::Vector),
+    fs("minute", V1, 1, V::Vector),
+    fs("month", V1, 1, V::Vector),
+    fs("pi", &[], 0, V::Scalar),
+    fs("predict_linear", &[V::Matrix, V::Scalar], 0, V::Vector),
+    fs("present_over_time", M1, 0, V::Vector),
+    fs("quantile_over_time", &[V::Scalar, V::Matrix], 0, V::Vector),
+    fs("rad", V1, 0, V::Vector),
+    fs("rate", M1, 0, V::Vector),
+    fs("resets", M1, 0, V::Vector),
+    fs("round", VS, 1, V::Vector),
+    fs("scalar", V1, 0, V::Scalar),
+    fs("sgn", V1, 0, V::Vector),
+    fs("sin", V1, 0, V::Vector),
+    fs("sinh", V1, 0, V::Vector),
+    fs("sort", V1, 0, V::Vector),
+    fs("sort_desc", V1, 0, V::Vector),
+    fs("sqrt", V1, 0, V::Vector),
+    fs("stddev_over_time", M1, 0, V::Vector),
+    fs("stdvar_over_time", M1, 0, V::Vector),
+    fs("sum_over_time", M1, 0, V::Vector),
+    fs("tan", V1, 0, V::Vector),
+    fs("tanh", V1, 0, V::Vector),
+    fs("time", &[], 0, V::Scalar),
+    fs("timestamp", V1, 0, V::Vector),
+    fs("vector", &[V::Scalar], 0, V::Vector),
+    fs("year", V1, 1, V::Vector),
+];
+pub fn lookup_function(name: &str) -> Option<&'static FuncSpec> {
+    let i = FUNCTIONS.binary_search_by_key(&name, |f| f.name).ok()?;
+    Some(&FUNCTIONS[i])
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BatchPlan {

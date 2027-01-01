@@ -1,519 +1,81 @@
-//! Extrapolated/extended/instant rate, resets, changes, and start-timestamp semantics.
+//! Slice-level rate, increase, delta, irate, idelta, resets, changes, and start-timestamp kernels.
+use super::over_time::WinCtx;
 use crate::{
-    ast::Expr,
     histogram::{CounterResetHint, FloatHistogram},
-    value::{Annotations, FPoint, HPoint, Labels, Sample, SampleValue, Series, go_quote_bytes},
+    value::{Annotations, FPoint, HPoint, SampleValue, go_quote_bytes},
 };
 use anyhow::Result;
 
+#[inline]
+pub(crate) fn diff_secs(a: i64, b: i64) -> f64 {
+    ((i128::from(a) - i128::from(b)) as f64) / 1000.0
+}
+
 pub(crate) fn maybe_warn_not_counter_name(name: &str, pos: usize, annos: &mut Annotations) {
     if name.is_empty()
-        || name.ends_with("_total")
-        || name.ends_with("_sum")
-        || name.ends_with("_count")
-        || name.ends_with("_bucket")
+        || ["_total", "_sum", "_count", "_bucket"]
+            .iter()
+            .any(|s| name.ends_with(s))
     {
         return;
     }
-    annos.info_at(
-        format!(
-            "PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: {}",
-            go_quote_bytes(name.as_bytes())
-        ),
+    let qn = go_quote_bytes(name.as_bytes());
+    let msg = format!(
+        "PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: {qn}"
+    );
+    annos.info_at(msg, pos);
+}
+
+#[inline]
+pub(crate) fn warn_hist_schema_mix(name: &str, pos: usize, annos: &mut Annotations) {
+    let qn = go_quote_bytes(name.as_bytes());
+    let msg = format!(
+        "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {qn}"
+    );
+    annos.warn_at(msg, pos);
+}
+
+#[inline]
+pub(crate) fn warn_float_hist_mix(name: &str, pos: usize, annos: &mut Annotations) {
+    let qn = go_quote_bytes(name.as_bytes());
+    annos.warn_at(
+        format!("PromQL warning: encountered a mix of histograms and floats for metric name {qn}"),
         pos,
     );
 }
 
-pub(crate) fn maybe_warn_not_counter(arg: &Expr, metric: &Labels, annos: &mut Annotations) {
-    let name = metric.get("__name__");
-    if name.is_empty()
-        || name.ends_with("_total")
-        || name.ends_with("_sum")
-        || name.ends_with("_count")
-        || name.ends_with("_bucket")
-    {
-        return;
-    }
-    let mut e = arg;
-    while let Expr::Paren(inner, _) = e {
-        e = inner;
-    }
-    let pos = match e {
-        Expr::MatrixSelector(ms) => ms.vector.pos,
-        Expr::VectorSelector(vs) => vs.pos,
-        Expr::Subquery(_) => 0,
-        _ => return,
-    };
-    maybe_warn_not_counter_name(name, pos, annos);
-}
-
-/// Exact port of Prometheus 3.17.0 `isStartTimestampReset` (`promql/functions.go:975-1005`).
 #[inline]
-pub(crate) fn is_st_reset(prev_st: i64, prev_t: i64, curr_st: i64, curr_t: i64) -> bool {
-    if prev_st == curr_st || curr_st == 0 || curr_st >= curr_t {
+pub(crate) fn is_st_reset(p_st: i64, p_t: i64, c_st: i64, c_t: i64) -> bool {
+    if p_st == c_st || c_st == 0 || c_st >= c_t || c_st < p_t {
         return false;
     }
-    if curr_st < prev_t {
-        return false;
-    }
-    if curr_st > prev_t {
-        return true;
-    }
-    // curr_st == prev_t: reset for deltas (known previous ST), not for unknown previous ST.
-    if prev_st > prev_t {
-        return false;
-    }
-    prev_st != 0 && prev_st != prev_t
-}
-
-/// Exact port of Prometheus 3.17.0 `isStartTimestampResetAfter` (`promql/functions.go:1008-1017`).
-#[inline]
-pub(crate) fn is_st_reset_after(t: i64, st: i64, dp_t: i64) -> bool {
-    if st <= t || dp_t <= t {
-        return false;
-    }
-    is_st_reset(t, t, st, dp_t)
-}
-
-/// Exact port of Prometheus 3.17.0 `checkStartTimeOverlap` (`promql/functions.go:1028-1030`).
-#[inline]
-pub(crate) fn check_start_time_overlap(prev_st: i64, prev_t: i64, curr_st: i64) -> bool {
-    curr_st != 0 && curr_st < prev_t && curr_st != prev_st
+    c_st > p_t || (p_st <= p_t && p_st != 0 && p_st != p_t)
 }
 
 #[inline]
-fn interpolate_float(p1: FPoint, p2: FPoint, t: i64, is_counter: bool) -> f64 {
-    let y1 = if is_counter && p2.val < p1.val {
+fn is_st_reset_after(t: i64, st: i64, dp_t: i64) -> bool {
+    st > t && dp_t > t && is_st_reset(t, t, st, dp_t)
+}
+
+#[inline]
+fn st_overlap(p_st: i64, p_t: i64, c_st: i64) -> bool {
+    c_st != 0 && c_st < p_t && c_st != p_st
+}
+
+#[inline]
+fn hist_reset_at(a: &HPoint, b: &HPoint, use_st: bool) -> bool {
+    b.hist.detect_reset(&a.hist) || (use_st && is_st_reset(a.st, a.ts, b.st, b.ts))
+}
+
+#[inline]
+fn interp_float(p1: FPoint, p2: FPoint, t: i64, is_cnt: bool) -> f64 {
+    let y1 = if is_cnt && p2.val < p1.val {
         0.0
     } else {
         p1.val
     };
-    y1 + (p2.val - y1) * ((t - p1.ts) as f64) / ((p2.ts - p1.ts) as f64)
-}
-
-/// Exact port of Prometheus 3.17.0 `pickOrInterpolateLeft` (`promql/functions.go:86-154`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_or_interpolate_left(
-    floats: &[FPoint],
-    first: usize,
-    range_start: i64,
-    lookback_start: i64,
-    smoothed: bool,
-    is_counter: bool,
-    use_st: bool,
-) -> (f64, i64) {
-    let st_of = |i: usize| if use_st { floats[i].st } else { 0 };
-    let mut first_dp = floats[first];
-    let first_st = st_of(first);
-    let mut returned_st = if first_st > range_start { 0 } else { first_st };
-
-    if first_dp.ts == range_start {
-        return (first_dp.val, first_st);
-    }
-    if first_dp.ts > range_start {
-        if !is_counter {
-            return (first_dp.val, returned_st);
-        }
-        if !is_st_reset_after(lookback_start, first_st, first_dp.ts) {
-            return (first_dp.val, returned_st);
-        }
-        if is_st_reset_after(range_start, first_st, first_dp.ts) {
-            return (0.0, returned_st);
-        }
-        if smoothed {
-            let zero_dp = FPoint {
-                ts: first_st,
-                val: 0.0,
-                st: 0,
-            };
-            return (
-                interpolate_float(zero_dp, first_dp, range_start, is_counter),
-                returned_st,
-            );
-        }
-        return (0.0, returned_st);
-    }
-
-    let mut next_dp = floats[first + 1];
-    let next_st = st_of(first + 1);
-    if is_counter {
-        if is_st_reset_after(range_start, next_st, next_dp.ts) {
-            next_dp = FPoint {
-                ts: next_st,
-                val: 0.0,
-                st: 0,
-            };
-        } else if is_st_reset(first_st, first_dp.ts, next_st, next_dp.ts) {
-            first_dp = FPoint {
-                ts: next_st,
-                val: 0.0,
-                st: 0,
-            };
-            returned_st = next_st;
-        }
-    }
-    if smoothed {
-        (
-            interpolate_float(first_dp, next_dp, range_start, is_counter),
-            returned_st,
-        )
-    } else {
-        (first_dp.val, returned_st)
-    }
-}
-
-/// Exact port of Prometheus 3.17.0 `pickOrInterpolateRight` (`promql/functions.go:159-232`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_or_interpolate_right(
-    floats: &[FPoint],
-    last: usize,
-    range_end: i64,
-    lookback_start: i64,
-    smoothed: bool,
-    is_counter: bool,
-    use_st: bool,
-) -> (f64, i64) {
-    let st_of = |i: usize| if use_st { floats[i].st } else { 0 };
-    let mut last_dp = floats[last];
-    let last_st = st_of(last);
-    let mut returned_st = if last_st > range_end { 0 } else { last_st };
-
-    if last_dp.ts <= range_end {
-        return (last_dp.val, returned_st);
-    }
-    if last == 0 {
-        if !is_counter {
-            return (last_dp.val, returned_st);
-        }
-        if !is_st_reset_after(lookback_start, last_st, last_dp.ts) {
-            return (last_dp.val, returned_st);
-        }
-        if is_st_reset_after(range_end, last_st, last_dp.ts) {
-            return (0.0, returned_st);
-        }
-        if smoothed {
-            let zero_dp = FPoint {
-                ts: last_st,
-                val: 0.0,
-                st: 0,
-            };
-            return (
-                interpolate_float(zero_dp, last_dp, range_end, is_counter),
-                returned_st,
-            );
-        }
-        return (0.0, returned_st);
-    }
-
-    let mut prev_dp = floats[last - 1];
-    let prev_st = st_of(last - 1);
-    if is_counter {
-        if is_st_reset_after(range_end, last_st, last_dp.ts) {
-            last_dp = FPoint {
-                ts: last_st,
-                val: 0.0,
-                st: 0,
-            };
-            returned_st = prev_st;
-        } else if is_st_reset(prev_st, prev_dp.ts, last_st, last_dp.ts) {
-            prev_dp = FPoint {
-                ts: last_st,
-                val: 0.0,
-                st: 0,
-            };
-        }
-    }
-    if smoothed {
-        (
-            interpolate_float(prev_dp, last_dp, range_end, is_counter),
-            returned_st,
-        )
-    } else {
-        (prev_dp.val, returned_st)
-    }
-}
-
-/// Prometheus 3.17.0 `extrapolatedRate` + `extendedRate` (anchored/smoothed) + ST start timestamps.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_extrapolated_rate(
-    matrix: Vec<Series>,
-    raw_arg: &Expr,
-    ts: i64,
-    range_ms: i64,
-    range_end: i64,
-    lookback_ms: i64,
-    is_counter: bool,
-    is_rate: bool,
-    anchored: bool,
-    smoothed: bool,
-    use_st: bool,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let range_start = range_end - range_ms;
-    let arg_pos = {
-        let mut e = raw_arg;
-        while let Expr::Paren(inner, _) = e {
-            e = inner;
-        }
-        if matches!(e, Expr::Subquery(_)) {
-            0
-        } else {
-            raw_arg.pos()
-        }
-    };
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        let metric_name = s.metric.get("__name__").to_owned();
-        if !s.floats.is_empty() && !s.histograms.is_empty() {
-            annos.warn_at(
-                format!(
-                    "PromQL warning: encountered a mix of histograms and floats for metric name {}",
-                    go_quote_bytes(metric_name.as_bytes())
-                ),
-                arg_pos,
-            );
-            continue;
-        }
-        if !s.floats.is_empty() {
-            let val = if anchored || smoothed {
-                extended_float_rate(
-                    &s.floats,
-                    range_start,
-                    range_end,
-                    lookback_ms,
-                    is_counter,
-                    is_rate,
-                    smoothed,
-                    use_st,
-                )
-            } else {
-                standard_float_rate(
-                    &s.floats,
-                    &metric_name,
-                    arg_pos,
-                    range_start,
-                    range_end,
-                    is_counter,
-                    is_rate,
-                    use_st,
-                    annos,
-                )
-            };
-            if let Some(v) = val {
-                if is_counter {
-                    maybe_warn_not_counter(raw_arg, &s.metric, annos);
-                }
-                out.push(Sample {
-                    metric: s.metric.drop_name(),
-                    ts,
-                    sample_ts: ts,
-                    value: SampleValue::Float(v),
-                });
-            }
-        } else if !s.histograms.is_empty() {
-            let res = if anchored || smoothed {
-                extended_histogram_rate(
-                    &s.histograms,
-                    &metric_name,
-                    arg_pos,
-                    range_start,
-                    range_end,
-                    is_counter,
-                    is_rate,
-                    smoothed,
-                    annos,
-                )
-            } else {
-                standard_histogram_rate(
-                    &s.histograms,
-                    &metric_name,
-                    arg_pos,
-                    range_start,
-                    range_end,
-                    is_counter,
-                    is_rate,
-                    use_st,
-                    annos,
-                )
-            };
-            if let Some(h) = res {
-                out.push(Sample {
-                    metric: s.metric.drop_name(),
-                    ts,
-                    sample_ts: ts,
-                    value: SampleValue::Histogram(Box::new(h)),
-                });
-            }
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn standard_float_rate(
-    floats: &[FPoint],
-    metric_name: &str,
-    arg_pos: usize,
-    range_start: i64,
-    range_end: i64,
-    is_counter: bool,
-    is_rate: bool,
-    use_st: bool,
-    annos: &mut Annotations,
-) -> Option<f64> {
-    if floats.is_empty() {
-        return None;
-    }
-    let first = floats[0];
-    let last = *floats.last().unwrap();
-    let num_samples_minus_one = floats.len() - 1;
-
-    let mut result_value = last.val - first.val;
-    if is_counter {
-        let mut overlap_detected = false;
-        for i in 0..num_samples_minus_one {
-            let prev = floats[i];
-            let curr = floats[i + 1];
-            if use_st && !overlap_detected && check_start_time_overlap(prev.st, prev.ts, curr.st) {
-                annos.add_start_time_overlap(metric_name, arg_pos);
-                overlap_detected = true;
-            }
-            if curr.val < prev.val || (use_st && is_st_reset(prev.st, prev.ts, curr.st, curr.ts)) {
-                result_value += prev.val;
-            }
-        }
-    }
-
-    let mut duration_to_start = ((first.ts - range_start) as f64) / 1000.0;
-    let mut duration_to_end = ((range_end - last.ts) as f64) / 1000.0;
-    let mut sampled_interval = ((last.ts - first.ts) as f64) / 1000.0;
-    let average_duration_between_samples = if num_samples_minus_one > 0 {
-        sampled_interval / (num_samples_minus_one as f64)
-    } else {
-        0.0
-    };
-    let extrapolation_threshold = average_duration_between_samples * 1.1;
-
-    if is_counter && use_st && first.st != 0 && first.st > range_start && first.st < first.ts {
-        duration_to_start = 0.0;
-        sampled_interval = ((last.ts - first.st) as f64) / 1000.0;
-        result_value += first.val;
-    } else if num_samples_minus_one == 0 {
-        return None;
-    } else {
-        if duration_to_start >= extrapolation_threshold {
-            duration_to_start = average_duration_between_samples / 2.0;
-        }
-        if is_counter && result_value > 0.0 && first.val >= 0.0 {
-            let duration_to_zero = sampled_interval * (first.val / result_value);
-            if duration_to_zero < duration_to_start {
-                duration_to_start = duration_to_zero;
-            }
-        }
-    }
-
-    if duration_to_end >= extrapolation_threshold {
-        duration_to_end = average_duration_between_samples / 2.0;
-    }
-
-    let mut factor = if sampled_interval == 0.0 {
-        1.0
-    } else {
-        (sampled_interval + duration_to_start + duration_to_end) / sampled_interval
-    };
-    if is_rate {
-        factor /= ((range_end - range_start) as f64) / 1000.0;
-    }
-    result_value *= factor;
-    Some(result_value)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn extended_float_rate(
-    f: &[FPoint],
-    range_start: i64,
-    range_end: i64,
-    lookback_ms: i64,
-    is_counter: bool,
-    is_rate: bool,
-    smoothed: bool,
-    use_st: bool,
-) -> Option<f64> {
-    if f.is_empty() {
-        return None;
-    }
-    let lookback_start = range_start.saturating_sub(lookback_ms);
-    let st_of = |i: usize| if use_st { f[i].st } else { 0 };
-
-    let mut last_idx = f.len() - 1;
-    let mut first_idx = f.partition_point(|p| p.ts <= range_start).saturating_sub(1);
-    if smoothed {
-        last_idx = f.partition_point(|p| p.ts < range_end).min(f.len() - 1);
-    }
-    if f[last_idx].ts <= range_start {
-        return None;
-    }
-    if smoothed && f[first_idx].ts > range_end {
-        let fst = st_of(first_idx);
-        if !is_counter
-            || !is_st_reset_after(lookback_start, fst, f[first_idx].ts)
-            || is_st_reset_after(range_end, fst, f[first_idx].ts)
-        {
-            return None;
-        }
-    }
-
-    let (left, left_st) = pick_or_interpolate_left(
-        f,
-        first_idx,
-        range_start,
-        lookback_start,
-        smoothed,
-        is_counter,
-        use_st,
-    );
-    let (right, right_st) = pick_or_interpolate_right(
-        f,
-        last_idx,
-        range_end,
-        lookback_start,
-        smoothed,
-        is_counter,
-        use_st,
-    );
-
-    let mut result = right - left;
-    if is_counter {
-        if f[first_idx].ts <= range_start {
-            first_idx += 1;
-        }
-        let end_excl = if f[last_idx].ts >= range_end {
-            last_idx
-        } else {
-            last_idx + 1
-        };
-        let mut prev_v = left;
-        let mut prev_t = range_start;
-        let mut prev_st = left_st;
-        if first_idx < end_excl {
-            for (i, &cur) in f.iter().enumerate().take(end_excl).skip(first_idx) {
-                let cur_st = st_of(i);
-                if cur.val < prev_v || is_st_reset(prev_st, prev_t, cur_st, cur.ts) {
-                    result += prev_v;
-                }
-                prev_v = cur.val;
-                prev_t = cur.ts;
-                prev_st = cur_st;
-            }
-        }
-        if right < prev_v || is_st_reset(prev_st, prev_t, right_st, range_end) {
-            result += prev_v;
-        }
-    }
-    if is_rate {
-        result /= ((range_end - range_start) as f64) / 1000.0;
-    }
-    Some(result)
+    y1 + (p2.val - y1) * ((i128::from(t) - i128::from(p1.ts)) as f64)
+        / ((i128::from(p2.ts) - i128::from(p1.ts)) as f64)
 }
 
 pub fn interpolate_histograms(
@@ -522,7 +84,7 @@ pub fn interpolate_histograms(
     h2: &FloatHistogram,
     t2: i64,
     t: i64,
-    is_counter: bool,
+    is_cnt: bool,
 ) -> Result<FloatHistogram> {
     if t == t1 {
         return Ok(h1.clone());
@@ -530,751 +92,564 @@ pub fn interpolate_histograms(
     if t == t2 {
         return Ok(h2.clone());
     }
-    let fraction = ((t - t1) as f64) / ((t2 - t1) as f64);
-    if is_counter && h2.detect_reset(h1) {
-        let mut res = h2.clone();
-        res.mul(fraction);
+    let frac =
+        ((i128::from(t) - i128::from(t1)) as f64) / ((i128::from(t2) - i128::from(t1)) as f64);
+    let mut res = h2.clone();
+    if is_cnt && h2.detect_reset(h1) {
+        res.mul(frac);
         return Ok(res);
     }
-    let mut res = h2.clone();
     res.sub(h1)?;
-    res.mul(fraction);
+    res.mul(frac);
     res.add(h1)?;
     Ok(res)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extended_histogram_rate(
-    h: &[HPoint],
-    metric_name: &str,
-    arg_pos: usize,
-    range_start: i64,
-    range_end: i64,
-    is_counter: bool,
-    is_rate: bool,
+pub(crate) fn pick_or_interpolate_edge(
+    f: &[FPoint],
+    idx: usize,
+    edge_ts: i64,
+    lb_start: i64,
     smoothed: bool,
-    annos: &mut Annotations,
-) -> Option<FloatHistogram> {
-    if h.is_empty() {
-        return None;
+    is_cnt: bool,
+    use_st: bool,
+    is_right: bool,
+) -> (f64, i64) {
+    let st_of = |i: usize| if use_st { f[i].st } else { 0 };
+    let (dp, st) = (f[idx], st_of(idx));
+    let mut ret_st = if st > edge_ts { 0 } else { st };
+    if (!is_right && dp.ts == edge_ts) || (is_right && dp.ts <= edge_ts) {
+        return (dp.val, ret_st);
     }
-    let first_idx = h.partition_point(|p| p.ts <= range_start).saturating_sub(1);
-    let last_idx = if smoothed {
-        h.partition_point(|p| p.ts < range_end).min(h.len() - 1)
-    } else {
-        h.len() - 1
+    let z = |ts| FPoint {
+        ts,
+        val: 0.0,
+        st: 0,
     };
-    if h[last_idx].ts <= range_start {
-        return None;
-    }
-    if smoothed && h[first_idx].ts > range_end {
-        return None;
-    }
-    let slice = &h[first_idx..=last_idx];
-    let first_custom = slice[0].hist.is_custom();
-    if slice.iter().any(|hp| hp.hist.is_custom() != first_custom) {
-        annos.warn_at(
-            format!(
-                "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                go_quote_bytes(metric_name.as_bytes())
-            ),
-            arg_pos,
-        );
-        return None;
-    }
-    if is_counter
-        && slice
-            .iter()
-            .any(|hp| hp.hist.counter_reset_hint == CounterResetHint::GaugeType)
-    {
-        annos.warn_at(
-            format!(
-                "PromQL warning: this native histogram metric is not a counter: {}",
-                go_quote_bytes(metric_name.as_bytes())
-            ),
-            arg_pos,
-        );
-    }
-    if !is_counter
-        && slice
-            .iter()
-            .any(|hp| hp.hist.counter_reset_hint != CounterResetHint::GaugeType)
-    {
-        annos.warn_at(
-            format!(
-                "PromQL warning: this native histogram metric is not a gauge: {}",
-                go_quote_bytes(metric_name.as_bytes())
-            ),
-            arg_pos,
-        );
-    }
-    let left = if smoothed && h[first_idx].ts < range_start {
-        interpolate_histograms(
-            &h[first_idx].hist,
-            h[first_idx].ts,
-            &h[first_idx + 1].hist,
-            h[first_idx + 1].ts,
-            range_start,
-            is_counter,
-        )
-        .ok()?
-    } else {
-        h[first_idx].hist.clone()
-    };
-    let right = if smoothed && last_idx > 0 && h[last_idx].ts > range_end {
-        interpolate_histograms(
-            &h[last_idx - 1].hist,
-            h[last_idx - 1].ts,
-            &h[last_idx].hist,
-            h[last_idx].ts,
-            range_end,
-            is_counter,
-        )
-        .ok()?
-    } else {
-        h[last_idx].hist.clone()
-    };
-    let mut result = right.clone();
-    match result.sub(&left) {
-        Ok((reconciled, _)) => {
-            if reconciled {
-                annos.info_at(
-                    "PromQL info: mismatched custom buckets were reconciled during subtraction",
-                    arg_pos,
-                );
-            }
+    if (!is_right && dp.ts > edge_ts) || (is_right && idx == 0) {
+        if !is_cnt || !is_st_reset_after(lb_start, st, dp.ts) {
+            return (dp.val, ret_st);
         }
-        Err(_) => return None,
-    }
-    if is_counter {
-        let mut inner_start = first_idx;
-        if h[inner_start].ts <= range_start {
-            inner_start += 1;
-        }
-        let inner_end = if h[last_idx].ts >= range_end {
-            last_idx
+        let v = if !is_st_reset_after(edge_ts, st, dp.ts) && smoothed {
+            interp_float(z(st), dp, edge_ts, is_cnt)
         } else {
-            last_idx + 1
+            0.0
         };
-        let mut prev: &FloatHistogram = &left;
-        let mut correction: Option<FloatHistogram> = None;
-        for hp in &h[inner_start..inner_end] {
-            if hp.hist.detect_reset(prev) {
-                match &mut correction {
-                    Some(c) => {
-                        if !add_histogram_with_annos(c, prev, metric_name, arg_pos, annos) {
-                            return None;
-                        }
-                    }
-                    None => correction = Some(prev.clone()),
-                }
+        return (v, ret_st);
+    }
+    let (mut a, a_st, mut b, b_st) = if !is_right {
+        (dp, st, f[idx + 1], st_of(idx + 1))
+    } else {
+        (f[idx - 1], st_of(idx - 1), dp, st)
+    };
+    if is_cnt {
+        if is_st_reset_after(edge_ts, b_st, b.ts) {
+            b = z(b_st);
+            if is_right {
+                ret_st = a_st;
             }
-            prev = &hp.hist;
-        }
-        if right.detect_reset(prev) {
-            match &mut correction {
-                Some(c) => {
-                    if !add_histogram_with_annos(c, prev, metric_name, arg_pos, annos) {
-                        return None;
-                    }
-                }
-                None => correction = Some(prev.clone()),
+        } else if is_st_reset(a_st, a.ts, b_st, b.ts) {
+            a = z(b_st);
+            if !is_right {
+                ret_st = b_st;
             }
         }
-        if let Some(corr) = correction
-            && !add_histogram_with_annos(&mut result, &corr, metric_name, arg_pos, annos)
-        {
+    }
+    let v = if smoothed {
+        interp_float(a, b, edge_ts, is_cnt)
+    } else {
+        a.val
+    };
+    (v, ret_st)
+}
+
+impl WinCtx<'_> {
+    fn warn_hist_kind(&self, is_cnt: bool, annos: &mut Annotations) {
+        let exp = if is_cnt { "counter" } else { "gauge" };
+        let qn = go_quote_bytes(self.metric_name.as_bytes());
+        annos.warn_at(
+            format!("PromQL warning: this native histogram metric is not a {exp}: {qn}"),
+            self.arg_pos,
+        );
+    }
+
+    fn hist_op(
+        &self,
+        dst: &mut FloatHistogram,
+        rhs: &FloatHistogram,
+        is_sub: bool,
+        annos: &mut Annotations,
+    ) -> bool {
+        let res = if is_sub { dst.sub(rhs) } else { dst.add(rhs) };
+        match res {
+            Ok((rec, _)) => {
+                if rec {
+                    let w = if is_sub { "subtraction" } else { "addition" };
+                    annos.info_at(
+                        format!(
+                            "PromQL info: mismatched custom buckets were reconciled during {w}"
+                        ),
+                        self.arg_pos,
+                    );
+                }
+                true
+            }
+            Err(_) => {
+                warn_hist_schema_mix(self.metric_name, self.arg_pos, annos);
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrap(
+        &self,
+        t0: i64,
+        t1: i64,
+        st0: i64,
+        gaps: usize,
+        is_cnt: bool,
+        is_rate: bool,
+        v0: f64,
+        tot: f64,
+    ) -> f64 {
+        let (mut sampled, mut ds, mut de) = (
+            diff_secs(t1, t0),
+            diff_secs(t0, self.range_start),
+            diff_secs(self.range_end, t1),
+        );
+        let avg = if gaps > 0 {
+            sampled / (gaps as f64)
+        } else {
+            0.0
+        };
+        let thr = avg * 1.1;
+        if is_cnt && self.use_st && st0 != 0 && st0 > self.range_start && st0 < t0 {
+            (ds, sampled) = (0.0, diff_secs(t1, st0));
+        } else {
+            if ds >= thr {
+                ds = avg / 2.0;
+            }
+            if is_cnt && tot > 0.0 && v0 >= 0.0 {
+                ds = ds.min(sampled * (v0 / tot));
+            }
+        }
+        if de >= thr {
+            de = avg / 2.0;
+        }
+        let fac = if sampled == 0.0 {
+            1.0
+        } else {
+            (sampled + ds + de) / sampled
+        };
+        if is_rate {
+            fac / diff_secs(self.range_end, self.range_start)
+        } else {
+            fac
+        }
+    }
+
+    pub(crate) fn float_rate(
+        &self,
+        f: &[FPoint],
+        is_cnt: bool,
+        is_rate: bool,
+        annos: &mut Annotations,
+    ) -> Option<f64> {
+        if self.anchored || self.smoothed {
+            return self.extended_float_rate(f, is_cnt, is_rate);
+        }
+        let (first, last, gaps) = (*f.first()?, *f.last()?, f.len() - 1);
+        let st_anc = is_cnt
+            && self.use_st
+            && first.st != 0
+            && first.st > self.range_start
+            && first.st < first.ts;
+        if gaps == 0 && !st_anc {
             return None;
         }
-    }
-    if is_rate {
-        result.div(((range_end - range_start) as f64) / 1000.0);
-    }
-    result.counter_reset_hint = CounterResetHint::GaugeType;
-    result.compact();
-    Some(result)
-}
-
-fn add_histogram_with_annos(
-    dst: &mut FloatHistogram,
-    rhs: &FloatHistogram,
-    metric_name: &str,
-    arg_pos: usize,
-    annos: &mut Annotations,
-) -> bool {
-    match dst.add(rhs) {
-        Ok((reconciled, _)) => {
-            if reconciled {
-                annos.info_at(
-                    "PromQL info: mismatched custom buckets were reconciled during addition",
-                    arg_pos,
-                );
+        let mut res = last.val - first.val;
+        if is_cnt {
+            let mut overlap = false;
+            for w in f.windows(2) {
+                let (p, c) = (w[0], w[1]);
+                if self.use_st && !overlap && st_overlap(p.st, p.ts, c.st) {
+                    annos.add_start_time_overlap(self.metric_name, self.arg_pos);
+                    overlap = true;
+                }
+                if c.val < p.val || (self.use_st && is_st_reset(p.st, p.ts, c.st, c.ts)) {
+                    res += p.val;
+                }
             }
-            true
+            if st_anc {
+                res += first.val;
+            }
         }
-        Err(_) => {
-            annos.warn_at(
-                format!(
-                    "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                    go_quote_bytes(metric_name.as_bytes())
-                ),
-                arg_pos,
-            );
-            false
-        }
+        Some(
+            res * self.extrap(
+                first.ts, last.ts, first.st, gaps, is_cnt, is_rate, first.val, res,
+            ),
+        )
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn standard_histogram_rate(
-    histograms: &[HPoint],
-    metric_name: &str,
-    arg_pos: usize,
-    range_start: i64,
-    range_end: i64,
-    is_counter: bool,
-    is_rate: bool,
-    use_st: bool,
-    annos: &mut Annotations,
-) -> Option<FloatHistogram> {
-    if histograms.is_empty() {
-        return None;
+    fn extended_float_rate(&self, f: &[FPoint], is_cnt: bool, is_rate: bool) -> Option<f64> {
+        if f.is_empty() {
+            return None;
+        }
+        let lb = self.range_start.saturating_sub(self.lookback_ms);
+        let st_of = |i: usize| if self.use_st { f[i].st } else { 0 };
+        let mut fi = f
+            .partition_point(|p| p.ts <= self.range_start)
+            .saturating_sub(1);
+        let li = if self.smoothed {
+            f.partition_point(|p| p.ts < self.range_end)
+                .min(f.len() - 1)
+        } else {
+            f.len() - 1
+        };
+        if f[li].ts <= self.range_start {
+            return None;
+        }
+        if self.smoothed && f[fi].ts > self.range_end {
+            let fst = st_of(fi);
+            if !is_cnt
+                || !is_st_reset_after(lb, fst, f[fi].ts)
+                || is_st_reset_after(self.range_end, fst, f[fi].ts)
+            {
+                return None;
+            }
+        }
+        let (left, l_st) = pick_or_interpolate_edge(
+            f,
+            fi,
+            self.range_start,
+            lb,
+            self.smoothed,
+            is_cnt,
+            self.use_st,
+            false,
+        );
+        let (right, r_st) = pick_or_interpolate_edge(
+            f,
+            li,
+            self.range_end,
+            lb,
+            self.smoothed,
+            is_cnt,
+            self.use_st,
+            true,
+        );
+        let mut res = right - left;
+        if is_cnt {
+            fi += usize::from(f[fi].ts <= self.range_start);
+            let end_e = li + usize::from(f[li].ts < self.range_end);
+            let (mut pv, mut pt, mut pst) = (left, self.range_start, l_st);
+            for (i, &cur) in f.iter().enumerate().take(end_e).skip(fi) {
+                let cst = st_of(i);
+                if cur.val < pv || is_st_reset(pst, pt, cst, cur.ts) {
+                    res += pv;
+                }
+                (pv, pt, pst) = (cur.val, cur.ts, cst);
+            }
+            if right < pv || is_st_reset(pst, pt, r_st, self.range_end) {
+                res += pv;
+            }
+        }
+        Some(if is_rate {
+            res / diff_secs(self.range_end, self.range_start)
+        } else {
+            res
+        })
     }
-    let first = &histograms[0];
-    let last = histograms.last().unwrap();
-    let num_samples_minus_one = histograms.len() - 1;
-    let mut acc = if num_samples_minus_one == 0 {
-        if is_counter && use_st && first.st != 0 && first.st > range_start && first.st < first.ts {
+
+    pub(crate) fn hist_rate(
+        &self,
+        h: &[HPoint],
+        is_cnt: bool,
+        is_rate: bool,
+        annos: &mut Annotations,
+    ) -> Option<FloatHistogram> {
+        if h.is_empty() {
+            return None;
+        }
+        if self.anchored || self.smoothed {
+            return self.hist_rate_ext(h, is_cnt, is_rate, annos);
+        }
+        let (first, last, gaps) = (&h[0], h.last()?, h.len() - 1);
+        let st_anc = is_cnt
+            && self.use_st
+            && first.st != 0
+            && first.st > self.range_start
+            && first.st < first.ts;
+        let mut acc = if gaps == 0 {
+            if !st_anc {
+                return None;
+            }
             if first.hist.counter_reset_hint == CounterResetHint::GaugeType {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: this native histogram metric is not a counter: {}",
-                        go_quote_bytes(metric_name.as_bytes())
-                    ),
-                    arg_pos,
-                );
+                self.warn_hist_kind(true, annos);
             }
             first.hist.clone()
         } else {
-            return None;
-        }
-    } else {
-        if is_counter {
-            if histograms
-                .iter()
-                .any(|hp| hp.hist.counter_reset_hint == CounterResetHint::GaugeType)
-            {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: this native histogram metric is not a counter: {}",
-                        go_quote_bytes(metric_name.as_bytes())
-                    ),
-                    arg_pos,
-                );
-            }
-        } else if first.hist.counter_reset_hint != CounterResetHint::GaugeType
-            || last.hist.counter_reset_hint != CounterResetHint::GaugeType
-        {
-            annos.warn_at(
-                format!(
-                    "PromQL warning: this native histogram metric is not a gauge: {}",
-                    go_quote_bytes(metric_name.as_bytes())
-                ),
-                arg_pos,
-            );
-        }
-        let reset_at_first = is_counter
-            && (histograms[1].hist.detect_reset(&first.hist)
-                || (use_st && is_st_reset(first.st, first.ts, histograms[1].st, histograms[1].ts)));
-        let custom_ref = if reset_at_first {
-            histograms[1].hist.is_custom()
-        } else {
-            first.hist.is_custom()
-        };
-        if last.hist.is_custom() != custom_ref
-            || (is_counter
-                && histograms[1..num_samples_minus_one]
-                    .iter()
-                    .any(|hp| hp.hist.is_custom() != custom_ref))
-        {
-            annos.warn_at(
-                format!(
-                    "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                    go_quote_bytes(metric_name.as_bytes())
-                ),
-                arg_pos,
-            );
-            return None;
-        }
-        let mut h = last.hist.clone();
-        if !reset_at_first {
-            match h.sub(&first.hist) {
-                Ok((reconciled, _)) => {
-                    if reconciled {
-                        annos.info_at(
-                            "PromQL info: mismatched custom buckets were reconciled during subtraction",
-                            arg_pos,
-                        );
-                    }
-                }
-                Err(_) => {
-                    annos.warn_at(
-                        format!(
-                            "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                            go_quote_bytes(metric_name.as_bytes())
-                        ),
-                        arg_pos,
-                    );
-                    return None;
-                }
-            }
-        }
-        if is_counter {
-            let mut overlap_detected = false;
-            if use_st && check_start_time_overlap(first.st, first.ts, histograms[1].st) {
-                annos.add_start_time_overlap(metric_name, arg_pos);
-                overlap_detected = true;
-            }
-            let start_i = if reset_at_first { 1 } else { 0 };
-            for i in start_i..num_samples_minus_one {
-                if use_st
-                    && !overlap_detected
-                    && check_start_time_overlap(
-                        histograms[i].st,
-                        histograms[i].ts,
-                        histograms[i + 1].st,
-                    )
-                {
-                    annos.add_start_time_overlap(metric_name, arg_pos);
-                    overlap_detected = true;
-                }
-                if (histograms[i + 1].hist.detect_reset(&histograms[i].hist)
-                    || (use_st
-                        && is_st_reset(
-                            histograms[i].st,
-                            histograms[i].ts,
-                            histograms[i + 1].st,
-                            histograms[i + 1].ts,
-                        )))
-                    && !add_histogram_with_annos(
-                        &mut h,
-                        &histograms[i].hist,
-                        metric_name,
-                        arg_pos,
-                        annos,
-                    )
-                {
-                    return None;
-                }
-            }
-        }
-        h
-    };
-    let mut sampled_interval = ((last.ts - first.ts) as f64) / 1000.0;
-    let avg_dur = if num_samples_minus_one > 0 {
-        sampled_interval / (num_samples_minus_one as f64)
-    } else {
-        0.0
-    };
-    let mut dur_to_start = ((first.ts - range_start) as f64) / 1000.0;
-    let mut dur_to_end = ((range_end - last.ts) as f64) / 1000.0;
-    let threshold = avg_dur * 1.1;
-    if is_counter && use_st && first.st != 0 && first.st > range_start && first.st < first.ts {
-        dur_to_start = 0.0;
-        sampled_interval = ((last.ts - first.st) as f64) / 1000.0;
-        if num_samples_minus_one > 0
-            && !add_histogram_with_annos(&mut acc, &first.hist, metric_name, arg_pos, annos)
-        {
-            return None;
-        }
-    } else {
-        if dur_to_start >= threshold {
-            dur_to_start = avg_dur / 2.0;
-        }
-        if is_counter && acc.count > 0.0 && first.hist.count >= 0.0 {
-            let d0 = sampled_interval * (first.hist.count / acc.count);
-            if d0 < dur_to_start {
-                dur_to_start = d0;
-            }
-        }
-    }
-    if dur_to_end >= threshold {
-        dur_to_end = avg_dur / 2.0;
-    }
-    let mut factor = if sampled_interval == 0.0 {
-        1.0
-    } else {
-        (sampled_interval + dur_to_start + dur_to_end) / sampled_interval
-    };
-    if is_rate {
-        factor /= ((range_end - range_start) as f64) / 1000.0;
-    }
-    acc.mul(factor);
-    acc.counter_reset_hint = CounterResetHint::GaugeType;
-    Some(acc)
-}
-
-pub(crate) fn eval_instant_rate(
-    matrix: Vec<Series>,
-    raw_arg: &Expr,
-    ts: i64,
-    is_rate: bool,
-    use_st: bool,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let arg_pos = raw_arg.pos();
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        let metric_name = s.metric.get("__name__").to_owned();
-        let f_len = s.floats.len();
-        let h_len = s.histograms.len();
-        if f_len + h_len < 2 {
-            continue;
-        }
-        let last_f = s.floats.last();
-        let last_h = s.histograms.last();
-        let last_is_hist = match (last_f, last_h) {
-            (Some(f), Some(h)) => h.ts > f.ts,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if last_is_hist {
-            let last = &s.histograms[h_len - 1];
-            let prev_h = (h_len >= 2).then(|| &s.histograms[h_len - 2]);
-            if let Some(lf) = last_f
-                && prev_h.is_none_or(|ph| lf.ts > ph.ts)
-            {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: encountered a mix of histograms and floats for metric name {}",
-                        go_quote_bytes(metric_name.as_bytes())
-                    ),
-                    arg_pos,
-                );
-                continue;
-            }
-            let Some(prev) = prev_h else { continue };
-            let sampled_interval = last.ts - prev.ts;
-            if sampled_interval == 0 {
-                continue;
-            }
-            if is_rate {
-                if prev.hist.counter_reset_hint == CounterResetHint::GaugeType
-                    || last.hist.counter_reset_hint == CounterResetHint::GaugeType
-                {
-                    annos.warn_at(
-                        format!(
-                            "PromQL warning: this native histogram metric is not a counter: {}",
-                            go_quote_bytes(metric_name.as_bytes())
-                        ),
-                        arg_pos,
-                    );
-                }
-            } else if prev.hist.counter_reset_hint != CounterResetHint::GaugeType
-                || last.hist.counter_reset_hint != CounterResetHint::GaugeType
-            {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: this native histogram metric is not a gauge: {}",
-                        go_quote_bytes(metric_name.as_bytes())
-                    ),
-                    arg_pos,
-                );
-            }
-            let mut h = last.hist.clone();
-            let is_reset = is_rate
-                && (last.hist.detect_reset(&prev.hist)
-                    || (use_st && is_st_reset(prev.st, prev.ts, last.st, last.ts)));
-            if !is_reset {
-                match h.sub(&prev.hist) {
-                    Ok((reconciled, _)) => {
-                        if reconciled {
-                            annos.info_at(
-                                "PromQL info: mismatched custom buckets were reconciled during subtraction",
-                                arg_pos,
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        annos.warn_at(
-                            format!(
-                                "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                                go_quote_bytes(metric_name.as_bytes())
-                            ),
-                            arg_pos,
-                        );
-                        continue;
-                    }
-                }
-            }
-            if is_rate {
-                let dt = (sampled_interval as f64) / 1000.0;
-                h.div(dt);
-            }
-            h.counter_reset_hint = CounterResetHint::GaugeType;
-            h.compact();
-            out.push(Sample {
-                metric: s.metric.drop_name(),
-                ts,
-                sample_ts: ts,
-                value: SampleValue::Histogram(Box::new(h)),
-            });
-        } else {
-            let last = s.floats[f_len - 1];
-            let prev_f = (f_len >= 2).then(|| s.floats[f_len - 2]);
-            if let Some(lh) = last_h
-                && prev_f.is_none_or(|pf| lh.ts > pf.ts)
-            {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: encountered a mix of histograms and floats for metric name {}",
-                        go_quote_bytes(metric_name.as_bytes())
-                    ),
-                    arg_pos,
-                );
-                continue;
-            }
-            let Some(prev) = prev_f else { continue };
-            let sampled_interval = last.ts - prev.ts;
-            if sampled_interval == 0 {
-                continue;
-            }
-            let mut v = if is_rate
-                && (last.val < prev.val
-                    || (use_st && is_st_reset(prev.st, prev.ts, last.st, last.ts)))
-            {
-                last.val
+            let wrong = if is_cnt {
+                h.iter()
+                    .any(|hp| hp.hist.counter_reset_hint == CounterResetHint::GaugeType)
             } else {
-                last.val - prev.val
+                first.hist.counter_reset_hint != CounterResetHint::GaugeType
+                    || last.hist.counter_reset_hint != CounterResetHint::GaugeType
             };
-            if is_rate {
-                let dt = (sampled_interval as f64) / 1000.0;
-                v /= dt;
+            if wrong {
+                self.warn_hist_kind(is_cnt, annos);
             }
-            out.push(Sample {
-                metric: s.metric.drop_name(),
-                ts,
-                sample_ts: ts,
-                value: SampleValue::Float(v),
-            });
-        }
-    }
-    out
-}
-
-pub(crate) fn eval_resets(
-    matrix: Vec<Series>,
-    ts: i64,
-    range_start: i64,
-    lookback_ms: i64,
-    anchored: bool,
-    use_st: bool,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if s.is_empty() {
-            continue;
-        }
-        let Some((fi, hi)) = pick_first_sample_indices(&s, range_start, lookback_ms, anchored)
-        else {
-            continue;
-        };
-        let resets = count_resets_series(&s, fi, hi, use_st);
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(resets as f64),
-        });
-    }
-    out
-}
-
-pub(crate) fn eval_changes(
-    matrix: Vec<Series>,
-    ts: i64,
-    range_start: i64,
-    lookback_ms: i64,
-    anchored: bool,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if s.is_empty() {
-            continue;
-        }
-        let Some((fi, hi)) = pick_first_sample_indices(&s, range_start, lookback_ms, anchored)
-        else {
-            continue;
-        };
-        let changes = count_changes_series(&s, fi, hi);
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(changes as f64),
-        });
-    }
-    out
-}
-
-pub(crate) fn pick_first_float_index(
-    floats: &[FPoint],
-    range_start: i64,
-    lookback_ms: i64,
-    anchored: bool,
-) -> Option<usize> {
-    if floats.is_empty() {
-        return None;
-    }
-    if !anchored {
-        return Some(0);
-    }
-    let anchor_min = range_start.saturating_sub(lookback_ms);
-    let after = floats.partition_point(|p| p.ts <= range_start);
-    if after >= floats.len() {
-        return None;
-    }
-    if after > 0 && floats[after - 1].ts > anchor_min {
-        Some(after - 1)
-    } else {
-        Some(after)
-    }
-}
-
-fn pick_first_sample_indices(
-    s: &Series,
-    range_start: i64,
-    lookback_ms: i64,
-    anchored: bool,
-) -> Option<(usize, usize)> {
-    if !anchored {
-        return Some((0, 0));
-    }
-    let anchor_min = range_start.saturating_sub(lookback_ms);
-    let last_f = s.floats.partition_point(|p| p.ts <= range_start) as isize - 1;
-    let last_h = s.histograms.partition_point(|p| p.ts <= range_start) as isize - 1;
-    if (last_f + 1) as usize >= s.floats.len() && (last_h + 1) as usize >= s.histograms.len() {
-        return None;
-    }
-    let valid_f = last_f >= 0 && s.floats[last_f as usize].ts > anchor_min;
-    let valid_h = last_h >= 0 && s.histograms[last_h as usize].ts > anchor_min;
-    if !valid_f && !valid_h {
-        Some(((last_f + 1) as usize, (last_h + 1) as usize))
-    } else if !valid_h
-        || (valid_f && s.floats[last_f as usize].ts >= s.histograms[last_h as usize].ts)
-    {
-        Some((last_f as usize, (last_h + 1) as usize))
-    } else {
-        Some(((last_f + 1) as usize, last_h as usize))
-    }
-}
-
-fn count_resets_series(s: &Series, mut fi: usize, mut hi: usize, use_st: bool) -> usize {
-    if s.histograms.is_empty()
-        && !use_st
-        && s.floats.len().saturating_sub(fi) >= 24
-        && zm_core::kernel::enabled()
-    {
-        let bits: Vec<u64> = s.floats[fi..].iter().map(|p| p.val.to_bits()).collect();
-        let mut out = Vec::new();
-        zm_core::kernel::steps::events(&bits, false, &mut out);
-        return out.len();
-    }
-    let mut resets = 0usize;
-    let mut prev_float: Option<(f64, i64, i64)> = None;
-    let mut prev_hist: Option<(&FloatHistogram, i64, i64)> = None;
-    while fi < s.floats.len() || hi < s.histograms.len() {
-        let take_float = match (s.floats.get(fi), s.histograms.get(hi)) {
-            (Some(f), Some(h)) => f.ts <= h.ts,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if take_float {
-            let cur = s.floats[fi];
-            if let Some((pv, pt, pst)) = prev_float {
-                if cur.val < pv || (use_st && is_st_reset(pst, pt, cur.st, cur.ts)) {
-                    resets += 1;
+            let rst0 = is_cnt && hist_reset_at(first, &h[1], self.use_st);
+            let cref = h[usize::from(rst0)].hist.is_custom();
+            if last.hist.is_custom() != cref
+                || (is_cnt && h[1..gaps].iter().any(|hp| hp.hist.is_custom() != cref))
+            {
+                warn_hist_schema_mix(self.metric_name, self.arg_pos, annos);
+                return None;
+            }
+            let mut res = last.hist.clone();
+            if !rst0 && !self.hist_op(&mut res, &first.hist, true, annos) {
+                return None;
+            }
+            if is_cnt {
+                let mut overlap = false;
+                for i in 0..gaps {
+                    if self.use_st && !overlap && st_overlap(h[i].st, h[i].ts, h[i + 1].st) {
+                        annos.add_start_time_overlap(self.metric_name, self.arg_pos);
+                        overlap = true;
+                    }
+                    if i >= usize::from(rst0)
+                        && hist_reset_at(&h[i], &h[i + 1], self.use_st)
+                        && !self.hist_op(&mut res, &h[i].hist, false, annos)
+                    {
+                        return None;
+                    }
                 }
-            } else if prev_hist.is_some() {
-                resets += 1;
             }
-            prev_float = Some((cur.val, cur.ts, cur.st));
-            prev_hist = None;
-            fi += 1;
+            if st_anc && !self.hist_op(&mut res, &first.hist, false, annos) {
+                return None;
+            }
+            res
+        };
+        acc.mul(self.extrap(
+            first.ts,
+            last.ts,
+            first.st,
+            gaps,
+            is_cnt,
+            is_rate,
+            first.hist.count,
+            acc.count,
+        ));
+        acc.counter_reset_hint = CounterResetHint::GaugeType;
+        Some(acc)
+    }
+
+    fn hist_rate_ext(
+        &self,
+        h: &[HPoint],
+        is_cnt: bool,
+        is_rate: bool,
+        annos: &mut Annotations,
+    ) -> Option<FloatHistogram> {
+        let fi = h
+            .partition_point(|p| p.ts <= self.range_start)
+            .saturating_sub(1);
+        let li = if self.smoothed {
+            h.partition_point(|p| p.ts < self.range_end)
+                .min(h.len() - 1)
         } else {
-            let cur = &s.histograms[hi];
-            if let Some((ph, pt, pst)) = prev_hist {
-                if cur.hist.detect_reset(ph) || (use_st && is_st_reset(pst, pt, cur.st, cur.ts)) {
-                    resets += 1;
-                }
-            } else if prev_float.is_some() {
-                resets += 1;
-            }
-            prev_hist = Some((&cur.hist, cur.ts, cur.st));
-            prev_float = None;
-            hi += 1;
+            h.len() - 1
+        };
+        if h[li].ts <= self.range_start || (self.smoothed && h[fi].ts > self.range_end) {
+            return None;
         }
-    }
-    resets
-}
-
-fn count_changes_series(s: &Series, mut fi: usize, mut hi: usize) -> usize {
-    if s.histograms.is_empty()
-        && s.floats.len().saturating_sub(fi) >= 24
-        && zm_core::kernel::enabled()
-    {
-        let mut has_nan = false;
-        let bits: Vec<u64> = s.floats[fi..]
+        let sl = &h[fi..=li];
+        if sl
             .iter()
-            .map(|p| {
-                if p.val.is_nan() {
-                    has_nan = true;
-                }
-                p.val.to_bits()
-            })
-            .collect();
-        if !has_nan {
-            let mut out = Vec::new();
-            zm_core::kernel::steps::events(&bits, true, &mut out);
-            return out.len();
+            .any(|hp| hp.hist.is_custom() != sl[0].hist.is_custom())
+        {
+            warn_hist_schema_mix(self.metric_name, self.arg_pos, annos);
+            return None;
         }
+        if sl
+            .iter()
+            .any(|hp| (hp.hist.counter_reset_hint == CounterResetHint::GaugeType) == is_cnt)
+        {
+            self.warn_hist_kind(is_cnt, annos);
+        }
+        let edge =
+            |i: usize, j: usize, fb: usize, tgt: i64, cond: bool| -> Option<FloatHistogram> {
+                if cond {
+                    interpolate_histograms(&h[i].hist, h[i].ts, &h[j].hist, h[j].ts, tgt, is_cnt)
+                        .ok()
+                } else {
+                    Some(h[fb].hist.clone())
+                }
+            };
+        let left = edge(
+            fi,
+            fi + 1,
+            fi,
+            self.range_start,
+            self.smoothed && h[fi].ts < self.range_start,
+        )?;
+        let right = edge(
+            li.saturating_sub(1),
+            li,
+            li,
+            self.range_end,
+            self.smoothed && li > 0 && h[li].ts > self.range_end,
+        )?;
+        let mut res = right.clone();
+        if !self.hist_op(&mut res, &left, true, annos) {
+            return None;
+        }
+        if is_cnt {
+            let is = fi + usize::from(h[fi].ts <= self.range_start);
+            let ie = li + usize::from(h[li].ts < self.range_end);
+            let (mut prev, mut corr) = (&left, None::<FloatHistogram>);
+            let mut add_c = |p: &FloatHistogram, a: &mut Annotations| match &mut corr {
+                Some(c) => self.hist_op(c, p, false, a),
+                None => {
+                    corr = Some(p.clone());
+                    true
+                }
+            };
+            for hp in &h[is..ie] {
+                if hp.hist.detect_reset(prev) && !add_c(prev, annos) {
+                    return None;
+                }
+                prev = &hp.hist;
+            }
+            if right.detect_reset(prev) && !add_c(prev, annos) {
+                return None;
+            }
+            if let Some(c) = corr
+                && !self.hist_op(&mut res, &c, false, annos)
+            {
+                return None;
+            }
+        }
+        if is_rate {
+            res.div(diff_secs(self.range_end, self.range_start));
+        }
+        res.counter_reset_hint = CounterResetHint::GaugeType;
+        res.compact();
+        Some(res)
     }
-    let mut changes = 0usize;
-    let mut prev_float: Option<f64> = None;
-    let mut prev_hist: Option<&FloatHistogram> = None;
-    while fi < s.floats.len() || hi < s.histograms.len() {
-        let take_float = match (s.floats.get(fi), s.histograms.get(hi)) {
-            (Some(f), Some(h)) => f.ts <= h.ts,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
+
+    pub(crate) fn instant_rate(
+        &self,
+        f: &[FPoint],
+        h: &[HPoint],
+        is_rate: bool,
+        annos: &mut Annotations,
+    ) -> Option<SampleValue> {
+        if f.len() + h.len() < 2 {
+            return None;
+        }
+        let (lf, lh) = (f.last(), h.last());
+        let last_h = lh.is_some_and(|b| lf.is_none_or(|a| b.ts > a.ts));
+        let pick = |other_ts: Option<i64>,
+                    prev_ts: Option<i64>,
+                    last_ts: i64,
+                    annos: &mut Annotations|
+         -> Option<f64> {
+            if other_ts.is_some_and(|o| prev_ts.is_none_or(|p| o > p)) {
+                warn_float_hist_mix(self.metric_name, self.arg_pos, annos);
+                return None;
+            }
+            let dt = diff_secs(last_ts, prev_ts?);
+            (dt != 0.0).then_some(dt)
         };
-        if take_float {
-            let cur = s.floats[fi].val;
-            if let Some(p) = prev_float {
-                if cur != p && !(cur.is_nan() && p.is_nan()) {
-                    changes += 1;
-                }
-            } else if prev_hist.is_some() {
-                changes += 1;
+        if last_h {
+            let (last, prev) = (lh?, h.get(h.len().wrapping_sub(2)));
+            let dt = pick(lf.map(|p| p.ts), prev.map(|p| p.ts), last.ts, annos)?;
+            let prev = prev?;
+            let gp = prev.hist.counter_reset_hint == CounterResetHint::GaugeType;
+            let gl = last.hist.counter_reset_hint == CounterResetHint::GaugeType;
+            if (is_rate && (gp || gl)) || (!is_rate && !(gp && gl)) {
+                self.warn_hist_kind(is_rate, annos);
             }
-            prev_float = Some(cur);
-            prev_hist = None;
-            fi += 1;
-        } else {
-            let cur = &s.histograms[hi].hist;
-            if let Some(p) = prev_hist {
-                if !cur.prom_eq(p) {
-                    changes += 1;
-                }
-            } else if prev_float.is_some() {
-                changes += 1;
+            let mut out = last.hist.clone();
+            if !(is_rate && hist_reset_at(prev, last, self.use_st))
+                && !self.hist_op(&mut out, &prev.hist, true, annos)
+            {
+                return None;
             }
-            prev_hist = Some(cur);
-            prev_float = None;
-            hi += 1;
+            if is_rate {
+                out.div(dt);
+            }
+            out.counter_reset_hint = CounterResetHint::GaugeType;
+            out.compact();
+            return Some(SampleValue::Histogram(Box::new(out)));
         }
+        let (last, prev) = (*lf?, f.get(f.len().wrapping_sub(2)).copied());
+        let dt = pick(lh.map(|p| p.ts), prev.map(|p| p.ts), last.ts, annos)?;
+        let prev = prev?;
+        let rst = is_rate
+            && (last.val < prev.val
+                || (self.use_st && is_st_reset(prev.st, prev.ts, last.st, last.ts)));
+        let v = if rst { last.val } else { last.val - prev.val };
+        Some(SampleValue::Float(if is_rate { v / dt } else { v }))
     }
-    changes
+
+    pub(crate) fn count_events(&self, f: &[FPoint], h: &[HPoint], is_changes: bool) -> Option<f64> {
+        if f.is_empty() && h.is_empty() {
+            return None;
+        }
+        let (mut fi, mut hi) = if !self.anchored {
+            (0, 0)
+        } else {
+            let amin = self.range_start.saturating_sub(self.lookback_ms);
+            let lf = f.partition_point(|p| p.ts <= self.range_start);
+            let lh = h.partition_point(|p| p.ts <= self.range_start);
+            if lf >= f.len() && lh >= h.len() {
+                return None;
+            }
+            let af = lf.checked_sub(1).filter(|&i| f[i].ts > amin);
+            let ah = lh.checked_sub(1).filter(|&i| h[i].ts > amin);
+            match (af, ah) {
+                (Some(i), Some(j)) if f[i].ts >= h[j].ts => (i, lh),
+                (Some(i), None) => (i, lh),
+                (_, Some(j)) => (lf, j),
+                (None, None) => (lf, lh),
+            }
+        };
+        let (mut ev, mut pf, mut ph) = (0usize, None::<FPoint>, None::<&HPoint>);
+        while fi < f.len() || hi < h.len() {
+            if f.get(fi)
+                .is_some_and(|fp| h.get(hi).is_none_or(|hp| fp.ts <= hp.ts))
+            {
+                let c = f[fi];
+                if let Some(p) = pf {
+                    let hit = if is_changes {
+                        c.val != p.val && !(c.val.is_nan() && p.val.is_nan())
+                    } else {
+                        c.val < p.val || (self.use_st && is_st_reset(p.st, p.ts, c.st, c.ts))
+                    };
+                    ev += usize::from(hit);
+                } else if ph.is_some() {
+                    ev += 1;
+                }
+                (pf, ph, fi) = (Some(c), None, fi + 1);
+            } else {
+                let c = &h[hi];
+                if let Some(p) = ph {
+                    ev += usize::from(if is_changes {
+                        !c.hist.prom_eq(&p.hist)
+                    } else {
+                        hist_reset_at(p, c, self.use_st)
+                    });
+                } else if pf.is_some() {
+                    ev += 1;
+                }
+                (ph, pf, hi) = (Some(c), None, hi + 1);
+            }
+        }
+        Some(ev as f64)
+    }
 }

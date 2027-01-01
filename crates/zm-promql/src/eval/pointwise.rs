@@ -1,66 +1,297 @@
-//! Unified general-purpose pointwise vector operators over `SeriesBatch`
-//! (all 27 float math/trig/clamp/round functions, unary `-`, `sort`/`sort_desc`,
-//! `absent`, `histogram_count/sum/avg/stddev/stdvar`, `vector`, `scalar`, `time`, `pi`, calendar).
-//! Replaces isolated `clamp`/`abs` AST branches with one uniform operator.
+//! Unified pointwise vector & label-transform (`label_replace`/`label_join`) operators over `SeriesBatch`.
 use super::{
     EvalError, Evaluator,
-    batch::{EvalBatchOut, SeriesBatch, check_sample_limit},
+    batch::{EvalBatchOut, RowAcc, SeriesBatch, hist_map_of},
+    unwrap_parens,
 };
 use crate::{
     ast::{Expr, UnaryOp},
     format::compare_canonical_keys,
-    functions::{absent_labels, calendar_field_from_unix_secs, go_max, go_min},
+    functions::{
+        absent_labels, calendar_field_from_unix_secs, expand_go_replacement, go_min_max,
+        is_valid_utf8_label_name, raw_string_bytes,
+    },
     histogram::FloatHistogram,
-    value::{BatchValues, KeyArena, SeriesKey, StepGrid, canonical_from_labels},
+    matcher::normalize_re2_pattern,
+    value::{
+        BatchValues, CatalogView, KeyArena, ScalarSource, SeriesKey, StepGrid,
+        canonical_from_labels, canonical_label, canonical_set_label, cmp_prom_float,
+    },
 };
-use rayon::prelude::*;
+use hashbrown::HashMap;
+use regex::Regex;
+
+fn lookup_unary_math(func: &str) -> Option<fn(f64) -> f64> {
+    Some(match func {
+        "abs" => f64::abs,
+        "ceil" => f64::ceil,
+        "floor" => f64::floor,
+        "exp" => f64::exp,
+        "ln" => f64::ln,
+        "log2" => f64::log2,
+        "log10" => f64::log10,
+        "sqrt" => f64::sqrt,
+        "sgn" => |v| {
+            if v < 0.0 {
+                -1.0
+            } else if v > 0.0 {
+                1.0
+            } else {
+                v
+            }
+        },
+        "deg" => |v| v * (180.0 / std::f64::consts::PI),
+        "rad" => |v| v * (std::f64::consts::PI / 180.0),
+        "sin" => f64::sin,
+        "cos" => f64::cos,
+        "tan" => f64::tan,
+        "asin" => f64::asin,
+        "acos" => f64::acos,
+        "atan" => f64::atan,
+        "sinh" => f64::sinh,
+        "cosh" => f64::cosh,
+        "tanh" => f64::tanh,
+        "asinh" => f64::asinh,
+        "acosh" => f64::acosh,
+        "atanh" => f64::atanh,
+        _ => return None,
+    })
+}
+
+pub(super) fn single_empty_series(grid: StepGrid, vals: Vec<f64>, safe: bool) -> SeriesBatch {
+    let mut arena = KeyArena::with_capacity(1, 0);
+    SeriesBatch {
+        grid,
+        keys: vec![SeriesKey::Derived(arena.push(&[]))],
+        arena,
+        values: BatchValues::Dense {
+            vals,
+            present: Vec::new(),
+            steps: grid.count,
+        },
+        histograms: None,
+        keys_guaranteed_unique: true,
+        all_safe_finite: safe,
+    }
+}
+
+pub(super) fn build_absent_batch(
+    grid: StepGrid,
+    present_any: &[bool],
+    arg: Option<&Expr>,
+) -> SeriesBatch {
+    let step_idx: Vec<u32> = present_any
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &h)| (!h).then_some(s as u32))
+        .collect();
+    if step_idx.is_empty() {
+        return SeriesBatch::empty(grid);
+    }
+    let mut kbuf = Vec::new();
+    canonical_from_labels(&absent_labels(arg), &mut kbuf);
+    let mut arena = KeyArena::with_capacity(1, kbuf.len());
+    let len = step_idx.len();
+    SeriesBatch {
+        grid,
+        keys: vec![SeriesKey::Derived(arena.push(&kbuf))],
+        arena,
+        values: BatchValues::Sparse {
+            offsets: vec![0, len as u32],
+            step_idx,
+            vals: vec![1.0; len],
+        },
+        histograms: None,
+        keys_guaranteed_unique: true,
+        all_safe_finite: true,
+    }
+}
+
+pub(super) fn batch_step_presence(batch: &SeriesBatch) -> Vec<bool> {
+    let mut present_any = vec![false; batch.grid.count];
+    for si in 0..batch.len() {
+        batch
+            .values
+            .for_each_present(si, |s, _| present_any[s as usize] = true);
+    }
+    if let Some(hists) = &batch.histograms {
+        hists
+            .iter()
+            .flat_map(|(_, pts)| pts)
+            .for_each(|&(s, _)| present_any[s as usize] = true);
+    }
+    present_any
+}
+
+fn finish_float_transform(
+    mut batch: SeriesBatch,
+    catalog: Option<&dyn CatalogView>,
+    f: impl Fn(usize, f64) -> f64 + Sync,
+) -> Result<(EvalBatchOut, bool), EvalError> {
+    batch.drop_histograms();
+    batch.values.map_in_place(f);
+    batch.all_safe_finite = false;
+    batch.drop_names_in_place();
+    batch.merge_same_key(catalog)?;
+    Ok((EvalBatchOut::Batch(batch), true))
+}
+
+fn finish_acc_drop_name(
+    acc: RowAcc,
+    grid: StepGrid,
+    arena: KeyArena,
+    unique: bool,
+    catalog: Option<&dyn CatalogView>,
+) -> Result<(EvalBatchOut, bool), EvalError> {
+    let mut out = acc.finish(grid, arena, unique);
+    out.drop_names_in_place();
+    out.merge_same_key(catalog)?;
+    Ok((EvalBatchOut::Batch(out), false))
+}
+
+fn const_str(expr: &Expr) -> Result<&str, EvalError> {
+    match unwrap_parens(expr) {
+        Expr::StringLiteral(s, _, _) => Ok(s.as_str()),
+        _ => Err(EvalError::Execution("expected string literal".into())),
+    }
+}
+
+fn check_label(name: &str, expr: Option<&Expr>, what: &str) -> Result<(), EvalError> {
+    if is_valid_utf8_label_name(name, raw_string_bytes(expr)) {
+        return Ok(());
+    }
+    Err(EvalError::Execution(format!("invalid {what}: {name}")))
+}
 
 impl<'a> Evaluator<'a> {
+    fn eval_vector_arg(
+        &mut self,
+        expr: &Expr,
+        grid: StepGrid,
+        func: &str,
+    ) -> Result<SeriesBatch, EvalError> {
+        match self.eval_expr_batch(expr, grid)? {
+            EvalBatchOut::Batch(b) => Ok(b),
+            _ => Err(EvalError::Execution(format!("expected vector in {func}()"))),
+        }
+    }
+
     pub(super) fn eval_batch_unary(
         &mut self,
         op: UnaryOp,
         inner: &Expr,
         grid: StepGrid,
-    ) -> Result<Option<EvalBatchOut>, EvalError> {
-        let Some(child) = self.eval_expr_batch(inner, grid)? else {
-            return Ok(None);
-        };
+    ) -> Result<(EvalBatchOut, bool), EvalError> {
+        let child = self.eval_expr_batch(inner, grid)?;
         if op == UnaryOp::Add {
-            return Ok(Some(child));
+            return Ok((child, true));
         }
         match child {
-            EvalBatchOut::ConstScalar(s) => Ok(Some(EvalBatchOut::ConstScalar(-s))),
+            EvalBatchOut::ConstScalar(s) => Ok((EvalBatchOut::ConstScalar(-s), true)),
             EvalBatchOut::StepScalar(mut v) => {
-                for x in &mut v {
-                    *x = -*x;
-                }
-                Ok(Some(EvalBatchOut::StepScalar(v)))
+                v.iter_mut().for_each(|x| *x = -*x);
+                Ok((EvalBatchOut::StepScalar(v), true))
             }
             EvalBatchOut::Batch(mut batch) => {
-                match &mut batch.values {
-                    BatchValues::Dense { vals, .. } | BatchValues::Sparse { vals, .. } => {
-                        if vals.len() >= 16_384 {
-                            vals.par_iter_mut().for_each(|v| *v = -*v);
-                        } else {
-                            for v in vals {
-                                *v = -*v;
-                            }
-                        }
-                    }
-                }
+                batch.values.map_in_place(|_, v| -v);
+                batch.all_safe_finite = false;
                 if let Some(hists) = &mut batch.histograms {
-                    for (_, pts) in hists {
-                        for (_, hp) in pts {
-                            hp.hist.mul(-1.0);
-                        }
-                    }
+                    hists
+                        .iter_mut()
+                        .flat_map(|(_, pts)| pts)
+                        .for_each(|(_, hp)| hp.hist.mul(-1.0));
                 }
-                let catalog = self.db.catalog_view();
-                batch.drop_names_in_place(catalog);
-                batch.merge_same_key(catalog)?;
-                Ok(Some(EvalBatchOut::Batch(batch)))
+                batch.drop_names_in_place();
+                batch.merge_same_key(self.db.catalog_view())?;
+                Ok((EvalBatchOut::Batch(batch), true))
             }
         }
+    }
+
+    pub(super) fn eval_batch_label_transform(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        grid: StepGrid,
+    ) -> Result<EvalBatchOut, EvalError> {
+        let is_replace = match (func, args.len()) {
+            ("label_replace", 5) => true,
+            ("label_join", n) if n >= 3 => false,
+            _ => {
+                return Err(EvalError::Execution(format!(
+                    "invalid arguments to {func}()"
+                )));
+            }
+        };
+        let dst = const_str(&args[1])?;
+        let mut batch = self.eval_vector_arg(&args[0], grid, func)?;
+        let (mut repl_cfg, mut join_cfg) = (None, None);
+        if is_replace {
+            let (repl, src, rx) = (
+                const_str(&args[2])?,
+                const_str(&args[3])?,
+                const_str(&args[4])?,
+            );
+            let re = Regex::new(&normalize_re2_pattern(rx)).map_err(|_| {
+                EvalError::Execution(format!(
+                    "invalid regular expression in label_replace(): {rx}"
+                ))
+            })?;
+            check_label(
+                dst,
+                args.get(1),
+                "destination label name in label_replace()",
+            )?;
+            repl_cfg = Some((re, repl, src, HashMap::<String, Option<String>>::new()));
+        } else {
+            let sep = const_str(&args[2])?;
+            let srcs: Vec<&str> = args[3..].iter().map(const_str).collect::<Result<_, _>>()?;
+            for (i, s) in srcs.iter().enumerate() {
+                check_label(s, args.get(3 + i), "source label name in label_join()")?;
+            }
+            check_label(dst, args.get(1), "destination label name in label_join()")?;
+            join_cfg = Some((sep, srcs, String::new()));
+        }
+        if batch.is_empty() {
+            return Ok(EvalBatchOut::Batch(batch));
+        }
+        let catalog = self.db.catalog_view();
+        let (resolved, key_map) = batch.resolve_all_canonical_keys(catalog);
+        let mut na = KeyArena::with_capacity(batch.len(), resolved.byte_len());
+        let mut scratch = Vec::with_capacity(128);
+        for si in 0..batch.len() {
+            let orig = resolved.get(key_map[si]);
+            let kb = if let Some((re, repl, src, cache)) = &mut repl_cfg {
+                let sv = canonical_label(orig, src);
+                let exp = cache
+                    .entry(sv.to_owned())
+                    .or_insert_with(|| re.captures(sv).map(|c| expand_go_replacement(repl, &c)));
+                if let Some(nv) = exp {
+                    scratch.clear();
+                    canonical_set_label(orig, dst, nv, &mut scratch);
+                    scratch.as_slice()
+                } else {
+                    orig
+                }
+            } else {
+                let (sep, srcs, joined) = join_cfg.as_mut().unwrap();
+                joined.clear();
+                for (i, src) in srcs.iter().enumerate() {
+                    if i > 0 {
+                        joined.push_str(sep);
+                    }
+                    joined.push_str(canonical_label(orig, src));
+                }
+                scratch.clear();
+                canonical_set_label(orig, dst, joined, &mut scratch);
+                scratch.as_slice()
+            };
+            batch.keys[si] = SeriesKey::Derived(na.push(kb));
+        }
+        batch.arena = na;
+        batch.keys_guaranteed_unique = false;
+        batch.merge_same_key(catalog)?;
+        Ok(EvalBatchOut::Batch(batch))
     }
 
     pub(super) fn eval_batch_pointwise_call(
@@ -69,446 +300,255 @@ impl<'a> Evaluator<'a> {
         args: &[Expr],
         pos: usize,
         grid: StepGrid,
-    ) -> Result<Option<EvalBatchOut>, EvalError> {
+    ) -> Result<(EvalBatchOut, bool), EvalError> {
+        let catalog = self.db.catalog_view();
         match func {
-            "pi" if args.is_empty() => Ok(Some(EvalBatchOut::ConstScalar(std::f64::consts::PI))),
-            "time" if args.is_empty() => {
+            "pi" if args.is_empty() => Ok((EvalBatchOut::ConstScalar(std::f64::consts::PI), true)),
+            "time" if args.is_empty() => Ok((
                 if grid.count == 1 {
-                    Ok(Some(EvalBatchOut::ConstScalar(
-                        (grid.start_ms as f64) / 1000.0,
-                    )))
+                    EvalBatchOut::ConstScalar((grid.start_ms as f64) / 1000.0)
                 } else {
-                    let vals = (0..grid.count)
-                        .map(|i| (grid.ts(i) as f64) / 1000.0)
-                        .collect();
-                    Ok(Some(EvalBatchOut::StepScalar(vals)))
-                }
-            }
+                    EvalBatchOut::StepScalar(
+                        (0..grid.count)
+                            .map(|i| (grid.ts(i) as f64) / 1000.0)
+                            .collect(),
+                    )
+                },
+                true,
+            )),
             "vector" if args.len() == 1 => {
-                let Some(arg) = self.eval_expr_batch(&args[0], grid)? else {
-                    return Ok(None);
-                };
-                let vals = match arg {
+                let vals = match self.eval_expr_batch(&args[0], grid)? {
                     EvalBatchOut::ConstScalar(s) => vec![s; grid.count],
                     EvalBatchOut::StepScalar(v) => v,
-                    EvalBatchOut::Batch(_) => return Ok(None),
+                    EvalBatchOut::Batch(_) => {
+                        return Err(EvalError::Execution("expected scalar in vector()".into()));
+                    }
                 };
-                let all_safe = vals.iter().all(|v| v.is_finite() && v.abs() < 1e290);
-                let mut arena = KeyArena::with_capacity(1, 0);
-                let kidx = arena.push(&[]);
-                Ok(Some(EvalBatchOut::Batch(SeriesBatch {
-                    grid,
-                    keys: vec![SeriesKey::Derived(kidx)],
-                    arena,
-                    values: BatchValues::Dense {
-                        vals,
-                        present: Vec::new(),
-                        steps: grid.count,
-                    },
-                    histograms: None,
-                    keys_guaranteed_unique: true,
-                    all_safe_finite: all_safe,
-                })))
+                let safe = vals.iter().all(|v| v.is_finite() && v.abs() < 1e290);
+                Ok((
+                    EvalBatchOut::Batch(single_empty_series(grid, vals, safe)),
+                    false,
+                ))
             }
+            // Prometheus 3.17.0 `funcScalar` (`promql/functions.go:1407-1429`, `functions.test:2434`):
+            // counts float samples only (`s.H == nil`), returning the single float if found else NaN.
             "scalar" if args.len() == 1 => {
-                let Some(EvalBatchOut::Batch(batch)) = self.eval_expr_batch(&args[0], grid)? else {
-                    return Ok(None);
-                };
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
                 let mut out = vec![f64::NAN; grid.count];
-                let mut counts = vec![0u32; grid.count];
+                let mut cnt = vec![0u32; grid.count];
                 for si in 0..batch.len() {
-                    batch.values.for_each_present(si, |sidx, v| {
-                        let s = sidx as usize;
-                        counts[s] += 1;
-                        if counts[s] == 1 {
-                            out[s] = v;
-                        } else {
-                            out[s] = f64::NAN;
-                        }
+                    batch.values.for_each_present(si, |s, v| {
+                        let s = s as usize;
+                        cnt[s] += 1;
+                        out[s] = if cnt[s] == 1 { v } else { f64::NAN };
                     });
                 }
-                if grid.count == 1 {
-                    Ok(Some(EvalBatchOut::ConstScalar(out[0])))
-                } else {
-                    Ok(Some(EvalBatchOut::StepScalar(out)))
+                Ok((
+                    if grid.count == 1 {
+                        EvalBatchOut::ConstScalar(out[0])
+                    } else {
+                        EvalBatchOut::StepScalar(out)
+                    },
+                    true,
+                ))
+            }
+            "timestamp" if args.len() == 1 => {
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
+                let hm = hist_map_of(&batch.histograms);
+                let mut acc = RowAcc::with_cap(batch.len());
+                for si in 0..batch.len() {
+                    let mut row = Vec::new();
+                    batch.values.for_each_present(si, |s, _| {
+                        row.push((s, (grid.ts(s as usize) as f64) / 1000.0))
+                    });
+                    if let Some(&hi) = hm.get(&si)
+                        && let Some(ov) = &batch.histograms
+                    {
+                        let had_f = !row.is_empty();
+                        row.extend(
+                            ov[hi]
+                                .1
+                                .iter()
+                                .map(|&(s, _)| (s, (grid.ts(s as usize) as f64) / 1000.0)),
+                        );
+                        if had_f {
+                            row.sort_unstable_by_key(|&(s, _)| s);
+                        }
+                    }
+                    acc.push_f(batch.keys[si], row);
                 }
+                finish_acc_drop_name(
+                    acc,
+                    grid,
+                    batch.arena,
+                    batch.keys_guaranteed_unique,
+                    catalog,
+                )
             }
             "absent" if args.len() == 1 => {
-                let Some(EvalBatchOut::Batch(batch)) = self.eval_expr_batch(&args[0], grid)? else {
-                    return Ok(None);
-                };
-                let mut present_any = vec![false; grid.count];
-                for si in 0..batch.len() {
-                    batch.values.for_each_present(si, |sidx, _| {
-                        present_any[sidx as usize] = true;
-                    });
-                }
-                if let Some(hists) = &batch.histograms {
-                    for (_, pts) in hists {
-                        for &(sidx, _) in pts {
-                            present_any[sidx as usize] = true;
-                        }
-                    }
-                }
-                let mut step_idx = Vec::new();
-                let mut vals = Vec::new();
-                for (s, &has) in present_any.iter().enumerate() {
-                    if !has {
-                        step_idx.push(s as u32);
-                        vals.push(1.0);
-                    }
-                }
-                if step_idx.is_empty() {
-                    return Ok(Some(EvalBatchOut::Batch(SeriesBatch::empty(grid))));
-                }
-                let lbls = absent_labels(args.first());
-                let mut kbuf = Vec::new();
-                canonical_from_labels(&lbls, &mut kbuf);
-                let mut arena = KeyArena::with_capacity(1, kbuf.len());
-                let kidx = arena.push(&kbuf);
-                let offsets = vec![0u32, step_idx.len() as u32];
-                Ok(Some(EvalBatchOut::Batch(SeriesBatch {
-                    grid,
-                    keys: vec![SeriesKey::Derived(kidx)],
-                    arena,
-                    values: BatchValues::Sparse {
-                        offsets,
-                        step_idx,
-                        vals,
-                    },
-                    histograms: None,
-                    keys_guaranteed_unique: true,
-                    all_safe_finite: true,
-                })))
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
+                Ok((
+                    EvalBatchOut::Batch(build_absent_batch(
+                        grid,
+                        &batch_step_presence(&batch),
+                        args.first(),
+                    )),
+                    false,
+                ))
             }
             "sort" | "sort_desc" if args.len() == 1 => {
-                let Some(EvalBatchOut::Batch(mut batch)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
+                let mut batch = self.eval_vector_arg(&args[0], grid, func)?;
                 if grid.is_range() {
-                    self.annos.warn_at(
-                        "PromQL warning: sort is ineffective for range queries since results are always ordered by labels",
-                        pos,
-                    );
+                    self.annos.warn_at("PromQL warning: sort is ineffective for range queries since results are always ordered by labels", pos);
                 }
-                // `sort`/`sort_desc` filter out histograms (matching Prometheus `filterFloats`).
-                batch.histograms = None;
-                let catalog = self.db.catalog_view();
+                batch.drop_histograms();
                 if !grid.is_range() && batch.len() > 1 {
                     let desc = func == "sort_desc";
-                    let (resolved, key_map) = batch.resolve_all_canonical_keys(catalog);
-                    let mut active: Vec<(usize, f64)> = Vec::with_capacity(batch.len());
-                    for si in 0..batch.len() {
-                        if let Some(v) = batch.values.value_at(si, 0) {
-                            active.push((si, v));
-                        }
-                    }
-                    active.sort_by(|&(ai, va), &(bi, vb)| match (va.is_nan(), vb.is_nan()) {
-                        (true, true) => compare_canonical_keys(
-                            resolved.get(key_map[ai]),
-                            resolved.get(key_map[bi]),
-                        ),
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (false, true) => std::cmp::Ordering::Less,
-                        (false, false) => {
-                            let ord = if desc {
-                                vb.total_cmp(&va)
-                            } else {
-                                va.total_cmp(&vb)
-                            };
-                            ord.then_with(|| {
-                                compare_canonical_keys(
-                                    resolved.get(key_map[ai]),
-                                    resolved.get(key_map[bi]),
-                                )
-                            })
-                        }
+                    let (resolved, km) = batch.resolve_all_canonical_keys(catalog);
+                    let mut active: Vec<_> = (0..batch.len())
+                        .filter_map(|si| batch.values.value_at(si, 0).map(|v| (si, v)))
+                        .collect();
+                    active.sort_by(|&(a, va), &(b, vb)| {
+                        cmp_prom_float(va, vb, desc).then_with(|| {
+                            compare_canonical_keys(resolved.get(km[a]), resolved.get(km[b]))
+                        })
                     });
-                    let mut new_keys = Vec::with_capacity(active.len());
-                    let mut new_vals = Vec::with_capacity(active.len());
-                    for (si, v) in active {
-                        new_keys.push(batch.keys[si]);
-                        new_vals.push(v);
-                    }
-                    batch.keys = new_keys;
+                    batch.keys = active.iter().map(|&(si, _)| batch.keys[si]).collect();
                     batch.values = BatchValues::Dense {
-                        vals: new_vals,
+                        vals: active.into_iter().map(|(_, v)| v).collect(),
                         present: Vec::new(),
                         steps: 1,
                     };
                 }
-                Ok(Some(EvalBatchOut::Batch(batch)))
+                Ok((EvalBatchOut::Batch(batch), true))
             }
             "histogram_count" | "histogram_sum" | "histogram_avg" | "histogram_stddev"
             | "histogram_stdvar"
                 if args.len() == 1 =>
             {
-                let prev_stats_hint = self.stats_hint_mode;
+                let prev = self.stats_hint_mode;
                 if matches!(func, "histogram_count" | "histogram_sum" | "histogram_avg")
                     && super::is_stats_hint_eligible(&args[0])
                 {
                     self.stats_hint_mode = true;
                 }
-                let child = self.eval_expr_batch(&args[0], grid);
-                self.stats_hint_mode = prev_stats_hint;
-                let Some(EvalBatchOut::Batch(batch)) = child? else {
-                    return Ok(None);
-                };
+                let child = self.eval_vector_arg(&args[0], grid, func);
+                self.stats_hint_mode = prev;
+                let batch = child?;
                 let Some(hists) = batch.histograms else {
-                    return Ok(Some(EvalBatchOut::Batch(SeriesBatch::empty(grid))));
+                    return Ok((EvalBatchOut::Batch(SeriesBatch::empty(grid)), false));
                 };
                 let f: fn(&FloatHistogram) -> f64 = match func {
                     "histogram_count" => |h| h.count,
                     "histogram_sum" => |h| h.sum,
                     "histogram_avg" => FloatHistogram::avg,
                     "histogram_stddev" => FloatHistogram::stddev,
-                    "histogram_stdvar" => FloatHistogram::stdvar,
-                    _ => unreachable!(),
+                    _ => FloatHistogram::stdvar,
                 };
-                let mut keys = Vec::with_capacity(hists.len());
-                let mut offsets = Vec::with_capacity(hists.len() + 1);
-                offsets.push(0u32);
-                let mut step_idx = Vec::new();
-                let mut vals = Vec::new();
-                let mut all_safe = true;
-                for (si, pts) in hists {
-                    if pts.is_empty() {
-                        continue;
-                    }
-                    keys.push(batch.keys[si]);
-                    for (sidx, hp) in pts {
-                        let v = f(&hp.hist);
-                        if !v.is_finite() || v.abs() >= 1e290 {
-                            all_safe = false;
-                        }
-                        step_idx.push(sidx);
-                        vals.push(v);
-                    }
-                    offsets.push(step_idx.len() as u32);
-                }
-                let mut out = SeriesBatch {
-                    grid,
-                    keys,
-                    arena: batch.arena,
-                    values: BatchValues::Sparse {
-                        offsets,
-                        step_idx,
-                        vals,
-                    },
-                    histograms: None,
-                    keys_guaranteed_unique: false,
-                    all_safe_finite: all_safe,
-                };
-                let catalog = self.db.catalog_view();
-                out.drop_names_in_place(catalog);
-                out.merge_same_key(catalog)?;
-                Ok(Some(EvalBatchOut::Batch(out)))
+                let mut acc = RowAcc::with_cap(hists.len());
+                hists.into_iter().for_each(|(si, pts)| {
+                    acc.push_f(
+                        batch.keys[si],
+                        pts.into_iter().map(|(s, hp)| (s, f(&hp.hist))).collect(),
+                    )
+                });
+                finish_acc_drop_name(acc, grid, batch.arena, false, catalog)
             }
             "day_of_month" | "day_of_week" | "day_of_year" | "days_in_month" | "hour"
             | "minute" | "month" | "year"
                 if args.len() <= 1 =>
             {
                 if args.is_empty() {
-                    let vals: Vec<f64> = (0..grid.count)
+                    let vals = (0..grid.count)
                         .map(|i| calendar_field_from_unix_secs(func, grid.ts(i).div_euclid(1000)))
                         .collect();
-                    let mut arena = KeyArena::with_capacity(1, 0);
-                    let kidx = arena.push(&[]);
-                    return Ok(Some(EvalBatchOut::Batch(SeriesBatch {
-                        grid,
-                        keys: vec![SeriesKey::Derived(kidx)],
-                        arena,
-                        values: BatchValues::Dense {
-                            vals,
-                            present: Vec::new(),
-                            steps: grid.count,
-                        },
-                        histograms: None,
-                        keys_guaranteed_unique: true,
-                        all_safe_finite: true,
-                    })));
+                    return Ok((
+                        EvalBatchOut::Batch(single_empty_series(grid, vals, true)),
+                        false,
+                    ));
                 }
-                let Some(EvalBatchOut::Batch(mut batch)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                batch.histograms = None;
-                apply_unary_float_in_place(&mut batch, |v| {
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
+                finish_float_transform(batch, catalog, |_, v| {
                     calendar_field_from_unix_secs(func, v.floor() as i64)
-                });
-                let catalog = self.db.catalog_view();
-                batch.drop_names_in_place(catalog);
-                batch.merge_same_key(catalog)?;
-                Ok(Some(EvalBatchOut::Batch(batch)))
-            }
-            "abs" | "ceil" | "floor" | "exp" | "ln" | "log2" | "log10" | "sqrt" | "sgn" | "deg"
-            | "rad" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh"
-            | "tanh" | "asinh" | "acosh" | "atanh"
-                if args.len() == 1 =>
-            {
-                let Some(EvalBatchOut::Batch(mut batch)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                batch.histograms = None;
-                let f: fn(f64) -> f64 = match func {
-                    "abs" => f64::abs,
-                    "ceil" => f64::ceil,
-                    "floor" => f64::floor,
-                    "exp" => f64::exp,
-                    "ln" => f64::ln,
-                    "log2" => f64::log2,
-                    "log10" => f64::log10,
-                    "sqrt" => f64::sqrt,
-                    "sgn" => |v| {
-                        if v < 0.0 {
-                            -1.0
-                        } else if v > 0.0 {
-                            1.0
-                        } else {
-                            v
-                        }
-                    },
-                    "deg" => |v| v * (180.0 / std::f64::consts::PI),
-                    "rad" => |v| v * (std::f64::consts::PI / 180.0),
-                    "sin" => f64::sin,
-                    "cos" => f64::cos,
-                    "tan" => f64::tan,
-                    "asin" => f64::asin,
-                    "acos" => f64::acos,
-                    "atan" => f64::atan,
-                    "sinh" => f64::sinh,
-                    "cosh" => f64::cosh,
-                    "tanh" => f64::tanh,
-                    "asinh" => f64::asinh,
-                    "acosh" => f64::acosh,
-                    "atanh" => f64::atanh,
-                    _ => unreachable!(),
-                };
-                apply_unary_float_in_place(&mut batch, f);
-                let catalog = self.db.catalog_view();
-                batch.drop_names_in_place(catalog);
-                batch.merge_same_key(catalog)?;
-                let out_pts = batch.sample_count();
-                self.peak_samples = self
-                    .peak_samples
-                    .max(self.samples_used.saturating_add(out_pts));
-                check_sample_limit(self.peak_samples)?;
-                self.samples_used = out_pts;
-                Ok(Some(EvalBatchOut::Batch(batch)))
+                })
             }
             "round" if args.len() == 1 || args.len() == 2 => {
-                let to_nearest = if args.len() == 2 {
-                    match self.eval_expr_batch(&args[1], grid)? {
-                        Some(EvalBatchOut::ConstScalar(s)) => s,
-                        _ => return Ok(None),
-                    }
+                let tn_out = if args.len() == 2 {
+                    self.eval_expr_batch(&args[1], grid)?
                 } else {
-                    1.0
+                    EvalBatchOut::ConstScalar(1.0)
                 };
-                let Some(EvalBatchOut::Batch(mut batch)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                batch.histograms = None;
-                let inv = 1.0 / to_nearest;
-                apply_unary_float_in_place(&mut batch, |x| (x * inv + 0.5).floor() / inv);
-                let catalog = self.db.catalog_view();
-                batch.drop_names_in_place(catalog);
-                batch.merge_same_key(catalog)?;
-                Ok(Some(EvalBatchOut::Batch(batch)))
+                let tn = tn_out
+                    .as_scalar_source()
+                    .ok_or_else(|| EvalError::Execution("expected scalar in round()".into()))?;
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
+                finish_float_transform(batch, catalog, |s, x| {
+                    let inv = 1.0 / tn.at(s);
+                    (x * inv + 0.5).floor() / inv
+                })
             }
             "clamp" | "clamp_min" | "clamp_max" => {
-                let (min_v, max_v) = match func {
-                    "clamp" if args.len() == 3 => {
-                        let Some(EvalBatchOut::ConstScalar(lo)) =
-                            self.eval_expr_batch(&args[1], grid)?
-                        else {
-                            return Ok(None);
-                        };
-                        let Some(EvalBatchOut::ConstScalar(hi)) =
-                            self.eval_expr_batch(&args[2], grid)?
-                        else {
-                            return Ok(None);
-                        };
-                        (lo, hi)
-                    }
-                    "clamp_min" if args.len() == 2 => {
-                        let Some(EvalBatchOut::ConstScalar(lo)) =
-                            self.eval_expr_batch(&args[1], grid)?
-                        else {
-                            return Ok(None);
-                        };
-                        (lo, f64::INFINITY)
-                    }
-                    "clamp_max" if args.len() == 2 => {
-                        let Some(EvalBatchOut::ConstScalar(hi)) =
-                            self.eval_expr_batch(&args[1], grid)?
-                        else {
-                            return Ok(None);
-                        };
-                        (f64::NEG_INFINITY, hi)
-                    }
-                    _ => return Ok(None),
+                let (min_out, max_out) = match (func, args.len()) {
+                    ("clamp", 3) => (
+                        self.eval_expr_batch(&args[1], grid)?,
+                        self.eval_expr_batch(&args[2], grid)?,
+                    ),
+                    ("clamp_min", 2) => (
+                        self.eval_expr_batch(&args[1], grid)?,
+                        EvalBatchOut::ConstScalar(f64::INFINITY),
+                    ),
+                    ("clamp_max", 2) => (
+                        EvalBatchOut::ConstScalar(f64::NEG_INFINITY),
+                        self.eval_expr_batch(&args[1], grid)?,
+                    ),
+                    _ => return Err(EvalError::Execution(format!("invalid args to {func}()"))),
                 };
-                let Some(EvalBatchOut::Batch(mut batch)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                if func == "clamp" && max_v < min_v {
-                    return Ok(Some(EvalBatchOut::Batch(SeriesBatch::empty(grid))));
-                }
-                batch.histograms = None;
-                apply_unary_float_in_place(&mut batch, |x| go_max(min_v, go_min(max_v, x)));
-                let catalog = self.db.catalog_view();
-                batch.drop_names_in_place(catalog);
-                batch.merge_same_key(catalog)?;
-                Ok(Some(EvalBatchOut::Batch(batch)))
-            }
-            _ => Ok(None),
-        }
-    }
-}
-
-fn apply_unary_float_in_place(batch: &mut SeriesBatch, f: impl Fn(f64) -> f64 + Sync) {
-    match &mut batch.values {
-        BatchValues::Dense {
-            vals,
-            present,
-            steps,
-        } => {
-            if present.is_empty() {
-                if vals.len() >= 16_384 {
-                    vals.par_iter_mut().for_each(|v| *v = f(*v));
-                } else {
-                    for v in vals.iter_mut() {
-                        *v = f(*v);
+                let err_s = || EvalError::Execution(format!("expected scalar in {func}()"));
+                let (min_src, max_src) = (
+                    min_out.as_scalar_source().ok_or_else(err_s)?,
+                    max_out.as_scalar_source().ok_or_else(err_s)?,
+                );
+                let mut batch = self.eval_vector_arg(&args[0], grid, func)?;
+                if let (ScalarSource::Const(lo), ScalarSource::Const(hi)) = (min_src, max_src) {
+                    if func == "clamp" && hi < lo {
+                        return Ok((EvalBatchOut::Batch(SeriesBatch::empty(grid)), false));
                     }
+                    return finish_float_transform(batch, catalog, |_, x| {
+                        go_min_max(lo, go_min_max(hi, x, false), true)
+                    });
                 }
-            } else {
-                let s_count = *steps;
-                let n = vals.len().checked_div(s_count).unwrap_or(0);
-                for si in 0..n {
-                    let base = si * s_count;
-                    for s in 0..s_count {
-                        let idx = base + s;
-                        if (present[idx >> 6] >> (idx & 63)) & 1 != 0 {
-                            vals[idx] = f(vals[idx]);
+                batch.drop_histograms();
+                let mut acc = RowAcc::with_cap(batch.len());
+                for si in 0..batch.len() {
+                    let mut row = Vec::new();
+                    batch.values.for_each_present(si, |s, x| {
+                        let (lo, hi) = (min_src.at(s as usize), max_src.at(s as usize));
+                        if !(func == "clamp" && hi < lo) {
+                            row.push((s, go_min_max(lo, go_min_max(hi, x, false), true)));
                         }
-                    }
+                    });
+                    acc.push_f(batch.keys[si], row);
                 }
+                finish_acc_drop_name(
+                    acc,
+                    grid,
+                    batch.arena,
+                    batch.keys_guaranteed_unique,
+                    catalog,
+                )
             }
-        }
-        BatchValues::Sparse { vals, .. } => {
-            if vals.len() >= 16_384 {
-                vals.par_iter_mut().for_each(|v| *v = f(*v));
-            } else {
-                for v in vals.iter_mut() {
-                    *v = f(*v);
+            _ => {
+                let Some(f) = lookup_unary_math(func) else {
+                    return Err(EvalError::Execution(format!("unknown function {func:?}")));
+                };
+                if args.len() != 1 {
+                    return Err(EvalError::Execution(format!(
+                        "invalid argument count for {func}()"
+                    )));
                 }
+                let batch = self.eval_vector_arg(&args[0], grid, func)?;
+                finish_float_transform(batch, catalog, |_, x| f(x))
             }
         }
     }
-    batch.all_safe_finite = false;
 }

@@ -1,66 +1,77 @@
 //! Scan immutable replica versions using the upstream matcher implementation.
-//! The wire format is the same integer/bit representation as the local Go bridge.
-use super::{Matcher, Selected, Selector, row_body};
-use crate::cluster::{
-    machine::Lease,
-    wire::{Order, Row, Scan, ScanResult, Source},
-};
-use crate::storage::SelectionLimit;
+use super::{Matcher, Selected, Selector, detailed_bytes, row_body};
+use crate::cluster::machine::Lease;
+use crate::cluster::select::Reader;
+use crate::cluster::wire::{self as w, Order, Row, Scan, ScanResult, Source};
+use crate::model::{self, Point};
+use crate::storage::{Columns, SelectionLimit, Snapshot, floats::Unsupported};
 use anyhow::{Context as _, Result, ensure};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
-};
+use bincode::serialized_size;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::time::Instant;
 
+struct ScanCtx<'a, F>(&'a [Arc<Lease>], i64, i64, usize, usize, F);
+pub(super) fn plain_row(order: Order, key: Vec<u8>, body: Vec<u8>) -> Row {
+    Row {
+        order,
+        key,
+        body,
+        column_points: 0,
+    }
+}
+fn add_charge(res: &mut ScanResult, add: u64, limit: usize) -> Result<()> {
+    res.charge = res.charge.saturating_add(add);
+    ensure!(res.charge <= limit as u64, SelectionLimit::Memory);
+    Ok(())
+}
+fn add_matched(res: &mut ScanResult, add: u64, limit: usize) -> Result<()> {
+    res.matched = res.matched.saturating_add(add);
+    ensure!(res.matched <= limit as u64, SelectionLimit::Series(limit));
+    Ok(())
+}
+fn fallback() -> ScanResult {
+    ScanResult {
+        fallback: true,
+        ..Default::default()
+    }
+}
 pub(super) fn select(
-    reader: &crate::cluster::select::Reader,
+    r: &Reader,
     req: &[u8],
     lo: i64,
     hi: i64,
-    remaining: usize,
+    rem: usize,
 ) -> Result<(Vec<u8>, usize)> {
     let scan = Scan::Raw {
         matchers: req.to_vec(),
         lo,
         hi,
     };
-    let data = reader.blocking_scan(
-        scan,
-        remaining.checked_sub(5).context("query memory limit")?,
-    )?;
-    let mut output = Vec::with_capacity(data.charge as usize + 5);
-    output.push(1);
-    output.extend_from_slice(&u32::try_from(data.rows.len())?.to_le_bytes());
+    let data = r.blocking_scan(scan, rem.checked_sub(5).context("query memory limit")?)?;
+    let mut out = Vec::with_capacity(data.charge as usize + 5);
+    out.push(1);
+    out.extend_from_slice(&u32::try_from(data.rows.len())?.to_le_bytes());
     let mut scratch = Vec::new();
     for row in data.rows {
-        super::append_key(&mut output, &row.key);
+        super::append_key(&mut out, &row.key);
         if row.column_points == 0 {
-            output.extend_from_slice(&row.body);
+            out.extend_from_slice(&row.body);
         } else {
-            let points = row.column_points as usize;
-            ensure!(
-                points * 16 + 8 <= remaining.saturating_sub(output.len()),
-                SelectionLimit::Memory
-            );
-            output.extend_from_slice(&row.column_points.to_le_bytes());
-            crate::storage::Columns::unpack(&row.body, points, &mut scratch, |pairs| {
-                super::pair_values(&mut output, pairs)
+            let (pts, free) = (row.column_points as usize, rem.saturating_sub(out.len()));
+            ensure!(pts * 16 + 8 <= free, SelectionLimit::Memory);
+            out.extend_from_slice(&row.column_points.to_le_bytes());
+            Columns::unpack(&row.body, pts, &mut scratch, |p| {
+                super::pair_values(&mut out, p)
             })?;
-            output.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
         }
     }
-    ensure!(
-        output.len() <= remaining,
-        "query selection exceeds memory budget"
-    );
-    let logical = output.len().max(data.charge as usize + 5);
-    Ok((output, logical))
+    ensure!(out.len() <= rem, "query selection exceeds memory budget");
+    let logical = out.len().max(data.charge as usize + 5);
+    Ok((out, logical))
 }
-
 pub fn scan(
     views: &[Arc<Lease>],
     spec: Scan,
@@ -70,7 +81,7 @@ pub fn scan(
     cancelled: &AtomicBool,
     memo: &super::WindowCache,
 ) -> Result<ScanResult> {
-    let mut result = ScanResult::default();
+    let mut res = ScanResult::default();
     let check = || {
         ensure!(!cancelled.load(Relaxed), "scan cancelled");
         ensure!(views.iter().all(|v| v.valid()), "tenant lease revoked");
@@ -78,145 +89,84 @@ pub fn scan(
         Ok(())
     };
     let mut seen = BTreeSet::new();
-    for v in views {
-        ensure!(seen.insert(v.ticket.shard), "overlapping shard ranges");
-    }
+    let uniq = views.iter().all(|v| seen.insert(v.ticket.shard));
+    ensure!(uniq, "overlapping shard ranges");
+    let mk = |lo, hi| ScanCtx(views, lo, hi, bytes, series, check);
+    let r = &mut res;
+    use Scan as S;
     match spec {
-        Scan::Window { version, plan } => {
-            if version != crate::cluster::wire::WINDOW_VERSION
-                && version != crate::cluster::wire::WINDOW_INPUTS_VERSION
-                && !crate::cluster::wire::window_folded(version)
-                && !crate::cluster::wire::window_partial_folded(version)
-            {
-                return Ok(ScanResult {
-                    fallback: true,
-                    ..Default::default()
-                });
+        S::Window { version: v, plan } => {
+            let ok = matches!(v, w::WINDOW_VERSION | w::WINDOW_INPUTS_VERSION)
+                || w::window_folded(v)
+                || w::window_partial_folded(v);
+            if !ok {
+                return Ok(fallback());
             }
-            if let Err(e) = super::batch::push(
-                views,
-                (&plan, version),
-                bytes,
-                series,
-                &mut result,
-                memo,
-                check,
-            ) {
-                if e.is::<crate::storage::floats::Unsupported>() {
-                    return Ok(ScanResult {
-                        fallback: true,
-                        ..Default::default()
-                    });
-                }
-                return Err(e);
+            match super::batch::push(views, (&plan, v), (bytes, series), r, memo, check) {
+                Ok(()) => {}
+                Err(e) if e.is::<Unsupported>() => return Ok(fallback()),
+                Err(e) => return Err(e),
             }
         }
-        Scan::Raw { matchers, lo, hi } => {
-            scan_raw(views, &matchers, lo, hi, bytes, series, &mut result, check)?;
-        }
-        Scan::Labels { selectors, lo, hi } => {
-            scan_labels(views, &selectors, lo, hi, bytes, series, &mut result, check)?;
-        }
-        Scan::LabelNames { selectors, lo, hi } => {
-            scan_label_names(views, &selectors, lo, hi, bytes, series, &mut result, check)?;
-        }
-        Scan::LabelValues {
+        S::Raw { matchers, lo, hi } => scan_raw(&mk(lo, hi), &matchers, r)?,
+        S::Labels { selectors, lo, hi } => meta(&mk(lo, hi), &selectors, None, true, r)?,
+        S::LabelNames { selectors, lo, hi } => meta(&mk(lo, hi), &selectors, None, false, r)?,
+        S::LabelValues {
             name,
             selectors,
             lo,
             hi,
-        } => {
-            scan_label_values(
-                views,
-                &name,
-                &selectors,
-                lo,
-                hi,
-                bytes,
-                series,
-                &mut result,
-                check,
-            )?;
-        }
-        Scan::Archive | Scan::Usage => {
+        } => meta(&mk(lo, hi), &selectors, Some(&name), false, r)?,
+        S::Archive | S::Usage => {
             for v in views {
                 check()?;
-                let status = if matches!(spec, Scan::Archive) {
-                    v.snapshot.archive_status()
+                let st = if matches!(spec, S::Archive) {
+                    serde_json::to_vec(&v.snapshot.archive_status())?
                 } else {
-                    v.snapshot.storage_usage()?
+                    serde_json::to_vec(&v.snapshot.storage_usage()?)?
                 };
-                let state = serde_json::to_vec(&status)?;
-                result.charge = result.charge.saturating_add(state.len() as u64);
-                ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-                result.archives.push(state);
+                add_charge(r, st.len() as u64, bytes)?;
+                r.archives.push(st);
             }
         }
-        Scan::Metadata => {
+        S::Metadata => {
             if let Some(first) = views.first() {
-                let metadata = first.snapshot.metadata();
-                ensure!(
-                    views.iter().all(|v| v.snapshot.metadata() == metadata),
-                    "inconsistent metadata"
-                );
-                result.metadata = (*metadata).clone();
-                result.charge = crate::cluster::wire::encode(&result.metadata)?.len() as u64;
+                let meta = first.snapshot.metadata();
+                let same = views.iter().all(|v| v.snapshot.metadata() == meta);
+                ensure!(same, "inconsistent metadata");
+                r.metadata = (*meta).clone();
+                r.charge = w::encode(&r.metadata)?.len() as u64;
             }
         }
     }
     check()?;
-    ensure!(
-        result.matched <= series as u64,
-        SelectionLimit::Series(series)
-    );
-    ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-    Ok(result)
+    ensure!(res.matched <= series as u64, SelectionLimit::Series(series));
+    ensure!(res.charge <= bytes as u64, SelectionLimit::Memory);
+    Ok(res)
 }
-
-#[allow(clippy::too_many_arguments)]
-fn scan_raw(
-    views: &[Arc<Lease>],
+fn scan_raw<F: Fn() -> Result<()> + Copy>(
+    c: &ScanCtx<'_, F>,
     matchers: &[u8],
-    lo: i64,
-    hi: i64,
-    bytes: usize,
-    series: usize,
-    result: &mut ScanResult,
-    check: impl Fn() -> Result<()> + Copy,
+    res: &mut ScanResult,
 ) -> Result<()> {
-    let mut columns = crate::storage::Columns::default();
-    let selector = Selector::remote(serde_json::from_slice::<Vec<Matcher>>(matchers)?)?;
-    for v in views {
-        check()?;
-        let s = &v.snapshot;
-        let ids = s.try_matching(
-            &selector.matchers,
-            series.saturating_sub(result.matched as usize),
-            |i, val| selector.matches(i, val),
-            check,
-        )?;
-        result.matched = result.matched.saturating_add(ids.len() as u64);
-        ensure!(
-            result.matched <= series as u64,
-            SelectionLimit::Series(series)
-        );
+    let mut columns = Columns::default();
+    let sel = Selector::remote(serde_json::from_slice::<Vec<Matcher>>(matchers)?)?;
+    for v in c.0 {
+        (c.5)()?;
+        let (s, lim) = (&v.snapshot, c.4.saturating_sub(res.matched as usize));
+        let ids = s.try_matching(&sel.matchers, lim, |i, val| sel.matches(i, val), c.5)?;
+        add_matched(res, ids.len() as u64, c.4)?;
         for batch in ids.chunks(1024) {
-            check()?;
-            let rows = s.replica_rows(
-                batch,
-                lo,
-                hi,
-                bytes.saturating_sub(result.charge as usize),
-                check,
-            )?;
-            let keys = s.keys(batch);
-            let orders = v.orders.read();
+            (c.5)()?;
+            let rem = c.3.saturating_sub(res.charge as usize);
+            let rows = s.replica_rows(batch, c.1, c.2, rem, c.5)?;
+            let (keys, orders) = (s.keys(batch), v.orders.read());
             for ((&id, key), (row, prefix, floor)) in batch.iter().zip(keys).zip(rows) {
-                let mut packed = vec![];
-                let mut count = 0;
-                let mut cost = key.len() + 12 + prefix.as_ref().map_or(0, |p| 16 + p.detail.len());
+                let (mut packed, mut count) = (vec![], 0);
+                let p_sz = prefix.as_ref().map_or(0, |p| 16 + p.detail.len());
+                let mut cost = key.len() + 12 + p_sz;
                 let points = match row {
-                    Selected::Plain(p) if p.len() >= crate::storage::Columns::MIN_POINTS => {
+                    Selected::Plain(p) if p.len() >= Columns::MIN_POINTS => {
                         count = u32::try_from(p.len())?;
                         cost += p.len() * 16;
                         columns.pack(&p, &mut packed)?;
@@ -224,20 +174,19 @@ fn scan_raw(
                     }
                     Selected::Plain(p) => p
                         .into_iter()
-                        .map(|[ts, bits]| crate::model::Point {
-                            ts: ts as i64,
-                            bits,
+                        .map(|[t, b]| Point {
+                            ts: t as i64,
+                            bits: b,
                             detail: Box::default(),
                         })
                         .collect(),
                     Selected::Detailed(p) => p,
                 };
-                cost += points.iter().map(|p| 16 + p.detail.len()).sum::<usize>();
-                result.charge = result.charge.saturating_add(cost as u64);
-                ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-                result.sources.push(Source {
+                add_charge(res, (cost + detailed_bytes(&points)) as u64, c.3)?;
+                let order = orders.get(id as usize).context("missing logical order")?;
+                res.sources.push(Source {
                     key,
-                    order: orders.get(id as usize).context("missing logical order")?,
+                    order,
                     prefix,
                     points,
                     floor,
@@ -246,279 +195,148 @@ fn scan_raw(
                 });
             }
         }
+        let rem = c.3.saturating_sub(res.charge as usize);
         let extra = s.derived_parts(
-            &selector.matchers,
-            lo,
-            hi,
-            bytes.saturating_sub(result.charge as usize),
-            |i, val| selector.matches(i, val),
-            check,
+            &sel.matchers,
+            c.1,
+            c.2,
+            rem,
+            |i, val| sel.matches(i, val),
+            c.5,
         )?;
-        let mut sources = BTreeSet::new();
-        let orders = v.orders.read();
+        let (mut sources, orders) = (BTreeSet::new(), v.orders.read());
         for p in extra.partials {
-            result.charge = result
-                .charge
-                .saturating_add(bincode::serialized_size(&p)?.saturating_add(64));
-            ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
+            add_charge(res, serialized_size(&p)?.saturating_add(64), c.3)?;
             sources.insert(p.source);
-            let order = orders
-                .get(p.source as usize)
-                .context("missing rollup source order")?;
-            result.partials.push((order, p));
+            let ord = orders.get(p.source as usize).context("missing order")?;
+            res.partials.push((ord, p));
         }
-        result.matched = result
-            .matched
-            .saturating_add((sources.len() + extra.samples.len()) as u64);
-        ensure!(
-            result.matched <= series as u64,
-            SelectionLimit::Series(series)
-        );
+        add_matched(res, (sources.len() + extra.samples.len()) as u64, c.4)?;
         for row in extra.samples {
-            result.charge = result
-                .charge
-                .saturating_add(bincode::serialized_size(&row)?.saturating_add(64));
-            ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-            result.windows.push(row);
+            add_charge(res, serialized_size(&row)?.saturating_add(64), c.3)?;
+            res.windows.push(row);
         }
     }
     Ok(())
 }
-
-fn compile_selectors(selectors: &[String]) -> Result<Vec<Selector>> {
-    selectors
-        .iter()
-        .map(|s| super::compile_selector(s))
-        .collect()
-}
-
-/// Match raw series IDs across all selectors and visit every derived rollup key.
-#[allow(clippy::too_many_arguments)]
-fn collect_matched_ids(
-    s: &crate::storage::Snapshot,
+fn collect_matched_ids<F: Fn() -> Result<()> + Copy>(
+    c: &ScanCtx<'_, F>,
+    s: &Snapshot,
     filters: &[Selector],
-    lo: i64,
-    hi: i64,
-    bytes: usize,
-    series: usize,
-    check: impl Fn() -> Result<()> + Copy,
-    mut on_derived_key: impl FnMut(Vec<u8>),
+    mut on_derived: impl FnMut(Vec<u8>),
 ) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
     for f in filters {
-        check()?;
-        ids.extend(s.try_matching(&f.matchers, series, |i, v| f.matches(i, v), check)?);
+        (c.5)()?;
+        ids.extend(s.try_matching(&f.matchers, c.4, |i, v| f.matches(i, v), c.5)?);
         ids.sort_unstable();
         ids.dedup();
-        ensure!(ids.len() <= series, SelectionLimit::Series(series));
-        let extra = s.derived_parts(
-            &f.matchers,
-            lo,
-            hi,
-            bytes,
-            |i, val| f.matches(i, val),
-            check,
-        )?;
-        for (key, _) in extra.samples {
-            on_derived_key(key);
-        }
-        for p in extra.partials {
-            on_derived_key(p.key);
-        }
+        ensure!(ids.len() <= c.4, SelectionLimit::Series(c.4));
+        let extra = s.derived_parts(&f.matchers, c.1, c.2, c.3, |i, v| f.matches(i, v), c.5)?;
+        extra.samples.into_iter().for_each(|(k, _)| on_derived(k));
+        extra.partials.into_iter().for_each(|p| on_derived(p.key));
     }
     Ok(ids)
 }
-
-#[allow(clippy::too_many_arguments)]
-fn scan_labels(
-    views: &[Arc<Lease>],
+fn meta<F: Fn() -> Result<()> + Copy>(
+    c: &ScanCtx<'_, F>,
     selectors: &[String],
-    lo: i64,
-    hi: i64,
-    bytes: usize,
-    series: usize,
-    result: &mut ScanResult,
-    check: impl Fn() -> Result<()> + Copy,
+    target: Option<&str>,
+    full: bool,
+    res: &mut ScanResult,
 ) -> Result<()> {
-    let filters = compile_selectors(selectors)?;
-    for view in views {
+    let filters: Vec<_> = selectors
+        .iter()
+        .map(|s| super::compile_selector(s))
+        .collect::<Result<_>>()?;
+    let mut strings = BTreeSet::new();
+    for view in c.0 {
         let s = &view.snapshot;
-        let mut keys = BTreeSet::new();
-        let ids = if filters.is_empty() {
-            result
-                .derived
-                .extend(s.derived_names().into_iter().map(String::into_bytes));
-            s.try_matching(&[], series, |_, _| false, check)?
-        } else {
-            collect_matched_ids(s, &filters, lo, hi, bytes, series, check, |key| {
-                keys.insert(key);
-            })?
-        };
-        for batch in ids.chunks(1024) {
-            check()?;
-            let present = s.present(batch, lo, hi)?;
-            keys.extend(
-                s.keys(batch)
-                    .into_iter()
-                    .zip(present)
-                    .filter_map(|(key, ok)| ok.then_some(key))
-                    .map(|key| match &s.config().cluster_ha {
-                        Some(ha) => ha.logical(&key).into_owned(),
-                        None => key,
-                    }),
-            );
-        }
-        for key in keys {
-            result.matched = result.matched.saturating_add(1);
-            result.charge = result.charge.saturating_add((key.len() + 4) as u64);
-            ensure!(
-                result.matched <= series as u64,
-                SelectionLimit::Series(series)
-            );
-            ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-            result.rows.push(Row {
-                key,
-                ..Default::default()
-            });
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_label_names(
-    views: &[Arc<Lease>],
-    selectors: &[String],
-    lo: i64,
-    hi: i64,
-    bytes: usize,
-    series: usize,
-    result: &mut ScanResult,
-    check: impl Fn() -> Result<()> + Copy,
-) -> Result<()> {
-    let filters = compile_selectors(selectors)?;
-    let mut names = BTreeSet::new();
-    for view in views {
-        let s = &view.snapshot;
-        let matched = if filters.is_empty() {
-            None
-        } else {
-            Some(collect_matched_ids(
-                s,
-                &filters,
-                lo,
-                hi,
-                bytes,
-                series,
-                check,
-                |key| {
-                    for (k, _) in crate::model::labels(&key) {
-                        names.insert(k.to_owned());
+        if full {
+            let mut keys = BTreeSet::new();
+            let ids = if filters.is_empty() {
+                res.derived
+                    .extend(s.derived_names().into_iter().map(String::into_bytes));
+                s.try_matching(&[], c.4, |_, _| false, c.5)?
+            } else {
+                collect_matched_ids(c, s, &filters, |k| _ = keys.insert(k))?
+            };
+            for batch in ids.chunks(1024) {
+                (c.5)()?;
+                let (present, ha) = (s.present(batch, c.1, c.2)?, s.config().cluster_ha.as_ref());
+                for (k, ok) in s.keys(batch).into_iter().zip(present) {
+                    if ok {
+                        keys.insert(ha.map_or(k.clone(), |h| h.logical(&k).into_owned()));
                     }
-                },
-            )?)
-        };
-        names.extend(s.label_names(matched.as_deref(), lo, hi, check)?);
-    }
-    for name in names {
-        result.charge = result.charge.saturating_add((name.len() + 4) as u64);
-        ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-        result.derived.push(name.into_bytes());
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_label_values(
-    views: &[Arc<Lease>],
-    name: &str,
-    selectors: &[String],
-    lo: i64,
-    hi: i64,
-    bytes: usize,
-    series: usize,
-    result: &mut ScanResult,
-    check: impl Fn() -> Result<()> + Copy,
-) -> Result<()> {
-    let filters = compile_selectors(selectors)?;
-    let mut values = BTreeSet::new();
-    for view in views {
-        let s = &view.snapshot;
-        let matched = if filters.is_empty() {
-            if name == crate::model::NAME {
-                values.extend(s.derived_names());
+                }
             }
-            None
+            for key in keys {
+                add_matched(res, 1, c.4)?;
+                add_charge(res, (key.len() + 4) as u64, c.3)?;
+                res.rows.push(plain_row(Order::default(), key, vec![]));
+            }
         } else {
-            Some(collect_matched_ids(
-                s,
-                &filters,
-                lo,
-                hi,
-                bytes,
-                series,
-                check,
-                |key| {
-                    let v = crate::model::label(&key, name);
-                    if !v.is_empty() {
-                        values.insert(v.to_owned());
+            let matched = if filters.is_empty() {
+                if target == Some(model::NAME) {
+                    strings.extend(s.derived_names());
+                }
+                None
+            } else {
+                Some(collect_matched_ids(c, s, &filters, |k| match target {
+                    Some(n) => {
+                        let v = model::label(&k, n);
+                        if !v.is_empty() {
+                            strings.insert(v.to_owned());
+                        }
                     }
-                },
-            )?)
-        };
-        values.extend(s.label_values(name, matched.as_deref(), lo, hi, check)?);
+                    None => strings.extend(model::labels(&k).map(|(k, _)| k.to_owned())),
+                })?)
+            };
+            let m = matched.as_deref();
+            let list = match target {
+                Some(n) => s.label_values(n, m, c.1, c.2, c.5)?,
+                None => s.label_names(m, c.1, c.2, c.5)?,
+            };
+            strings.extend(list);
+        }
     }
-    for val in values {
-        result.charge = result.charge.saturating_add((val.len() + 4) as u64);
-        ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-        result.derived.push(val.into_bytes());
+    for item in strings {
+        add_charge(res, (item.len() + 4) as u64, c.3)?;
+        res.derived.push(item.into_bytes());
     }
     Ok(())
 }
-
-// Every key window is folded in the registration order of its original
-// series. Arrival order and local dictionary IDs cannot change the result.
 pub fn finish_rollups(out: &mut ScanResult) -> Result<()> {
     if out.windows.is_empty() && out.partials.is_empty() {
         return Ok(());
     }
-    use std::collections::BTreeMap;
-    let mut rows = BTreeMap::<Vec<u8>, Vec<crate::model::Point>>::new();
-    for (key, values) in out.windows.drain(..) {
-        rows.entry(key).or_default().extend(values);
+    let mut rows = BTreeMap::<Vec<u8>, Vec<Point>>::new();
+    for (k, v) in out.windows.drain(..) {
+        rows.entry(k).or_default().extend(v);
     }
     out.partials.sort_unstable_by(|(a, x), (b, y)| {
         x.key.cmp(&y.key).then(x.end.cmp(&y.end)).then(a.cmp(b))
     });
     let mut partials = out.partials.drain(..).peekable();
-    while let Some((mut prior, mut group)) = partials.next() {
-        while let Some((next, more)) =
-            partials.next_if(|(_, p)| p.key == group.key && p.end == group.end)
-        {
+    while let Some((mut prior, mut g)) = partials.next() {
+        while let Some((next, more)) = partials.next_if(|(_, p)| p.key == g.key && p.end == g.end) {
             ensure!(prior != next, "duplicate rollup source");
-            group.merge(more)?;
+            g.merge(more)?;
             prior = next;
         }
-        let point = group.point()?;
-        rows.entry(group.key).or_default().push(point);
+        rows.entry(g.key.clone()).or_default().push(g.point()?);
     }
-    for (key, mut points) in rows {
-        points.sort_unstable_by_key(|p| p.ts);
-        ensure!(
-            points.windows(2).all(|w| w[0].ts < w[1].ts),
-            "overlap between sealed and live windows"
-        );
+    for (key, mut pts) in rows {
+        pts.sort_unstable_by_key(|p| p.ts);
+        let ok = pts.windows(2).all(|w| w[0].ts < w[1].ts);
+        ensure!(ok, "overlap between sealed and live windows");
         let mut body = Vec::new();
-        row_body(&mut body, &points, None);
-        out.rows.push(Row {
-            order: Order {
-                received: i64::MAX,
-                ..Default::default()
-            },
-            key,
-            body,
-            column_points: 0,
-        });
+        row_body(&mut body, &pts, None);
+        let order = Order {
+            received: i64::MAX,
+            ..Default::default()
+        };
+        out.rows.push(plain_row(order, key, body));
     }
     Ok(())
 }

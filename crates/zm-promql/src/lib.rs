@@ -16,7 +16,7 @@ pub mod value;
 mod tests;
 
 pub use ast::BatchPlan;
-pub use eval::{EvalOutput, evaluate_http};
+pub use eval::{EvalOutput, evaluate_http, matrix_window_bounds, pack_step_rows_auto};
 pub use format::{compare_canonical_keys, encode_batch_floats_json, format_expr};
 pub use histogram::{CounterResetHint, FloatHistogram};
 pub use matcher::{CompiledMatcher, CompiledSelector, MatchOp, Matcher};
@@ -28,7 +28,8 @@ pub use value::{
     Labels, MorselEval, MorselSource, MorselStats, Queryable, STALE_NAN_BITS, SelectedSeries,
     Series, SeriesKey, StepGrid, WindowMorselReq, WindowOp, canonical_drop_name,
     canonical_format_prom, canonical_from_labels, canonical_has_metadata_labels, canonical_iter,
-    canonical_label, canonical_project, canonical_set_label, is_stale_nan, push_canonical_entry,
+    canonical_label, canonical_project, canonical_set_label, decode_canonical_entry, is_stale_nan,
+    push_canonical_entry,
 };
 
 /// Validate PromQL expression syntax and static types.

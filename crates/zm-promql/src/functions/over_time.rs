@@ -1,621 +1,592 @@
-//! `*_over_time`, `deriv`, `predict_linear`, and zero-copy borrowed pure-float range kernels.
-use super::rate::{extended_float_rate, is_st_reset, pick_first_float_index, standard_float_rate};
-use crate::{
-    aggregators::{calc_quantile, kahan_add},
-    value::{Annotations, FPoint, Sample, SampleValue, Series, format_go_g, go_quote_bytes},
+//! Shared zero-copy slice-level range window kernels AND unified single-pass series evaluator
+//! (reused by `eval/scan.rs`, `eval/subquery.rs`, AND `zm-cluster/src/query/morsel.rs`).
+use super::rate::{
+    interpolate_histograms, maybe_warn_not_counter_name, warn_float_hist_mix, warn_hist_schema_mix,
 };
-use hashbrown::HashMap;
+use crate::{
+    aggregators::{AvgAcc, WelfordAcc, calc_quantile, kahan_add, warn_quantile_param},
+    eval::matrix_window_bounds,
+    histogram::{CounterResetHint, HistAccumulator},
+    value::{
+        Annotations, FPoint, HPoint, SampleValue, WindowMorselReq, WindowOp, go_quote_bytes,
+        is_stale_nan,
+    },
+};
+use std::borrow::Cow;
 
-/// Reusable per-series scratch buffers for zero-allocation borrowed range evaluation.
 #[derive(Default)]
 pub struct BorrowedRangeScratch {
     vals: Vec<f64>,
 }
 
-/// Shared linear regression kernel matching Prometheus `linearRegression` (`promql/functions.go:2275`).
-pub(crate) fn linear_regression_floats(floats: &[FPoint], intercept_time: i64) -> (f64, f64) {
-    let n = floats.len() as f64;
-    let init_y = floats[0].val;
-    let const_val = floats[1..].iter().all(|p| p.val == init_y);
-    if const_val {
-        if init_y.is_infinite() {
-            return (f64::NAN, f64::NAN);
+pub struct WinCtx<'a> {
+    pub metric_name: &'a str,
+    pub arg_pos: usize,
+    pub param_pos: usize,
+    pub ts: i64,
+    pub range_start: i64,
+    pub range_end: i64,
+    pub lookback_ms: i64,
+    pub anchored: bool,
+    pub smoothed: bool,
+    pub use_st: bool,
+}
+
+#[derive(Default)]
+pub struct SeriesWindowOut {
+    pub f_out: Vec<(u32, f64)>,
+    pub h_out: Vec<(u32, HPoint)>,
+    pub total_queryable: usize,
+    pub samples_read: usize,
+    pub max_win: usize,
+    pub annos: Annotations,
+}
+impl SeriesWindowOut {
+    pub fn with_capacity(steps: usize) -> Self {
+        Self {
+            f_out: Vec::with_capacity(steps.min(256)),
+            ..Default::default()
         }
-        return (0.0, init_y);
     }
-    let (sum_x, sum_y, sum_xy, sum_x2) = zm_core::kernel::promql::linear_regression(
-        FPoint::as_point24_slice(floats),
-        intercept_time,
-    );
-    let cov_xy = sum_xy - sum_x * sum_y / n;
-    let var_x = sum_x2 - sum_x * sum_x / n;
-    let slope = cov_xy / var_x;
-    let intercept = sum_y / n - slope * sum_x / n;
-    (slope, intercept)
+    #[inline]
+    fn record_point(&mut self, sz: usize) {
+        self.total_queryable += sz;
+        self.samples_read += sz;
+        self.max_win = self.max_win.max(sz);
+    }
 }
 
-pub(crate) fn sum_over_time_floats(floats: &[FPoint]) -> f64 {
-    let mut sum = floats[0].val;
-    let mut c = 0.0;
-    for p in &floats[1..] {
-        kahan_add(&mut sum, &mut c, p.val);
-    }
-    sum + c
-}
-
-pub(crate) fn avg_over_time_floats(floats: &[FPoint]) -> f64 {
-    let mut sum = floats[0].val;
-    let mut c = 0.0;
-    let mut incremental = false;
-    let mut mean = sum;
-    for (idx, p) in floats.iter().enumerate().skip(1) {
-        let n = (idx + 1) as f64;
-        if !incremental {
-            let mut nv = sum;
-            let mut nc = c;
-            kahan_add(&mut nv, &mut nc, p.val);
-            if !nv.is_infinite() || p.val.is_infinite() {
-                sum = nv;
-                c = nc;
-            } else {
-                incremental = true;
-                let prev_n = idx as f64;
-                mean = sum / prev_n;
-                c /= prev_n;
-                let q = prev_n / n;
-                mean *= q;
-                c *= q;
-                kahan_add(&mut mean, &mut c, p.val / n);
-            }
-        } else if p.val.is_infinite() {
-            mean += p.val;
-            c = 0.0;
+pub fn linear_regression_points(
+    slice: &[zm_core::kernel::promql::Point24],
+    predict_t: Option<(f64, i64)>,
+) -> f64 {
+    let (n, y0) = (slice.len() as f64, slice[0].val);
+    let (slope, intercept) = if slice[1..].iter().all(|p| p.val == y0) {
+        if y0.is_infinite() {
+            (f64::NAN, f64::NAN)
         } else {
-            let q = (idx as f64) / n;
-            mean *= q;
-            c *= q;
-            kahan_add(&mut mean, &mut c, p.val / n);
+            (0.0, y0)
         }
-    }
-    if incremental {
-        mean + c
     } else {
-        let n = floats.len() as f64;
-        sum / n + c / n
-    }
+        let t0 = predict_t.map_or(slice[0].ts, |(_, ts)| ts);
+        let (sx, sy, sxy, sx2) = zm_core::kernel::promql::linear_regression(slice, t0);
+        let slope = (sxy - sx * sy / n) / (sx2 - sx * sx / n);
+        (slope, sy / n - slope * sx / n)
+    };
+    predict_t.map_or(slope, |(t_secs, _)| slope * t_secs + intercept)
 }
 
-fn min_max_over_time_floats(floats: &[FPoint], is_max: bool) -> f64 {
-    zm_core::kernel::promql::point24_extrema(FPoint::as_point24_slice(floats), is_max)
-}
-
-pub(crate) fn stddev_var_over_time_floats(floats: &[FPoint], is_dev: bool) -> f64 {
-    let mut mean = floats[0].val;
-    let mut c_mean = 0.0;
-    let mut aux = 0.0;
-    let mut c_aux = 0.0;
-    let mut invalid = mean.is_nan() || mean.is_infinite();
-    for (i, p) in floats.iter().enumerate().skip(1) {
-        if p.val.is_nan() || p.val.is_infinite() {
-            invalid = true;
-            break;
-        }
-        let n = (i + 1) as f64;
-        let d1 = p.val - (mean + c_mean);
-        kahan_add(&mut mean, &mut c_mean, d1 / n);
-        let d2 = p.val - (mean + c_mean);
-        kahan_add(&mut aux, &mut c_aux, d1 * d2);
-    }
-    if invalid {
-        f64::NAN
-    } else {
-        let var = ((aux + c_aux) / (floats.len() as f64)).max(0.0);
-        if is_dev { var.sqrt() } else { var }
-    }
-}
-
-pub(crate) fn eval_linear_regression(
-    matrix: Vec<Series>,
-    ts: i64,
-    predict_secs: Option<f64>,
-    arg_pos: usize,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if !s.histograms.is_empty() && !s.floats.is_empty() {
-            let mname = s.metric.get("__name__");
-            annos.info_at(
-                format!(
-                    "PromQL info: ignored histograms in a range containing both floats and histograms for metric name {}",
-                    go_quote_bytes(mname.as_bytes())
-                ),
-                arg_pos,
-            );
-        }
-        if s.floats.len() < 2 {
-            continue;
-        }
-        let val = if let Some(t) = predict_secs {
-            let (slope, intercept) = linear_regression_floats(&s.floats, ts);
-            slope * t + intercept
-        } else {
-            linear_regression_floats(&s.floats, s.floats[0].ts).0
-        };
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(val),
-        });
-    }
-    out
-}
-
-pub(crate) fn eval_count_over_time(matrix: Vec<Series>, ts: i64) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        let n = s.floats.len() + s.histograms.len();
-        if n > 0 {
-            out.push(Sample {
-                metric: s.metric.drop_name(),
-                ts,
-                sample_ts: ts,
-                value: SampleValue::Float(n as f64),
-            });
-        }
-    }
-    out
-}
-
-pub(crate) fn eval_present_over_time(matrix: Vec<Series>, ts: i64) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if !s.is_empty() {
-            out.push(Sample {
-                metric: s.metric.drop_name(),
-                ts,
-                sample_ts: ts,
-                value: SampleValue::Float(1.0),
-            });
-        }
-    }
-    out
-}
-
-pub(crate) fn eval_first_last_over_time(
-    matrix: Vec<Series>,
-    ts: i64,
-    is_last: bool,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        let f = if is_last {
-            s.floats.last()
-        } else {
-            s.floats.first()
-        };
-        let h = if is_last {
-            s.histograms.last()
-        } else {
-            s.histograms.first()
-        };
-        let chosen = match (f, h) {
-            (Some(fp), Some(hp)) => {
-                if (is_last && fp.ts >= hp.ts) || (!is_last && fp.ts <= hp.ts) {
-                    SampleValue::Float(fp.val)
-                } else {
-                    SampleValue::Histogram(Box::new(hp.hist.clone()))
-                }
-            }
-            (Some(fp), None) => SampleValue::Float(fp.val),
-            (None, Some(hp)) => SampleValue::Histogram(Box::new(hp.hist.clone())),
-            (None, None) => continue,
-        };
-        out.push(Sample {
-            metric: s.metric,
-            ts,
-            sample_ts: ts,
-            value: chosen,
-        });
-    }
-    out
-}
-
-pub(crate) fn eval_min_max_over_time(
-    matrix: Vec<Series>,
-    ts: i64,
-    is_max: bool,
-    arg_pos: usize,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if s.floats.is_empty() {
-            continue;
-        }
-        if !s.histograms.is_empty() {
-            let mname = s.metric.get("__name__");
-            annos.info_at(
-                format!(
-                    "PromQL info: ignored histograms in a range containing both floats and histograms for metric name {}",
-                    go_quote_bytes(mname.as_bytes())
-                ),
-                arg_pos,
-            );
-        }
-        let best = min_max_over_time_floats(&s.floats, is_max);
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(best),
-        });
-    }
-    out
-}
-
-pub(crate) fn eval_sum_avg_over_time(
-    matrix: Vec<Series>,
-    ts: i64,
-    is_avg: bool,
-    arg_pos: usize,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    // 0-ULP bit-exact 4-series lockstep NEON Kahan summation for groups of 4 equal-length float series.
-    let mut precomputed: Vec<Option<(f64, f64)>> = vec![None; matrix.len()];
-    if matrix.len() >= 4 && zm_core::kernel::enabled() {
-        let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (idx, s) in matrix.iter().enumerate() {
-            if s.histograms.is_empty() && s.floats.len() >= 4 {
-                by_len.entry(s.floats.len()).or_default().push(idx);
-            }
-        }
-        for indices in by_len.values() {
-            for chunk in indices.as_chunks::<4>().0 {
-                let res = zm_core::kernel::promql::kahan_sum4(
-                    FPoint::as_point24_slice(&matrix[chunk[0]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[1]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[2]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[3]].floats),
-                );
-                for (k, &si) in chunk.iter().enumerate() {
-                    precomputed[si] = res[k];
-                }
-            }
-        }
-    }
-    for (series_idx, s) in matrix.into_iter().enumerate() {
-        if !s.floats.is_empty() && !s.histograms.is_empty() {
-            let mname = s.metric.get("__name__");
-            annos.warn_at(
-                format!(
-                    "PromQL warning: encountered a mix of histograms and floats for metric name {}",
-                    go_quote_bytes(mname.as_bytes())
-                ),
-                arg_pos,
-            );
-            continue;
-        }
-        if !s.floats.is_empty() {
-            let v = if let Some((sum, c)) = precomputed[series_idx] {
-                if is_avg {
-                    let n = s.floats.len() as f64;
-                    sum / n + c / n
-                } else {
-                    sum + c
-                }
-            } else if is_avg {
-                avg_over_time_floats(&s.floats)
-            } else {
-                sum_over_time_floats(&s.floats)
-            };
-            out.push(Sample {
-                metric: s.metric.drop_name(),
-                ts,
-                sample_ts: ts,
-                value: SampleValue::Float(v),
-            });
-        } else if !s.histograms.is_empty() {
-            let mname = s.metric.get("__name__").to_owned();
-            let mut acc =
-                crate::histogram::HistAccumulator::new(s.histograms[0].hist.clone(), is_avg);
-            let mut ok = true;
-            for hp in &s.histograms[1..] {
-                if acc.add(&hp.hist).is_err() {
-                    annos.warn_at(
-                        format!(
-                            "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {}",
-                            go_quote_bytes(mname.as_bytes())
-                        ),
-                        arg_pos,
-                    );
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                if acc.counter_reset_collision() {
-                    annos.warn_at(
-                        "PromQL warning: conflicting counter resets during histogram aggregation",
-                        arg_pos,
-                    );
-                }
-                if acc.reconciled() {
-                    annos.info_at(
-                        "PromQL info: mismatched custom buckets were reconciled during aggregation",
-                        arg_pos,
-                    );
-                }
-                out.push(Sample {
-                    metric: s.metric.drop_name(),
-                    ts,
-                    sample_ts: ts,
-                    value: SampleValue::Histogram(Box::new(acc.finish())),
-                });
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn eval_stddev_var_over_time(
-    matrix: Vec<Series>,
-    ts: i64,
-    is_dev: bool,
-    arg_pos: usize,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    // 0-ULP bit-exact 4-series lockstep Welford+Kahan variance for groups of 4 equal-length series.
-    let mut precomputed: Vec<Option<f64>> = vec![None; matrix.len()];
-    if matrix.len() >= 4 && zm_core::kernel::enabled() {
-        let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (idx, s) in matrix.iter().enumerate() {
-            if s.floats.len() >= 4 {
-                by_len.entry(s.floats.len()).or_default().push(idx);
-            }
-        }
-        for indices in by_len.values() {
-            for chunk in indices.as_chunks::<4>().0 {
-                let res = zm_core::kernel::promql::welford_var4(
-                    FPoint::as_point24_slice(&matrix[chunk[0]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[1]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[2]].floats),
-                    FPoint::as_point24_slice(&matrix[chunk[3]].floats),
-                );
-                for (k, &si) in chunk.iter().enumerate() {
-                    precomputed[si] = res[k];
-                }
-            }
-        }
-    }
-    for (series_idx, s) in matrix.into_iter().enumerate() {
-        if s.floats.is_empty() {
-            continue;
-        }
-        if !s.histograms.is_empty() {
-            let mname = s.metric.get("__name__");
-            annos.info_at(
-                format!(
-                    "PromQL info: ignored histograms in a range containing both floats and histograms for metric name {}",
-                    go_quote_bytes(mname.as_bytes())
-                ),
-                arg_pos,
-            );
-        }
-        let v = if let Some(aux_total) = precomputed[series_idx] {
-            let var = (aux_total / (s.floats.len() as f64)).max(0.0);
-            if is_dev { var.sqrt() } else { var }
-        } else {
-            stddev_var_over_time_floats(&s.floats, is_dev)
-        };
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(v),
-        });
-    }
-    out
-}
-
-pub(crate) fn eval_quantile_over_time(
-    q: f64,
-    matrix: Vec<Series>,
-    ts: i64,
-    q_pos: usize,
-    annos: &mut Annotations,
-) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(matrix.len());
-    for s in matrix {
-        if q.is_nan() || !(0.0..=1.0).contains(&q) {
-            annos.warn_at(
-                format!(
-                    "PromQL warning: quantile value should be between 0 and 1, got {}",
-                    format_go_g(q)
-                ),
-                q_pos,
-            );
-        }
-        if !s.histograms.is_empty() && !s.floats.is_empty() {
-            let mname = s.metric.get("__name__");
-            annos.info_at(
-                format!(
-                    "PromQL info: ignored histograms in a range containing both floats and histograms for metric name {}",
-                    go_quote_bytes(mname.as_bytes())
-                ),
-                q_pos,
-            );
-        }
-        if s.floats.is_empty() {
-            continue;
-        }
-        let mut vals: Vec<f64> = s.floats.iter().map(|p| p.val).collect();
-        let v = calc_quantile(q, &mut vals);
-        out.push(Sample {
-            metric: s.metric.drop_name(),
-            ts,
-            sample_ts: ts,
-            value: SampleValue::Float(v),
-        });
-    }
-    out
-}
-
-/// Zero-copy, zero-label window evaluation for `WindowOp` over a borrowed pure-float slice `&[FPoint]`.
-/// Single source of truth shared by both local `MorselSource` detailed fallback and `zm-promql` `StepScan`.
-#[allow(clippy::too_many_arguments)]
-pub fn eval_window_float_slice(
-    op: crate::value::WindowOp,
-    floats: &[FPoint],
-    metric_name: &str,
-    arg_pos: usize,
-    param_pos: usize,
-    ts: i64,
-    range_start: i64,
-    range_end: i64,
-    lookback_ms: i64,
-    anchored: bool,
-    smoothed: bool,
-    use_st: bool,
-    warned_counter: &mut bool,
+fn eval_float_only(
+    op: WindowOp,
+    f: &[FPoint],
+    ctx: &WinCtx<'_>,
+    warned: &mut bool,
     scratch: &mut BorrowedRangeScratch,
     annos: &mut Annotations,
 ) -> Option<f64> {
-    use crate::value::WindowOp;
-    if floats.is_empty() {
+    if f.is_empty() {
         return None;
     }
     match op {
-        WindowOp::VectorSelector { .. } => Some(floats.last().unwrap().val),
-        WindowOp::CountOverTime => Some(floats.len() as f64),
-        WindowOp::PresentOverTime => Some(1.0),
-        WindowOp::LastOverTime => Some(floats.last().unwrap().val),
-        WindowOp::FirstOverTime => Some(floats[0].val),
+        WindowOp::VectorSelector { .. } | WindowOp::LastOverTime => Some(f.last()?.val),
+        WindowOp::Timestamp { .. } => Some((f.last()?.ts as f64) / 1000.0),
+        WindowOp::FirstOverTime => Some(f[0].val),
         WindowOp::Deriv => {
-            if floats.len() < 2 {
-                return None;
-            }
-            Some(linear_regression_floats(floats, floats[0].ts).0)
+            (f.len() >= 2).then(|| linear_regression_points(FPoint::as_point24_slice(f), None))
         }
-        WindowOp::PredictLinear(t) => {
-            if floats.len() < 2 {
-                return None;
-            }
-            let (slope, intercept) = linear_regression_floats(floats, ts);
-            Some(slope * t + intercept)
+        WindowOp::PredictLinear(t) => (f.len() >= 2)
+            .then(|| linear_regression_points(FPoint::as_point24_slice(f), Some((t, ctx.ts)))),
+        WindowOp::StddevOverTime | WindowOp::StdvarOverTime => {
+            let mut w = WelfordAcc::default();
+            f.iter().for_each(|p| w.push(p.val));
+            Some(w.finish(op == WindowOp::StddevOverTime))
         }
-        WindowOp::StddevOverTime | WindowOp::StdvarOverTime => Some(stddev_var_over_time_floats(
-            floats,
-            op == WindowOp::StddevOverTime,
-        )),
-        WindowOp::MinOverTime | WindowOp::MaxOverTime => Some(min_max_over_time_floats(
-            floats,
-            op == WindowOp::MaxOverTime,
-        )),
-        WindowOp::SumOverTime => Some(sum_over_time_floats(floats)),
-        WindowOp::AvgOverTime => Some(avg_over_time_floats(floats)),
+        WindowOp::MinOverTime | WindowOp::MaxOverTime => {
+            Some(zm_core::kernel::promql::point24_extrema(
+                FPoint::as_point24_slice(f),
+                op == WindowOp::MaxOverTime,
+            ))
+        }
+        WindowOp::SumOverTime => {
+            let (mut s, mut c) = (f[0].val, 0.0);
+            f[1..].iter().for_each(|p| kahan_add(&mut s, &mut c, p.val));
+            Some(s + c)
+        }
+        WindowOp::AvgOverTime => {
+            let mut a = AvgAcc::default();
+            f.iter().for_each(|p| a.push(p.val));
+            Some(a.finish())
+        }
         WindowOp::QuantileOverTime(q) => {
-            if q.is_nan() || !(0.0..=1.0).contains(&q) {
-                annos.warn_at(
-                    format!(
-                        "PromQL warning: quantile value should be between 0 and 1, got {}",
-                        format_go_g(q)
-                    ),
-                    param_pos,
-                );
-            }
+            warn_quantile_param(q, ctx.param_pos, annos);
             scratch.vals.clear();
-            scratch.vals.extend(floats.iter().map(|p| p.val));
+            scratch.vals.extend(f.iter().map(|p| p.val));
             Some(calc_quantile(q, &mut scratch.vals))
         }
         WindowOp::Rate | WindowOp::Increase | WindowOp::Delta => {
-            let is_counter = op != WindowOp::Delta;
-            let is_rate = op == WindowOp::Rate;
-            let val = if anchored || smoothed {
-                extended_float_rate(
-                    floats,
-                    range_start,
-                    range_end,
-                    lookback_ms,
-                    is_counter,
-                    is_rate,
-                    smoothed,
-                    use_st,
-                )
-            } else {
-                standard_float_rate(
-                    floats,
-                    metric_name,
-                    arg_pos,
-                    range_start,
-                    range_end,
-                    is_counter,
-                    is_rate,
-                    use_st,
-                    annos,
-                )
-            };
-            if val.is_some() && is_counter && !*warned_counter {
-                *warned_counter = true;
-                super::rate::maybe_warn_not_counter_name(metric_name, arg_pos, annos);
+            let is_cnt = op != WindowOp::Delta;
+            let val = ctx.float_rate(f, is_cnt, op == WindowOp::Rate, annos);
+            if val.is_some() && is_cnt && !*warned {
+                *warned = true;
+                maybe_warn_not_counter_name(ctx.metric_name, ctx.arg_pos, annos);
             }
             val
         }
-        WindowOp::Irate | WindowOp::Idelta => {
-            if floats.len() < 2 {
-                return None;
-            }
-            let last = floats[floats.len() - 1];
-            let prev = floats[floats.len() - 2];
-            let sampled_interval = last.ts - prev.ts;
-            if sampled_interval == 0 {
-                return None;
-            }
-            let is_rate = op == WindowOp::Irate;
-            let mut v = if is_rate
-                && (last.val < prev.val
-                    || (use_st && is_st_reset(prev.st, prev.ts, last.st, last.ts)))
-            {
-                last.val
+        _ => None,
+    }
+}
+
+pub fn eval_window_mixed_slice(
+    op: WindowOp,
+    f: &[FPoint],
+    h: &[HPoint],
+    ctx: &WinCtx<'_>,
+    warned: &mut bool,
+    scratch: &mut BorrowedRangeScratch,
+    annos: &mut Annotations,
+) -> Option<SampleValue> {
+    if f.is_empty() && h.is_empty() {
+        return None;
+    }
+    match op {
+        WindowOp::CountOverTime => Some(SampleValue::Float((f.len() + h.len()) as f64)),
+        WindowOp::PresentOverTime => Some(SampleValue::Float(1.0)),
+        WindowOp::Irate | WindowOp::Idelta => ctx.instant_rate(f, h, op == WindowOp::Irate, annos),
+        WindowOp::Resets | WindowOp::Changes => ctx
+            .count_events(f, h, op == WindowOp::Changes)
+            .map(SampleValue::Float),
+        _ if h.is_empty() => {
+            eval_float_only(op, f, ctx, warned, scratch, annos).map(SampleValue::Float)
+        }
+        WindowOp::LastOverTime | WindowOp::FirstOverTime => {
+            let last = op == WindowOp::LastOverTime;
+            let (fp, hp) = if last {
+                (f.last(), h.last())
             } else {
-                last.val - prev.val
+                (f.first(), h.first())
             };
-            if is_rate {
-                let dt = (sampled_interval as f64) / 1000.0;
-                v /= dt;
+            match (fp, hp) {
+                (Some(fp), Some(hp)) if (last && hp.ts > fp.ts) || (!last && hp.ts < fp.ts) => {
+                    Some(SampleValue::Histogram(Box::new(hp.hist.clone())))
+                }
+                (Some(fp), _) => Some(SampleValue::Float(fp.val)),
+                (None, Some(hp)) => Some(SampleValue::Histogram(Box::new(hp.hist.clone()))),
+                (None, None) => None,
             }
-            Some(v)
         }
-        WindowOp::Resets => {
-            let start_i = pick_first_float_index(floats, range_start, lookback_ms, anchored)?;
-            let slice = &floats[start_i..];
-            let mut resets = 0u64;
-            for i in 1..slice.len() {
-                if slice[i].val < slice[i - 1].val
-                    || (use_st
-                        && is_st_reset(slice[i - 1].st, slice[i - 1].ts, slice[i].st, slice[i].ts))
-                {
-                    resets += 1;
+        WindowOp::MinOverTime
+        | WindowOp::MaxOverTime
+        | WindowOp::StddevOverTime
+        | WindowOp::StdvarOverTime
+        | WindowOp::Deriv
+        | WindowOp::PredictLinear(_)
+        | WindowOp::QuantileOverTime(_) => {
+            if let WindowOp::QuantileOverTime(q) = op
+                && f.is_empty()
+            {
+                warn_quantile_param(q, ctx.param_pos, annos);
+            }
+            if !f.is_empty() {
+                let qn = go_quote_bytes(ctx.metric_name.as_bytes());
+                let msg = format!(
+                    "PromQL info: ignored histograms in a range containing both floats and histograms for metric name {qn}"
+                );
+                annos.info_at(msg, ctx.arg_pos.min(ctx.param_pos));
+            }
+            eval_float_only(op, f, ctx, warned, scratch, annos).map(SampleValue::Float)
+        }
+        WindowOp::SumOverTime | WindowOp::AvgOverTime => {
+            if !f.is_empty() {
+                warn_float_hist_mix(ctx.metric_name, ctx.arg_pos, annos);
+                return None;
+            }
+            let mut acc = HistAccumulator::new(h[0].hist.clone(), op == WindowOp::AvgOverTime);
+            for hp in &h[1..] {
+                if acc.add(&hp.hist).is_err() {
+                    warn_hist_schema_mix(ctx.metric_name, ctx.arg_pos, annos);
+                    return None;
                 }
             }
-            Some(resets as f64)
-        }
-        WindowOp::Changes => {
-            let start_i = pick_first_float_index(floats, range_start, lookback_ms, anchored)?;
-            let slice = &floats[start_i..];
-            let mut changes = 0u64;
-            let mut prev = slice[0].val;
-            for p in &slice[1..] {
-                let curr = p.val;
-                if curr != prev && !(curr.is_nan() && prev.is_nan()) {
-                    changes += 1;
-                }
-                prev = curr;
+            if acc.counter_reset_collision() {
+                annos.warn_at(
+                    "PromQL warning: conflicting counter resets during histogram aggregation",
+                    ctx.arg_pos,
+                );
             }
-            Some(changes as f64)
+            if acc.reconciled() {
+                annos.info_at(
+                    "PromQL info: mismatched custom buckets were reconciled during aggregation",
+                    ctx.arg_pos,
+                );
+            }
+            Some(SampleValue::Histogram(Box::new(acc.finish())))
+        }
+        WindowOp::Rate | WindowOp::Increase | WindowOp::Delta => {
+            if !f.is_empty() {
+                warn_float_hist_mix(ctx.metric_name, ctx.arg_pos, annos);
+                return None;
+            }
+            ctx.hist_rate(h, op != WindowOp::Delta, op == WindowOp::Rate, annos)
+                .map(|x| SampleValue::Histogram(Box::new(x)))
+        }
+        WindowOp::VectorSelector { .. } | WindowOp::Timestamp { .. } => None,
+    }
+}
+
+#[inline]
+fn with_hint(p: &HPoint, stats_hint: bool) -> HPoint {
+    let mut hp = p.clone();
+    if stats_hint && hp.reset_from_prior && hp.hist.counter_reset_hint == CounterResetHint::Unknown
+    {
+        hp.hist.counter_reset_hint = CounterResetHint::CounterReset;
+    }
+    hp
+}
+
+fn adv_hi<T>(sl: &[T], ts: impl Fn(&T) -> i64, mono: bool, p: &mut usize, et: i64) -> usize {
+    if mono {
+        while *p < sl.len() && ts(&sl[*p]) <= et {
+            *p += 1;
+        }
+        *p
+    } else {
+        sl.partition_point(|x| ts(x) <= et)
+    }
+}
+
+fn adv_win<T>(
+    sl: &[T],
+    ts: impl Fn(&T) -> i64,
+    mono: bool,
+    p: &mut (usize, usize),
+    rs: i64,
+    et: i64,
+    req: &WindowMorselReq,
+) -> (usize, usize) {
+    if mono {
+        while p.0 < sl.len() && ts(&sl[p.0]) <= rs {
+            p.0 += 1;
+        }
+        p.1 = p.1.max(p.0);
+        while p.1 < sl.len() && ts(&sl[p.1]) <= et {
+            p.1 += 1;
+        }
+        *p
+    } else {
+        matrix_window_bounds(sl, ts, rs, et, req.lookback_ms, req.anchored, req.smoothed)
+    }
+}
+
+fn adv_sm<T>(
+    sl: &[T],
+    ts: impl Fn(&T) -> i64,
+    mono: bool,
+    p: &mut (usize, usize, usize),
+    lo: i64,
+    et: i64,
+    hi: i64,
+) -> (usize, usize, usize) {
+    let n = sl.len();
+    if n == 0 {
+        return (0, 0, 0);
+    }
+    if mono {
+        while p.0 < n && ts(&sl[p.0]) <= lo {
+            p.0 += 1;
+        }
+        p.2 = p.2.max(p.0);
+        while p.2 < n && ts(&sl[p.2]) <= hi {
+            p.2 += 1;
+        }
+        p.1 = p.1.max(p.0);
+        while p.1 < p.2 && ts(&sl[p.1]) < et {
+            p.1 += 1;
+        }
+        *p
+    } else {
+        let l = sl.partition_point(|x| ts(x) <= lo);
+        let h = sl.partition_point(|x| ts(x) <= hi);
+        (l, l + sl[l..h].partition_point(|x| ts(x) < et), h)
+    }
+}
+
+fn eval_smoothed_selector(
+    floats: &[FPoint],
+    histograms: &[HPoint],
+    req: &WindowMorselReq,
+    metric_name: &mut dyn FnMut() -> String,
+    out: &mut SeriesWindowOut,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (grid, mono, mut cached) = (req.grid, req.pinned_ts.is_none(), None::<String>);
+    let clean_f: Cow<'_, [FPoint]> = if floats.iter().any(|p| is_stale_nan(p.val)) {
+        Cow::Owned(
+            floats
+                .iter()
+                .copied()
+                .filter(|p| !is_stale_nan(p.val))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(floats)
+    };
+    let clean_h: Vec<&HPoint> = histograms.iter().filter(|p| !p.hist.is_stale()).collect();
+    let (mut fp, mut hp) = ((0, 0, 0), (0, 0, 0));
+    for step in 0..grid.count {
+        if step % 64 == 0 {
+            check()?;
+        }
+        let ts = grid.ts(step);
+        let et = req.pinned_ts.unwrap_or(ts).saturating_sub(req.offset_ms);
+        let (lo, hi) = (
+            et.saturating_sub(req.lookback_ms),
+            et.saturating_add(req.lookback_ms),
+        );
+        let (fl, fc, fh) = adv_sm(&clean_f, |p| p.ts, mono, &mut fp, lo, et, hi);
+        let (hl, hc, hh) = adv_sm(&clean_h, |p| p.ts, mono, &mut hp, lo, et, hi);
+        if fl < fh && hl < hh {
+            warn_float_hist_mix(
+                cached.get_or_insert_with(&mut *metric_name),
+                req.arg_pos,
+                &mut out.annos,
+            );
+        } else if hl < hh {
+            let h_opt = if hc < hh && clean_h[hc].ts == et {
+                Some(clean_h[hc].hist.clone())
+            } else if hc > hl && hc < hh {
+                let (a, b) = (clean_h[hc - 1], clean_h[hc]);
+                if a.hist.is_custom() != b.hist.is_custom() {
+                    warn_hist_schema_mix(
+                        cached.get_or_insert_with(&mut *metric_name),
+                        req.arg_pos,
+                        &mut out.annos,
+                    );
+                    None
+                } else {
+                    let is_cnt = a.hist.counter_reset_hint != CounterResetHint::GaugeType
+                        || b.hist.counter_reset_hint != CounterResetHint::GaugeType;
+                    interpolate_histograms(&a.hist, a.ts, &b.hist, b.ts, et, is_cnt)
+                        .ok()
+                        .map(|mut x| {
+                            x.counter_reset_hint = CounterResetHint::Unknown;
+                            x
+                        })
+                }
+            } else if hc > hl {
+                let mut x = clean_h[hc - 1].hist.clone();
+                x.counter_reset_hint = CounterResetHint::Unknown;
+                Some(x)
+            } else {
+                None
+            };
+            if let Some(hist) = h_opt {
+                out.record_point(hist.sample_size());
+                out.h_out.push((step as u32, HPoint::at(ts, hist)));
+            }
+        } else if fl < fh {
+            let v_opt = if fc < fh && clean_f[fc].ts == et {
+                Some(clean_f[fc].val)
+            } else if fc > fl && fc < fh {
+                let (a, b) = (clean_f[fc - 1], clean_f[fc]);
+                Some(
+                    a.val
+                        + (b.val - a.val) * ((i128::from(et) - i128::from(a.ts)) as f64)
+                            / ((i128::from(b.ts) - i128::from(a.ts)) as f64),
+                )
+            } else if fc > fl {
+                Some(clean_f[fc - 1].val)
+            } else {
+                None
+            };
+            if let Some(v) = v_opt {
+                out.record_point(1);
+                out.f_out.push((step as u32, v));
+            }
         }
     }
+    Ok(())
+}
+
+pub fn eval_series_window_slice(
+    floats: &[FPoint],
+    histograms: &[HPoint],
+    req: &WindowMorselReq,
+    metric_name: &mut dyn FnMut() -> String,
+    scratch: &mut BorrowedRangeScratch,
+    out: &mut SeriesWindowOut,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let grid = req.grid;
+    if req.op.is_selector() {
+        let is_ts = matches!(req.op, WindowOp::Timestamp { .. });
+        if !is_ts && req.smoothed {
+            return eval_smoothed_selector(floats, histograms, req, metric_name, out, check);
+        }
+        let (mono, mut f_hi, mut h_hi) = (req.pinned_ts.is_none(), 0, 0);
+        for step in 0..grid.count {
+            if step % 64 == 0 {
+                check()?;
+            }
+            let ts = grid.ts(step);
+            let et = req.pinned_ts.unwrap_or(ts).saturating_sub(req.offset_ms);
+            let lo = et.saturating_sub(req.lookback_ms);
+            let fi = adv_hi(floats, |p| p.ts, mono, &mut f_hi, et);
+            let f_cand = fi.checked_sub(1).map(|i| floats[i]).filter(|p| p.ts > lo);
+            let h_cand = (!histograms.is_empty())
+                .then(|| {
+                    adv_hi(histograms, |p| p.ts, mono, &mut h_hi, et)
+                        .checked_sub(1)
+                        .map(|i| &histograms[i])
+                        .filter(|p| p.ts > lo)
+                })
+                .flatten();
+            match (f_cand, h_cand) {
+                (Some(fp), ho) if ho.is_none_or(|hp| fp.ts >= hp.ts) => {
+                    if !is_stale_nan(fp.val) {
+                        out.record_point(1);
+                        out.f_out.push((
+                            step as u32,
+                            if is_ts {
+                                (fp.ts as f64) / 1000.0
+                            } else {
+                                fp.val
+                            },
+                        ));
+                    }
+                }
+                (_, Some(hp)) if !hp.hist.is_stale() => {
+                    out.total_queryable += 1;
+                    out.samples_read += 1;
+                    if is_ts {
+                        out.max_win = out.max_win.max(1);
+                        out.f_out.push((step as u32, (hp.ts as f64) / 1000.0));
+                    } else {
+                        out.max_win = out.max_win.max(hp.hist.sample_size());
+                        let mut h = with_hint(hp, req.stats_hint_mode);
+                        h.ts = ts;
+                        out.h_out.push((step as u32, h));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+
+    let mono = req.pinned_ts.is_none() && !req.anchored && !req.smoothed;
+    let has_stale_f = floats.iter().any(|p| is_stale_nan(p.val));
+    let pre_filter_f = !has_stale_f || (!req.anchored && !req.smoothed);
+    let clean_f: Cow<'_, [FPoint]> = if has_stale_f && pre_filter_f {
+        Cow::Owned(
+            floats
+                .iter()
+                .copied()
+                .filter(|p| !is_stale_nan(p.val))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(floats)
+    };
+    let (mut f_ptrs, mut h_ptrs, mut warned) = ((0, 0), (0, 0), false);
+    let (mut stale_f, mut stale_h, mut cached_name) = (Vec::new(), Vec::new(), None::<String>);
+    let needs_name = req.op.is_counter_rate() || req.use_start_timestamps || !histograms.is_empty();
+    let h_sz = |sl: &[HPoint]| sl.iter().map(|h| h.hist.sample_size()).sum::<usize>();
+
+    for step in 0..grid.count {
+        if step % 64 == 0 {
+            check()?;
+        }
+        let ts = grid.ts(step);
+        let et = req.pinned_ts.unwrap_or(ts).saturating_sub(req.offset_ms);
+        let rs = et.saturating_sub(req.window_ms);
+        let (flo, fhi) = adv_win(&clean_f, |p| p.ts, mono, &mut f_ptrs, rs, et, req);
+        let f_sl: &[FPoint] = if pre_filter_f {
+            &clean_f[flo..fhi]
+        } else {
+            stale_f.clear();
+            stale_f.extend(
+                clean_f[flo..fhi]
+                    .iter()
+                    .copied()
+                    .filter(|p| !is_stale_nan(p.val)),
+            );
+            &stale_f
+        };
+        let h_sl: &[HPoint] = if histograms.is_empty() {
+            &[]
+        } else {
+            let (hlo, hhi) = adv_win(histograms, |p| p.ts, mono, &mut h_ptrs, rs, et, req);
+            let need_cp = histograms[hlo..hhi].iter().any(|p| {
+                p.hist.is_stale()
+                    || (req.stats_hint_mode
+                        && p.reset_from_prior
+                        && p.hist.counter_reset_hint == CounterResetHint::Unknown)
+            });
+            if !need_cp {
+                &histograms[hlo..hhi]
+            } else {
+                stale_h.clear();
+                stale_h.extend(
+                    histograms[hlo..hhi]
+                        .iter()
+                        .filter(|p| !p.hist.is_stale())
+                        .map(|p| with_hint(p, req.stats_hint_mode)),
+                );
+                &stale_h
+            }
+        };
+        let win = f_sl.len() + h_sz(h_sl);
+        if win == 0 {
+            continue;
+        }
+        out.max_win = out.max_win.max(win);
+        out.total_queryable += win;
+        if step == 0 {
+            out.samples_read += win;
+        } else if req.pinned_ts.is_none() {
+            let cut = et.saturating_sub(grid.step_ms);
+            let fs = f_sl.partition_point(|p| p.ts <= cut);
+            let hs = h_sl.partition_point(|p| p.ts <= cut);
+            out.samples_read += (f_sl.len() - fs) + h_sz(&h_sl[hs..]);
+        }
+        let step_op = match (req.op, req.step_params.as_deref()) {
+            (WindowOp::PredictLinear(_), Some(sp)) => WindowOp::PredictLinear(sp[step]),
+            (WindowOp::QuantileOverTime(_), Some(sp)) => WindowOp::QuantileOverTime(sp[step]),
+            (op, _) => op,
+        };
+        let mname = if needs_name {
+            cached_name.get_or_insert_with(&mut *metric_name).as_str()
+        } else {
+            ""
+        };
+        let wctx = WinCtx {
+            metric_name: mname,
+            arg_pos: req.arg_pos,
+            param_pos: req.param_pos,
+            ts,
+            range_start: rs,
+            range_end: et,
+            lookback_ms: req.lookback_ms,
+            anchored: req.anchored,
+            smoothed: req.smoothed,
+            use_st: req.use_start_timestamps,
+        };
+        if let Some(val) = eval_window_mixed_slice(
+            step_op,
+            f_sl,
+            h_sl,
+            &wctx,
+            &mut warned,
+            scratch,
+            &mut out.annos,
+        ) {
+            match val {
+                SampleValue::Float(v) => out.f_out.push((step as u32, v)),
+                SampleValue::Histogram(hist) => {
+                    out.h_out.push((step as u32, HPoint::at(ts, *hist)))
+                }
+            }
+        }
+    }
+    Ok(())
 }

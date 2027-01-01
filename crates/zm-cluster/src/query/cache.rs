@@ -1,5 +1,4 @@
-//! Historical range results. Each HTTP router owns a separate cache,
-//! tied to one database. No entries survive a restart.
+//! Historical range results cache (in-memory per HTTP router).
 use super::{Evaluation, Parameters, Query, Snapshot, evaluate, execute};
 mod shift;
 #[cfg(test)]
@@ -9,51 +8,32 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 pub use shift::Prefix as ShiftPrefix;
 pub(super) use shift::Scan;
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
-    },
-    time::Instant,
-};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
 
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
-
 #[derive(Eq, PartialEq, Hash)]
-struct Key {
-    epoch: u64,
-    expression: String,
-    params: Parameters,
-}
-
-struct Entry {
-    version: u64,
-    body: Bytes,
-    scan: Option<Scan>,
-}
-
+struct Key(u64, String, Parameters);
+struct Entry(u64, Bytes, Option<Scan>);
 #[derive(Default)]
 struct Entries {
     results: HashMap<Arc<Key>, Entry>,
     order: VecDeque<Arc<Key>>,
     bytes: usize,
 }
-
 impl Entries {
     fn evict_oldest(&mut self) -> bool {
-        let Some(oldest) = self.order.pop_front() else {
+        let Some(k) = self.order.pop_front() else {
             return false;
         };
-        if let Some(old) = self.results.remove(&oldest) {
-            self.bytes = self
-                .bytes
-                .saturating_sub(oldest.expression.len() + old.body.len());
+        if let Some(old) = self.results.remove(&k) {
+            self.bytes = self.bytes.saturating_sub(k.1.len() + old.1.len());
         }
         true
     }
 }
-
 pub struct RangeCache {
     entries: Mutex<Entries>,
     hits: AtomicU64,
@@ -61,215 +41,135 @@ pub struct RangeCache {
     capacity: AtomicUsize,
     ceiling: usize,
 }
-
 impl RangeCache {
     pub fn new(query_memory_mib: usize) -> Self {
+        let ceiling = Self::limit(query_memory_mib);
         Self {
             entries: Mutex::default(),
-            hits: AtomicU64::new(0),
-            shifts: AtomicU64::new(0),
-            capacity: AtomicUsize::new(Self::limit(query_memory_mib)),
-            ceiling: Self::limit(query_memory_mib),
+            hits: 0.into(),
+            shifts: 0.into(),
+            capacity: ceiling.into(),
+            ceiling,
         }
     }
-
     pub fn limit(query_memory_mib: usize) -> usize {
         query_memory_mib.min(128) * 128 * 1024
     }
     pub fn resize(&self, share: usize) {
-        let mut entries = self.entries.lock();
-        let capacity = self.ceiling.min(share);
-        self.capacity.store(capacity, Relaxed);
-        while entries.bytes > capacity && entries.evict_oldest() {}
+        let mut e = self.entries.lock();
+        let cap = self.ceiling.min(share);
+        self.capacity.store(cap, Relaxed);
+        while e.bytes > cap && e.evict_oldest() {}
     }
     pub fn usage(&self) -> (u64, usize, u64) {
-        (
-            self.hits.load(Relaxed),
-            self.entries.lock().bytes,
-            self.shifts.load(Relaxed),
-        )
+        let used = self.entries.lock().bytes;
+        (self.hits.load(Relaxed), used, self.shifts.load(Relaxed))
     }
-
-    fn key(snapshot: &Snapshot, q: &Query, cancelled: &AtomicBool) -> Option<(Key, i64)> {
-        let (epoch, before) = snapshot.range_boundary()?;
-        if !snapshot.config().query_result_cache
-            || q.params.step_ns <= 0
-            || !q.stats.is_empty()
-            || q.expr.len() > 4096
-            || q.timeout.is_zero()
-            || cancelled.load(Relaxed)
-        {
+    fn make_key(epoch: u64, q: &Query, on: bool, cancel: Option<&AtomicBool>) -> Option<Key> {
+        let off = !on || q.params.step_ns <= 0 || !q.stats.is_empty() || q.expr.len() > 4096;
+        if off || cancel.is_some_and(|c| q.timeout.is_zero() || c.load(Relaxed)) {
             return None;
         }
-        let key = Key {
-            epoch,
-            expression: q.expr.clone(),
-            params: Parameters {
-                timeout_ns: 0,
-                ..q.params
-            },
-        };
-        Some((key, before))
+        let mut p = q.params;
+        p.timeout_ns = 0;
+        Some(Key(epoch, q.expr.clone(), p))
     }
-
-    fn lookup(&self, entries: &Entries, key: &Key, version: u64) -> Option<Bytes> {
-        // A request can take its snapshot and then wait behind another query.
-        // Never let that older snapshot consume a newer answer.
-        let entry = entries.results.get(key)?;
-        if entry.version > version {
-            return None;
-        }
+    fn key(snap: &Snapshot, q: &Query, cancel: &AtomicBool) -> Option<(Key, i64)> {
+        let (epoch, before) = snap.range_boundary()?;
+        let k = Self::make_key(epoch, q, snap.config().query_result_cache, Some(cancel))?;
+        Some((k, before))
+    }
+    fn lookup(&self, entries: &Entries, key: &Key, ver: u64) -> Option<Bytes> {
+        let e = entries.results.get(key).filter(|e| e.0 <= ver)?;
         self.hits.fetch_add(1, Relaxed);
-        Some(entry.body.clone())
+        Some(e.1.clone())
     }
-
-    /// After admission, a complete immutable response needs no blocking
-    /// worker. A contended cache still follows the normal worker path.
-    pub fn try_hit(&self, snapshot: &Snapshot, q: &Query, cancelled: &AtomicBool) -> Option<Bytes> {
-        let (key, _) = Self::key(snapshot, q, cancelled)?;
-        let entries = self.entries.try_lock()?;
-        self.lookup(&entries, &key, snapshot.version())
+    pub fn try_hit(&self, snap: &Snapshot, q: &Query, cancel: &AtomicBool) -> Option<Bytes> {
+        let (key, _) = Self::key(snap, q, cancel)?;
+        let e = self.entries.try_lock()?;
+        self.lookup(&e, &key, snap.version())
     }
-
-    fn store_entry(&self, key: Key, version: u64, before: i64, eval: Evaluation) -> (u16, Bytes) {
-        let Evaluation {
-            status,
-            body,
-            through,
-            scan,
-        } = eval;
-        let bytes = body.len() + key.expression.len();
-        let cacheable = status == 200
-            && through != i64::MIN
-            && through < before
-            && bytes <= self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
-        let body = if cacheable {
-            // Trim spare capacity before charging the shared cache.
-            Bytes::from(body.into_boxed_slice())
-        } else {
-            Bytes::from(body)
-        };
-        if cacheable {
-            let mut entries = self.entries.lock();
-            let capacity = self.capacity.load(Relaxed);
-            if bytes <= capacity && !entries.results.contains_key(&key) {
-                // Keep the other panels of a dashboard warm when one new
-                // range crosses the byte or entry limit.
-                while (entries.results.len() >= 512
-                    || entries.bytes.saturating_add(bytes) > capacity)
-                    && entries.evict_oldest()
+    fn store_entry(&self, key: Key, ver: u64, before: i64, eval: Evaluation) -> (u16, Bytes) {
+        let bytes = eval.body.len() + key.1.len();
+        let cap = self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
+        let ok =
+            eval.status == 200 && eval.through != i64::MIN && eval.through < before && bytes <= cap;
+        let mut v = eval.body;
+        if ok {
+            v.shrink_to_fit();
+        }
+        let body = Bytes::from(v);
+        if ok {
+            let mut e = self.entries.lock();
+            let cap = self.capacity.load(Relaxed);
+            if bytes <= cap && !e.results.contains_key(&key) {
+                while (e.results.len() >= 512 || e.bytes.saturating_add(bytes) > cap)
+                    && e.evict_oldest()
                 {}
-                entries.bytes = entries.bytes.saturating_add(bytes);
-                let scan = scan.filter(|_| through == key.params.end_ms);
+                e.bytes = e.bytes.saturating_add(bytes);
+                let scan = eval.scan.filter(|_| eval.through == key.2.end_ms);
                 let key = Arc::new(key);
-                entries.order.push_back(key.clone());
-                entries.results.insert(
-                    key,
-                    Entry {
-                        version,
-                        scan,
-                        body: body.clone(),
-                    },
-                );
+                e.order.push_back(key.clone());
+                e.results.insert(key, Entry(ver, body.clone(), scan));
             }
         }
-        (status, body)
+        (eval.status, body)
     }
-
-    pub fn evaluate(
-        &self,
-        snapshot: Snapshot,
-        mut q: Query,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<(u16, Bytes)> {
-        let Some((key, before)) = Self::key(&snapshot, &q, &cancelled) else {
-            return evaluate(snapshot, q, cancelled).map(|(code, body)| (code, Bytes::from(body)));
+    pub fn evaluate(&self, s: Snapshot, mut q: Query, c: Arc<AtomicBool>) -> Result<(u16, Bytes)> {
+        let Some((key, before)) = Self::key(&s, &q, &c) else {
+            return evaluate(s, q, c).map(|(code, b)| (code, Bytes::from(b)));
         };
-        let version = snapshot.version();
-        let previous = {
-            let entries = self.entries.lock();
-            if let Some(body) = self.lookup(&entries, &key, version) {
+        let ver = s.version();
+        let prev = {
+            let e = self.entries.lock();
+            if let Some(body) = self.lookup(&e, &key, ver) {
                 return Ok((200, body));
             }
-            entries.previous(&key, version, before)
+            e.previous(&key, ver, before)
         };
-        let mut joined = None;
-        if let Some(prefix) = previous {
-            let start = Instant::now();
-            let mut tail = q.clone();
+        if let Some(prefix) = prev {
+            let (t0, mut tail) = (Instant::now(), q.clone());
             tail.params.start_ms = prefix.next_ms;
-            let result = execute(snapshot.clone(), tail, cancelled.clone())?;
-            joined = prefix.join(result, &snapshot, q.params.end_ms);
-            q.timeout = q.timeout.saturating_sub(start.elapsed());
-        }
-        // Ambiguous shapes, annotations, and uncertain resource use go
-        // through the original engine for the entire range.
-        let eval = match joined {
-            Some(result) => {
+            let res = execute(s.clone(), tail, c.clone())?;
+            q.timeout = q.timeout.saturating_sub(t0.elapsed());
+            if let Some(r) = prefix.join(res, &s, q.params.end_ms) {
                 self.shifts.fetch_add(1, Relaxed);
-                result
+                return Ok(self.store_entry(key, ver, before, r));
             }
-            None => execute(snapshot, q, cancelled)?,
-        };
-        Ok(self.store_entry(key, version, before, eval))
+        }
+        let eval = execute(s, q, c)?;
+        Ok(self.store_entry(key, ver, before, eval))
     }
-
-    /// Cluster-side `RangeCache` lookup using the safe cluster-wide watermark `(epoch, before)`.
     pub fn lookup_cluster(
         &self,
         epoch: u64,
         before: i64,
         q: &Query,
-        enabled: bool,
-        cancelled: &AtomicBool,
+        on: bool,
+        c: &AtomicBool,
     ) -> (Option<Bytes>, Option<ShiftPrefix>) {
-        if !enabled
-            || q.params.step_ns <= 0
-            || !q.stats.is_empty()
-            || q.expr.len() > 4096
-            || q.timeout.is_zero()
-            || cancelled.load(Relaxed)
-        {
+        let Some(key) = Self::make_key(epoch, q, on, Some(c)) else {
             return (None, None);
-        }
-        let key = Key {
-            epoch,
-            expression: q.expr.clone(),
-            params: Parameters {
-                timeout_ns: 0,
-                ..q.params
-            },
         };
-        let entries = self.entries.lock();
-        if let Some(body) = self.lookup(&entries, &key, u64::MAX) {
-            return (Some(body), None);
+        let e = self.entries.lock();
+        match self.lookup(&e, &key, u64::MAX) {
+            Some(body) => (Some(body), None),
+            None => (None, e.previous(&key, u64::MAX, before)),
         }
-        let prefix = entries.previous(&key, u64::MAX, before);
-        (None, prefix)
     }
-
     pub fn record_shift(&self) {
         self.shifts.fetch_add(1, Relaxed);
     }
-
     pub fn store_cluster(
         &self,
         epoch: u64,
         before: i64,
         q: &Query,
-        eval: Evaluation,
+        ev: Evaluation,
     ) -> (u16, Bytes) {
-        if q.params.step_ns <= 0 || !q.stats.is_empty() || q.expr.len() > 4096 {
-            return (eval.status, Bytes::from(eval.body));
+        match Self::make_key(epoch, q, true, None) {
+            Some(key) => self.store_entry(key, 0, before, ev),
+            None => (ev.status, Bytes::from(ev.body)),
         }
-        let key = Key {
-            epoch,
-            expression: q.expr.clone(),
-            params: Parameters {
-                timeout_ns: 0,
-                ..q.params
-            },
-        };
-        self.store_entry(key, 0, before, eval)
     }
 }

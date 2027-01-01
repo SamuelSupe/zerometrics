@@ -1,39 +1,106 @@
-//! Topology-reused `HistogramQuantile` & `HistogramFraction` physical operator over `SeriesBatch`.
-//! Parses `le` bounds and groups classic buckets ONCE per query (instead of rebuilding 3 HashMaps
-//! and re-parsing `le` strings on every range step), while preserving 100% Prometheus 3.17.0
-//! semantics (classic + native histograms, mix warnings, `MonoFix` info annotations, duplicate checks).
+//! Topology-reused `HistogramQuantile` & `HistogramFraction` over `SeriesBatch`.
 use super::{
     EvalError, Evaluator,
-    batch::{EvalBatchOut, SeriesBatch, check_sample_limit, pack_step_rows_auto},
+    batch::{EvalBatchOut, KeyInterner, RowAcc, SeriesBatch, hist_map_of, warn_quantile_source},
 };
 use crate::{
     ast::Expr,
-    functions::parse_le,
-    histogram::{QuantileNanInfo, classic_bucket_fraction, classic_bucket_quantile},
+    histogram::{
+        FloatHistogram, QuantileNanInfo, classic_bucket_fraction, classic_bucket_quantile, parse_le,
+    },
     value::{
-        Annotations, KeyArena, SeriesKey, StepGrid, canonical_drop_name, canonical_iter,
-        canonical_label, format_go_g, go_quote_bytes,
+        Annotations, HPoint, ScalarSource, SeriesKey, StepGrid, canonical_drop_name,
+        canonical_iter, canonical_label, go_quote_bytes,
     },
 };
-use hashbrown::{HashMap, HashTable};
+use hashbrown::HashMap;
 use rayon::prelude::*;
-use std::hash::BuildHasher;
 
-enum HistOp {
-    Quantile { q: f64, q_pos: usize },
-    Fraction { lower: f64, upper: f64 },
-}
-
-struct ClassicBucketRef {
-    bound: f64,
-    series_idx: usize,
-    le_raw: Vec<u8>,
+enum HistOp<'a> {
+    Quantile {
+        q: ScalarSource<'a>,
+        q_pos: usize,
+    },
+    Fraction {
+        lower: ScalarSource<'a>,
+        upper: ScalarSource<'a>,
+    },
 }
 
 struct ClassicGroup {
     key_idx: u32,
-    buckets: Vec<ClassicBucketRef>,
+    buckets: Vec<(f64, usize, Vec<u8>)>,
     has_dup_le: bool,
+}
+
+fn hist_at<'a>(
+    ov: &'a [(usize, Vec<(u32, HPoint)>)],
+    hm: &HashMap<usize, usize>,
+    si: usize,
+    step: u32,
+) -> Option<&'a FloatHistogram> {
+    let pts = &ov[hm[&si]].1;
+    pts.binary_search_by_key(&step, |&(s, _)| s)
+        .ok()
+        .map(|p| &pts[p].1.hist)
+}
+
+type ClassicGroupOut = (u32, Vec<(u32, f64)>, Annotations);
+
+fn eval_classic_group(
+    g: &ClassicGroup,
+    batch: &SeriesBatch,
+    op: &HistOp<'_>,
+    grid: StepGrid,
+    vec_pos: usize,
+    skip: impl Fn(usize) -> bool,
+) -> Result<ClassicGroupOut, EvalError> {
+    let mut annos = Annotations::default();
+    let mut out = Vec::with_capacity(grid.count.min(256));
+    let mut buf = Vec::with_capacity(g.buckets.len());
+    let mut seen = Vec::<&[u8]>::new();
+    for step in 0..grid.count {
+        buf.clear();
+        if g.has_dup_le {
+            seen.clear();
+        }
+        for (bound, si, le_raw) in &g.buckets {
+            if let Some(v) = batch.values.value_at(*si, step) {
+                if g.has_dup_le {
+                    if seen.contains(&le_raw.as_slice()) {
+                        return Err(EvalError::Execution(
+                            "vector cannot contain metrics with the same labelset".into(),
+                        ));
+                    }
+                    seen.push(le_raw.as_slice());
+                }
+                buf.push((*bound, v));
+            }
+        }
+        if buf.is_empty() || skip(step) {
+            continue;
+        }
+        let val = match op {
+            HistOp::Quantile { q, .. } => {
+                let (v, fix) = classic_bucket_quantile(q.at(step), &mut buf);
+                if let Some(f) = fix {
+                    annos.add_mono_fix(
+                        vec_pos,
+                        grid.ts(step),
+                        f.min_bucket,
+                        f.max_bucket,
+                        f.max_diff,
+                    );
+                }
+                v
+            }
+            HistOp::Fraction { lower, upper } => {
+                classic_bucket_fraction(lower.at(step), upper.at(step), &mut buf)
+            }
+        };
+        out.push((step as u32, val));
+    }
+    Ok((g.key_idx, out, annos))
 }
 
 impl<'a> Evaluator<'a> {
@@ -42,463 +109,188 @@ impl<'a> Evaluator<'a> {
         func: &str,
         args: &[Expr],
         grid: StepGrid,
-    ) -> Result<Option<EvalBatchOut>, EvalError> {
-        let (op, vec_idx) = match func {
-            "histogram_quantile" if args.len() == 2 => {
-                let Some(EvalBatchOut::ConstScalar(q)) = self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                (
-                    HistOp::Quantile {
-                        q,
-                        q_pos: args[0].pos(),
-                    },
-                    1,
-                )
-            }
-            "histogram_fraction" if args.len() == 3 => {
-                let Some(EvalBatchOut::ConstScalar(lower)) =
-                    self.eval_expr_batch(&args[0], grid)?
-                else {
-                    return Ok(None);
-                };
-                let Some(EvalBatchOut::ConstScalar(upper)) =
-                    self.eval_expr_batch(&args[1], grid)?
-                else {
-                    return Ok(None);
-                };
-                (HistOp::Fraction { lower, upper }, 2)
-            }
-            _ => return Ok(None),
+    ) -> Result<EvalBatchOut, EvalError> {
+        let (p0, p1, vec_idx) = match (func, args.len()) {
+            ("histogram_quantile", 2) => (self.eval_expr_batch(&args[0], grid)?, None, 1),
+            ("histogram_fraction", 3) => (
+                self.eval_expr_batch(&args[0], grid)?,
+                Some(self.eval_expr_batch(&args[1], grid)?),
+                2,
+            ),
+            _ => return Err(EvalError::Execution(format!("invalid args to {func}()"))),
         };
-
+        let err_s = || EvalError::Execution(format!("expected scalar in {func}()"));
+        let op = match (&p0, &p1) {
+            (q_out, None) => HistOp::Quantile {
+                q: q_out.as_scalar_source().ok_or_else(err_s)?,
+                q_pos: args[0].pos(),
+            },
+            (lo, Some(hi)) => HistOp::Fraction {
+                lower: lo.as_scalar_source().ok_or_else(err_s)?,
+                upper: hi.as_scalar_source().ok_or_else(err_s)?,
+            },
+        };
         let vec_pos = args[vec_idx].pos();
-        let Some(EvalBatchOut::Batch(batch)) = self.eval_expr_batch(&args[vec_idx], grid)? else {
-            return Ok(None);
+        let EvalBatchOut::Batch(batch) = self.eval_expr_batch(&args[vec_idx], grid)? else {
+            return Err(EvalError::Execution(format!("expected vector in {func}()")));
         };
-
-        if let HistOp::Quantile { q, q_pos } = op
-            && (q.is_nan() || !(0.0..=1.0).contains(&q))
-        {
-            self.annos.warn_at(
-                format!(
-                    "PromQL warning: quantile value should be between 0 and 1, got {}",
-                    format_go_g(q)
-                ),
-                q_pos,
-            );
+        if let HistOp::Quantile { q, q_pos } = op {
+            warn_quantile_source(q, q_pos, &mut self.annos);
         }
-
         if batch.is_empty() {
-            return Ok(Some(EvalBatchOut::Batch(SeriesBatch::empty(grid))));
+            return Ok(EvalBatchOut::Batch(SeriesBatch::empty(grid)));
         }
 
         let catalog = self.db.catalog_view();
         let (resolved, key_map) = batch.resolve_all_canonical_keys(catalog);
-
-        // Build histogram overlay map `series_idx -> &[(step_idx, HPoint)]`.
-        let hist_map: HashMap<usize, usize> = batch
-            .histograms
-            .as_ref()
-            .map(|ov| {
-                ov.iter()
-                    .enumerate()
-                    .map(|(hi, (si, _))| (*si, hi))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let hasher = foldhash::fast::RandomState::default();
-        let mut out_arena = KeyArena::with_capacity(batch.len() / 8 + 4, 256);
-
-        // 1. Group classic float bucket series ONCE for the entire query!
-        let mut classic_table: HashTable<usize> = HashTable::new();
-        let mut classic_groups: Vec<ClassicGroup> = Vec::new();
-        let mut malformed_le_series: Vec<(usize, String)> = Vec::new();
-
-        // 2. Group native histogram series ONCE for the entire query!
-        let mut native_table: HashTable<usize> = HashTable::new();
-        let mut native_groups: Vec<(u32, Vec<usize>)> = Vec::new();
-
-        let mut group_key_buf = Vec::with_capacity(128);
-
-        for si in 0..batch.len() {
-            let full_key = resolved.get(key_map[si]);
-
-            // Native histograms for this series (if any).
-            if let Some(&hi) = hist_map.get(&si)
-                && let Some(ov) = &batch.histograms
-                && !ov[hi].1.is_empty()
+        let hm = hist_map_of(&batch.histograms);
+        let mut out_int = KeyInterner::with_capacity(batch.len() / 8 + 4, 256);
+        let mut by_k = Vec::<(Option<usize>, Option<usize>)>::new();
+        let mut c_groups = Vec::<ClassicGroup>::new();
+        let mut n_groups = Vec::<(u32, Vec<usize>)>::new();
+        let mut kbuf = Vec::with_capacity(128);
+        for (si, &kidx) in key_map.iter().enumerate().take(batch.len()) {
+            let full = resolved.get(kidx);
+            if let Some(&hi) = hm.get(&si)
+                && batch
+                    .histograms
+                    .as_ref()
+                    .is_some_and(|ov| !ov[hi].1.is_empty())
             {
-                group_key_buf.clear();
-                canonical_drop_name(full_key, &mut group_key_buf);
-                let h = hasher.hash_one(group_key_buf.as_slice());
-                if let Some(&ngi) =
-                    native_table.find(h, |&gi| out_arena.get(native_groups[gi].0) == group_key_buf)
-                {
-                    native_groups[ngi].1.push(si);
-                } else {
-                    let kidx = out_arena.push(&group_key_buf);
-                    let gi = native_groups.len();
-                    native_groups.push((kidx, vec![si]));
-                    native_table.insert_unique(h, gi, |&idx| {
-                        hasher.hash_one(out_arena.get(native_groups[idx].0))
-                    });
+                kbuf.clear();
+                canonical_drop_name(full, &mut kbuf);
+                let (kid, is_new) = out_int.intern(&kbuf);
+                if is_new {
+                    by_k.push((None, None));
                 }
-            }
-
-            // Classic float buckets for this series (check if it has any float points).
-            let has_float_pts = match &batch.values {
-                crate::value::BatchValues::Dense { present, steps, .. } => {
-                    if present.is_empty() {
-                        *steps > 0
-                    } else {
-                        let base = si * *steps;
-                        (0..*steps).any(|s| {
-                            let bit = base + s;
-                            (present[bit >> 6] >> (bit & 63)) & 1 != 0
-                        })
+                match by_k[kid].1 {
+                    Some(ngi) => n_groups[ngi].1.push(si),
+                    None => {
+                        by_k[kid].1 = Some(n_groups.len());
+                        n_groups.push((kid as u32, vec![si]));
                     }
                 }
-                crate::value::BatchValues::Sparse { offsets, .. } => offsets[si] < offsets[si + 1],
-            };
-            if !has_float_pts {
+            }
+            if !batch.values.series_has_any(si) {
                 continue;
             }
-
-            let le_str = canonical_label(full_key, "le");
+            let le_str = canonical_label(full, "le");
             let bound = match parse_le(le_str) {
                 Ok(b) if !b.is_nan() => b,
                 _ => {
-                    malformed_le_series.push((si, le_str.to_owned()));
+                    let ql = go_quote_bytes(le_str.as_bytes());
+                    self.annos.warn_at(format!("PromQL warning: bucket label \"le\" is missing or has a malformed value of {ql}"), vec_pos);
                     continue;
                 }
             };
-
-            // Group key = canonical key minus __name__, __type__, __unit__, and `le`.
-            group_key_buf.clear();
-            for (k, _, entry) in canonical_iter(full_key) {
-                if k != b"__name__" && k != b"__type__" && k != b"__unit__" && k != b"le" {
-                    group_key_buf.extend_from_slice(entry);
+            kbuf.clear();
+            for (k, _, e) in canonical_iter(full) {
+                if !matches!(k, b"__name__" | b"__type__" | b"__unit__" | b"le") {
+                    kbuf.extend_from_slice(e);
                 }
             }
-            let h = hasher.hash_one(group_key_buf.as_slice());
-            let cgi = if let Some(&gi) = classic_table.find(h, |&gi| {
-                out_arena.get(classic_groups[gi].key_idx) == group_key_buf
-            }) {
-                gi
-            } else {
-                let kidx = out_arena.push(&group_key_buf);
-                let gi = classic_groups.len();
-                classic_groups.push(ClassicGroup {
-                    key_idx: kidx,
+            let (kid, is_new) = out_int.intern(&kbuf);
+            if is_new {
+                by_k.push((None, None));
+            }
+            let cgi = *by_k[kid].0.get_or_insert_with(|| {
+                let gi = c_groups.len();
+                c_groups.push(ClassicGroup {
+                    key_idx: kid as u32,
                     buckets: Vec::with_capacity(16),
                     has_dup_le: false,
                 });
-                classic_table.insert_unique(h, gi, |&idx| {
-                    hasher.hash_one(out_arena.get(classic_groups[idx].key_idx))
-                });
                 gi
-            };
-            let g = &mut classic_groups[cgi];
-            let le_bytes = le_str.as_bytes();
-            if g.buckets.iter().any(|b| b.le_raw.as_slice() == le_bytes) {
-                g.has_dup_le = true;
-            }
-            g.buckets.push(ClassicBucketRef {
-                bound,
-                series_idx: si,
-                le_raw: le_bytes.to_vec(),
             });
+            let g = &mut c_groups[cgi];
+            g.has_dup_le |= g
+                .buckets
+                .iter()
+                .any(|(_, _, raw)| raw.as_slice() == le_str.as_bytes());
+            g.buckets.push((bound, si, le_str.as_bytes().to_vec()));
         }
+        c_groups
+            .iter_mut()
+            .for_each(|g| g.buckets.sort_by(|a, b| a.0.total_cmp(&b.0)));
 
-        // Emit malformed `le` warnings (guaranteed present at ≥1 step because `has_float_pts == true`).
-        for (_, le_str) in malformed_le_series {
-            self.annos.warn_at(
-                format!(
-                    "PromQL warning: bucket label \"le\" is missing or has a malformed value of {}",
-                    go_quote_bytes(le_str.as_bytes())
-                ),
-                vec_pos,
-            );
-        }
-
-        // Sort buckets by `bound` ONCE per classic group (so per-step quantile doesn't re-sort unless tied).
-        for g in &mut classic_groups {
-            g.buckets.sort_by(|a, b| a.bound.total_cmp(&b.bound));
-        }
-
-        // Fast path: 100% classic histograms (no native histograms in batch) — zero mix tracking!
-        if native_groups.is_empty() {
-            type ClassicGroupOut = (u32, Vec<(u32, f64)>, Annotations);
-            let steps = grid.count;
-            let eval_classic_group = |g: &ClassicGroup| -> Result<ClassicGroupOut, EvalError> {
-                let mut local_annos = Annotations::default();
-                let mut out_pts: Vec<(u32, f64)> = Vec::with_capacity(steps.min(256));
-                let mut buckets_buf: Vec<(f64, f64)> = Vec::with_capacity(g.buckets.len());
-                let mut seen_le: Vec<&[u8]> = if g.has_dup_le {
-                    Vec::with_capacity(g.buckets.len())
-                } else {
-                    Vec::new()
-                };
+        let (steps, ov_opt, has_native) =
+            (grid.count, batch.histograms.as_ref(), !n_groups.is_empty());
+        let mut acc = RowAcc::with_cap(c_groups.len() + n_groups.len());
+        if let Some(ov) = ov_opt {
+            for &(kidx, ref members) in &n_groups {
+                let m_classic = by_k[kidx as usize].0;
+                let mut row = Vec::new();
                 for step in 0..steps {
-                    buckets_buf.clear();
-                    if g.has_dup_le {
-                        seen_le.clear();
-                    }
-                    for b in &g.buckets {
-                        if let Some(v) = batch.values.value_at(b.series_idx, step) {
-                            if g.has_dup_le {
-                                if seen_le.contains(&b.le_raw.as_slice()) {
-                                    return Err(EvalError::Execution(
-                                        "vector cannot contain metrics with the same labelset"
-                                            .into(),
-                                    ));
-                                }
-                                seen_le.push(b.le_raw.as_slice());
-                            }
-                            buckets_buf.push((b.bound, v));
-                        }
-                    }
-                    if buckets_buf.is_empty() {
-                        continue;
-                    }
-                    let val = match op {
-                        HistOp::Quantile { q, .. } => {
-                            let (v, mono_fix) = classic_bucket_quantile(q, &mut buckets_buf);
-                            if let Some(fix) = mono_fix {
-                                local_annos.add_mono_fix(
-                                    vec_pos,
-                                    grid.ts(step),
-                                    fix.min_bucket,
-                                    fix.max_bucket,
-                                    fix.max_diff,
-                                );
-                            }
-                            v
-                        }
-                        HistOp::Fraction { lower, upper } => {
-                            classic_bucket_fraction(lower, upper, &mut buckets_buf)
-                        }
-                    };
-                    out_pts.push((step as u32, val));
-                }
-                Ok((g.key_idx, out_pts, local_annos))
-            };
-
-            let use_par =
-                classic_groups.len() >= 4 && classic_groups.len().saturating_mul(steps) >= 512;
-            let results: Vec<_> = if use_par {
-                classic_groups
-                    .par_iter()
-                    .map(eval_classic_group)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                classic_groups
-                    .iter()
-                    .map(eval_classic_group)
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-
-            let mut out_keys = Vec::with_capacity(results.len());
-            let mut out_rows = Vec::with_capacity(results.len());
-            for (kidx, pts, annos) in results {
-                self.annos.merge(annos);
-                if !pts.is_empty() {
-                    out_keys.push(SeriesKey::Derived(kidx));
-                    out_rows.push(pts);
-                }
-            }
-            let (values, all_safe) = pack_step_rows_auto(steps, &out_rows);
-            let out_pts = values.total_points();
-            self.peak_samples = self
-                .peak_samples
-                .max(self.samples_used.saturating_add(out_pts));
-            check_sample_limit(self.peak_samples)?;
-            self.samples_used = out_pts;
-            return Ok(Some(EvalBatchOut::Batch(SeriesBatch {
-                grid,
-                keys: out_keys,
-                arena: out_arena,
-                values,
-                histograms: None,
-                keys_guaranteed_unique: true,
-                all_safe_finite: all_safe,
-            })));
-        }
-
-        // General path: batch contains native histograms (and possibly mixed classic buckets).
-        let ov = batch.histograms.as_ref().unwrap();
-        let steps = grid.count;
-        let mut classic_by_key: HashMap<&[u8], usize> =
-            HashMap::with_capacity(classic_groups.len());
-        for (gi, g) in classic_groups.iter().enumerate() {
-            classic_by_key.insert(out_arena.get(g.key_idx), gi);
-        }
-        let mut native_by_key: HashMap<&[u8], usize> = HashMap::with_capacity(native_groups.len());
-        for (gi, &(kidx, _)) in native_groups.iter().enumerate() {
-            native_by_key.insert(out_arena.get(kidx), gi);
-        }
-
-        let mut out_keys: Vec<SeriesKey> = Vec::new();
-        let mut out_rows: Vec<Vec<(u32, f64)>> = Vec::new();
-
-        // Evaluate native groups (checking mix with classic at each step).
-        for &(kidx, ref members) in &native_groups {
-            let kb = out_arena.get(kidx);
-            let matching_classic = classic_by_key.get(kb).copied();
-            let mut row = Vec::new();
-            for step in 0..steps {
-                let mut found_hist = None;
-                for &si in members {
-                    let hi = hist_map[&si];
-                    if let Ok(pos) = ov[hi].1.binary_search_by_key(&(step as u32), |&(s, _)| s) {
-                        if found_hist.is_some() {
-                            return Err(EvalError::Execution(
-                                "vector cannot contain metrics with the same labelset".into(),
-                            ));
-                        }
-                        found_hist = Some(&ov[hi].1[pos].1.hist);
-                    }
-                }
-                let Some(h) = found_hist else {
-                    continue;
-                };
-                if let Some(cgi) = matching_classic {
-                    let classic_present = classic_groups[cgi]
-                        .buckets
-                        .iter()
-                        .any(|b| batch.values.is_present(b.series_idx, step));
-                    if classic_present {
-                        self.annos.warn_at(
-                            "PromQL warning: vector contains a mix of classic and native histograms",
-                            vec_pos,
-                        );
-                        continue;
-                    }
-                }
-                let val = match op {
-                    HistOp::Quantile { q, .. } => {
-                        let (v, nan_info) = h.quantile(q);
-                        match nan_info {
-                            QuantileNanInfo::NanResult => self.annos.info_at(
-                                "PromQL info: input to histogram_quantile has NaN observations, result is NaN",
-                                vec_pos,
-                            ),
-                            QuantileNanInfo::NanSkew => self.annos.info_at(
-                                "PromQL info: input to histogram_quantile has NaN observations, result is skewed higher",
-                                vec_pos,
-                            ),
-                            QuantileNanInfo::None => {}
-                        }
-                        v
-                    }
-                    HistOp::Fraction { lower, upper } => {
-                        let (v, has_nan) = h.fraction(lower, upper);
-                        if has_nan {
-                            self.annos.info_at(
-                                "PromQL info: input to histogram_fraction has NaN observations, which are excluded from all fractions",
-                                vec_pos,
-                            );
-                        }
-                        v
-                    }
-                };
-                row.push((step as u32, val));
-            }
-            if !row.is_empty() {
-                out_keys.push(SeriesKey::Derived(kidx));
-                out_rows.push(row);
-            }
-        }
-
-        // Evaluate classic groups (skipping any step where a native histogram also existed for the same key).
-        let mut buckets_buf = Vec::new();
-        let mut seen_le: Vec<&[u8]> = Vec::new();
-        for g in &classic_groups {
-            let kb = out_arena.get(g.key_idx);
-            let matching_native = native_by_key.get(kb).copied();
-            let mut row = Vec::new();
-            for step in 0..steps {
-                buckets_buf.clear();
-                if g.has_dup_le {
-                    seen_le.clear();
-                }
-                for b in &g.buckets {
-                    if let Some(v) = batch.values.value_at(b.series_idx, step) {
-                        if g.has_dup_le {
-                            if seen_le.contains(&b.le_raw.as_slice()) {
+                    let mut found = None;
+                    for &si in members {
+                        if let Some(h) = hist_at(ov, &hm, si, step as u32) {
+                            if found.is_some() {
                                 return Err(EvalError::Execution(
                                     "vector cannot contain metrics with the same labelset".into(),
                                 ));
                             }
-                            seen_le.push(b.le_raw.as_slice());
+                            found = Some(h);
                         }
-                        buckets_buf.push((b.bound, v));
                     }
-                }
-                if buckets_buf.is_empty() {
-                    continue;
-                }
-                if let Some(ngi) = matching_native {
-                    let native_present = native_groups[ngi].1.iter().any(|&si| {
-                        let hi = hist_map[&si];
-                        ov[hi]
-                            .1
-                            .binary_search_by_key(&(step as u32), |&(s, _)| s)
-                            .is_ok()
-                    });
-                    if native_present {
-                        // Mix warning already emitted in native loop.
+                    let Some(h) = found else { continue };
+                    if m_classic.is_some_and(|cgi| {
+                        c_groups[cgi]
+                            .buckets
+                            .iter()
+                            .any(|&(_, si, _)| batch.values.is_present(si, step))
+                    }) {
+                        self.annos.warn_at("PromQL warning: vector contains a mix of classic and native histograms", vec_pos);
                         continue;
                     }
-                }
-                let val = match op {
-                    HistOp::Quantile { q, .. } => {
-                        let (v, mono_fix) = classic_bucket_quantile(q, &mut buckets_buf);
-                        if let Some(fix) = mono_fix {
-                            self.annos.add_mono_fix(
-                                vec_pos,
-                                grid.ts(step),
-                                fix.min_bucket,
-                                fix.max_bucket,
-                                fix.max_diff,
-                            );
+                    let val = match op {
+                        HistOp::Quantile { q, .. } => {
+                            let (v, info) = h.quantile(q.at(step));
+                            match info {
+                                QuantileNanInfo::NanResult => self.annos.info_at("PromQL info: input to histogram_quantile has NaN observations, result is NaN", vec_pos),
+                                QuantileNanInfo::NanSkew => self.annos.info_at("PromQL info: input to histogram_quantile has NaN observations, result is skewed higher", vec_pos),
+                                QuantileNanInfo::None => {}
+                            }
+                            v
                         }
-                        v
-                    }
-                    HistOp::Fraction { lower, upper } => {
-                        classic_bucket_fraction(lower, upper, &mut buckets_buf)
-                    }
-                };
-                row.push((step as u32, val));
-            }
-            if !row.is_empty() {
-                out_keys.push(SeriesKey::Derived(g.key_idx));
-                out_rows.push(row);
+                        HistOp::Fraction { lower, upper } => {
+                            let (v, has_nan) = h.fraction(lower.at(step), upper.at(step));
+                            if has_nan {
+                                self.annos.info_at("PromQL info: input to histogram_fraction has NaN observations, which are excluded from all fractions", vec_pos);
+                            }
+                            v
+                        }
+                    };
+                    row.push((step as u32, val));
+                }
+                acc.push_f(SeriesKey::Derived(kidx), row);
             }
         }
-
-        drop(classic_by_key);
-        drop(native_by_key);
-        let (values, all_safe) = pack_step_rows_auto(steps, &out_rows);
-        let mut out = SeriesBatch {
-            grid,
-            keys: out_keys,
-            arena: out_arena,
-            values,
-            histograms: None,
-            keys_guaranteed_unique: false,
-            all_safe_finite: all_safe,
+        let run_c = |g: &ClassicGroup| {
+            let m_nat = by_k[g.key_idx as usize].1;
+            eval_classic_group(g, &batch, &op, grid, vec_pos, |step| {
+                m_nat.is_some_and(|ngi| {
+                    ov_opt.is_some_and(|ov| {
+                        n_groups[ngi]
+                            .1
+                            .iter()
+                            .any(|&si| hist_at(ov, &hm, si, step as u32).is_some())
+                    })
+                })
+            })
         };
-        out.merge_same_key(catalog)?;
-        let out_pts = out.sample_count();
-        self.peak_samples = self
-            .peak_samples
-            .max(self.samples_used.saturating_add(out_pts));
-        check_sample_limit(self.peak_samples)?;
-        self.samples_used = out_pts;
-        Ok(Some(EvalBatchOut::Batch(out)))
+        let c_res: Vec<_> = if !has_native && c_groups.len() >= 4 && c_groups.len() * steps >= 512 {
+            c_groups.par_iter().map(run_c).collect::<Result<_, _>>()?
+        } else {
+            c_groups.iter().map(run_c).collect::<Result<_, _>>()?
+        };
+        for (kidx, row, annos) in c_res {
+            self.annos.merge(annos);
+            acc.push_f(SeriesKey::Derived(kidx), row);
+        }
+        let mut out = acc.finish(grid, out_int.arena, !has_native);
+        if has_native {
+            out.merge_same_key(catalog)?;
+        }
+        Ok(EvalBatchOut::Batch(out))
     }
 }

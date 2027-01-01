@@ -1,180 +1,178 @@
-//! Exact Prometheus 3.17.0 HTTP JSON response encoder and zero-copy batch float JSON formatter.
+//! Prometheus 3.17.0 HTTP JSON response encoder, direct `SeriesBatch` JSON serializer,
+//! Go-compatible float/string formatters, and PromQL AST round-trip formatter.
 use crate::{
-    histogram::FloatHistogram,
-    value::{
-        Annotations, EvalValue, FPoint, HPoint, Labels, QueryStats, Sample, SampleValue, Series,
+    ast::{
+        BinOp, DurNode, DurationExpr, Expr, MatchCardinality as MC, StartOrEnd, UnaryOp,
+        VectorSelector,
     },
+    eval::SeriesBatch,
+    histogram::FloatHistogram,
+    value::{Annotations, CatalogView, QueryStats, Series, decode_canonical_entry},
 };
-use anyhow::Result;
+use anyhow::{Result, bail};
+use hashbrown::HashMap;
 use rayon::prelude::*;
-use std::io::Write;
+use std::{cmp::Ordering, fmt::Write as _, io::Write};
 
-/// Zero-allocation float formatter matching Prometheus 3.17.0 `util/jsonutil/marshal.go:MarshalFloat`:
-/// `+Inf`, `-Inf`, `NaN`, `-0`, scientific `'e'` when `abs != 0 && (abs < 1e-6 || abs >= 1e21)`,
-/// and fixed `'f'` otherwise (exact integers via `itoa`, standard floats via `ryu`/`Display`).
-#[inline]
-pub fn push_float_go(out: &mut Vec<u8>, v: f64) {
-    if v.is_nan() {
-        out.extend_from_slice(b"NaN");
-        return;
+fn push_sci_go(out: &mut Vec<u8>, v: f64) {
+    let mut stack = [0u8; 40];
+    let mut w = &mut stack[..];
+    let _ = write!(w, "{v:e}");
+    let len = 40 - w.len();
+    let bytes = &stack[..len];
+    let Some(ep) = bytes.iter().position(|&b| b == b'e') else {
+        return out.extend_from_slice(bytes);
+    };
+    let (sign, digits) = match bytes.get(ep + 1) {
+        Some(&c @ (b'-' | b'+')) => (c, &bytes[ep + 2..]),
+        _ => (b'+', &bytes[ep + 1..]),
+    };
+    out.extend_from_slice(&bytes[..ep]);
+    out.extend_from_slice(&[b'e', sign]);
+    if digits.len() == 1 {
+        out.push(b'0');
     }
-    if v.is_infinite() {
-        out.extend_from_slice(if v.is_sign_negative() {
+    out.extend_from_slice(digits);
+}
+fn push_float_mode(out: &mut Vec<u8>, v: f64, mode: u8) {
+    if v.is_nan() {
+        return out.extend_from_slice(b"NaN");
+    } else if v.is_infinite() {
+        return out.extend_from_slice(if v.is_sign_negative() {
             b"-Inf"
         } else {
             b"+Inf"
         });
-        return;
-    }
-    if v == 0.0 {
-        out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" });
-        return;
+    } else if v == 0.0 {
+        return out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" });
     }
     let abs = v.abs();
-    // Match `jsonutil.MarshalFloat`: switch to `'e'` when `abs < 1e-6 || abs >= 1e21`.
-    if !(1e-6..1e21).contains(&abs) {
-        push_float_go_exp(out, v);
-        return;
+    match mode {
+        0 if !(1e-6..1e21).contains(&abs) => return push_sci_go(out, v),
+        2 if !(1e-4..1e6).contains(&abs) => return push_sci_go(out, v),
+        2 => return drop(write!(out, "{v}")),
+        _ => {}
     }
-    // Exact integer fast path: avoids `.0` suffix via `itoa`.
     if abs < 9_007_199_254_740_992.0 && v.fract() == 0.0 {
-        let mut ibuf = itoa::Buffer::new();
-        out.extend_from_slice(ibuf.format(v as i64).as_bytes());
-        return;
+        return out.extend_from_slice(itoa::Buffer::new().format(v as i64).as_bytes());
     }
-    // Standard finite non-integer range where `ryu` never switches to scientific notation
-    // and matches Rust's shortest-decimal `Display` byte-for-byte.
-    if (1e-4..1e15).contains(&abs) {
+    if mode == 0 && (1e-4..1e15).contains(&abs) {
         let mut rbuf = ryu::Buffer::new();
         let s = rbuf.format_finite(v);
         if !s.contains(['e', 'E']) {
-            let trimmed = s.strip_suffix(".0").unwrap_or(s);
-            out.extend_from_slice(trimmed.as_bytes());
-            return;
+            return out.extend_from_slice(s.strip_suffix(".0").unwrap_or(s).as_bytes());
         }
     }
     let _ = write!(out, "{v}");
 }
-
-/// Format finite non-zero float in Go `strconv.FormatFloat(v, 'e', -1, 64)` notation (`1.5e+21`, `1e-07`).
-fn push_float_go_exp(out: &mut Vec<u8>, v: f64) {
-    let s = format!("{v:e}");
-    if let Some((mant, exp)) = s.split_once('e') {
-        let exp_i: i32 = exp.parse().unwrap_or(0);
-        let sign = if exp_i < 0 { '-' } else { '+' };
-        let _ = write!(out, "{mant}e{sign}{:02}", exp_i.abs());
-    } else {
-        out.extend_from_slice(s.as_bytes());
-    }
+#[inline]
+pub fn push_float_go(out: &mut Vec<u8>, v: f64) {
+    push_float_mode(out, v, 0);
 }
-
-/// Format float matching Prometheus `jsonutil.MarshalFloat` (`'e'` for `<1e-6 || >=1e21`, `'f'` otherwise).
-pub fn format_float_go(v: f64) -> String {
+pub(crate) fn push_float_fixed_go(out: &mut Vec<u8>, v: f64) {
+    push_float_mode(out, v, 1);
+}
+fn ascii_string(f: impl FnOnce(&mut Vec<u8>)) -> String {
     let mut out = Vec::with_capacity(24);
-    push_float_go(&mut out, v);
-    // SAFETY: `push_float_go` emits strictly ASCII bytes.
+    f(&mut out);
+    // SAFETY: callers emit strictly ASCII bytes.
     unsafe { String::from_utf8_unchecked(out) }
 }
-
-/// Format float matching Go `strconv.FormatFloat(v, 'f', -1, 64)` (always fixed decimal, used by `count_values`).
-pub fn format_float_fixed_go(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_owned();
-    }
-    if v.is_infinite() {
-        return if v.is_sign_negative() {
-            "-Inf".to_owned()
-        } else {
-            "+Inf".to_owned()
-        };
-    }
-    if v == 0.0 {
-        return if v.is_sign_negative() {
-            "-0".to_owned()
-        } else {
-            "0".to_owned()
-        };
-    }
-    let abs = v.abs();
-    if abs < 9_007_199_254_740_992.0 && v.fract() == 0.0 {
-        return format!("{}", v as i64);
-    }
-    format!("{v}")
+pub fn format_float_go(v: f64) -> String {
+    ascii_string(|o| push_float_go(o, v))
 }
-
-/// Format Unix millisecond timestamp as seconds JSON number matching Prometheus (`float64(ts)/1000`).
+pub fn format_float_fixed_go(v: f64) -> String {
+    ascii_string(|o| push_float_fixed_go(o, v))
+}
+pub(crate) fn format_go_g(v: f64) -> String {
+    ascii_string(|o| push_float_mode(o, v, 2))
+}
+pub(crate) fn format_go_2g(v: f64) -> String {
+    fn trim(t: &str) -> &str {
+        if !t.contains('.') {
+            return t;
+        }
+        t.trim_end_matches('0').trim_end_matches('.')
+    }
+    if !v.is_finite() || v == 0.0 {
+        return format_go_g(v);
+    }
+    let s = format!("{v:.1e}");
+    let Some((m, e)) = s.split_once('e') else {
+        return format_go_g(v);
+    };
+    let ei: i32 = e.parse().unwrap_or(0);
+    if (-4..2).contains(&ei) {
+        let d = format!("{}", s.parse::<f64>().unwrap_or(v));
+        trim(&d).to_owned()
+    } else {
+        let sign = if ei < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(m), ei.abs())
+    }
+}
+pub(crate) fn go_quote_bytes(bytes: &[u8]) -> String {
+    let (mut out, mut i) = (String::with_capacity(bytes.len() + 2), 0);
+    out.push('"');
+    while i < bytes.len() {
+        let n = std::str::from_utf8(&bytes[i..]).map_or_else(|e| e.valid_up_to(), str::len);
+        for ch in std::str::from_utf8(&bytes[i..i + n]).unwrap().chars() {
+            if let Some(k) = "\"\\\x07\x08\x0c\n\r\t\x0b".find(ch) {
+                let _ = write!(out, "\\{}", b"\"\\abfnrtv"[k] as char);
+            } else if (ch as u32) < 0x20 || ch == '\x7f' {
+                let _ = write!(out, "\\x{:02x}", ch as u32);
+            } else {
+                out.push(ch);
+            }
+        }
+        i += n;
+        if i < bytes.len() {
+            let _ = write!(out, "\\x{:02x}", bytes[i]);
+            i += 1;
+        }
+    }
+    out.push('"');
+    out
+}
 pub fn push_timestamp_sec(out: &mut Vec<u8>, ts_ms: i64) {
     if ts_ms < 0 {
         out.push(b'-');
-        let abs = ts_ms.unsigned_abs();
-        let secs = abs / 1000;
-        let ms = abs % 1000;
-        let mut buf = itoa::Buffer::new();
-        out.extend_from_slice(buf.format(secs).as_bytes());
-        push_ms_frac(out, ms as u32);
-    } else {
-        let secs = (ts_ms as u64) / 1000;
-        let ms = (ts_ms as u64) % 1000;
-        let mut buf = itoa::Buffer::new();
-        out.extend_from_slice(buf.format(secs).as_bytes());
-        push_ms_frac(out, ms as u32);
+    }
+    let abs = ts_ms.unsigned_abs();
+    out.extend_from_slice(itoa::Buffer::new().format(abs / 1000).as_bytes());
+    let ms = (abs % 1000) as u32;
+    if ms != 0 {
+        let (d1, d2, d3) = ((ms / 100) as u8, ((ms / 10) % 10) as u8, (ms % 10) as u8);
+        let d = [b'.', b'0' + d1, b'0' + d2, b'0' + d3];
+        let n = 2 + usize::from(d2 != 0 || d3 != 0) + usize::from(d3 != 0);
+        out.extend_from_slice(&d[..n]);
     }
 }
-
-fn push_ms_frac(out: &mut Vec<u8>, ms: u32) {
-    if ms == 0 {
-        return;
-    }
-    out.push(b'.');
-    let d1 = b'0' + (ms / 100) as u8;
-    let d2 = b'0' + ((ms / 10) % 10) as u8;
-    let d3 = b'0' + (ms % 10) as u8;
-    out.push(d1);
-    if d3 != b'0' {
-        out.push(d2);
-        out.push(d3);
-    } else if d2 != b'0' {
-        out.push(d2);
-    }
-}
-
 #[inline]
 pub fn push_json_str(out: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
     let bytes = s.as_bytes();
     if zm_core::kernel::is_json_safe(bytes) {
         out.extend_from_slice(bytes);
-        out.push(b'"');
-        return;
+        return out.push(b'"');
     }
     for &b in bytes {
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\x08' => out.extend_from_slice(b"\\b"),
-            b'\x0c' => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0..=0x1f => {
-                out.extend_from_slice(format!("\\u{b:04x}").as_bytes());
-            }
-            _ => out.push(b),
+        if let Some(k) = b"\"\\\x08\x0c\n\r\t".iter().position(|&c| c == b) {
+            out.extend_from_slice(&[b'\\', b"\"\\bfnrt"[k]]);
+        } else if b < 0x20 {
+            let (hi, lo) = (HEX[(b >> 4) as usize], HEX[(b & 15) as usize]);
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+        } else {
+            out.push(b);
         }
     }
     out.push(b'"');
 }
-
-/// Pre-formatted `[<ts_sec>,"` byte prefixes for matrices that share a regular time grid.
-/// Avoids redoing integer division + `itoa` across hundreds or thousands of series.
-struct TsPrefixTable {
-    entries: Vec<(i64, [u8; 24], u8)>,
-}
-
+type B = Vec<u8>;
+struct TsPrefixTable(Vec<(i64, [u8; 24], u8)>);
 impl TsPrefixTable {
     fn build(ts_iter: impl Iterator<Item = i64>) -> Self {
-        let mut entries = Vec::new();
-        let mut tmp = Vec::with_capacity(24);
+        let (mut entries, mut tmp) = (Vec::new(), Vec::with_capacity(24));
         for ts in ts_iter {
             tmp.clear();
             tmp.push(b'[');
@@ -186,59 +184,51 @@ impl TsPrefixTable {
                 entries.push((ts, buf, tmp.len() as u8));
             }
         }
-        Self { entries }
+        Self(entries)
     }
-
-    #[inline]
-    fn push_point(&self, out: &mut Vec<u8>, cursor: &mut usize, ts: i64, val: f64) {
-        let mut k = *cursor;
-        if k < self.entries.len() && self.entries[k].0 == ts {
-            let e = &self.entries[k];
+    fn push_at(tbl: Option<&Self>, out: &mut B, idx: usize, ts: i64, val: f64) {
+        if let Some(e) = tbl.and_then(|t| t.0.get(idx))
+            && e.0 == ts
+        {
             out.extend_from_slice(&e.1[..e.2 as usize]);
-            *cursor = k + 1;
+            push_float_go(out, val);
+            out.extend_from_slice(b"\"]");
         } else {
-            while k < self.entries.len() && self.entries[k].0 < ts {
-                k += 1;
-            }
-            if k < self.entries.len() && self.entries[k].0 == ts {
-                let e = &self.entries[k];
-                out.extend_from_slice(&e.1[..e.2 as usize]);
-                *cursor = k + 1;
-            } else {
-                *cursor = k;
-                out.push(b'[');
-                push_timestamp_sec(out, ts);
-                out.extend_from_slice(b",\"");
-            }
+            push_float_point(out, ts, val);
         }
-        push_float_go(out, val);
-        out.extend_from_slice(b"\"]");
+    }
+    fn push_scan(tbl: Option<&Self>, out: &mut B, cur: &mut usize, ts: i64, val: f64) {
+        if let Some(t) = tbl {
+            while *cur < t.0.len() && t.0[*cur].0 < ts {
+                *cur += 1;
+            }
+            let hit = t.0.get(*cur).is_some_and(|e| e.0 == ts);
+            Self::push_at(Some(t), out, *cur, ts, val);
+            *cur += usize::from(hit);
+        } else {
+            push_float_point(out, ts, val);
+        }
     }
 }
-
-fn push_labels(out: &mut Vec<u8>, labels: &Labels) {
-    out.push(b'{');
-    for (i, (k, v)) in labels.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        push_json_str(out, k);
-        out.push(b':');
-        push_json_str(out, v);
-    }
-    out.push(b'}');
-}
-
-#[inline]
-fn push_float_point(out: &mut Vec<u8>, ts: i64, val: f64) {
+fn push_float_point(out: &mut B, ts: i64, val: f64) {
     out.push(b'[');
     push_timestamp_sec(out, ts);
     out.extend_from_slice(b",\"");
     push_float_go(out, val);
     out.extend_from_slice(b"\"]");
 }
-
-fn push_hist_point(out: &mut Vec<u8>, ts: i64, h: &FloatHistogram) {
+fn push_arr<T>(o: &mut B, p: &[u8], it: impl Iterator<Item = T>, mut f: impl FnMut(&mut B, T)) {
+    let mut first = true;
+    for x in it {
+        o.extend_from_slice(if first { p } else { b"," });
+        first = false;
+        f(o, x);
+    }
+    if !first {
+        o.push(b']');
+    }
+}
+fn push_hist_point(out: &mut B, ts: i64, h: &FloatHistogram) {
     out.push(b'[');
     push_timestamp_sec(out, ts);
     out.extend_from_slice(b",{\"count\":\"");
@@ -246,39 +236,39 @@ fn push_hist_point(out: &mut Vec<u8>, ts: i64, h: &FloatHistogram) {
     out.extend_from_slice(b"\",\"sum\":\"");
     push_float_go(out, h.sum);
     out.push(b'"');
-    let buckets = h.all_buckets();
-    if !buckets.is_empty() {
-        out.extend_from_slice(b",\"buckets\":[");
-        let mut first = true;
-        for b in buckets {
-            if b.count == 0.0 {
-                continue;
-            }
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            let boundaries = match (b.lower_inclusive, b.upper_inclusive) {
-                (false, true) => b'0',
-                (true, false) => b'1',
-                (false, false) => b'2',
-                (true, true) => b'3',
-            };
-            out.push(b'[');
-            out.push(boundaries);
-            out.extend_from_slice(b",\"");
-            push_float_go(out, b.lower);
-            out.extend_from_slice(b"\",\"");
-            push_float_go(out, b.upper);
-            out.extend_from_slice(b"\",\"");
-            push_float_go(out, b.count);
-            out.extend_from_slice(b"\"]");
-        }
-        out.push(b']');
-    }
+    let bs = h.all_buckets();
+    push_arr(out, b",\"buckets\":[", bs.into_iter(), |o, b| {
+        let rule = b"2013"[usize::from(b.lower_inclusive) * 2 + usize::from(b.upper_inclusive)];
+        o.extend_from_slice(&[b'[', rule, b',', b'"']);
+        push_float_go(o, b.lower);
+        o.extend_from_slice(b"\",\"");
+        push_float_go(o, b.upper);
+        o.extend_from_slice(b"\",\"");
+        push_float_go(o, b.count);
+        o.extend_from_slice(b"\"]");
+    });
     out.extend_from_slice(b"}]");
 }
-
+type EnvelopeMeta<'a> = (Option<&'a Annotations>, &'a str, Option<&'a QueryStats>);
+fn push_stats_and_annos(out: &mut B, (annos, expr, stats): EnvelopeMeta<'_>) {
+    if let Some(st) = stats {
+        let (ev, ex) = (st.eval_total_time_secs, st.exec_total_time_secs);
+        let (tq, sr) = (st.total_queryable_samples, st.samples_read);
+        let (stc, pk) = (st.series_touched, st.peak_samples);
+        let _ = write!(
+            out,
+            ",\"stats\":{{\"timings\":{{\"evalTotalTime\":{ev:.9},\"resultSortTime\":0,\"queryPreparationTime\":0,\"innerEvalTime\":{ev:.9},\"execQueueTime\":0,\"execTotalTime\":{ex:.9}}},\"samples\":{{\"totalQueryableSamples\":{tq},\"samplesRead\":{sr},\"seriesTouched\":{stc},\"peakSamples\":{pk}}}}}"
+        );
+    }
+    out.push(b'}');
+    if let Some(a) = annos {
+        let (w, i) = a.render(expr);
+        for (pfx, list) in [(b",\"warnings\":[" as &[u8], &w), (b",\"infos\":[", &i)] {
+            push_arr(out, pfx, list.iter().take(10), |o, s| push_json_str(o, s));
+        }
+    }
+    out.push(b'}');
+}
 pub fn format_error_json(kind: &str, msg: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + kind.len() + msg.len());
     out.extend_from_slice(b"{\"status\":\"error\",\"errorType\":");
@@ -288,614 +278,395 @@ pub fn format_error_json(kind: &str, msg: &str) -> Vec<u8> {
     out.push(b'}');
     out
 }
-
-pub fn format_eval_json(
-    val: &EvalValue,
+fn write_result_envelope<T: Sync>(
+    items: &[T],
+    (cap, is_range, pts): (usize, bool, usize),
+    meta: EnvelopeMeta<'_>,
+    encode: impl Fn(&mut Vec<u8>, &T) -> Result<()> + Sync,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(b"{\"status\":\"success\",\"data\":{\"result\":[");
+    let push_sl = |dst: &mut Vec<u8>, sl: &[T]| -> Result<()> {
+        for (i, item) in sl.iter().enumerate() {
+            if i > 0 {
+                dst.push(b',');
+            }
+            encode(dst, item)?;
+        }
+        Ok(())
+    };
+    if (is_range && items.len() >= 64 && pts >= 16_384) || (!is_range && items.len() >= 4_096) {
+        let chunks: Result<Vec<_>> = items
+            .par_chunks(if is_range { 64 } else { 512 })
+            .map(|ch| {
+                let mut local = Vec::with_capacity(ch.len() * 96);
+                push_sl(&mut local, ch)?;
+                Ok(local)
+            })
+            .collect();
+        for (i, ch) in chunks?.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(ch);
+        }
+    } else {
+        push_sl(&mut out, items)?;
+    }
+    let rt = if is_range { "matrix" } else { "vector" };
+    let _ = write!(out, "],\"resultType\":\"{rt}\"");
+    push_stats_and_annos(&mut out, meta);
+    Ok(out)
+}
+pub(crate) fn encode_scalar_or_string_json(
+    ts: i64,
+    val: Result<f64, &str>,
     annos: &Annotations,
-    expr_text: &str,
+    expr: &str,
     stats: Option<&QueryStats>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(128);
     out.extend_from_slice(b"{\"status\":\"success\",\"data\":{\"resultType\":");
     match val {
-        EvalValue::Vector(samples) => {
-            out.extend_from_slice(b"\"vector\",\"result\":[");
-            for (i, s) in samples.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                push_sample(&mut out, s);
-            }
-            out.push(b']');
-        }
-        EvalValue::Matrix(series) => {
-            let total_points: usize = series
-                .iter()
-                .map(|s| s.floats.len() + s.histograms.len() * 4)
-                .sum();
-            let ts_table = if series.len() >= 4 {
-                series
-                    .iter()
-                    .find(|s| !s.floats.is_empty())
-                    .map(|s| TsPrefixTable::build(s.floats.iter().map(|p| p.ts)))
-            } else {
-                None
-            };
-            out.reserve(64 + series.len() * 128 + total_points * 30);
-            out.extend_from_slice(b"\"matrix\",\"result\":[");
-            if series.len() >= 64 && total_points >= 16_384 {
-                let chunks: Vec<Vec<u8>> = series
-                    .par_chunks(64)
-                    .map(|chunk| {
-                        let est: usize = chunk
-                            .iter()
-                            .map(|s| 128 + (s.floats.len() + s.histograms.len() * 4) * 30)
-                            .sum();
-                        let mut local = Vec::with_capacity(est);
-                        for (i, s) in chunk.iter().enumerate() {
-                            if i > 0 {
-                                local.push(b',');
-                            }
-                            push_series(&mut local, s, ts_table.as_ref());
-                        }
-                        local
-                    })
-                    .collect();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    out.extend_from_slice(chunk);
-                }
-            } else {
-                for (i, s) in series.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    push_series(&mut out, s, ts_table.as_ref());
-                }
-            }
-            out.push(b']');
-        }
-        EvalValue::Scalar(ts, v) => {
+        Ok(v) => {
             out.extend_from_slice(b"\"scalar\",\"result\":");
-            push_float_point(&mut out, *ts, *v);
+            push_float_point(&mut out, ts, v);
         }
-        EvalValue::String(ts, s) => {
+        Err(s) => {
             out.extend_from_slice(b"\"string\",\"result\":[");
-            push_timestamp_sec(&mut out, *ts);
+            push_timestamp_sec(&mut out, ts);
             out.push(b',');
             push_json_str(&mut out, s);
             out.push(b']');
         }
     }
-    if let Some(st) = stats {
-        out.extend_from_slice(b",\"stats\":{\"timings\":{\"evalTotalTime\":");
-        out.extend_from_slice(format!("{:.9}", st.eval_total_time_secs).as_bytes());
-        out.extend_from_slice(
-            b",\"resultSortTime\":0,\"queryPreparationTime\":0,\"innerEvalTime\":",
-        );
-        out.extend_from_slice(format!("{:.9}", st.eval_total_time_secs).as_bytes());
-        out.extend_from_slice(b",\"execQueueTime\":0,\"execTotalTime\":");
-        out.extend_from_slice(format!("{:.9}", st.exec_total_time_secs).as_bytes());
-        out.extend_from_slice(b"},\"samples\":{\"totalQueryableSamples\":");
-        let mut ibuf = itoa::Buffer::new();
-        out.extend_from_slice(ibuf.format(st.total_queryable_samples).as_bytes());
-        out.extend_from_slice(b",\"samplesRead\":");
-        out.extend_from_slice(ibuf.format(st.samples_read).as_bytes());
-        out.extend_from_slice(b",\"seriesTouched\":");
-        out.extend_from_slice(ibuf.format(st.series_touched).as_bytes());
-        out.extend_from_slice(b",\"peakSamples\":");
-        out.extend_from_slice(ibuf.format(st.peak_samples).as_bytes());
-        out.extend_from_slice(b"}}");
-    }
-    out.push(b'}');
-    let (warnings, infos) = annos.render(expr_text);
-    if !warnings.is_empty() {
-        out.extend_from_slice(b",\"warnings\":[");
-        for (i, w) in warnings.iter().take(10).enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            push_json_str(&mut out, w);
-        }
-        out.push(b']');
-    }
-    if !infos.is_empty() {
-        out.extend_from_slice(b",\"infos\":[");
-        for (i, info) in infos.iter().take(10).enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            push_json_str(&mut out, info);
-        }
-        out.push(b']');
-    }
-    out.push(b'}');
+    push_stats_and_annos(&mut out, (Some(annos), expr, stats));
     out
 }
-
-fn push_sample(out: &mut Vec<u8>, s: &Sample) {
-    out.extend_from_slice(b"{\"metric\":");
-    push_labels(out, &s.metric);
-    match &s.value {
-        SampleValue::Float(v) => {
-            out.extend_from_slice(b",\"value\":");
-            push_float_point(out, s.ts, *v);
-        }
-        SampleValue::Histogram(h) => {
-            out.extend_from_slice(b",\"histogram\":");
-            push_hist_point(out, s.ts, h);
-        }
+fn push_kv(out: &mut B, first: &mut bool, k: &str, v: &str) {
+    if !*first {
+        out.push(b',');
     }
-    out.push(b'}');
+    *first = false;
+    push_json_str(out, k);
+    out.push(b':');
+    push_json_str(out, v);
 }
-
-fn push_series(out: &mut Vec<u8>, s: &Series, ts_table: Option<&TsPrefixTable>) {
-    out.extend_from_slice(b"{\"metric\":");
-    push_labels(out, &s.metric);
-    if !s.floats.is_empty() {
-        out.extend_from_slice(b",\"values\":[");
-        if let Some(tbl) = ts_table {
-            let mut cursor = 0usize;
-            for (i, p) in s.floats.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                tbl.push_point(out, &mut cursor, p.ts, p.val);
-            }
-        } else {
-            for (i, p) in s.floats.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                push_float_point(out, p.ts, p.val);
-            }
-        }
-        out.push(b']');
-    }
-    if !s.histograms.is_empty() {
-        out.extend_from_slice(b",\"histograms\":[");
-        for (i, h) in s.histograms.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            push_hist_point(out, h.ts, &h.hist);
-        }
-        out.push(b']');
-    }
-    out.push(b'}');
-}
-
-/// Zero-copy direct-to-JSON encoder for Rust batch float pushdown results!
-/// Eliminates the old `Rust encode -> Go decode -> Go encodeFloats -> C.CString -> Rust copy` pipeline.
-pub fn encode_batch_floats_json(
-    rows: &mut [(Vec<u8>, Vec<[u64; 2]>)],
-    matrix: bool,
-) -> Result<Vec<u8>> {
-    if matrix {
-        rows.sort_by(|a, b| compare_canonical_keys(&a.0, &b.0));
-    }
-    let total_points: usize = rows.iter().map(|(_, pts)| pts.len()).sum();
-    let ts_table = if matrix && rows.len() >= 4 {
-        rows.iter()
-            .find(|(_, pts)| !pts.is_empty())
-            .map(|(_, pts)| TsPrefixTable::build(pts.iter().map(|&[ts, _]| ts as i64)))
-    } else {
-        None
-    };
-    let est: usize = 64
-        + rows
+pub(crate) fn encode_raw_matrix_json(
+    series: &[Series],
+    annos: &Annotations,
+    expr: &str,
+    stats: Option<&QueryStats>,
+) -> Vec<u8> {
+    let ts_tbl = (series.len() >= 4)
+        .then(|| series.iter().find(|s| !s.floats.is_empty()))
+        .flatten()
+        .map(|s| TsPrefixTable::build(s.floats.iter().map(|p| p.ts)));
+    let meta = (Some(annos), expr, stats);
+    write_result_envelope(series, (256, true, 0), meta, |out, s| {
+        out.extend_from_slice(b"{\"metric\":{");
+        let mut first = true;
+        s.metric
             .iter()
-            .map(|(k, pts)| k.len() + pts.len() * 32 + 48)
-            .sum::<usize>();
-    let mut out = Vec::with_capacity(est);
-    out.extend_from_slice(b"{\"status\":\"success\",\"data\":{\"result\":[");
-    if matrix && rows.len() >= 64 && total_points >= 16_384 {
-        let chunks: Result<Vec<Vec<u8>>> = rows
-            .par_chunks(64)
-            .map(|chunk| {
-                let c_est: usize = chunk
-                    .iter()
-                    .map(|(k, pts)| k.len() + pts.len() * 32 + 48)
-                    .sum();
-                let mut local = Vec::with_capacity(c_est);
-                for (i, (key, pts)) in chunk.iter().enumerate() {
-                    if i > 0 {
-                        local.push(b',');
-                    }
-                    local.extend_from_slice(b"{\"metric\":");
-                    push_canonical_key_json(&mut local, key)?;
-                    local.extend_from_slice(b",\"values\":[");
-                    if let Some(tbl) = ts_table.as_ref() {
-                        let mut cursor = 0usize;
-                        for (j, &[ts, bits]) in pts.iter().enumerate() {
-                            if j > 0 {
-                                local.push(b',');
-                            }
-                            tbl.push_point(
-                                &mut local,
-                                &mut cursor,
-                                ts as i64,
-                                f64::from_bits(bits),
-                            );
-                        }
-                    } else {
-                        for (j, &[ts, bits]) in pts.iter().enumerate() {
-                            if j > 0 {
-                                local.push(b',');
-                            }
-                            push_float_point(&mut local, ts as i64, f64::from_bits(bits));
-                        }
-                    }
-                    local.extend_from_slice(b"]}");
-                }
-                Ok(local)
-            })
-            .collect();
-        for (i, chunk) in chunks?.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(chunk);
-        }
-    } else {
-        for (i, (key, pts)) in rows.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            if !matrix && pts.len() != 1 {
-                anyhow::bail!("non-scalar instant row in batch output");
-            }
-            out.extend_from_slice(b"{\"metric\":");
-            push_canonical_key_json(&mut out, key)?;
-            if matrix {
-                out.extend_from_slice(b",\"values\":[");
-                if let Some(tbl) = ts_table.as_ref() {
-                    let mut cursor = 0usize;
-                    for (j, &[ts, bits]) in pts.iter().enumerate() {
-                        if j > 0 {
-                            out.push(b',');
-                        }
-                        tbl.push_point(&mut out, &mut cursor, ts as i64, f64::from_bits(bits));
-                    }
-                } else {
-                    for (j, &[ts, bits]) in pts.iter().enumerate() {
-                        if j > 0 {
-                            out.push(b',');
-                        }
-                        push_float_point(&mut out, ts as i64, f64::from_bits(bits));
-                    }
-                }
-                out.extend_from_slice(b"]}");
-            } else {
-                out.extend_from_slice(b",\"value\":");
-                let [ts, bits] = pts[0];
-                push_float_point(&mut out, ts as i64, f64::from_bits(bits));
-                out.push(b'}');
-            }
-        }
-    }
-    if matrix {
-        out.extend_from_slice(b"],\"resultType\":\"matrix\"}}");
-    } else {
-        out.extend_from_slice(b"],\"resultType\":\"vector\"}}");
-    }
-    Ok(out)
+            .for_each(|(k, v)| push_kv(out, &mut first, k, v));
+        out.push(b'}');
+        let (mut cur, tbl) = (0, ts_tbl.as_ref());
+        push_arr(out, b",\"values\":[", s.floats.iter(), |o, p| {
+            TsPrefixTable::push_scan(tbl, o, &mut cur, p.ts, p.val)
+        });
+        push_arr(out, b",\"histograms\":[", s.histograms.iter(), |o, h| {
+            push_hist_point(o, h.ts, &h.hist)
+        });
+        out.push(b'}');
+        Ok(())
+    })
+    .unwrap()
 }
-
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_series_batch_json(
+    batch: &SeriesBatch,
+    catalog: Option<&dyn CatalogView>,
+    is_range: bool,
+    limit: usize,
+    annos: &mut Annotations,
+    expr_text: &str,
+    stats: Option<&QueryStats>,
+) -> Result<Vec<u8>> {
+    let (res, kmap) = batch.resolve_all_canonical_keys(catalog);
+    let hs = batch.histograms.as_deref().unwrap_or(&[]);
+    let hm: HashMap<_, _> = hs.iter().map(|(si, p)| (*si, p.as_slice())).collect();
+    let v = &batch.values;
+    let has_f = |si| (is_range && v.series_has_any(si)) || (!is_range && v.is_present(si, 0));
+    let mut active: Vec<_> = (0..batch.len())
+        .filter(|&si| has_f(si) || hm.get(&si).is_some_and(|p| !p.is_empty()))
+        .collect();
+    if is_range && active.len() > 1 {
+        active
+            .sort_unstable_by(|&a, &b| compare_canonical_keys(res.get(kmap[a]), res.get(kmap[b])));
+    }
+    if limit > 0 && active.len() > limit {
+        active.truncate(limit);
+        annos.warn("results truncated due to limit");
+    }
+    let (grid, pts) = (batch.grid, batch.values.total_points());
+    let ts_tbl = (is_range && active.len() >= 4)
+        .then(|| TsPrefixTable::build((0..grid.count).map(|s| grid.ts(s))));
+    let cap = 128 + active.len() * 64 + if is_range { pts } else { active.len() } * 28;
+    let meta = (Some(&*annos), expr_text, stats);
+    write_result_envelope(&active, (cap, is_range, pts), meta, |buf, &si| {
+        buf.extend_from_slice(b"{\"metric\":");
+        push_canonical_key_json(buf, res.get(kmap[si]))?;
+        let hpts = hm.get(&si).copied();
+        if is_range {
+            let mut first = true;
+            batch.values.for_each_present(si, |s, v| {
+                buf.extend_from_slice(if first { b",\"values\":[" } else { b"," });
+                first = false;
+                TsPrefixTable::push_at(ts_tbl.as_ref(), buf, s as usize, grid.ts(s as usize), v);
+            });
+            if !first {
+                buf.push(b']');
+            }
+            let hs = hpts.unwrap_or(&[]);
+            push_arr(buf, b",\"histograms\":[", hs.iter(), |o, &(s, ref hp)| {
+                push_hist_point(o, grid.ts(s as usize), &hp.hist)
+            });
+        } else if let Some(v) = batch.values.value_at(si, 0) {
+            buf.extend_from_slice(b",\"value\":");
+            push_float_point(buf, grid.start_ms, v);
+        } else if let Some((_, hp)) = hpts.and_then(|p| p.first()) {
+            buf.extend_from_slice(b",\"histogram\":");
+            push_hist_point(buf, grid.start_ms, &hp.hist);
+        }
+        buf.push(b'}');
+        Ok(())
+    })
+}
+pub fn encode_batch_floats_json(r: &mut [(Vec<u8>, Vec<[u64; 2]>)], mat: bool) -> Result<Vec<u8>> {
+    if mat {
+        r.sort_by(|a, b| compare_canonical_keys(&a.0, &b.0));
+    }
+    let total_pts: usize = r.iter().map(|(_, p)| p.len()).sum();
+    let ts_tbl = (mat && r.len() >= 4)
+        .then(|| r.iter().find(|(_, p)| !p.is_empty()))
+        .flatten()
+        .map(|(_, p)| TsPrefixTable::build(p.iter().map(|&[ts, _]| ts as i64)));
+    let mut cap = 64;
+    for (k, p) in r.iter() {
+        cap += k.len() + p.len() * 32 + 48;
+    }
+    let meta = (None, "", None);
+    write_result_envelope(r, (cap, mat, total_pts), meta, |buf, (key, pts)| {
+        if !mat && pts.len() != 1 {
+            bail!("non-scalar instant row in batch output");
+        }
+        buf.extend_from_slice(b"{\"metric\":");
+        push_canonical_key_json(buf, key)?;
+        if mat && pts.is_empty() {
+            buf.extend_from_slice(b",\"values\":[]");
+        } else if mat {
+            let (mut cur, tbl) = (0, ts_tbl.as_ref());
+            push_arr(buf, b",\"values\":[", pts.iter(), |o, &[t, b]| {
+                TsPrefixTable::push_scan(tbl, o, &mut cur, t as i64, f64::from_bits(b))
+            });
+        } else {
+            buf.extend_from_slice(b",\"value\":");
+            push_float_point(buf, pts[0][0] as i64, f64::from_bits(pts[0][1]));
+        }
+        buf.push(b'}');
+        Ok(())
+    })
+}
 fn push_canonical_key_json(out: &mut Vec<u8>, mut key: &[u8]) -> Result<()> {
     out.push(b'{');
     let mut first = true;
     while !key.is_empty() {
-        anyhow::ensure!(key.len() >= 4, "truncated canonical key");
-        let nk = u16::from_le_bytes([key[0], key[1]]) as usize;
-        let nv = u16::from_le_bytes([key[2], key[3]]) as usize;
-        anyhow::ensure!(key.len() >= 4 + nk + nv, "truncated label payload");
-        let k = std::str::from_utf8(&key[4..4 + nk])?;
-        let v = std::str::from_utf8(&key[4 + nk..4 + nk + nv])?;
-        if !first {
-            out.push(b',');
-        }
-        first = false;
-        push_json_str(out, k);
-        out.push(b':');
-        push_json_str(out, v);
-        key = &key[4 + nk + nv..];
+        let Some((kb, vb, _, rest)) = decode_canonical_entry(key) else {
+            bail!("truncated canonical key");
+        };
+        let (k, v) = (std::str::from_utf8(kb)?, std::str::from_utf8(vb)?);
+        push_kv(out, &mut first, k, v);
+        key = rest;
     }
     out.push(b'}');
     Ok(())
 }
-
-/// Compare two canonical label keys in exact Prometheus `labels.Compare` lexicographical order.
-pub fn compare_canonical_keys(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    while !a.is_empty() && !b.is_empty() {
-        let an = u16::from_le_bytes([a[0], a[1]]) as usize;
-        let av = u16::from_le_bytes([a[2], a[3]]) as usize;
-        let bn = u16::from_le_bytes([b[0], b[1]]) as usize;
-        let bv = u16::from_le_bytes([b[2], b[3]]) as usize;
-        let ak = &a[4..4 + an];
-        let bk = &b[4..4 + bn];
-        match ak.cmp(bk) {
-            Ordering::Equal => {}
-            ord => return ord,
+pub fn compare_canonical_keys(mut a: &[u8], mut b: &[u8]) -> Ordering {
+    loop {
+        match (decode_canonical_entry(a), decode_canonical_entry(b)) {
+            (Some((ak, av, _, at)), Some((bk, bv, _, bt))) => match ak.cmp(bk).then(av.cmp(bv)) {
+                Ordering::Equal => (a, b) = (at, bt),
+                ord => return ord,
+            },
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
         }
-        let aval = &a[4 + an..4 + an + av];
-        let bval = &b[4 + bn..4 + bn + bv];
-        match aval.cmp(bval) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-        a = &a[4 + an + av..];
-        b = &b[4 + bn + bv..];
     }
-    a.is_empty().cmp(&b.is_empty()).reverse()
 }
-
-// --- Round-trip PromQL AST formatter ---
-
-/// Format a parsed PromQL AST back to valid PromQL source text.
-pub fn format_expr(expr: &crate::ast::Expr) -> String {
+pub fn format_expr(expr: &Expr) -> String {
     let mut out = String::new();
     write_expr(&mut out, expr);
     out
 }
-
-fn is_legacy_ident(s: &str, allow_colon: bool) -> bool {
-    let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
+fn is_legacy_ident(s: &str, colon: bool) -> bool {
+    let ok = |c: u8, d: bool| {
+        c.is_ascii_alphabetic() || c == b'_' || (colon && c == b':') || (d && c.is_ascii_digit())
     };
-    if !(first.is_ascii_alphabetic() || first == b'_' || (allow_colon && first == b':')) {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || (allow_colon && b == b':'))
+    !s.is_empty() && s.bytes().enumerate().all(|(i, c)| ok(c, i > 0))
 }
-
 fn write_label_name(out: &mut String, name: &str) {
     if is_legacy_ident(name, false) {
         out.push_str(name);
     } else {
-        out.push_str(&crate::value::go_quote_bytes(name.as_bytes()));
+        out.push_str(&go_quote_bytes(name.as_bytes()));
     }
 }
-
-fn write_label_list(out: &mut String, labels: &[String]) {
+fn write_list<T>(out: &mut String, items: &[T], mut f: impl FnMut(&mut String, &T)) {
     out.push('(');
-    for (i, l) in labels.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        write_label_name(out, l);
+        f(out, item);
     }
     out.push(')');
 }
-
 fn format_duration_ms(ms: i64) -> String {
     if ms == 0 {
-        return "0s".to_owned();
+        return "0s".into();
     }
     let mut out = String::new();
-    let mut rem = if ms < 0 {
+    if ms < 0 {
         out.push('-');
-        ms.unsigned_abs()
-    } else {
-        ms as u64
-    };
-    for (unit, mul) in [
-        ("y", 365 * 24 * 3600 * 1000u64),
-        ("w", 7 * 24 * 3600 * 1000),
-        ("d", 24 * 3600 * 1000),
-        ("h", 3600 * 1000),
-        ("m", 60 * 1000),
-        ("s", 1000),
-        ("ms", 1),
-    ] {
-        if rem >= mul {
-            let n = rem / mul;
-            rem %= mul;
-            out.push_str(&n.to_string());
-            out.push_str(unit);
+    }
+    let mut rem = ms.unsigned_abs();
+    const U: [&str; 7] = ["y", "w", "d", "h", "m", "s", "ms"];
+    const M: [u64; 7] = [31536000000, 604800000, 86400000, 3600000, 60000, 1000, 1];
+    for (u, m) in U.into_iter().zip(M) {
+        if rem >= m {
+            let _ = write!(out, "{}{u}", rem / m);
+            rem %= m;
         }
     }
     out
 }
-
-fn write_dur_node(out: &mut String, node: &crate::ast::DurNode) {
-    use crate::ast::{DurNode, DurOp};
+fn write_dur_node(out: &mut String, node: &DurNode) {
     match node {
         DurNode::ConstSecs(v) => out.push_str(&format_float_go(*v)),
         DurNode::Step => out.push_str("step()"),
         DurNode::Range => out.push_str("range()"),
-        DurNode::Neg(inner) => {
+        DurNode::Neg(i) => {
             out.push_str("-(");
-            write_dur_node(out, inner);
+            write_dur_node(out, i);
             out.push(')');
         }
-        DurNode::MinOf(args) => {
-            out.push_str("min_of(");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_dur_node(out, a);
-            }
-            out.push(')');
-        }
-        DurNode::MaxOf(args) => {
-            out.push_str("max_of(");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_dur_node(out, a);
-            }
-            out.push(')');
+        DurNode::MinOf(a) | DurNode::MaxOf(a) => {
+            let is_min = matches!(node, DurNode::MinOf(_));
+            out.push_str(if is_min { "min_of" } else { "max_of" });
+            write_list(out, a, write_dur_node);
         }
         DurNode::Bin { op, lhs, rhs } => {
             out.push('(');
             write_dur_node(out, lhs);
-            out.push(' ');
-            out.push_str(match op {
-                DurOp::Add => "+",
-                DurOp::Sub => "-",
-                DurOp::Mul => "*",
-                DurOp::Div => "/",
-                DurOp::Mod => "%",
-                DurOp::Pow => "^",
-            });
-            out.push(' ');
+            out.push_str([" + ", " - ", " * ", " / ", " % ", " ^ "][*op as usize]);
             write_dur_node(out, rhs);
             out.push(')');
         }
     }
 }
-
-fn write_dur_expr(out: &mut String, ms: i64, dyn_expr: Option<&crate::ast::DurationExpr>) {
-    match dyn_expr {
-        Some(crate::ast::DurationExpr::Dynamic(node)) => write_dur_node(out, node),
-        Some(crate::ast::DurationExpr::ConstMs(c)) => out.push_str(&format_duration_ms(*c)),
+fn write_dur_expr(out: &mut String, ms: i64, dyn_e: Option<&DurationExpr>) {
+    match dyn_e {
+        Some(DurationExpr::Dynamic(n)) => write_dur_node(out, n),
+        Some(DurationExpr::ConstMs(c)) => out.push_str(&format_duration_ms(*c)),
         None => out.push_str(&format_duration_ms(ms)),
     }
 }
-
-fn write_vector_selector_core(out: &mut String, vs: &crate::ast::VectorSelector) {
-    let prefix = !vs.name.is_empty() && is_legacy_ident(&vs.name, true);
-    if prefix {
+fn write_vs(out: &mut String, vs: &VectorSelector, range: Option<(i64, Option<&DurationExpr>)>) {
+    let pfx = !vs.name.is_empty() && is_legacy_ident(&vs.name, true);
+    if pfx {
         out.push_str(&vs.name);
     }
-    let mut emitted = 0usize;
     let mut body = String::new();
     for m in &vs.matchers {
-        if prefix
-            && m.name == "__name__"
-            && m.op == crate::matcher::MatchOp::Equal as u8
-            && m.value == vs.name
-        {
+        if pfx && m.name == "__name__" && m.op == 0 && m.value == vs.name {
             continue;
         }
-        if emitted > 0 {
+        if !body.is_empty() {
             body.push(',');
         }
         write_label_name(&mut body, &m.name);
         if let Ok(op) = m.match_op() {
             body.push_str(op.as_str());
         }
-        body.push_str(&crate::value::go_quote_bytes(m.value.as_bytes()));
-        emitted += 1;
+        body.push_str(&go_quote_bytes(m.value.as_bytes()));
     }
-    if emitted > 0 || !prefix {
-        out.push('{');
-        out.push_str(&body);
-        out.push('}');
+    if !body.is_empty() || !pfx {
+        let _ = write!(out, "{{{body}}}");
+    }
+    if let Some((ms, re)) = range {
+        out.push('[');
+        write_dur_expr(out, ms, re);
+        out.push(']');
+    }
+    let (at, oe) = ((vs.timestamp_ms, vs.start_or_end), vs.offset_expr.as_ref());
+    write_at_offset(out, at, vs.offset_ms, oe);
+    if vs.anchored {
+        out.push_str(" anchored");
+    } else if vs.smoothed {
+        out.push_str(" smoothed");
     }
 }
-
-fn write_at_and_offset(
-    out: &mut String,
-    timestamp_ms: Option<i64>,
-    start_or_end: Option<crate::ast::StartOrEnd>,
-    offset_ms: i64,
-    offset_expr: Option<&crate::ast::DurationExpr>,
-) {
-    if offset_ms != 0 || offset_expr.is_some() {
+type AtMod = (Option<i64>, Option<StartOrEnd>);
+fn write_at_offset(out: &mut String, (ts, soe): AtMod, om: i64, oe: Option<&DurationExpr>) {
+    if om != 0 || oe.is_some() {
         out.push_str(" offset ");
-        if let Some(crate::ast::DurationExpr::Dynamic(node)) = offset_expr {
+        if let Some(DurationExpr::Dynamic(n)) = oe {
             out.push('(');
-            write_dur_node(out, node);
+            write_dur_node(out, n);
             out.push(')');
         } else {
-            out.push_str(&format_duration_ms(offset_ms));
+            out.push_str(&format_duration_ms(om));
         }
     }
-    match (timestamp_ms, start_or_end) {
+    match (ts, soe) {
         (Some(ts), _) => {
-            out.push_str(" @ ");
-            let mut ts_buf = Vec::with_capacity(24);
-            push_timestamp_sec(&mut ts_buf, ts);
-            out.push_str(std::str::from_utf8(&ts_buf).unwrap_or("0"));
+            let s = ascii_string(|b| push_timestamp_sec(b, ts));
+            let _ = write!(out, " @ {s}");
         }
-        (None, Some(crate::ast::StartOrEnd::Start)) => out.push_str(" @ start()"),
-        (None, Some(crate::ast::StartOrEnd::End)) => out.push_str(" @ end()"),
+        (None, Some(StartOrEnd::Start)) => out.push_str(" @ start()"),
+        (None, Some(StartOrEnd::End)) => out.push_str(" @ end()"),
         (None, None) => {}
     }
 }
-
-fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
-    use crate::ast::{Expr, MatchCardinality, UnaryOp};
+fn write_wrapped(out: &mut String, expr: &Expr, wrap: bool) {
+    if wrap {
+        out.push('(');
+    }
+    write_expr(out, expr);
+    if wrap {
+        out.push(')');
+    }
+}
+fn write_expr(out: &mut String, expr: &Expr) {
+    use Expr as E;
+    let wlbls = |o: &mut String, ls: &[String]| write_list(o, ls, |o, l| write_label_name(o, l));
+    let is_bu = |e: &Expr| matches!(e, E::Binary { .. } | E::Unary { .. });
     match expr {
-        Expr::NumberLiteral(v, _) => {
-            if v.is_infinite() && v.is_sign_positive() {
-                out.push_str("Inf");
-            } else {
-                out.push_str(&format_float_go(*v));
-            }
+        E::NumberLiteral(v, _) if *v == f64::INFINITY => out.push_str("Inf"),
+        E::NumberLiteral(v, _) => out.push_str(&format_float_go(*v)),
+        E::StringLiteral(_, raw, _) => out.push_str(&go_quote_bytes(raw)),
+        E::Paren(i, _) => write_wrapped(out, i, true),
+        E::Unary { op, expr, .. } => {
+            out.push(if *op == UnaryOp::Add { '+' } else { '-' });
+            write_wrapped(out, expr, is_bu(expr));
         }
-        Expr::StringLiteral(_, raw, _) => out.push_str(&crate::value::go_quote_bytes(raw)),
-        Expr::Paren(inner, _) => {
-            out.push('(');
-            write_expr(out, inner);
-            out.push(')');
+        E::VectorSelector(vs) => write_vs(out, vs, None),
+        E::MatrixSelector(ms) => {
+            write_vs(out, &ms.vector, Some((ms.range_ms, ms.range_expr.as_ref())))
         }
-        Expr::Unary { op, expr, .. } => {
-            out.push(match op {
-                UnaryOp::Add => '+',
-                UnaryOp::Sub => '-',
-            });
-            let wrap = matches!(expr.as_ref(), Expr::Binary { .. } | Expr::Unary { .. });
-            if wrap {
-                out.push('(');
-            }
-            write_expr(out, expr);
-            if wrap {
-                out.push(')');
-            }
-        }
-        Expr::VectorSelector(vs) => {
-            write_vector_selector_core(out, vs);
-            write_at_and_offset(
-                out,
-                vs.timestamp_ms,
-                vs.start_or_end,
-                vs.offset_ms,
-                vs.offset_expr.as_ref(),
-            );
-            if vs.anchored {
-                out.push_str(" anchored");
-            }
-            if vs.smoothed {
-                out.push_str(" smoothed");
-            }
-        }
-        Expr::MatrixSelector(ms) => {
-            write_vector_selector_core(out, &ms.vector);
-            out.push('[');
-            write_dur_expr(out, ms.range_ms, ms.range_expr.as_ref());
-            out.push(']');
-            write_at_and_offset(
-                out,
-                ms.vector.timestamp_ms,
-                ms.vector.start_or_end,
-                ms.vector.offset_ms,
-                ms.vector.offset_expr.as_ref(),
-            );
-            if ms.vector.anchored {
-                out.push_str(" anchored");
-            }
-            if ms.vector.smoothed {
-                out.push_str(" smoothed");
-            }
-        }
-        Expr::Subquery(sq) => {
-            let wrap = matches!(sq.expr.as_ref(), Expr::Binary { .. } | Expr::Unary { .. });
-            if wrap {
-                out.push('(');
-            }
-            write_expr(out, &sq.expr);
-            if wrap {
-                out.push(')');
-            }
+        E::Subquery(sq) => {
+            write_wrapped(out, &sq.expr, is_bu(&sq.expr));
             out.push('[');
             write_dur_expr(out, sq.range_ms, sq.range_expr.as_ref());
             out.push(':');
@@ -903,15 +674,10 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
                 write_dur_expr(out, sq.step_ms, sq.step_expr.as_ref());
             }
             out.push(']');
-            write_at_and_offset(
-                out,
-                sq.timestamp_ms,
-                sq.start_or_end,
-                sq.offset_ms,
-                sq.offset_expr.as_ref(),
-            );
+            let (at, oe) = ((sq.timestamp_ms, sq.start_or_end), sq.offset_expr.as_ref());
+            write_at_offset(out, at, sq.offset_ms, oe);
         }
-        Expr::Binary {
+        E::Binary {
             op,
             lhs,
             rhs,
@@ -919,64 +685,34 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
             return_bool,
             ..
         } => {
-            let wrap_lhs = matches!(lhs.as_ref(), Expr::Binary { .. })
-                || (*op == crate::ast::BinOp::Pow
-                    && (matches!(lhs.as_ref(), Expr::Unary { .. })
-                        || matches!(
-                            lhs.as_ref(),
-                            Expr::NumberLiteral(v, _)
-                                if v.is_sign_negative() || (v.is_infinite() && v.is_sign_positive())
-                        )));
-            if wrap_lhs {
-                out.push('(');
-            }
-            write_expr(out, lhs);
-            if wrap_lhs {
-                out.push(')');
-            }
-            out.push(' ');
-            out.push_str(op.as_str());
+            let ni = |e: &E| {
+                matches!(e, E::Unary { .. })
+                    || matches!(e, E::NumberLiteral(v, _) if v.is_sign_negative() || *v == f64::INFINITY)
+            };
+            let pow_l = *op == BinOp::Pow && ni(lhs);
+            write_wrapped(out, lhs, matches!(lhs.as_ref(), E::Binary { .. }) || pow_l);
+            let _ = write!(out, " {}", op.as_str());
             if *return_bool {
                 out.push_str(" bool");
             }
             if let Some(m) = matching {
-                let emit_on_ign = m.on
-                    || !m.matching_labels.is_empty()
-                    || matches!(
-                        m.card,
-                        MatchCardinality::ManyToOne | MatchCardinality::OneToMany
-                    );
-                if emit_on_ign {
+                let grp = matches!(m.card, MC::ManyToOne | MC::OneToMany);
+                if m.on || !m.matching_labels.is_empty() || grp {
                     out.push_str(if m.on { " on" } else { " ignoring" });
-                    write_label_list(out, &m.matching_labels);
+                    wlbls(out, &m.matching_labels);
                 }
-                match m.card {
-                    MatchCardinality::ManyToOne => {
-                        out.push_str(" group_left");
-                        if !m.include.is_empty() {
-                            write_label_list(out, &m.include);
-                        }
+                if grp {
+                    let l = m.card == MC::ManyToOne;
+                    out.push_str(if l { " group_left" } else { " group_right" });
+                    if !m.include.is_empty() {
+                        wlbls(out, &m.include);
                     }
-                    MatchCardinality::OneToMany => {
-                        out.push_str(" group_right");
-                        if !m.include.is_empty() {
-                            write_label_list(out, &m.include);
-                        }
-                    }
-                    _ => {}
                 }
             }
             out.push(' ');
-            let wrap_rhs = matches!(rhs.as_ref(), Expr::Binary { .. });
-            if wrap_rhs {
-                out.push('(');
-            }
-            write_expr(out, rhs);
-            if wrap_rhs {
-                out.push(')');
-            }
+            write_wrapped(out, rhs, matches!(rhs.as_ref(), E::Binary { .. }));
         }
-        Expr::Aggregate {
+        E::Aggregate {
             op,
             expr,
             param,
@@ -985,12 +721,9 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
             ..
         } => {
             out.push_str(op.as_str());
-            if *without {
-                out.push_str(" without");
-                write_label_list(out, grouping);
-            } else if !grouping.is_empty() {
-                out.push_str(" by");
-                write_label_list(out, grouping);
+            if *without || !grouping.is_empty() {
+                out.push_str(if *without { " without" } else { " by" });
+                wlbls(out, grouping);
             }
             out.push('(');
             if let Some(p) = param {
@@ -1000,23 +733,12 @@ fn write_expr(out: &mut String, expr: &crate::ast::Expr) {
             write_expr(out, expr);
             out.push(')');
         }
-        Expr::Call { func, args, .. } => {
+        E::Call { func, args, .. } => {
             out.push_str(func);
-            out.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_expr(out, a);
-            }
-            out.push(')');
+            write_list(out, args, write_expr);
         }
     }
 }
-
-// Keep unused imports clean
-#[allow(dead_code)]
-fn _touch(_: FPoint, _: HPoint) {}
 
 #[cfg(test)]
 mod tests {

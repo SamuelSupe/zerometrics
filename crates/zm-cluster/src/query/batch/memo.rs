@@ -1,60 +1,36 @@
-//! Reuse a storage node's float windows only when every participating
-//! snapshot proves that the selected raw interval is unchanged. No leases,
-//! query credentials, admission decisions or cross-replica votes are cached.
+//! Reuse a storage node's float windows only when every participating snapshot proves the raw interval is unchanged.
 use super::Plan;
-use crate::{
-    cluster::{
-        machine::Lease,
-        wire::{Digest, Fold, Row, ScanResult},
-    },
-    tenant::TenantId,
-};
+use crate::cluster::machine::Lease;
+use crate::cluster::wire::{Digest, Fold, Row, ScanResult};
+use crate::tenant::TenantId;
 use parking_lot::Mutex;
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
-};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+type Payload = (
+    Option<Box<Fold>>,
+    Vec<Row>,
+    Vec<(u32, Digest)>,
+    Vec<(u32, u64, u64)>,
+);
+type GrantKey = (TenantId, u64, u64, u64);
+type SpecKey = (Box<[u8]>, u32, usize, usize);
 #[derive(Hash, PartialEq, Eq)]
-pub(super) struct Key {
-    tenant: TenantId,
-    epoch: u64,
-    policy: u64,
-    dictionary: u64,
-    slices: Vec<(u32, u64, u64, usize)>,
-    plan: Box<[u8]>,
-    version: u32,
-    bytes: usize,
-    series: usize,
-}
-
-struct Value {
-    fold: Option<Box<Fold>>,
-    rows: Vec<Row>,
-    proofs: Vec<(u32, Digest)>,
-    costs: Vec<(u32, u64, u64)>,
-    matched: u64,
-    charge: u64,
-    size: usize,
-}
-
+pub(super) struct Key(GrantKey, Vec<(u32, u64, u64, usize)>, SpecKey);
+struct Value(Payload, u64, u64, usize);
 #[derive(Default)]
 struct Entries {
     items: HashMap<Arc<Key>, Arc<Value>>,
     fifo: VecDeque<Arc<Key>>,
     bytes: usize,
 }
-
 pub struct WindowCache {
     capacity: usize,
     entries: Mutex<Entries>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
-
 impl crate::storage::replica::WindowStore for WindowCache {
     fn clear_tenant(&self, id: TenantId) {
         self.clear(id);
@@ -66,124 +42,84 @@ impl crate::storage::replica::WindowStore for WindowCache {
         self
     }
 }
-
 impl WindowCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
             entries: Mutex::default(),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: 0.into(),
+            misses: 0.into(),
         }
     }
-
     pub fn usage(&self) -> (usize, u64, u64) {
-        (
-            self.entries.lock().bytes,
-            self.hits.load(Relaxed),
-            self.misses.load(Relaxed),
-        )
+        let used = self.entries.lock().bytes;
+        (used, self.hits.load(Relaxed), self.misses.load(Relaxed))
     }
-
     pub fn clear(&self, tenant: TenantId) {
         let mut e = self.entries.lock();
-        e.fifo.retain(|k| k.tenant != tenant);
-        e.items.retain(|k, _| k.tenant != tenant);
-        e.bytes = e.items.values().map(|v| v.size).sum();
+        e.fifo.retain(|k| (k.0).0 != tenant);
+        e.items.retain(|k, _| (k.0).0 != tenant);
+        e.bytes = e.items.values().map(|v| v.3).sum();
     }
-
     pub(super) fn key(
         &self,
         views: &[Arc<Lease>],
-        (plan, version): (&[u8], u32),
+        (plan, ver): (&[u8], u32),
         p: &Plan,
-        bytes: usize,
-        series: usize,
+        lim: (usize, usize),
     ) -> Option<Key> {
         if self.capacity == 0 || plan.len() > 16 << 10 {
             return None;
         }
-        let grant = views.first()?.ticket.grant;
+        let (g, lo) = (views.first()?.ticket.grant, p.start - p.window + 1);
         let mut slices = Vec::with_capacity(views.len());
         for v in views {
-            let (core, epoch) = v.snapshot.window_stamp(p.start - p.window + 1, p.end)?;
-            slices.push((v.ticket.shard, core, epoch, v.snapshot.series_count()));
+            let (c, e) = v.snapshot.window_stamp(lo, p.end)?;
+            slices.push((v.ticket.shard, c, e, v.snapshot.series_count()));
         }
-        Some(Key {
-            tenant: grant.tenant,
-            epoch: grant.auth_epoch,
-            policy: grant.policy_version,
-            dictionary: grant.dictionary,
-            slices,
-            plan: plan.into(),
-            version,
-            bytes,
-            series,
-        })
+        let grant = (g.tenant, g.auth_epoch, g.policy_version, g.dictionary);
+        Some(Key(grant, slices, (plan.into(), ver, lim.0, lim.1)))
     }
-
-    pub(super) fn fill(&self, key: &Key, result: &mut ScanResult) -> bool {
+    pub(super) fn fill(&self, key: &Key, res: &mut ScanResult) -> bool {
         let Some(v) = self.entries.lock().items.get(key).cloned() else {
             self.misses.fetch_add(1, Relaxed);
             return false;
         };
         self.hits.fetch_add(1, Relaxed);
-        result.fold.clone_from(&v.fold);
-        result.rows.clone_from(&v.rows);
-        result.proofs.clone_from(&v.proofs);
-        result.window_costs.clone_from(&v.costs);
-        result.matched = v.matched;
-        result.charge = v.charge;
+        let (f, r, pr, wc) = &v.0;
+        res.fold.clone_from(f);
+        res.rows.clone_from(r);
+        res.proofs.clone_from(pr);
+        res.window_costs.clone_from(wc);
+        (res.matched, res.charge) = (v.1, v.2);
         true
     }
-
-    pub(super) fn put(&self, key: Key, result: &ScanResult, views: &[Arc<Lease>]) {
-        // Include both the row vector and its individual owned allocations.
-        // Avoid caching scans big enough to monopolize the node's budget.
-        let size = 512
-            + result
-                .fold
-                .as_ref()
-                .map_or(0, |f| f.data.len() + size_of::<Fold>())
-            + key.plan.len()
-            + size_of_val(key.slices.as_slice())
-            + size_of_val(result.proofs.as_slice())
-            + size_of_val(result.window_costs.as_slice())
-            + size_of_val(result.rows.as_slice())
-            + result
-                .rows
-                .iter()
-                .map(|r| r.key.len() + r.body.len() + 32)
-                .sum::<usize>();
+    pub(super) fn put(&self, key: Key, res: &ScanResult, views: &[Arc<Lease>]) {
+        let (f, r, pr, wc) = (&res.fold, &res.rows, &res.proofs, &res.window_costs);
+        let fsz = f.as_ref().map_or(0, |x| x.data.len() + size_of::<Fold>());
+        let rsz: usize = r.iter().map(|x| x.key.len() + x.body.len() + 32).sum();
+        let vsz =
+            size_of_val(&*key.1) + size_of_val(&**pr) + size_of_val(&**wc) + size_of_val(&**r);
+        let size = 512 + fsz + (key.2).0.len() + rsz + vsz;
         if size > (self.capacity / 4).min(8 << 20) {
             return;
         }
-        let value = Arc::new(Value {
-            fold: result.fold.clone(),
-            rows: result.rows.clone(),
-            proofs: result.proofs.clone(),
-            costs: result.window_costs.clone(),
-            matched: result.matched,
-            charge: result.charge,
-            size,
-        });
+        let p = (f.clone(), r.clone(), pr.clone(), wc.clone());
+        let val = Arc::new(Value(p, res.matched, res.charge, size));
         let mut e = self.entries.lock();
-        // Physical purge revokes the snapshots before clearing this cache.
         if !views.iter().all(|v| v.valid()) || e.items.contains_key(&key) {
             return;
         }
-        while e.bytes.saturating_add(size) > self.capacity {
-            let Some(front) = e.fifo.pop_front() else {
-                break;
-            };
-            if let Some(old) = e.items.remove(&front) {
-                e.bytes = e.bytes.saturating_sub(old.size);
-            }
+        while e.bytes.saturating_add(size) > self.capacity
+            && let Some(front) = e.fifo.pop_front()
+        {
+            let d = e.items.remove(&front).map_or(0, |o| o.3);
+            e.bytes = e.bytes.saturating_sub(d);
         }
         let key = Arc::new(key);
         e.bytes = e.bytes.saturating_add(size);
         e.fifo.push_back(key.clone());
-        e.items.insert(key, value);
+        e.items.insert(key, val);
     }
 }
 
@@ -251,16 +187,12 @@ mod tests {
         let l2 = test_lease(&tmp, t2, 0);
 
         let cache = WindowCache::new(4096);
-        let make_key = |tenant: TenantId, shard: u32, tag: u8| Key {
-            tenant,
-            epoch: 1,
-            policy: 1,
-            dictionary: 1,
-            slices: vec![(shard, 1, 1, 1)],
-            plan: vec![tag].into_boxed_slice(),
-            version: 1,
-            bytes: 1024,
-            series: 10,
+        let make_key = |tenant: TenantId, shard: u32, tag: u8| {
+            Key(
+                (tenant, 1, 1, 1),
+                vec![(shard, 1, 1, 1)],
+                (vec![tag].into_boxed_slice(), 1, 1024, 10),
+            )
         };
         let sample_res = ScanResult {
             matched: 3,

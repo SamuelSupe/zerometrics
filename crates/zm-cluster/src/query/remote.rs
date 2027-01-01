@@ -1,88 +1,65 @@
-//! Pure-Rust Remote Read using the exact same selector, snapshot, and error checks as PromQL.
+//! Pure-Rust Remote Read sharing PromQL's selector, snapshot, and error checks.
 use super::*;
-use crate::storage::object::ColdFailure;
+use crate::{cluster::select::Reader, storage::object::ColdFailure};
 use anyhow::bail;
 use bytes::Bytes;
-use zm_promql::{RemoteReadStatus, execute_remote_read};
+use snap::raw::{Decoder, Encoder, decompress_len};
+use tokio::time::Instant;
+use zm_promql::{RemoteReadStatus as S, execute_remote_read};
 
 pub struct Encoded {
     pub chunks: bool,
     pub frames: Vec<Bytes>,
     pub bytes: usize,
 }
-
 #[derive(Debug, thiserror::Error)]
 #[error("invalid Remote Read request or unsupported response type")]
 pub struct Invalid;
-
 pub enum Input {
     Local(Snapshot),
     Cluster(Arc<crate::cluster::Gateway>),
 }
-
 pub fn read(
     input: Input,
     body: &[u8],
-    until: tokio::time::Instant,
+    until: Instant,
     cancel: Arc<AtomicBool>,
     profile: Arc<Profile>,
 ) -> Result<Encoded> {
-    let source = match input {
-        Input::Local(s) => Source::Local(s),
-        Input::Cluster(g) => Source::Cluster(Box::new(crate::cluster::select::Reader::new(
-            g,
-            until,
-            crate::storage::now_ms(),
-            false,
-            cancel.clone(),
-        ))),
+    let (now, c) = (crate::storage::now_ms(), cancel.clone());
+    let src = match input {
+        Input::Local(s) => Source::Local(morsel::LocalCatalogView(s)),
+        Input::Cluster(g) => Source::Cluster(Box::new(Reader::new(g, until, now, false, c))),
     };
-    let ctx = Context::new(source, until.into_std(), cancel, profile);
-    let cfg = ctx.snapshot.config();
-    let size = snap::raw::decompress_len(body).map_err(|_| Invalid)?;
-    let budget = cfg.query_memory_mib << 20;
-    ensure!(
-        size <= budget.min(cfg.max_request_mib << 20).min(32 << 20),
-        ColdFailure::Quota
-    );
-    let request = snap::raw::Decoder::new()
-        .decompress_vec(body)
-        .map_err(|_| Invalid)?;
-    let q = &cfg.quotas;
-    let output_limit = budget.saturating_sub(size);
+    let ctx = Context::new(src, until.into_std(), cancel, profile);
+    let cfg = ctx.snapshot.meta().0;
+    let size = decompress_len(body).map_err(|_| Invalid)?;
+    let (budget, q) = (cfg.query_memory_mib << 20, &cfg.quotas);
+    let cap = budget.min(cfg.max_request_mib << 20).min(32 << 20);
+    ensure!(size <= cap, ColdFailure::Quota);
+    let req = Decoder::new().decompress_vec(body).map_err(|_| Invalid)?;
     ctx.check()?;
-
-    let status = execute_remote_read(
-        &ctx,
-        &request,
-        q.query_max_range_ms.unwrap_or(u64::MAX),
-        q.query_max_points.unwrap_or(u64::MAX),
-        cfg.query_max_series as u64,
-        output_limit,
-    );
-    ctx.check_result()?;
-    ctx.check()?;
-
-    let (chunks, frames, len) = match status {
-        RemoteReadStatus::Samples(raw) => {
-            let encoded = snap::raw::Encoder::new().compress_vec(&raw)?;
-            let len = encoded.len();
-            (false, vec![encoded.into()], len)
+    let max = |v: Option<u64>| v.unwrap_or(u64::MAX);
+    let (mr, mp) = (max(q.query_max_range_ms), max(q.query_max_points));
+    let (ms, rem) = (cfg.query_max_series as u64, budget - size);
+    let status = execute_remote_read(&ctx, &req, mr, mp, ms, rem);
+    ctx.check_result().and_then(|()| ctx.check())?;
+    let (chunks, frames, bytes) = match status {
+        S::Samples(raw) => {
+            let b = Encoder::new().compress_vec(&raw)?;
+            let n = b.len();
+            (false, vec![b.into()], n)
         }
-        RemoteReadStatus::Streamed { frames, bytes } => (true, frames, bytes),
-        RemoteReadStatus::BadRequest => return Err(Invalid.into()),
-        RemoteReadStatus::Quota => return Err(ColdFailure::Quota.into()),
-        RemoteReadStatus::Unavailable => bail!("Remote Read selection unavailable"),
+        S::Streamed { frames, bytes } => (true, frames, bytes),
+        S::BadRequest => return Err(Invalid.into()),
+        S::Quota => return Err(ColdFailure::Quota.into()),
+        S::Unavailable => bail!("Remote Read selection unavailable"),
     };
-    ensure!(
-        len <= budget
-            && q.query_max_response_bytes
-                .is_none_or(|limit| len as u64 <= limit),
-        ColdFailure::Quota
-    );
+    let ok = bytes <= budget && bytes as u64 <= max(q.query_max_response_bytes);
+    ensure!(ok, ColdFailure::Quota);
     Ok(Encoded {
         chunks,
         frames,
-        bytes: len,
+        bytes,
     })
 }

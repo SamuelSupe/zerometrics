@@ -1,21 +1,17 @@
 //! Pure-Rust Prometheus 3.17.0 compatible query engine adapter.
-//! Zero CGO, zero Go runtime, zero intermediate matcher JSON roundtrips.
-use crate::{
-    catalog::Matcher,
-    model::Point,
-    storage::{Selected, Snapshot},
-};
-use anyhow::{Result, ensure};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
-    },
-    time::{Duration, Instant},
-};
+use crate::catalog::Matcher;
+use crate::cluster::select::Reader;
+use crate::model::Point;
+use crate::storage::{Selected, SelectionLimit, Snapshot};
+use anyhow::{Context as _, Result, ensure};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use zm_promql::{
-    CompiledSelector, CounterResetHint, EvalParams as Parameters, FPoint, FloatHistogram, HPoint,
-    Labels, Matcher as PromMatcher, Queryable, SelectedSeries,
+    BatchMatrix, BatchPlan, CatalogView, CompiledSelector as Sel, CounterResetHint as Hint,
+    EvalParams as Parameters, FPoint, FloatHistogram, HPoint, Labels, Matcher as PromMatcher,
+    MorselSource, Queryable, SelectedSeries,
 };
 
 mod batch;
@@ -29,6 +25,50 @@ pub mod remote;
 mod rollup_tests;
 pub use cache::RangeCache;
 
+type PrevHist = Option<(FloatHistogram, bool)>;
+type Points = (Vec<FPoint>, Vec<HPoint>);
+#[inline]
+pub(super) fn fpoint(ts: i64, bits: u64, st: i64) -> FPoint {
+    FPoint {
+        ts,
+        val: f64::from_bits(bits),
+        st,
+    }
+}
+#[inline]
+pub(super) fn split_pair(c: &[u8; 16]) -> (u64, u64) {
+    let (a, b) = (c[..8].try_into().unwrap(), c[8..].try_into().unwrap());
+    (u64::from_le_bytes(a), u64::from_le_bytes(b))
+}
+pub(super) fn detailed_bytes(pts: &[Point]) -> usize {
+    pts.iter().map(|p| 16 + p.detail.len()).sum()
+}
+pub(super) fn plain_fpoints(pts: &[[u64; 2]]) -> Vec<FPoint> {
+    pts.iter().map(|&[t, b]| fpoint(t as i64, b, 0)).collect()
+}
+fn hpoint(ts: i64, (hist, reset_from_prior): (FloatHistogram, bool), st: i64) -> HPoint {
+    HPoint {
+        ts,
+        hist,
+        st,
+        reset_from_prior,
+    }
+}
+fn opt_hist(b: Option<&[u8]>) -> Result<PrevHist> {
+    b.filter(|b| !b.is_empty())
+        .map(FloatHistogram::from_proto_bytes)
+        .transpose()
+}
+fn push_series(out: &mut Vec<SelectedSeries>, k: &[u8], pts: Points) -> Result<()> {
+    let (metric, (floats, histograms)) = (Labels::from_canonical_key(k)?, pts);
+    out.push(SelectedSeries {
+        metric,
+        floats,
+        histograms,
+    });
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Profile {
     pub selected_bytes: AtomicUsize,
@@ -36,7 +76,6 @@ pub struct Profile {
     pub selectors: AtomicUsize,
     pub cache_hit: AtomicBool,
 }
-
 #[derive(Clone)]
 pub struct Query {
     pub profile: Arc<Profile>,
@@ -45,78 +84,59 @@ pub struct Query {
     stats: String,
     pub timeout: Duration,
 }
-
 impl Query {
-    pub fn extent(&self) -> (u64, u64) {
-        let span = self.params.end_ms.abs_diff(self.params.start_ms);
-        let points = if self.params.step_ns > 0 {
-            (1u128 + u128::from(span) * 1_000_000 / (self.params.step_ns as u128))
-                .min(u128::from(u64::MAX)) as u64
-        } else {
-            1
-        };
-        (span, points)
-    }
-
-    pub fn instant(expr: &str, time: i64) -> Self {
+    fn new(expr: &str, params: Parameters, timeout: Duration, stats: &str) -> Self {
         Self {
             profile: Default::default(),
             expr: expr.to_owned(),
-            params: Parameters {
-                start_ms: time,
-                end_ms: time,
-                use_start: -1,
-                ..Default::default()
-            },
-            timeout: Duration::from_secs(120),
-            stats: String::new(),
+            params,
+            stats: stats.into(),
+            timeout,
         }
     }
-
+    pub fn extent(&self) -> (u64, u64) {
+        let p = &self.params;
+        let span = p.end_ms.abs_diff(p.start_ms);
+        let pts = if p.step_ns > 0 {
+            (1u128 + u128::from(span) * 1_000_000 / p.step_ns as u128).min(u64::MAX as u128) as u64
+        } else {
+            1
+        };
+        (span, pts)
+    }
+    pub fn instant(expr: &str, time: i64) -> Self {
+        let mut p = Parameters::default();
+        (p.start_ms, p.end_ms, p.use_start) = (time, time, -1);
+        Self::new(expr, p, Duration::from_secs(120), "")
+    }
     pub fn from_http(
         expr: &str,
-        options: &std::collections::BTreeMap<&str, &str>,
+        opts: &BTreeMap<&str, &str>,
         range: bool,
         now: i64,
         stats: &str,
     ) -> Result<Self> {
-        let params = Parameters::parse_http(options, range, now)?;
-        ensure!(params.timeout_ns > 0, "invalid query parameters");
-        let timeout = Duration::from_nanos(params.timeout_ns as u64);
-        Ok(Self {
-            profile: Default::default(),
-            expr: expr.to_owned(),
-            params,
-            timeout,
-            stats: stats.into(),
-        })
+        let p = Parameters::parse_http(opts, range, now)?;
+        ensure!(p.timeout_ns > 0, "invalid query parameters");
+        let dur = Duration::from_nanos(p.timeout_ns as u64);
+        Ok(Self::new(expr, p, dur, stats))
     }
 }
-
 enum Source {
-    Local(Snapshot),
-    Cluster(Box<crate::cluster::select::Reader>),
+    Local(morsel::LocalCatalogView),
+    Cluster(Box<Reader>),
 }
-
 impl Source {
-    fn config(&self) -> &crate::config::Config {
+    fn meta(&self) -> (&crate::config::Config, &crate::storage::Stats) {
         match self {
-            Self::Local(s) => s.config(),
-            Self::Cluster(r) => &r.gateway.config,
-        }
-    }
-    fn query_stats(&self) -> &crate::storage::Stats {
-        match self {
-            Self::Local(s) => s.query_stats(),
-            Self::Cluster(r) => &r.gateway.stats,
+            Self::Local(c) => (c.0.config(), c.0.query_stats()),
+            Self::Cluster(r) => (&r.gateway.config, &r.gateway.stats),
         }
     }
 }
-
 struct Context {
     profile: Arc<Profile>,
     snapshot: Source,
-    local_catalog: Option<morsel::LocalCatalogView>,
     until: Instant,
     cancelled: Arc<AtomicBool>,
     selections: AtomicUsize,
@@ -124,69 +144,44 @@ struct Context {
     plain_series: AtomicUsize,
     read_through: AtomicI64,
 }
-
 impl Drop for Context {
     fn drop(&mut self) {
-        if let Source::Local(s) = &self.snapshot {
-            s.query_stats().active_batch.fetch_sub(1, Relaxed);
+        if let Source::Local(c) = &self.snapshot {
+            c.0.query_stats().active_batch.fetch_sub(1, Relaxed);
         }
     }
 }
-
 impl Context {
-    fn new(
-        snapshot: Source,
-        until: Instant,
-        cancelled: Arc<AtomicBool>,
-        profile: Arc<Profile>,
-    ) -> Self {
-        let local_catalog = match &snapshot {
-            Source::Local(s) => {
-                s.query_stats().active_batch.fetch_add(1, Relaxed);
-                Some(morsel::LocalCatalogView::new(s.clone()))
-            }
-            Source::Cluster(_) => None,
-        };
+    fn new(src: Source, until: Instant, cancel: Arc<AtomicBool>, profile: Arc<Profile>) -> Self {
+        if let Source::Local(c) = &src {
+            c.0.query_stats().active_batch.fetch_add(1, Relaxed);
+        }
         Self {
             profile,
-            snapshot,
-            local_catalog,
+            snapshot: src,
             until,
-            cancelled,
-            selections: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-            plain_series: AtomicUsize::new(0),
+            cancelled: cancel,
+            selections: 0.into(),
+            bytes: 0.into(),
+            plain_series: 0.into(),
             read_through: AtomicI64::new(i64::MIN),
         }
     }
-
     fn check_result(&self) -> Result<()> {
         match &self.snapshot {
-            Source::Local(s) => s.cold.result(),
-            Source::Cluster(reader) => reader.check(),
+            Source::Local(c) => c.0.cold.result(),
+            Source::Cluster(r) => r.check(),
         }
     }
-
     fn check(&self) -> Result<()> {
         ensure!(!self.cancelled.load(Relaxed), "query canceled");
         ensure!(Instant::now() < self.until, "query timed out");
         Ok(())
     }
-
-    fn select_series(
-        &self,
-        lo: i64,
-        hi: i64,
-        selector: &CompiledSelector,
-    ) -> Result<Vec<SelectedSeries>> {
-        self.check()?;
-        self.selections.fetch_add(1, Relaxed);
-        self.profile.selectors.fetch_add(1, Relaxed);
+    pub(super) fn wait_test_query_gate(&self) -> Result<()> {
         #[cfg(feature = "fault-injection")]
-        if matches!(self.snapshot, Source::Local(_))
-            && let Some(path) = std::env::var_os("ZM_TEST_QUERY_GATE")
-        {
-            let gate = std::path::Path::new(&path);
+        if let Some(p) = std::env::var_os("ZM_TEST_QUERY_GATE") {
+            let gate = std::path::Path::new(&p);
             if gate.exists() {
                 std::fs::write(gate.with_extension("started"), [])?;
                 while gate.exists() {
@@ -196,498 +191,338 @@ impl Context {
                 self.check()?;
             }
         }
+        Ok(())
+    }
+    pub(super) fn load_rows(
+        &self,
+        snap: &Snapshot,
+        ids: &[u32],
+        (lo, hi, rem): (i64, i64, usize),
+    ) -> Result<(Vec<Selected>, Vec<Option<Point>>)> {
+        let rows = snap.query_rows(ids, lo, hi, rem, || self.check())?;
+        let mut hids = vec![];
+        ids.iter().zip(&rows).for_each(|(&i, r)| {
+            if r.histogram() {
+                hids.push(i)
+            }
+        });
+        let mut prev = vec![];
+        if !hids.is_empty() {
+            prev = snap.histogram_previous(&hids, lo)?;
+        }
+        Ok((rows, prev))
+    }
+    pub(super) fn load_derived(
+        &self,
+        snap: &Snapshot,
+        (m, sel): (&[Matcher], &Sel),
+        (lo, hi, rem): (i64, i64, usize),
+    ) -> Result<(Vec<SelectedSeries>, usize)> {
+        let extra = snap.derived(m, lo, hi, rem, |i, v| sel.matches(i, v), || self.check())?;
+        let (mut out, mut charged) = (Vec::with_capacity(extra.len()), 0usize);
+        for (key, pts) in extra {
+            charged += 12 + key.len() + detailed_bytes(&pts);
+            push_series(&mut out, &key, decode_detailed_points(&pts, None)?)?;
+        }
+        Ok((out, charged))
+    }
+    fn select_series(&self, lo: i64, hi: i64, sel: &Sel) -> Result<Vec<SelectedSeries>> {
+        self.check()?;
+        self.selections.fetch_add(1, Relaxed);
+        self.profile.selectors.fetch_add(1, Relaxed);
         self.read_through.fetch_max(hi, Relaxed);
-        let snapshot = match &self.snapshot {
-            Source::Local(s) => s,
-            Source::Cluster(reader) => {
-                let remaining = (reader.gateway.config.query_memory_mib << 20)
-                    .saturating_sub(self.bytes.load(Relaxed));
-                let req = serde_json::to_vec(&selector.matchers)?;
-                let (data, charge) = distributed::select(reader, &req, lo, hi, remaining)?;
-                let body = data
-                    .get(1..)
-                    .ok_or_else(|| anyhow::anyhow!("empty distributed selection"))?;
-                let series = decode_bridge_series(body)?;
-                self.profile
-                    .selected_series
-                    .fetch_add(series.len(), Relaxed);
-                self.profile.selected_bytes.fetch_add(charge, Relaxed);
-                let before = self.bytes.fetch_add(charge, Relaxed);
-                ensure!(
-                    before + charge <= reader.gateway.config.query_memory_mib << 20,
-                    crate::storage::SelectionLimit::Memory
-                );
-                return Ok(series);
+        let limit = self.snapshot.meta().0.query_memory_mib << 20;
+        let budget = limit.saturating_sub(self.bytes.load(Relaxed));
+        let (out, charged) = match &self.snapshot {
+            Source::Cluster(r) => {
+                let req = serde_json::to_vec(&sel.matchers)?;
+                let (data, charge) = distributed::select(r, &req, lo, hi, budget)?;
+                let body = data.get(1..).context("empty distributed selection")?;
+                (decode_bridge_series(body)?, charge)
+            }
+            Source::Local(cat) => {
+                self.wait_test_query_gate()?;
+                let (snap, m) = (&cat.0, to_catalog_matchers(&sel.matchers));
+                let lim = snap.config().query_max_series;
+                let ids = snap.try_matching(&m, lim, |i, v| sel.matches(i, v), || self.check())?;
+                let (mut charged, mut plain) = (5usize, true);
+                let mut out = Vec::with_capacity(ids.len().min(1024));
+                for batch in ids.chunks(1024) {
+                    self.check()?;
+                    let rem = budget.saturating_sub(charged);
+                    let (rows, pv) = self.load_rows(snap, batch, (lo, hi, rem))?;
+                    let mut prev = pv.into_iter();
+                    for (key, row) in snap.keys(batch).iter().zip(rows) {
+                        let prior = row.histogram().then(|| prev.next().flatten()).flatten();
+                        let (cost, pair) = match row {
+                            Selected::Plain(p) if !p.is_empty() => {
+                                (p.len() * 16, (plain_fpoints(&p), vec![]))
+                            }
+                            Selected::Detailed(p) if !p.is_empty() => {
+                                plain = false;
+                                (
+                                    detailed_bytes(&p),
+                                    decode_detailed_points(&p, prior.as_ref())?,
+                                )
+                            }
+                            _ => continue,
+                        };
+                        charged += 12 + key.len() + cost;
+                        ensure!(charged <= budget, "query selection exceeds memory limit");
+                        push_series(&mut out, key, pair)?;
+                    }
+                }
+                let rem = budget.saturating_sub(charged);
+                let (extra, eb) = self.load_derived(snap, (&m, sel), (lo, hi, rem))?;
+                ensure!(out.len() + extra.len() <= lim, "query exceeds series limit");
+                if plain && extra.is_empty() {
+                    self.plain_series.store(out.len(), Relaxed);
+                }
+                out.extend(extra);
+                (out, charged + eb)
             }
         };
-
-        let matchers: Vec<Matcher> = selector
-            .matchers
-            .iter()
-            .map(|m| Matcher {
-                name: m.name.clone(),
-                op: m.op,
-                value: m.value.clone(),
-            })
-            .collect();
-        let config = snapshot.config();
-        let ids = snapshot.try_matching(
-            &matchers,
-            config.query_max_series,
-            |i, v| selector.matches(i, v),
-            || self.check(),
-        )?;
-        let budget =
-            (config.query_memory_mib * 1024 * 1024).saturating_sub(self.bytes.load(Relaxed));
-        let mut charged = 5usize;
-        let mut out = Vec::with_capacity(ids.len().min(1024));
-        let mut plain = true;
-
-        for batch in ids.chunks(1024) {
-            self.check()?;
-            let rows =
-                snapshot.query_rows(batch, lo, hi, budget.saturating_sub(charged), || {
-                    self.check()
-                })?;
-            let hist_ids: Vec<_> = batch
-                .iter()
-                .zip(&rows)
-                .filter_map(|(&id, row)| row.histogram().then_some(id))
-                .collect();
-            let mut previous = snapshot.histogram_previous(&hist_ids, lo)?.into_iter();
-            let keys = snapshot.keys(batch);
-            for (key, row) in keys.iter().zip(rows) {
-                let prior = if row.histogram() {
-                    previous.next().flatten()
-                } else {
-                    None
-                };
-                match row {
-                    Selected::Plain(points) if !points.is_empty() => {
-                        charged += 12 + key.len() + points.len() * 16;
-                        ensure!(charged <= budget, "query selection exceeds memory limit");
-                        let metric = Labels::from_canonical_key(key)?;
-                        let floats = points
-                            .into_iter()
-                            .map(|[ts, bits]| FPoint {
-                                ts: ts as i64,
-                                val: f64::from_bits(bits),
-                                st: 0,
-                            })
-                            .collect();
-                        out.push(SelectedSeries {
-                            metric,
-                            floats,
-                            histograms: Vec::new(),
-                        });
-                    }
-                    Selected::Detailed(points) if !points.is_empty() => {
-                        plain = false;
-                        charged += 12
-                            + key.len()
-                            + points.iter().map(|p| 16 + p.detail.len()).sum::<usize>();
-                        ensure!(charged <= budget, "query selection exceeds memory limit");
-                        let metric = Labels::from_canonical_key(key)?;
-                        out.push(detailed_to_series(metric, &points, prior.as_ref())?);
-                    }
-                    _ => continue,
-                }
-            }
-        }
-        let extra = snapshot.derived(
-            &matchers,
-            lo,
-            hi,
-            budget.saturating_sub(charged),
-            |i, v| selector.matches(i, v),
-            || self.check(),
-        )?;
-        ensure!(
-            out.len() + extra.len() <= config.query_max_series,
-            "query exceeds series limit"
-        );
-        if plain && extra.is_empty() {
-            self.plain_series.store(out.len(), Relaxed);
-        }
-        for (key, points) in extra {
-            charged += 12 + key.len() + points.iter().map(|p| 16 + p.detail.len()).sum::<usize>();
-            let metric = Labels::from_canonical_key(&key)?;
-            out.push(detailed_to_series(metric, &points, None)?);
-        }
         self.profile.selected_series.fetch_add(out.len(), Relaxed);
         self.profile.selected_bytes.fetch_add(charged, Relaxed);
-        ensure!(
-            self.bytes.fetch_add(charged, Relaxed) + charged
-                <= config.query_memory_mib * 1024 * 1024,
-            "query selection exceeds memory limit"
-        );
+        let after = self.bytes.fetch_add(charged, Relaxed) + charged;
+        ensure!(after <= limit, SelectionLimit::Memory);
         Ok(out)
     }
 }
-
+pub(super) fn to_catalog_matchers(src: &[PromMatcher]) -> Vec<Matcher> {
+    src.iter()
+        .map(|m| Matcher {
+            name: m.name.clone(),
+            op: m.op,
+            value: m.value.clone(),
+        })
+        .collect()
+}
 impl Queryable for Context {
-    fn select(
-        &self,
-        lo_ms: i64,
-        hi_ms: i64,
-        selector: &CompiledSelector,
-    ) -> Result<Vec<SelectedSeries>> {
-        self.select_series(lo_ms, hi_ms, selector)
+    fn select(&self, lo: i64, hi: i64, sel: &Sel) -> Result<Vec<SelectedSeries>> {
+        self.select_series(lo, hi, sel)
     }
-
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
-
     fn open_morsel_source(
         &self,
-        selector: &CompiledSelector,
-        _lo_ms: i64,
-        hi_ms: i64,
-    ) -> Option<Result<Box<dyn zm_promql::MorselSource + '_>>> {
-        let Source::Local(snapshot) = &self.snapshot else {
+        s: &Sel,
+        _: i64,
+        hi: i64,
+    ) -> Option<Result<Box<dyn MorselSource + '_>>> {
+        let Source::Local(c) = &self.snapshot else {
             return None;
         };
-        let catalog = self.local_catalog.as_ref()?;
-        Some(
-            morsel::LocalMorselSource::open(self, snapshot, catalog, selector, hi_ms)
-                .map(|src| Box::new(src) as Box<dyn zm_promql::MorselSource + '_>),
-        )
+        Some(morsel::LocalMorselSource::open(self, c, s, hi).map(|m| Box::new(m) as _))
     }
-
-    fn catalog_view(&self) -> Option<&dyn zm_promql::CatalogView> {
-        self.local_catalog
-            .as_ref()
-            .map(|c| c as &dyn zm_promql::CatalogView)
+    fn catalog_view(&self) -> Option<&dyn CatalogView> {
+        match &self.snapshot {
+            Source::Local(cat) => Some(cat),
+            _ => None,
+        }
     }
-
-    fn record_columnar_scan(
-        &self,
-        series_count: usize,
-        read_through_ms: i64,
-        used_spans: bool,
-        fell_back: bool,
-    ) {
+    fn record_columnar_scan(&self, n: usize, hi: i64, spans: bool, fb: bool) {
+        let (cfg, st) = self.snapshot.meta();
+        let on = cfg.batch_queries;
         self.selections.fetch_add(1, Relaxed);
         self.profile.selectors.fetch_add(1, Relaxed);
-        self.profile
-            .selected_series
-            .fetch_add(series_count, Relaxed);
-        self.read_through.fetch_max(read_through_ms, Relaxed);
-        let batch_enabled = self.snapshot.config().batch_queries;
-        if used_spans && batch_enabled {
-            self.plain_series.fetch_add(series_count, Relaxed);
-            self.snapshot
-                .query_stats()
-                .batch_queries
-                .fetch_add(1, Relaxed);
-        } else if !fell_back {
-            self.plain_series.fetch_add(series_count, Relaxed);
-        }
-        if fell_back && batch_enabled {
-            self.snapshot
-                .query_stats()
-                .batch_fallbacks
-                .fetch_add(1, Relaxed);
-        }
+        self.profile.selected_series.fetch_add(n, Relaxed);
+        self.read_through.fetch_max(hi, Relaxed);
+        let add = if (spans && on) || !fb { n } else { 0 };
+        self.plain_series.fetch_add(add, Relaxed);
+        st.batch_queries.fetch_add(u64::from(spans && on), Relaxed);
+        st.batch_fallbacks.fetch_add(u64::from(fb && on), Relaxed);
     }
-
     fn active_concurrency(&self) -> usize {
-        self.snapshot
-            .query_stats()
-            .active_batch
-            .load(Relaxed)
-            .max(1)
+        self.snapshot.meta().1.active_batch.load(Relaxed).max(1)
     }
-
-    fn try_cluster_window_json(
-        &self,
-        plan: &zm_promql::BatchPlan,
-        selector: &CompiledSelector,
-    ) -> Option<Result<Vec<u8>>> {
-        self.try_cluster_window_json(plan, selector)
+    fn try_cluster_window_json(&self, p: &BatchPlan, _: &Sel) -> Option<Result<Vec<u8>>> {
+        self.try_cluster_window_json(p)
     }
-
-    fn try_cluster_window(
-        &self,
-        plan: &zm_promql::BatchPlan,
-        selector: &CompiledSelector,
-    ) -> Option<Result<zm_promql::BatchMatrix>> {
-        self.try_cluster_window(plan, selector)
+    fn try_cluster_window(&self, p: &BatchPlan, _: &Sel) -> Option<Result<BatchMatrix>> {
+        self.try_cluster_window(p)
     }
 }
-
-fn detailed_to_series(
-    metric: Labels,
-    points: &[Point],
-    prior: Option<&Point>,
-) -> Result<SelectedSeries> {
-    let mut floats = Vec::new();
-    let mut histograms = Vec::new();
-    let mut prev_hist: Option<(FloatHistogram, bool)> = prior
-        .and_then(|p| p.as_ref().histogram())
-        .filter(|b| !b.is_empty())
-        .map(FloatHistogram::from_proto_bytes)
-        .transpose()?;
-    let mut last_hist_idx: isize = -1;
-
-    for (idx, p) in points.iter().enumerate() {
+fn decode_hist_step(
+    hb: &[u8],
+    idx: isize,
+    last: &mut isize,
+    prev: &mut PrevHist,
+) -> Result<(FloatHistogram, bool)> {
+    let (mut h, is_f) = FloatHistogram::from_proto_bytes(hb)?;
+    let (mut reset, g) = (false, Hint::GaugeType);
+    if h.counter_reset_hint != g {
+        let explicit = h.counter_reset_hint == Hint::CounterReset;
+        h.counter_reset_hint = Hint::Unknown;
+        if idx == *last + 1
+            && let Some((ph, pf)) = prev.as_ref()
+        {
+            let cont = ph.counter_reset_hint != g && *pf == is_f && !ph.is_stale() && !h.is_stale();
+            if cont && !explicit && !h.detect_reset(ph) {
+                h.counter_reset_hint = Hint::NotCounterReset;
+            } else if cont {
+                reset = true;
+            }
+        }
+    }
+    (*prev, *last) = (Some((h.clone(), is_f)), idx);
+    Ok((h, reset))
+}
+pub(super) fn decode_detailed_points(pts: &[Point], prior: Option<&Point>) -> Result<Points> {
+    let (mut floats, mut hists, mut last) = (vec![], vec![], -1isize);
+    let mut prev = opt_hist(prior.and_then(|p| p.as_ref().histogram()))?;
+    for (idx, p) in pts.iter().enumerate() {
         let s = p.as_ref();
         let st = (s.start_ns() / 1_000_000) as i64;
-        if let Some(hbytes) = s.histogram()
-            && !hbytes.is_empty()
-        {
-            let (mut h, is_float) = FloatHistogram::from_proto_bytes(hbytes)?;
-            let mut reset_from_prior = false;
-            // Preserve Prometheus continuous counter non-reset hint semantics.
-            if h.counter_reset_hint != CounterResetHint::GaugeType {
-                let continuous = idx as isize == last_hist_idx + 1
-                    && prev_hist.as_ref().is_some_and(|(ph, pf)| {
-                        ph.counter_reset_hint != CounterResetHint::GaugeType
-                            && *pf == is_float
-                            && !ph.is_stale()
-                            && !h.is_stale()
-                    });
-                let explicit_reset = h.counter_reset_hint == CounterResetHint::CounterReset;
-                h.counter_reset_hint = CounterResetHint::Unknown;
-                if continuous && let Some((ph, _)) = &prev_hist {
-                    if !explicit_reset && !h.detect_reset(ph) {
-                        h.counter_reset_hint = CounterResetHint::NotCounterReset;
-                    } else {
-                        reset_from_prior = true;
-                    }
-                }
-            }
-            prev_hist = Some((h.clone(), is_float));
-            last_hist_idx = idx as isize;
-            histograms.push(HPoint {
-                ts: p.ts,
-                hist: h,
-                st,
-                reset_from_prior,
-            });
+        if let Some(hb) = s.histogram().filter(|b| !b.is_empty()) {
+            let h = decode_hist_step(hb, idx as isize, &mut last, &mut prev)?;
+            hists.push(hpoint(p.ts, h, st));
         } else {
-            floats.push(FPoint {
-                ts: p.ts,
-                val: f64::from_bits(p.bits),
-                st,
-            });
+            floats.push(fpoint(p.ts, p.bits, st));
         }
     }
-    Ok(SelectedSeries {
-        metric,
-        floats,
-        histograms,
+    Ok((floats, hists))
+}
+fn take<'a>(d: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (head, tail) = d.split_at_checked(n).context("truncated bridge slice")?;
+    *d = tail;
+    Ok(head)
+}
+fn take_u32(d: &mut &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(take(d, 4)?.try_into()?) as usize)
+}
+fn take_slice<'a>(d: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let n = take_u32(d)?;
+    take(d, n)
+}
+fn for_bridge_rows(
+    mut d: &[u8],
+    mut f: impl FnMut(&[u8], &[[u8; 16]], usize, &mut &[u8]) -> Result<bool>,
+) -> Result<bool> {
+    let count = take_u32(&mut d)?;
+    ensure!(count <= d.len() / 12, "truncated bridge row count");
+    for _ in 0..count {
+        let key = take_slice(&mut d)?;
+        let n = take_u32(&mut d)?.checked_mul(16).context("overflow")?;
+        let pts = take(&mut d, n)?.as_chunks::<16>().0;
+        if !f(key, pts, take_u32(&mut d)?, &mut d)? {
+            return Ok(false);
+        }
+    }
+    ensure!(d.is_empty(), "trailing bytes in bridge result");
+    Ok(true)
+}
+pub(crate) fn visit_plain_bridge_rows(
+    data: &[u8],
+    mut on_row: impl FnMut(&[u8], &[[u8; 16]]) -> Result<bool>,
+) -> Result<bool> {
+    for_bridge_rows(data, |key, pts, extra, _| {
+        ensure!(extra == 0, "unexpected detail in plain bridge floats");
+        on_row(key, pts)
     })
 }
-
-/// Decode the compact internal bridge wire format produced by cluster `distributed::select`.
-pub(crate) fn decode_bridge_series(mut data: &[u8]) -> Result<Vec<SelectedSeries>> {
-    let take_u32 = |d: &mut &[u8]| -> Result<usize> {
-        let head = d
-            .first_chunk::<4>()
-            .ok_or_else(|| anyhow::anyhow!("truncated bridge u32"))?;
-        *d = &d[4..];
-        Ok(u32::from_le_bytes(*head) as usize)
-    };
-    fn take_bytes<'a>(d: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-        ensure!(d.len() >= n, "truncated bridge slice");
-        let (head, tail) = d.split_at(n);
-        *d = tail;
-        Ok(head)
-    }
-    let count = take_u32(&mut data)?;
-    // Each series encodes at least klen(4) + n(4) + extra(4) = 12 bytes.
-    ensure!(count <= data.len() / 12, "truncated bridge series count");
-    let mut rows = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let klen = take_u32(&mut data)?;
-        let key = take_bytes(&mut data, klen)?;
-        let metric = Labels::from_canonical_key(key)?;
-        let n = take_u32(&mut data)?;
-        let pts_bytes = n
-            .checked_mul(16)
-            .ok_or_else(|| anyhow::anyhow!("bridge points length overflow"))?;
-        let raw_pts = take_bytes(&mut data, pts_bytes)?;
-        let extra = take_u32(&mut data)?;
+pub(crate) fn decode_bridge_series(data: &[u8]) -> Result<Vec<SelectedSeries>> {
+    let mut rows = Vec::new();
+    for_bridge_rows(data, |key, pts, extra, d| {
+        let (mut fl, mut hs) = (vec![], vec![]);
         if extra == 0 {
-            let mut floats = Vec::with_capacity(n);
-            for chunk in raw_pts.as_chunks::<16>().0 {
-                let ts = i64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                let bits = u64::from_le_bytes([
-                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
-                    chunk[15],
-                ]);
-                floats.push(FPoint {
-                    ts,
-                    val: f64::from_bits(bits),
-                    st: 0,
-                });
-            }
-            rows.push(SelectedSeries {
-                metric,
-                floats,
-                histograms: Vec::new(),
-            });
-            continue;
+            let fp = |c: &[u8; 16]| fpoint(split_pair(c).0 as i64, split_pair(c).1, 0);
+            fl.extend(pts.iter().map(fp));
+            return push_series(&mut rows, key, (fl, hs)).map(|()| true);
         }
-        let prior_len = take_u32(&mut data)?;
-        let prior_bytes = take_bytes(&mut data, prior_len)?;
-        // Each extra entry encodes at least idx(4) + start(8) + hlen(4) = 16 bytes.
-        ensure!(extra <= data.len() / 16, "truncated bridge extra entries");
-        let mut prev_hist: Option<(FloatHistogram, bool)> = (!prior_bytes.is_empty())
-            .then(|| FloatHistogram::from_proto_bytes(prior_bytes))
-            .transpose()?;
-        let mut starts = vec![0i64; n];
-        let mut hists: Vec<Option<(FloatHistogram, bool)>> = vec![None; n];
-        let mut last_idx: isize = -1;
+        let pb = take_slice(d)?;
+        ensure!(extra <= d.len() / 16, "truncated bridge extra entries");
+        let (mut prev, mut last) = (opt_hist(Some(pb))?, -1isize);
+        let (mut starts, mut hists) = (vec![0i64; pts.len()], vec![None; pts.len()]);
         for _ in 0..extra {
-            let idx = take_u32(&mut data)?;
-            let start_bytes = take_bytes(&mut data, 8)?;
-            let st = i64::from_le_bytes(start_bytes.try_into()?);
-            if idx < n {
+            let idx = take_u32(d)?;
+            let st = i64::from_le_bytes(take(d, 8)?.try_into()?);
+            let hb = take_slice(d)?;
+            if idx < pts.len() {
                 starts[idx] = st;
-            }
-            let hlen = take_u32(&mut data)?;
-            let hbytes = take_bytes(&mut data, hlen)?;
-            if !hbytes.is_empty() && idx < n {
-                let (mut h, is_float) = FloatHistogram::from_proto_bytes(hbytes)?;
-                let mut reset_from_prior = false;
-                if h.counter_reset_hint != CounterResetHint::GaugeType {
-                    let continuous = idx as isize == last_idx + 1
-                        && prev_hist.as_ref().is_some_and(|(ph, pf)| {
-                            ph.counter_reset_hint != CounterResetHint::GaugeType
-                                && *pf == is_float
-                                && !ph.is_stale()
-                                && !h.is_stale()
-                        });
-                    let explicit_reset = h.counter_reset_hint == CounterResetHint::CounterReset;
-                    h.counter_reset_hint = CounterResetHint::Unknown;
-                    if continuous && let Some((ph, _)) = &prev_hist {
-                        if !explicit_reset && !h.detect_reset(ph) {
-                            h.counter_reset_hint = CounterResetHint::NotCounterReset;
-                        } else {
-                            reset_from_prior = true;
-                        }
-                    }
+                if !hb.is_empty() {
+                    hists[idx] = Some(decode_hist_step(hb, idx as isize, &mut last, &mut prev)?);
                 }
-                prev_hist = Some((h.clone(), is_float));
-                last_idx = idx as isize;
-                hists[idx] = Some((h, reset_from_prior));
             }
         }
-        let mut floats = Vec::new();
-        let mut histograms = Vec::new();
-        for (i, chunk) in raw_pts.as_chunks::<16>().0.iter().enumerate() {
-            let ts = i64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            let bits = u64::from_le_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
-                chunk[15],
-            ]);
-            if let Some((h, reset_from_prior)) = hists[i].take() {
-                histograms.push(HPoint {
-                    ts,
-                    hist: h,
-                    st: starts[i],
-                    reset_from_prior,
-                });
-            } else {
-                floats.push(FPoint {
-                    ts,
-                    val: f64::from_bits(bits),
-                    st: starts[i],
-                });
+        for (i, c) in pts.iter().enumerate() {
+            let (ts, bits) = split_pair(c);
+            match hists[i].take() {
+                Some(h) => hs.push(hpoint(ts as i64, h, starts[i])),
+                None => fl.push(fpoint(ts as i64, bits, starts[i])),
             }
         }
-        rows.push(SelectedSeries {
-            metric,
-            floats,
-            histograms,
-        });
-    }
-    ensure!(data.is_empty(), "trailing data in query result");
+        push_series(&mut rows, key, (fl, hs)).map(|()| true)
+    })?;
     Ok(rows)
 }
-
-fn append_key(data: &mut Vec<u8>, key: &[u8]) {
-    data.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    data.extend_from_slice(key);
+fn put_u32(d: &mut Vec<u8>, v: usize) {
+    d.extend_from_slice(&(v as u32).to_le_bytes());
 }
-
-fn append_pairs(data: &mut Vec<u8>, key: &[u8], pairs: &[[u64; 2]]) {
-    data.reserve(12 + key.len() + pairs.len() * 16);
-    append_key(data, key);
-    pairs_body(data, pairs)
+fn put_u64(d: &mut Vec<u8>, v: u64) {
+    d.extend_from_slice(&v.to_le_bytes());
 }
-
-pub(crate) fn pairs_body(data: &mut Vec<u8>, pairs: &[[u64; 2]]) {
-    data.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
-    pair_values(data, pairs);
-    data.extend_from_slice(&0u32.to_le_bytes());
+fn append_key(d: &mut Vec<u8>, key: &[u8]) {
+    put_u32(d, key.len());
+    d.extend_from_slice(key);
 }
-
+fn append_pairs(d: &mut Vec<u8>, key: &[u8], pairs: &[[u64; 2]]) {
+    d.reserve(12 + key.len() + pairs.len() * 16);
+    append_key(d, key);
+    pairs_body(d, pairs);
+}
+pub(crate) fn pairs_body(d: &mut Vec<u8>, pairs: &[[u64; 2]]) {
+    put_u32(d, pairs.len());
+    pair_values(d, pairs);
+    put_u32(d, 0);
+}
 #[cfg(target_endian = "little")]
 fn pair_bytes(pairs: &[[u64; 2]]) -> &[u8] {
     // SAFETY: two contiguous u64s have no padding and are initialized in LE order.
     unsafe { std::slice::from_raw_parts(pairs.as_ptr().cast(), std::mem::size_of_val(pairs)) }
 }
-
-fn pair_values(data: &mut Vec<u8>, pairs: &[[u64; 2]]) {
+fn pair_values(d: &mut Vec<u8>, pairs: &[[u64; 2]]) {
     #[cfg(target_endian = "little")]
-    data.extend_from_slice(pair_bytes(pairs));
+    d.extend_from_slice(pair_bytes(pairs));
     #[cfg(target_endian = "big")]
-    for word in pairs.as_flattened() {
-        data.extend_from_slice(&word.to_le_bytes());
+    for &w in pairs.as_flattened() {
+        put_u64(d, w);
     }
 }
-
-pub(crate) fn row_body(data: &mut Vec<u8>, points: &[Point], prior: Option<&Point>) {
-    data.extend_from_slice(&(points.len() as u32).to_le_bytes());
-    let mut n = 0u32;
+pub(crate) fn row_body(d: &mut Vec<u8>, points: &[Point], prior: Option<&Point>) {
+    put_u32(d, points.len());
+    let mut n = 0;
     for p in points {
-        data.extend_from_slice(&p.ts.to_le_bytes());
-        data.extend_from_slice(&p.bits.to_le_bytes());
-        n += u32::from(!p.detail.is_empty());
+        put_u64(d, p.ts as u64);
+        put_u64(d, p.bits);
+        n += usize::from(!p.detail.is_empty());
     }
-    data.extend_from_slice(&n.to_le_bytes());
-    if n > 0 {
-        let before = prior
-            .and_then(|p| p.as_ref().histogram())
-            .unwrap_or_default();
-        data.extend_from_slice(&(before.len() as u32).to_le_bytes());
-        data.extend_from_slice(before);
-        for (i, p) in points
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.detail.is_empty())
-        {
-            let sample = p.as_ref();
-            let hist = sample.histogram().unwrap_or_default();
-            data.extend_from_slice(&(i as u32).to_le_bytes());
-            data.extend_from_slice(&(sample.start_ns() / 1_000_000).to_le_bytes());
-            data.extend_from_slice(&(hist.len() as u32).to_le_bytes());
-            data.extend_from_slice(hist);
+    put_u32(d, n);
+    if n == 0 {
+        return;
+    }
+    let ph = prior.and_then(|p| p.as_ref().histogram());
+    append_key(d, ph.unwrap_or_default());
+    for (i, p) in points.iter().enumerate() {
+        if !p.detail.is_empty() {
+            let s = p.as_ref();
+            put_u32(d, i);
+            put_u64(d, s.start_ns() / 1_000_000);
+            append_key(d, s.histogram().unwrap_or_default());
         }
     }
 }
-
 pub fn validate_expr(expr: &str) -> Result<()> {
     zm_promql::validate_expr(expr)
 }
-
-/// Pure-Rust RE2-compatible compiled selector (zero CGO, safe for both `zm-storage` and `zm-select`).
 pub struct Selector {
     pub matchers: Vec<Matcher>,
-    compiled: CompiledSelector,
+    compiled: Sel,
 }
-
 impl Selector {
     pub(crate) fn remote(matchers: Vec<Matcher>) -> Result<Self> {
-        let prom_matchers: Vec<PromMatcher> = matchers
+        let pm = matchers
             .iter()
             .map(|m| PromMatcher {
                 name: m.name.clone(),
@@ -695,87 +530,53 @@ impl Selector {
                 value: m.value.clone(),
             })
             .collect();
-        let compiled = CompiledSelector::from_matchers(prom_matchers)?;
+        let compiled = Sel::from_matchers(pm)?;
         Ok(Self { matchers, compiled })
     }
-
     pub fn matches(&self, i: usize, v: &str) -> bool {
         self.compiled.matches(i, v)
     }
 }
-
 pub fn parse_selector(expr: &str) -> Result<Vec<Matcher>> {
     Ok(compile_selector(expr)?.matchers)
 }
-
 pub fn compile_selector(expr: &str) -> Result<Selector> {
     let compiled = zm_promql::parse_metric_selector(expr)?;
-    let matchers = compiled
-        .matchers
-        .iter()
-        .map(|m| Matcher {
-            name: m.name.clone(),
-            op: m.op,
-            value: m.value.clone(),
-        })
-        .collect();
+    let matchers = to_catalog_matchers(&compiled.matchers);
     Ok(Selector { matchers, compiled })
 }
-
-pub fn evaluate(
-    snapshot: Snapshot,
-    q: Query,
-    cancelled: Arc<AtomicBool>,
-) -> Result<(u16, Vec<u8>)> {
-    execute(snapshot, q, cancelled).map(|r| (r.status, r.body))
+pub fn evaluate(s: Snapshot, q: Query, c: Arc<AtomicBool>) -> Result<(u16, Vec<u8>)> {
+    execute(s, q, c).map(|r| (r.status, r.body))
 }
-
 pub struct Evaluation {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
     pub(crate) through: i64,
     pub(crate) scan: Option<cache::Scan>,
 }
-
-fn execute(snapshot: Snapshot, q: Query, cancelled: Arc<AtomicBool>) -> Result<Evaluation> {
-    run(Source::Local(snapshot), q, cancelled)
+fn execute(s: Snapshot, q: Query, c: Arc<AtomicBool>) -> Result<Evaluation> {
+    run(Source::Local(morsel::LocalCatalogView(s)), q, c)
 }
-
-pub(crate) fn distributed_execute(
-    reader: crate::cluster::select::Reader,
-    q: Query,
-    cancelled: Arc<AtomicBool>,
-) -> Result<Evaluation> {
-    run(Source::Cluster(Box::new(reader)), q, cancelled)
+pub(crate) fn distributed_execute(r: Reader, q: Query, c: Arc<AtomicBool>) -> Result<Evaluation> {
+    run(Source::Cluster(Box::new(r)), q, c)
 }
-
-fn run(snapshot: Source, q: Query, cancelled: Arc<AtomicBool>) -> Result<Evaluation> {
-    let mut params = q.params;
-    ensure!(
-        params.start_ms <= params.end_ms && params.step_ns >= 0,
-        "invalid query range"
-    );
+fn run(src: Source, q: Query, cancel: Arc<AtomicBool>) -> Result<Evaluation> {
+    let mut p = q.params;
+    let ok = p.start_ms <= p.end_ms && p.step_ns >= 0;
+    ensure!(ok, "invalid query range");
     let timeout = q.timeout.min(Duration::from_secs(120));
-    params.timeout_ns = timeout.as_nanos() as i64;
-    let ctx = Context::new(
-        snapshot,
-        Instant::now() + timeout,
-        cancelled,
-        q.profile.clone(),
-    );
-    let eval_out = zm_promql::evaluate_http(&ctx, &q.expr, &params, &q.stats);
+    p.timeout_ns = timeout.as_nanos() as i64;
+    let ctx = Context::new(src, Instant::now() + timeout, cancel, q.profile.clone());
+    let out = zm_promql::evaluate_http(&ctx, &q.expr, &p, &q.stats);
     ctx.check_result()?;
-    let series = ctx.plain_series.load(Relaxed);
-    let scan = (eval_out.slide_limit > 0 && series > 0 && ctx.selections.load(Relaxed) == 1)
-        .then_some(cache::Scan {
-            bytes: ctx.bytes.load(Relaxed),
-            series,
-            sample_limit: eval_out.slide_limit,
-        });
+    let (series, sample_limit) = (ctx.plain_series.load(Relaxed), out.slide_limit);
+    let ok = sample_limit > 0 && series > 0 && ctx.selections.load(Relaxed) == 1;
+    let scan = ok.then_some(cache::Scan(ctx.bytes.load(Relaxed), series, sample_limit));
+    let (status, body, through) = (out.status, out.body, ctx.read_through.load(Relaxed));
     Ok(Evaluation {
-        status: eval_out.status,
-        body: eval_out.body,
-        through: ctx.read_through.load(Relaxed),
+        status,
+        body,
+        through,
         scan,
     })
 }
@@ -1463,5 +1264,378 @@ mod tests {
                 "0-ULP mismatch on `{expr}`"
             );
         }
+    }
+
+    #[test]
+    fn prop_b1_p1_predict_linear_offset_spans_matches_detailed() {
+        use zm_core::prop::{check, shrink_f64, shrink_i64, shrink_u64, shrink_vec};
+        #[derive(Clone, Debug)]
+        struct Case {
+            samples: Vec<(i64, f64)>,
+            window_s: i64,
+            offset_s: i64,
+            horizon: f64,
+            adj_start_s: i64,
+            step_s: i64,
+            steps: usize,
+        }
+        const BASE_S: i64 = 1_704_067_200;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make = |r: &mut zm_core::prop::Rng| {
+            let n = r.range_u64(10, 28) as usize;
+            let regular = r.bool();
+            let stride = *r.choose(&[10i64, 15, 20]);
+            let slope = (r.range_i64(-200, 200) as f64) * 0.125 + if r.bool() { 1.5 } else { -1.5 };
+            let intercept = r.range_i64(-500, 500) as f64;
+            let noisy = r.bool();
+            let mut t = BASE_S;
+            let mut samples = Vec::with_capacity(n);
+            for i in 0..n {
+                if i > 0 {
+                    t += if regular { stride } else { r.range_i64(5, 20) };
+                }
+                let noise = if noisy {
+                    (r.range_i64(-40, 40) as f64) * 0.125
+                } else {
+                    0.0
+                };
+                samples.push((t, intercept + slope * (t - BASE_S) as f64 + noise));
+            }
+            let offset_s = match r.next_usize(6) {
+                0 => 30,
+                1 => 120,
+                2 => -15,
+                3 => 60,
+                4 => -30,
+                _ => r.range_i64(-60, 180),
+            };
+            let window_s = *r.choose(&[60i64, 120, 180, 300]);
+            let horizon = match r.next_usize(5) {
+                0 => 60.0,
+                1 => 300.0,
+                2 => -30.0,
+                3 => 0.0,
+                _ => (r.range_i64(-120, 480) as f64) * 0.5,
+            };
+            let t0 = samples[0].0;
+            let t1 = samples.last().unwrap().0;
+            let adj_start_s = r.range_i64(t0 + 25, (t1 - 10).max(t0 + 25));
+            let step_s = *r.choose(&[10i64, 15, 30]);
+            let steps = r.range_u64(2, 6) as usize;
+            Case {
+                samples,
+                window_s,
+                offset_s,
+                horizon,
+                adj_start_s,
+                step_s,
+                steps,
+            }
+        };
+        let shrink = |c: &Case| {
+            let mut out = Vec::new();
+            for s in shrink_u64(c.steps.saturating_sub(1) as u64) {
+                let mut n = c.clone();
+                n.steps = 1 + s as usize;
+                out.push(n);
+            }
+            for h in shrink_f64(c.horizon) {
+                let mut n = c.clone();
+                n.horizon = h;
+                out.push(n);
+            }
+            for o in shrink_i64(c.offset_s) {
+                let mut n = c.clone();
+                n.offset_s = o;
+                out.push(n);
+            }
+            for ss in shrink_vec(&c.samples, |&(t, v)| {
+                shrink_f64(v).into_iter().map(|nv| (t, nv)).collect()
+            }) {
+                if ss.len() >= 2 && ss.windows(2).all(|w| w[0].0 < w[1].0) {
+                    let mut n = c.clone();
+                    n.samples = ss;
+                    out.push(n);
+                }
+            }
+            out
+        };
+        check(
+            "b1_p1_predict_linear_offset",
+            12,
+            make,
+            shrink,
+            |c| -> Result<(), String> {
+                let dir_b = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let dir_r = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let db_b = Database::open(Config {
+                    data_dir: dir_b.path().into(),
+                    expected_series: 8,
+                    batch_queries: true,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+                let db_r = Database::open(Config {
+                    data_dir: dir_r.path().into(),
+                    expected_series: 8,
+                    batch_queries: false,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+                let max_s = c.samples.last().map_or(BASE_S, |s| s.0);
+                let now_ms = (max_s + 600) * 1000;
+                let make_batch = || {
+                    let mut b = Batch::default();
+                    let k = b.key(&mut [(NAME, "m"), ("job", "p1")]).unwrap();
+                    for &(ts_s, v) in &c.samples {
+                        b.push(k, SampleRef::float(ts_s * 1000, v)).unwrap();
+                    }
+                    b
+                };
+                rt.block_on(async {
+                    db_b.write_at(make_batch(), now_ms)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    db_r.write_at(make_batch(), now_ms)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<(), String>(())
+                })?;
+                let expr = if c.offset_s == 0 {
+                    format!("predict_linear(m[{}s], {})", c.window_s, c.horizon)
+                } else {
+                    format!(
+                        "predict_linear(m[{}s] offset {}s, {})",
+                        c.window_s, c.offset_s, c.horizon
+                    )
+                };
+                let start_s = c.adj_start_s + c.offset_s;
+                let end_s = start_s + (c.steps.saturating_sub(1) as i64) * c.step_s;
+                let (s_str, e_str, st_str) =
+                    (start_s.to_string(), end_s.to_string(), c.step_s.to_string());
+                let opts = [
+                    ("start", s_str.as_str()),
+                    ("end", e_str.as_str()),
+                    ("step", st_str.as_str()),
+                ]
+                .into();
+                let q_inst = Query::instant(&expr, start_s * 1000);
+                let q_rng =
+                    Query::from_http(&expr, &opts, true, now_ms, "").map_err(|e| e.to_string())?;
+                let has_pts = |adj_t: i64| {
+                    let lo = adj_t - c.window_s;
+                    c.samples
+                        .iter()
+                        .filter(|&&(t, _)| t > lo && t <= adj_t)
+                        .count()
+                        >= 2
+                };
+                for stage in ["head", "checkpointed"] {
+                    if stage == "checkpointed" {
+                        rt.block_on(async {
+                            db_b.checkpoint().await.map_err(|e| e.to_string())?;
+                            db_r.checkpoint().await.map_err(|e| e.to_string())?;
+                            Ok::<(), String>(())
+                        })?;
+                    }
+                    for (kind, q) in [("instant", q_inst.clone()), ("range", q_rng.clone())] {
+                        let sb_snap = db_b.snapshot();
+                        let before = sb_snap.query_stats().batch_queries.load(Relaxed);
+                        let (sb, bb) = evaluate(sb_snap, q.clone(), Arc::default())
+                            .map_err(|e| e.to_string())?;
+                        let after = db_b.snapshot().query_stats().batch_queries.load(Relaxed);
+                        let (sr, br) = evaluate(db_r.snapshot(), q, Arc::default())
+                            .map_err(|e| e.to_string())?;
+                        if after <= before {
+                            return Err(format!(
+                                "{stage}/{kind}: batch_queries did not increment ({before}->{after}) for `{expr}`"
+                            ));
+                        }
+                        if sb != 200 || sr != 200 {
+                            return Err(format!(
+                                "{stage}/{kind}: status batch={sb} raw={sr} for `{expr}`"
+                            ));
+                        }
+                        let vb: serde_json::Value =
+                            serde_json::from_slice(&bb).map_err(|e| e.to_string())?;
+                        let vr: serde_json::Value =
+                            serde_json::from_slice(&br).map_err(|e| e.to_string())?;
+                        if vb != vr {
+                            return Err(format!(
+                                "{stage}/{kind}: 0-ULP mismatch for `{expr}`:\n batch={vb}\n raw={vr}"
+                            ));
+                        }
+                        if kind == "instant"
+                            && has_pts(c.adj_start_s)
+                            && vb["data"]["result"].as_array().is_none_or(Vec::is_empty)
+                        {
+                            return Err(format!(
+                                "{stage}/instant: empty result despite >=2 points for `{expr}`"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_b3_p7_morsel_strict_query_memory_mib_under_parallel_load() {
+        use zm_core::prop::{check, shrink_u64};
+        #[derive(Clone, Debug)]
+        struct MemCase {
+            n_series: usize,
+            steps: usize,
+            n_samples: usize,
+            expr_idx: usize,
+            checkpoint: bool,
+        }
+        const EXPRS: [&str; 5] = [
+            "m",
+            "last_over_time(m[5m])",
+            "avg_over_time(m[5m])",
+            "rate(m[5m])",
+            "sum by (g) (m)",
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make = |r: &mut zm_core::prop::Rng| MemCase {
+            n_series: r.range_u64(2_200, 2_500) as usize,
+            steps: r.range_u64(110, 150) as usize,
+            n_samples: r.range_u64(3, 5) as usize,
+            expr_idx: r.next_usize(EXPRS.len()),
+            checkpoint: r.bool(),
+        };
+        let shrink = |c: &MemCase| {
+            let mut out = Vec::new();
+            for d in shrink_u64((c.n_series - 2_200) as u64) {
+                let mut n = c.clone();
+                n.n_series = 2_200 + d as usize;
+                out.push(n);
+            }
+            for d in shrink_u64((c.steps - 110) as u64) {
+                let mut n = c.clone();
+                n.steps = 110 + d as usize;
+                out.push(n);
+            }
+            for d in shrink_u64((c.n_samples - 3) as u64) {
+                let mut n = c.clone();
+                n.n_samples = 3 + d as usize;
+                out.push(n);
+            }
+            for e in shrink_u64(c.expr_idx as u64) {
+                let mut n = c.clone();
+                n.expr_idx = e as usize;
+                out.push(n);
+            }
+            if c.checkpoint {
+                let mut n = c.clone();
+                n.checkpoint = false;
+                out.push(n);
+            }
+            out
+        };
+        check(
+            "b3_p7_morsel_memory_limit",
+            6,
+            make,
+            shrink,
+            |c| -> Result<(), String> {
+                let base_s = 1_704_067_200i64;
+                let now_ms = (base_s + 600) * 1000;
+                let open_and_seed =
+                    |batch_queries: bool| -> Result<(tempfile::TempDir, Database), String> {
+                        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                        let db = Database::open(Config {
+                            data_dir: dir.path().into(),
+                            expected_series: c.n_series,
+                            query_memory_mib: 1,
+                            batch_queries,
+                            ..Default::default()
+                        })
+                        .map_err(|e| e.to_string())?;
+                        let mut b = Batch::default();
+                        for i in 0..c.n_series {
+                            let s = format!("s{i:04}");
+                            let g = format!("g{}", i % 8);
+                            let k = b.key(&mut [(NAME, "m"), ("s", &s), ("g", &g)]).unwrap();
+                            for j in 0..c.n_samples {
+                                let ts = (base_s + (j as i64) * 15) * 1000;
+                                b.push(k, SampleRef::float(ts, (j + 1) as f64 * 10.0))
+                                    .unwrap();
+                            }
+                        }
+                        rt.block_on(async {
+                            db.write_at(b, now_ms).await.map_err(|e| e.to_string())?;
+                            if c.checkpoint {
+                                db.checkpoint().await.map_err(|e| e.to_string())?;
+                            }
+                            Ok::<(), String>(())
+                        })?;
+                        Ok((dir, db))
+                    };
+                let (_dir_b, db_b) = open_and_seed(true)?;
+                let (_dir_r, db_r) = open_and_seed(false)?;
+                let expr = EXPRS[c.expr_idx];
+                let start_s = base_s + (c.n_samples as i64) * 15;
+                let end_s = start_s + (c.steps as i64 - 1);
+                let (s_str, e_str) = (start_s.to_string(), end_s.to_string());
+                let opts = [
+                    ("start", s_str.as_str()),
+                    ("end", e_str.as_str()),
+                    ("step", "1"),
+                ]
+                .into();
+                for (mode, db) in [("batch_spans", &db_b), ("detailed_rows", &db_r)] {
+                    let q = Query::from_http(expr, &opts, true, now_ms, "")
+                        .map_err(|e| e.to_string())?;
+                    let profile = q.profile.clone();
+                    let res = evaluate(db.snapshot(), q, Arc::default());
+                    let used = profile.selected_bytes.load(Relaxed);
+                    if used > (1 << 20) {
+                        return Err(format!(
+                            "{mode} `{expr}` exceeded 1 MiB cap: selected_bytes={used}"
+                        ));
+                    }
+                    match res {
+                        Ok((200, _)) => {
+                            return Err(format!(
+                                "{mode} `{expr}` succeeded (200) on oversized query ({} series x {} steps, selected_bytes={used})",
+                                c.n_series, c.steps
+                            ));
+                        }
+                        Ok((422, body)) => {
+                            let txt = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                            if !txt.contains("memory") {
+                                return Err(format!(
+                                    "{mode} `{expr}` 422 without memory error: {txt}"
+                                ));
+                            }
+                        }
+                        Ok((code, body)) => {
+                            return Err(format!(
+                                "{mode} `{expr}` unexpected status {code}: {}",
+                                String::from_utf8_lossy(&body)
+                            ));
+                        }
+                        Err(e) => {
+                            let msg = e.to_string().to_ascii_lowercase();
+                            if !msg.contains("memory") {
+                                return Err(format!(
+                                    "{mode} `{expr}` Err without memory error: {msg}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }

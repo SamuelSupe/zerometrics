@@ -1,129 +1,79 @@
 //! Sliding ranges share only complete steps of an eligible, immutable result.
-//! Go decides eligibility from the parsed AST. It evaluates the full lookback
-//! at every new step, including any counter resets across the overlap.
-use super::{Entries, Evaluation, Key, Parameters, Snapshot};
+use super::{Entries, Evaluation, Key, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 #[derive(Clone, Copy)]
-pub struct Scan {
-    pub bytes: usize,
-    pub series: usize,
-    pub sample_limit: usize,
-}
-
+pub struct Scan(pub usize, pub usize, pub usize);
 pub struct Prefix {
     pub next_ms: i64,
-    steps: usize,
-    advance: usize,
-    body: bytes::Bytes,
-    scan: Scan,
+    state: (usize, usize, Scan, bytes::Bytes),
 }
-
 impl Entries {
-    pub(super) fn previous(&self, key: &Key, version: u64, before: i64) -> Option<Prefix> {
-        let p = key.params;
-        let step = p.step_ns / 1_000_000;
-        let width = p.end_ms.checked_sub(p.start_ms)?;
-        if p.limit != 0
-            || p.end_ms >= before
-            || step <= 0
-            || p.step_ns % 1_000_000 != 0
-            || width <= 0
-            || width % step != 0
-        {
+    pub(super) fn previous(&self, key: &Key, ver: u64, before: i64) -> Option<Prefix> {
+        let p = key.2;
+        let (step, width) = (p.step_ns / 1_000_000, p.end_ms.checked_sub(p.start_ms)?);
+        let ok = p.limit == 0 && p.end_ms < before && step > 0 && p.step_ns % 1_000_000 == 0;
+        if !ok || width <= 0 || width % step != 0 {
             return None;
         }
         let steps = usize::try_from(width / step).ok()?.checked_add(1)?;
-        let (advance, next_ms, entry, scan) = self
-            .results
-            .iter()
-            .filter_map(|(old, entry)| {
-                let scan = entry.scan?;
-                if old.epoch != key.epoch
-                    || entry.version > version
-                    || old.expression != key.expression
-                {
-                    return None;
-                }
-                let delta = p.end_ms.checked_sub(old.params.end_ms)?;
-                if delta <= 0 || delta % step != 0 || delta > width / 2 {
-                    return None;
-                }
-                let shifted = Parameters {
-                    start_ms: old.params.start_ms.checked_add(delta)?,
-                    end_ms: p.end_ms,
-                    ..old.params
-                };
-                (p == shifted).then_some((
-                    (delta / step) as usize,
-                    old.params.end_ms.checked_add(step)?,
-                    entry,
-                    scan,
-                ))
-            })
-            .min_by_key(|item| item.0)?;
-        Some(Prefix {
-            next_ms,
-            steps,
-            advance,
-            body: entry.body.clone(),
-            scan,
-        })
+        let mut best: Option<(usize, i64, &bytes::Bytes, Scan)> = None;
+        for (old, e) in &self.results {
+            let (Some(scan), Some(delta)) = (e.2, p.end_ms.checked_sub(old.2.end_ms)) else {
+                continue;
+            };
+            let same = old.0 == key.0 && e.0 <= ver && old.1 == key.1;
+            if !same || delta <= 0 || delta % step != 0 || delta > width / 2 {
+                continue;
+            }
+            let Some(s) = old.2.start_ms.checked_add(delta) else {
+                continue;
+            };
+            let Some(next) = old.2.end_ms.checked_add(step) else {
+                continue;
+            };
+            let mut sh = old.2;
+            (sh.start_ms, sh.end_ms) = (s, p.end_ms);
+            let adv = (delta / step) as usize;
+            if p == sh && best.is_none_or(|b| adv < b.0) {
+                best = Some((adv, next, &e.1, scan));
+            }
+        }
+        let (adv, next_ms, body, scan) = best?;
+        let state = (steps, adv, scan, body.clone());
+        Some(Prefix { next_ms, state })
     }
 }
-
 impl Prefix {
-    pub(super) fn join(
-        self,
-        tail: Evaluation,
-        snapshot: &Snapshot,
-        end: i64,
-    ) -> Option<Evaluation> {
-        self.join_with_limits(
-            tail,
-            snapshot.config().query_memory_mib * 1024 * 1024,
-            snapshot.config().query_max_series,
-            end,
-        )
+    pub(super) fn join(self, tail: Evaluation, s: &Snapshot, end: i64) -> Option<Evaluation> {
+        let c = s.config();
+        self.join_with_limits(tail, c.query_memory_mib << 20, c.query_max_series, end)
     }
-
     pub fn join_with_limits(
         self,
         mut tail: Evaluation,
-        max_bytes: usize,
-        max_series: usize,
+        max_b: usize,
+        max_s: usize,
         end: i64,
     ) -> Option<Evaluation> {
-        let scan = tail.scan?;
+        let (mut scan, (steps, adv, pscan, body)) = (tail.scan?, self.state);
         if tail.status != 200 || tail.through != end || tail.body.len() > super::MAX_ENTRY_BYTES {
             return None;
         }
-        // Deliberately count every shared input twice. For one float range
-        // function and at most one reduction, the input plus all per-series
-        // steps, reduction outputs and scratch vectors fit under this bound.
-        // Refresh from the full range once the conservative bound grows large.
-        let bytes = self.scan.bytes.checked_add(scan.bytes)?;
-        let series = self.scan.series.checked_add(scan.series)?;
-        let steps = self.steps.checked_mul(series)?.checked_mul(8)?;
-        if bytes > max_bytes
-            || series > max_series
-            || steps.checked_add(bytes / 16)? > scan.sample_limit
-        {
+        let bytes = pscan.0.checked_add(scan.0)?;
+        let series = pscan.1.checked_add(scan.1)?;
+        let pts = steps.checked_mul(series)?.checked_mul(8)?;
+        let used = pts.checked_add(bytes / 16)?;
+        if bytes > max_b || series > max_s || used > scan.2 {
             return None;
         }
-        tail.body = merge(&self.body, &tail.body, self.steps, self.advance)?;
-        tail.scan = Some(Scan {
-            bytes,
-            series,
-            ..scan
-        });
+        tail.body = merge(&body, &tail.body, steps, adv)?;
+        (scan.0, scan.1) = (bytes, series);
+        tail.scan = Some(scan);
         Some(tail)
     }
 }
-
-// Preserve the exact timestamp tokens and float strings. A changed group,
-// sparse curve, histogram, annotation, or new response field forces a miss.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Response<'a> {
@@ -131,7 +81,6 @@ struct Response<'a> {
     #[serde(borrow)]
     data: Matrix<'a>,
 }
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Matrix<'a> {
@@ -140,7 +89,6 @@ struct Matrix<'a> {
     #[serde(rename = "resultType")]
     kind: &'a str,
 }
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Curve<'a> {
@@ -148,25 +96,19 @@ struct Curve<'a> {
     #[serde(borrow)]
     values: Vec<&'a RawValue>,
 }
-
-fn merge<'a>(prefix: &'a [u8], tail: &'a [u8], steps: usize, advance: usize) -> Option<Vec<u8>> {
+fn merge<'a>(prefix: &'a [u8], tail: &'a [u8], steps: usize, adv: usize) -> Option<Vec<u8>> {
     let mut old: Response<'a> = serde_json::from_slice(prefix).ok()?;
     let new: Response<'a> = serde_json::from_slice(tail).ok()?;
-    if old.status != "success"
-        || new.status != "success"
-        || old.data.kind != "matrix"
-        || new.data.kind != "matrix"
-        || old.data.result.is_empty()
-        || old.data.result.len() != new.data.result.len()
-    {
+    let hdr = (old.status, new.status, old.data.kind, new.data.kind);
+    let (a, b) = (&mut old.data.result, new.data.result);
+    if hdr != ("success", "success", "matrix", "matrix") || a.is_empty() || a.len() != b.len() {
         return None;
     }
-    for (a, b) in old.data.result.iter_mut().zip(new.data.result) {
-        if a.metric.get() != b.metric.get() || a.values.len() != steps || b.values.len() != advance
-        {
+    for (a, b) in a.iter_mut().zip(b) {
+        if a.metric.get() != b.metric.get() || a.values.len() != steps || b.values.len() != adv {
             return None;
         }
-        a.values.drain(..advance);
+        a.values.drain(..adv);
         a.values.extend(b.values);
     }
     serde_json::to_vec(&old).ok()
