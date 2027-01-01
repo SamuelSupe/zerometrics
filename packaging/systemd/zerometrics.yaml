@@ -1,0 +1,40 @@
+# ZeroMetrics 0.7.0 production default standalone configuration
+# Installed at /etc/zerometrics/zerometrics.yaml
+# Validate before restart: zerometrics --check-config --config /etc/zerometrics/zerometrics.yaml
+
+cluster_id: zerometrics-standalone
+data_dir: /var/lib/zerometrics
+http_addr: 0.0.0.0:8428
+grpc_addr: 0.0.0.0:4317
+
+# Storage durability & engine settings
+wal: sync
+verify_segments: footer_and_index
+segment_compression: auto
+io_engine: auto
+
+# Query & memory budgets
+query_block_cache_mib: 2048
+query_result_cache: true
+batch_queries: true
+query_concurrency: 8
+query_memory_mib: 256
+query_max_series: 1000000
+max_request_mib: 32
+max_ingest_mib: 512
+zerolang: true
+
+# Authentication (HS256 JWT secret provisioned at /etc/zerometrics/auth/issuer.key)
+auth:
+  mode: jwt
+  issuer: zerometrics
+  audience: zerometrics
+  key_ref: /etc/zerometrics/auth/issuer.key
+
+# Explicit tenant bootstrap (adjust raw_retention to match your disk budget)
+tenants:
+  - id: "101"
+    name: default
+    policy:
+      backfill_window: 2h
+      raw_retention: 0s

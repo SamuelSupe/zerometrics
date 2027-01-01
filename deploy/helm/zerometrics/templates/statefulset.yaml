@@ -1,0 +1,575 @@
+{{- if eq .Values.mode "standalone" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "zerometrics.fullname" . }}
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: standalone
+spec:
+  serviceName: {{ include "zerometrics.fullname" . }}-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "standalone") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "zerometrics.componentSelectorLabels" (list . "standalone") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "zerometrics.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if not .Values.auth.existingSecret }}
+      initContainers:
+        - name: init-auth-key
+          image: {{ include "zerometrics.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              if [ ! -f /etc/zerometrics/auth/{{ .Values.auth.secretKey }} ]; then
+                umask 077
+                dd if=/dev/urandom of=/etc/zerometrics/auth/{{ .Values.auth.secretKey }} bs=32 count=1 2>/dev/null
+              fi
+          volumeMounts:
+            - name: auth
+              mountPath: /etc/zerometrics/auth
+      {{- end }}
+      containers:
+        - name: zerometrics
+          image: {{ include "zerometrics.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - --config
+            - /etc/zerometrics/zerometrics.yaml
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: ZM_IO_ENGINE
+              value: {{ .Values.ioEngine | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.httpPort }}
+              protocol: TCP
+            - name: grpc
+              containerPort: {{ .Values.service.grpcPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/zerometrics/zerometrics.yaml
+              subPath: zerometrics.yaml
+              readOnly: true
+            - name: auth
+              mountPath: /etc/zerometrics/auth
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/zerometrics
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "zerometrics.fullname" . }}-config
+        - name: auth
+          {{- if .Values.auth.existingSecret }}
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+            defaultMode: 0440
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}
+{{- else if eq .Values.mode "cluster" }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-storage
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  serviceName: {{ include "zerometrics.fullname" . }}-headless
+  podManagementPolicy: Parallel
+  replicas: {{ .Values.cluster.storage.replicas }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "storage") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "zerometrics.componentSelectorLabels" (list . "storage") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "zerometrics.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: zm-storage
+          image: {{ include "zerometrics.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              ARGS="--config /etc/zerometrics/cluster/deployment.yaml --node-id ${POD_NAME} --data-dir /var/lib/zerometrics --node-state-dir /var/lib/zerometrics/state --http-addr 0.0.0.0:{{ .Values.cluster.storage.httpPort }} --io-engine {{ .Values.ioEngine }}"
+              if [ ! -f /var/lib/zerometrics/state/active.yaml ]; then
+                ARGS="${ARGS} --bootstrap"
+              fi
+              exec /usr/bin/zm-storage ${ARGS}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ZM_IO_ENGINE
+              value: {{ .Values.ioEngine | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.cluster.storage.rpcPort }}
+              protocol: TCP
+            - name: http
+              containerPort: {{ .Values.cluster.storage.httpPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.cluster.storage.resources | nindent 12 }}
+          volumeMounts:
+            - name: cluster-config
+              mountPath: /etc/zerometrics/cluster
+              readOnly: true
+            - name: cluster-identity
+              mountPath: /etc/zerometrics/identity
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/zerometrics
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cluster-config
+          {{- if .Values.cluster.existingConfigSecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingConfigSecret }}
+            defaultMode: 0440
+          {{- else }}
+          configMap:
+            name: {{ include "zerometrics.fullname" . }}-config
+          {{- end }}
+        - name: cluster-identity
+          {{- if .Values.cluster.existingIdentitySecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingIdentitySecret }}
+            defaultMode: 0440
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.cluster.storage.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.cluster.storage.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.cluster.storage.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.cluster.storage.persistence.accessModes | nindent 10 }}
+        {{- if .Values.cluster.storage.persistence.storageClass }}
+        storageClassName: {{ .Values.cluster.storage.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.cluster.storage.persistence.size }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-insert
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: insert
+spec:
+  replicas: {{ .Values.cluster.insert.replicas }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "insert") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "zerometrics.componentSelectorLabels" (list . "insert") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "zerometrics.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: zm-insert
+          image: {{ include "zerometrics.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - /usr/bin/zm-insert
+          args:
+            - --config
+            - /etc/zerometrics/cluster/deployment.yaml
+            - --node-id
+            - $(POD_NAME)
+            - --node-state-dir
+            - /var/lib/zerometrics/state
+            - --http-addr
+            - 0.0.0.0:{{ .Values.cluster.insert.httpPort }}
+            - --grpc-addr
+            - 0.0.0.0:{{ .Values.cluster.insert.grpcPort }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.cluster.insert.httpPort }}
+              protocol: TCP
+            - name: grpc
+              containerPort: {{ .Values.cluster.insert.grpcPort }}
+              protocol: TCP
+            - name: mgmt
+              containerPort: {{ .Values.cluster.insert.mgmtPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.cluster.insert.resources | nindent 12 }}
+          volumeMounts:
+            - name: cluster-config
+              mountPath: /etc/zerometrics/cluster
+              readOnly: true
+            - name: cluster-identity
+              mountPath: /etc/zerometrics/identity
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/zerometrics/state
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cluster-config
+          {{- if .Values.cluster.existingConfigSecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingConfigSecret }}
+            defaultMode: 0440
+          {{- else }}
+          configMap:
+            name: {{ include "zerometrics.fullname" . }}-config
+          {{- end }}
+        - name: cluster-identity
+          {{- if .Values.cluster.existingIdentitySecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingIdentitySecret }}
+            defaultMode: 0440
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-select
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: select
+spec:
+  replicas: {{ .Values.cluster.select.replicas }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "select") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "zerometrics.componentSelectorLabels" (list . "select") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "zerometrics.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: zm-select
+          image: {{ include "zerometrics.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - /usr/bin/zm-select
+          args:
+            - --config
+            - /etc/zerometrics/cluster/deployment.yaml
+            - --node-id
+            - $(POD_NAME)
+            - --node-state-dir
+            - /var/lib/zerometrics/state
+            - --http-addr
+            - 0.0.0.0:{{ .Values.cluster.select.httpPort }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.cluster.select.httpPort }}
+              protocol: TCP
+            - name: mgmt
+              containerPort: {{ .Values.cluster.select.mgmtPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.cluster.select.resources | nindent 12 }}
+          volumeMounts:
+            - name: cluster-config
+              mountPath: /etc/zerometrics/cluster
+              readOnly: true
+            - name: cluster-identity
+              mountPath: /etc/zerometrics/identity
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/zerometrics/state
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cluster-config
+          {{- if .Values.cluster.existingConfigSecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingConfigSecret }}
+            defaultMode: 0440
+          {{- else }}
+          configMap:
+            name: {{ include "zerometrics.fullname" . }}-config
+          {{- end }}
+        - name: cluster-identity
+          {{- if .Values.cluster.existingIdentitySecret }}
+          secret:
+            secretName: {{ .Values.cluster.existingIdentitySecret }}
+            defaultMode: 0440
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- else }}
+{{- fail (printf "Invalid mode %q: expected 'standalone' or 'cluster'" .Values.mode) }}
+{{- end }}

@@ -1,0 +1,27 @@
+ZeroMetrics {{ .Chart.AppVersion }} has been deployed in {{ .Values.mode }} mode!
+
+{{- if eq .Values.mode "standalone" }}
+1. Forward the HTTP (Prometheus API + OTLP/HTTP) and OTLP/gRPC ports:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zerometrics.fullname" . }} {{ .Values.service.httpPort }}:{{ .Values.service.httpPort }} {{ .Values.service.grpcPort }}:{{ .Values.service.grpcPort }}
+
+2. Verify health & readiness:
+   curl -fsS http://127.0.0.1:{{ .Values.service.httpPort }}/-/healthy
+   curl -fsS http://127.0.0.1:{{ .Values.service.httpPort }}/-/ready
+{{- else }}
+1. Cluster workloads created:
+   - Storage StatefulSet: {{ include "zerometrics.fullname" . }}-storage ({{ .Values.cluster.storage.replicas }} replicas)
+   - Ingest Deployment:   {{ include "zerometrics.fullname" . }}-insert ({{ .Values.cluster.insert.replicas }} replicas)
+   - Query Deployment:    {{ include "zerometrics.fullname" . }}-select ({{ .Values.cluster.select.replicas }} replicas)
+
+2. Ensure signed cluster manifest (`deployment.yaml` + `deployment.pub`) and mTLS identities
+   are provided via `cluster.existingConfigSecret` and `cluster.existingIdentitySecret`.
+
+3. Forward ingest and query gateways:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zerometrics.fullname" . }}-insert {{ .Values.cluster.insert.httpPort }}:{{ .Values.cluster.insert.httpPort }} {{ .Values.cluster.insert.grpcPort }}:{{ .Values.cluster.insert.grpcPort }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zerometrics.fullname" . }}-select {{ .Values.cluster.select.httpPort }}:{{ .Values.cluster.select.httpPort }}
+{{- end }}
+
+Note on native Linux io_uring:
+  Current ioEngine setting: {{ .Values.ioEngine }}
+  If your Kubernetes runtime's default seccomp profile blocks io_uring syscalls,
+  ZeroMetrics automatically falls back to POSIX I/O when ioEngine=auto.

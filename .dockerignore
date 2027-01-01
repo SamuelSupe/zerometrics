@@ -1,0 +1,24 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.DS_Store
+*.swp
+*.swo
+
+# Build outputs & local runtime state
+/target
+/out
+/run
+/data
+*.profraw
+__pycache__/
+*.pyc
+bench/zmbench
+bench/zmmixed
+bench/zmclusterbench
+
+# Documentation site & heavy reports not required for image builds
+site/
+docs/*.pdf
+deploy/helm/*.tgz
+tests/

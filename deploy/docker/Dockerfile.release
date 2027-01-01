@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1.7
+# Fast prebuilt release image packager for CI and air-gapped operations.
+# Expects release tarballs under ${TARBALL_DIR} (default: out/), e.g.:
+#   out/zerometrics-0.7.0-linux-aarch64.tar.gz
+#   out/zerometrics-0.7.0-linux-x86_64.tar.gz
+#
+# Build example:
+#   docker build -f deploy/docker/Dockerfile.release --build-arg VERSION=0.7.0 -t zerometrics:0.7.0 .
+
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUNTIME_IMAGE} AS extractor
+ARG VERSION=0.7.0
+ARG TARGETARCH
+ARG TARBALL_DIR=out
+
+COPY ${TARBALL_DIR}/ /tmp/release/
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        arm64) ARCH="aarch64" ;; \
+        amd64) ARCH="x86_64" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    TARBALL="/tmp/release/zerometrics-${VERSION}-linux-${ARCH}.tar.gz"; \
+    test -f "${TARBALL}" || { echo "Missing release tarball: ${TARBALL}" >&2; ls -la /tmp/release >&2; exit 1; }; \
+    if [ -f "${TARBALL}.sha256" ]; then \
+        (cd /tmp/release && sha256sum -c "$(basename "${TARBALL}.sha256")"); \
+    fi; \
+    mkdir -p /tmp/extract /out/bin /out/etc; \
+    tar -xzf "${TARBALL}" -C /tmp/extract; \
+    SRC="/tmp/extract/zerometrics-${VERSION}-linux-${ARCH}"; \
+    for b in zerometrics zm-storage zm-insert zm-select zm-ops zmmigrate; do \
+        if [ -f "${SRC}/${b}" ]; then \
+            install -m 0755 "${SRC}/${b}" "/out/bin/${b}"; \
+        fi; \
+    done; \
+    install -m 0640 "${SRC}/packaging/systemd/zerometrics.yaml" /out/etc/zerometrics.yaml
+
+FROM ${RUNTIME_IMAGE} AS runtime
+ARG VERSION=0.7.0
+
+LABEL org.opencontainers.image.title="ZeroMetrics" \
+      org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database (prebuilt release image)" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 zerometrics \
+    && useradd --system --uid 10001 --gid zerometrics \
+        --home-dir /var/lib/zerometrics --no-create-home \
+        --shell /usr/sbin/nologin zerometrics \
+    && install -d -m 0750 -o zerometrics -g zerometrics \
+        /var/lib/zerometrics \
+        /var/lib/zerometrics/state \
+        /var/log/zerometrics \
+    && install -d -m 0750 -o zerometrics -g zerometrics \
+        /etc/zerometrics \
+        /etc/zerometrics/auth
+
+COPY --from=extractor --chmod=0755 /out/bin/* /usr/bin/
+COPY --from=extractor --chown=zerometrics:zerometrics /out/etc/zerometrics.yaml /etc/zerometrics/zerometrics.yaml
+
+ENV ZM_IO_ENGINE=auto \
+    RUST_LOG=info
+
+USER zerometrics:zerometrics
+WORKDIR /var/lib/zerometrics
+VOLUME ["/var/lib/zerometrics"]
+EXPOSE 8428 4317
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8428/-/healthy || exit 1
+
+ENTRYPOINT ["/usr/bin/zerometrics"]
+CMD ["--config", "/etc/zerometrics/zerometrics.yaml"]

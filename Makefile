@@ -8,10 +8,13 @@ export TOKIO_WORKER_THREADS ?= 4
 BIN := $(CARGO_TARGET_DIR)/release
 REPORTS := $(ZMBASE)/reports
 TARGET ?= x86_64-unknown-linux-gnu
-cross-package: export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER ?= x86_64-linux-gnu-gcc
-cross-package: export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER ?= aarch64-linux-gnu-gcc
+DOCKER_IMAGE ?= zerometrics:0.7.0
+DOCKERFILE ?= deploy/docker/Dockerfile
+ALL_BINS := --bin zerometrics --bin zm-storage --bin zm-insert --bin zm-select --bin zm-ops
+cross-package cross-pkg-all: export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER ?= x86_64-linux-gnu-gcc
+cross-package cross-pkg-all: export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER ?= aarch64-linux-gnu-gcc
 
-.PHONY: env tools setup build bench lint unit leaves linked api faults compat verify package cross-package
+.PHONY: env tools setup build build-all bench lint unit leaves linked api faults compat verify package cross-package pkg-tar pkg-deb pkg-rpm pkg-helm pkg-all cross-pkg-all docker-build
 
 env:
 	@grep -qi orbstack /proc/sys/kernel/osrelease || { echo 'Run make inside OrbStack Linux.' >&2; exit 1; }
@@ -28,6 +31,11 @@ setup: env
 build: env
 	zero version
 	cargo build --release --locked --bin zerometrics
+	"$(BIN)/zerometrics" --version
+
+build-all: env
+	zero version
+	cargo build --release --locked $(ALL_BINS)
 	"$(BIN)/zerometrics" --version
 
 bench: env
@@ -172,3 +180,28 @@ package: build
 cross-package: env
 	cargo build --release --locked --bin zerometrics --target "$(TARGET)"
 	python3 scripts/package.py --binary "$(CARGO_TARGET_DIR)/$(TARGET)/release/zerometrics" --out out
+
+pkg-tar: build-all
+	python3 scripts/package.py --binary "$(BIN)/zerometrics" --out out --format tar
+
+pkg-deb: build-all
+	python3 scripts/package.py --binary "$(BIN)/zerometrics" --out out --format deb
+
+pkg-rpm: build-all
+	python3 scripts/package.py --binary "$(BIN)/zerometrics" --out out --format rpm
+
+pkg-helm: env
+	mkdir -p out
+	helm lint deploy/helm/zerometrics
+	helm package deploy/helm/zerometrics -d out
+	cd out && for f in zerometrics-*.tgz; do [ -f "$$f" ] && sha256sum "$$f" > "$$f.sha256"; done
+
+pkg-all: build-all pkg-helm
+	python3 scripts/package.py --binary "$(BIN)/zerometrics" --out out --format all
+
+cross-pkg-all: env
+	cargo build --release --locked $(ALL_BINS) --target "$(TARGET)"
+	python3 scripts/package.py --binary "$(CARGO_TARGET_DIR)/$(TARGET)/release/zerometrics" --out out --format all
+
+docker-build: env
+	docker build -f "$(DOCKERFILE)" -t "$(DOCKER_IMAGE)" .

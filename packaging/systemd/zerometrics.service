@@ -1,0 +1,36 @@
+[Unit]
+Description=ZeroMetrics Standalone Time-Series Database
+Documentation=https://github.com/SamuelSupe/zerometrics
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zerometrics
+Group=zerometrics
+WorkingDirectory=/var/lib/zerometrics
+EnvironmentFile=-/etc/default/zerometrics
+ExecStart=/usr/bin/zerometrics --config /etc/zerometrics/zerometrics.yaml
+LimitNOFILE=1048576
+# Native Linux io_uring requires pinned ring buffers without tight memlock caps.
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60
+KillMode=mixed
+KillSignal=SIGTERM
+
+# Service hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true
+LockPersonality=true
+ReadWritePaths=/var/lib/zerometrics /var/log/zerometrics
+
+[Install]
+WantedBy=multi-user.target

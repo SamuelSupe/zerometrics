@@ -1,0 +1,225 @@
+# 3-node Shared-Nothing HA ZeroMetrics 0.7.0 Cluster (3 zm-storage + zm-insert + zm-select)
+# Run from deploy/docker/:
+#   docker compose -f docker-compose.cluster.yml up -d
+#
+# Endpoints:
+#   Ingest (Remote Write v1/v2 + OTLP HTTP): http://127.0.0.1:8428
+#   Ingest (OTLP gRPC):                      127.0.0.1:4317
+#   Query  (PromQL + Remote Read):           http://127.0.0.1:8429
+
+x-zm-common: &zm-common
+  image: ${ZM_IMAGE:-zerometrics:0.7.0}
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  environment:
+    ZM_IO_ENGINE: ${ZM_IO_ENGINE:-auto}
+    RUST_LOG: ${RUST_LOG:-info}
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+    nofile:
+      soft: 1048576
+      hard: 1048576
+  restart: unless-stopped
+
+services:
+  cluster-init:
+    image: ${ZM_IMAGE:-zerometrics:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        ROOT=/etc/zerometrics/cluster
+        if [ -f "$${ROOT}/deployment.yaml" ] && [ -f "$${ROOT}/deployment.pub" ]; then
+          echo "Cluster deployment manifest already initialized."
+          exit 0
+        fi
+        umask 077
+        mkdir -p "$${ROOT}/identity" "$${ROOT}/auth"
+        # 1. Generate short-lived local mTLS CA and per-node P-256 certificates
+        cd "$${ROOT}/identity"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+          -subj '/CN=ZeroMetrics Docker Cluster CA' \
+          -addext 'basicConstraints=critical,CA:TRUE' \
+          -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+          -keyout ca.key -out ca.crt 2>/dev/null
+        for node in store-a store-b store-c insert-a select-a admin-a repair-a backup-a; do
+          openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+            -keyout "$${node}.key" -out "$${node}.csr" -subj "/CN=$${node}" 2>/dev/null
+          printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:%s\n' "$${node}" > ext.cnf
+          openssl x509 -req -days 30 -in "$${node}.csr" -CA ca.crt -CAkey ca.key \
+            -CAcreateserial -out "$${node}.crt" -extfile ext.cnf 2>/dev/null
+          rm -f "$${node}.csr"
+        done
+        rm -f ca.key ca.srl ext.cnf
+        # 2. Generate Ed25519 JWT keypair and cluster publisher signing keypair
+        /usr/bin/zm-ops --role zm-admin --operation keygen \
+          --signing-key "$${ROOT}/auth/issuer.der" \
+          --config-public-key "$${ROOT}/auth/issuer.pub"
+        /usr/bin/zm-ops --role zm-admin --operation keygen \
+          --signing-key "$${ROOT}/publisher.der" \
+          --config-public-key "$${ROOT}/deployment.pub"
+        # 3. Sign cluster.yaml into generation-1 deployment.yaml
+        /usr/bin/zm-ops --role zm-admin --operation sign \
+          --config /etc/zerometrics/cluster-input.yaml \
+          --output "$${ROOT}/deployment.yaml" \
+          --signing-key "$${ROOT}/publisher.der" \
+          --config-public-key "$${ROOT}/deployment.pub"
+        /usr/bin/zm-ops --role zm-admin --node-id admin-a \
+          --config "$${ROOT}/deployment.yaml" --check-config
+        echo "Cluster generation-1 manifest signed and validated."
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster
+      - ./cluster.yaml:/etc/zerometrics/cluster-input.yaml:ro
+    restart: "no"
+
+  store-a:
+    <<: *zm-common
+    hostname: store-a
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        ARGS="--config /etc/zerometrics/cluster/deployment.yaml --node-id store-a --data-dir /var/lib/zerometrics --node-state-dir /var/lib/zerometrics/state --http-addr 0.0.0.0:9430"
+        if [ ! -f /var/lib/zerometrics/state/active.yaml ]; then
+          ARGS="$${ARGS} --bootstrap"
+        fi
+        exec /usr/bin/zm-storage $${ARGS}
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster:ro
+      - store_a_data:/var/lib/zerometrics
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9430/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  store-b:
+    <<: *zm-common
+    hostname: store-b
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        ARGS="--config /etc/zerometrics/cluster/deployment.yaml --node-id store-b --data-dir /var/lib/zerometrics --node-state-dir /var/lib/zerometrics/state --http-addr 0.0.0.0:9430"
+        if [ ! -f /var/lib/zerometrics/state/active.yaml ]; then
+          ARGS="$${ARGS} --bootstrap"
+        fi
+        exec /usr/bin/zm-storage $${ARGS}
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster:ro
+      - store_b_data:/var/lib/zerometrics
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9430/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  store-c:
+    <<: *zm-common
+    hostname: store-c
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        ARGS="--config /etc/zerometrics/cluster/deployment.yaml --node-id store-c --data-dir /var/lib/zerometrics --node-state-dir /var/lib/zerometrics/state --http-addr 0.0.0.0:9430"
+        if [ ! -f /var/lib/zerometrics/state/active.yaml ]; then
+          ARGS="$${ARGS} --bootstrap"
+        fi
+        exec /usr/bin/zm-storage $${ARGS}
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster:ro
+      - store_c_data:/var/lib/zerometrics
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9430/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  insert-a:
+    <<: *zm-common
+    hostname: insert-a
+    depends_on:
+      store-a:
+        condition: service_healthy
+      store-b:
+        condition: service_healthy
+      store-c:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/zm-insert"]
+    command:
+      - "--config"
+      - "/etc/zerometrics/cluster/deployment.yaml"
+      - "--node-id"
+      - "insert-a"
+      - "--node-state-dir"
+      - "/var/lib/zerometrics/state"
+      - "--http-addr"
+      - "0.0.0.0:8428"
+      - "--grpc-addr"
+      - "0.0.0.0:4317"
+    ports:
+      - "8428:8428"
+      - "4317:4317"
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster:ro
+      - insert_a_state:/var/lib/zerometrics/state
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8428/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  select-a:
+    <<: *zm-common
+    hostname: select-a
+    depends_on:
+      store-a:
+        condition: service_healthy
+      store-b:
+        condition: service_healthy
+      store-c:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/zm-select"]
+    command:
+      - "--config"
+      - "/etc/zerometrics/cluster/deployment.yaml"
+      - "--node-id"
+      - "select-a"
+      - "--node-state-dir"
+      - "/var/lib/zerometrics/state"
+      - "--http-addr"
+      - "0.0.0.0:8429"
+    ports:
+      - "8429:8429"
+    volumes:
+      - cluster_config:/etc/zerometrics/cluster:ro
+      - select_a_state:/var/lib/zerometrics/state
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8429/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  cluster_config:
+  store_a_data:
+  store_b_data:
+  store_c_data:
+  insert_a_state:
+  select_a_state:

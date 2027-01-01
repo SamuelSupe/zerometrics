@@ -1,0 +1,40 @@
+[Unit]
+Description=ZeroMetrics Cluster Stateless Query & PromQL Gateway (zm-select)
+Documentation=https://github.com/SamuelSupe/zerometrics
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zerometrics
+Group=zerometrics
+WorkingDirectory=/var/lib/zerometrics
+Environment="ZM_CLUSTER_CONFIG=/etc/zerometrics/deployment.yaml"
+Environment="ZM_NODE_ID=select-a"
+Environment="ZM_NODE_STATE_DIR=/var/lib/zerometrics/state"
+Environment="ZM_SELECT_HTTP_ADDR=0.0.0.0:8429"
+Environment="ZM_SELECT_EXTRA_ARGS="
+EnvironmentFile=-/etc/default/zerometrics
+ExecStart=/usr/bin/zm-select --config ${ZM_CLUSTER_CONFIG} --node-id ${ZM_NODE_ID} --node-state-dir ${ZM_NODE_STATE_DIR} --http-addr ${ZM_SELECT_HTTP_ADDR} $ZM_SELECT_EXTRA_ARGS
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60
+KillMode=mixed
+KillSignal=SIGTERM
+
+# Service hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true
+LockPersonality=true
+ReadWritePaths=/var/lib/zerometrics /var/log/zerometrics
+
+[Install]
+WantedBy=multi-user.target

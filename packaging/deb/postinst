@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+case "${1:-configure}" in
+    configure)
+        if ! getent group zerometrics >/dev/null 2>&1; then
+            if command -v addgroup >/dev/null 2>&1; then
+                addgroup --system --quiet zerometrics
+            else
+                groupadd --system zerometrics
+            fi
+        fi
+
+        if ! getent passwd zerometrics >/dev/null 2>&1; then
+            nologin="/usr/sbin/nologin"
+            [ -x "$nologin" ] || nologin="/sbin/nologin"
+            [ -x "$nologin" ] || nologin="/bin/false"
+            if command -v adduser >/dev/null 2>&1; then
+                adduser --system --quiet --ingroup zerometrics \
+                    --home /var/lib/zerometrics --no-create-home \
+                    --shell "$nologin" --gecos "ZeroMetrics daemon" zerometrics
+            else
+                useradd --system --gid zerometrics \
+                    --home-dir /var/lib/zerometrics --no-create-home \
+                    --shell "$nologin" --comment "ZeroMetrics daemon" zerometrics
+            fi
+        fi
+
+        install -d -m 0750 -o zerometrics -g zerometrics /var/lib/zerometrics
+        install -d -m 0750 -o zerometrics -g zerometrics /var/lib/zerometrics/state
+        install -d -m 0750 -o zerometrics -g zerometrics /var/log/zerometrics
+        install -d -m 0750 -o root -g zerometrics /etc/zerometrics
+        install -d -m 0750 -o root -g zerometrics /etc/zerometrics/auth
+
+        if [ -f /etc/zerometrics/zerometrics.yaml ]; then
+            chown root:zerometrics /etc/zerometrics/zerometrics.yaml
+            chmod 0640 /etc/zerometrics/zerometrics.yaml
+        fi
+
+        if [ ! -f /etc/zerometrics/auth/issuer.key ]; then
+            umask 027
+            dd if=/dev/urandom of=/etc/zerometrics/auth/issuer.key bs=32 count=1 2>/dev/null
+            chown root:zerometrics /etc/zerometrics/auth/issuer.key
+            chmod 0640 /etc/zerometrics/auth/issuer.key
+        fi
+
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

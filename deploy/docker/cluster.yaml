@@ -1,0 +1,86 @@
+# 3-node Shared-Nothing HA Cluster manifest input for docker-compose.cluster.yml.
+# Signed into /etc/zerometrics/cluster/deployment.yaml by cluster-init via zm-ops.
+api_version: zerometrics/v6
+cluster:
+  id: zerometrics-docker-ha
+  lease_seconds: 604800
+  replication_factor: 3
+  quota_strategy: strict_static
+  write_mode: all
+  routing:
+    algorithm: rendezvous
+    virtual_slots: 64
+    ranges: 32
+  storage_nodes:
+    - id: store-a
+      zone: zone-a
+      address: "store-a:9400"
+      data_dir: /var/lib/zerometrics
+    - id: store-b
+      zone: zone-b
+      address: "store-b:9400"
+      data_dir: /var/lib/zerometrics
+    - id: store-c
+      zone: zone-c
+      address: "store-c:9400"
+      data_dir: /var/lib/zerometrics
+placement:
+  distinct_hosts: true
+  distinct_zones: 3
+indexed_log: true
+grouped_log: true
+ingest:
+  replicas: 1
+  http_addr: "0.0.0.0:8428"
+  grpc_addr: "0.0.0.0:4317"
+query:
+  replicas: 1
+  http_addr: "0.0.0.0:8429"
+  require_complete: true
+  max_samples: 50000000
+  query_memory_mib: 256
+  query_max_series: 1000000
+policy:
+  wal: sync
+auth:
+  mode: jwt
+  issuer: zerometrics-cluster
+  audience: zerometrics
+  key_ref: /etc/zerometrics/cluster/auth/issuer.pub
+tenants:
+  - id: "101"
+    name: observability
+    policy:
+      backfill_window: 2h
+      raw_retention: 0s
+  - id: "202"
+    name: analytics
+    policy:
+      backfill_window: 6h
+      raw_retention: 7d
+transport:
+  mutual_tls: true
+  identity_dir: /etc/zerometrics/cluster/identity
+  clients:
+    - insert-a
+    - select-a
+    - admin-a
+    - repair-a
+    - backup-a
+  management:
+    insert-a: "insert-a:9440"
+    select-a: "select-a:9442"
+resources:
+  repair_interval_secs: 60
+  repair_mib_per_sec: 32
+  working_set_mib: 512
+  block_cache_mib: 512
+  max_ingest_mib: 256
+  query_concurrency: 8
+  snapshot_entries: 16384
+  snapshot_bytes: 67108864
+  max_clock_skew_ms: 2000
+  request_timeout_ms: 12000
+  transfer_mib_per_sec: 128
+  checkpoint_mib_per_sec: 128
+  commit_batch_us: 1000

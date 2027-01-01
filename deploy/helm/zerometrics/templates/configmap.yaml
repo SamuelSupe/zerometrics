@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-config
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+data:
+{{- if eq .Values.mode "standalone" }}
+  zerometrics.yaml: |
+    cluster_id: {{ .Values.clusterId | quote }}
+    data_dir: /var/lib/zerometrics
+    http_addr: 0.0.0.0:{{ .Values.service.httpPort }}
+    grpc_addr: 0.0.0.0:{{ .Values.service.grpcPort }}
+    wal: {{ .Values.wal }}
+    verify_segments: {{ .Values.verifySegments }}
+    segment_compression: {{ .Values.segmentCompression }}
+    io_engine: {{ .Values.ioEngine }}
+    query_block_cache_mib: {{ .Values.queryBlockCacheMib }}
+    query_result_cache: {{ .Values.queryResultCache }}
+    batch_queries: {{ .Values.batchQueries }}
+    query_concurrency: {{ .Values.queryConcurrency }}
+    query_memory_mib: {{ .Values.queryMemoryMib }}
+    query_max_series: {{ .Values.queryMaxSeries }}
+    max_series: {{ .Values.maxSeries }}
+    max_request_mib: {{ .Values.maxRequestMib }}
+    max_ingest_mib: {{ .Values.maxIngestMib }}
+    zerolang: {{ .Values.zerolang }}
+    auth:
+      mode: {{ .Values.auth.mode }}
+      issuer: {{ .Values.auth.issuer | quote }}
+      audience: {{ .Values.auth.audience | quote }}
+      key_ref: /etc/zerometrics/auth/{{ .Values.auth.secretKey }}
+    tenants:
+    {{- toYaml .Values.tenants | nindent 6 }}
+{{- else }}
+  cluster-input.yaml: |
+    # Unsigned template for generation-1 cluster manifest.
+    # Sign with `zm-ops --role zm-admin --operation sign` and store the resulting
+    # deployment.yaml + deployment.pub in `cluster.existingConfigSecret`.
+    api_version: zerometrics/v6
+    cluster:
+      id: {{ .Values.clusterId | quote }}
+      lease_seconds: 604800
+      replication_factor: 3
+      quota_strategy: strict_static
+      write_mode: {{ if eq .Values.wal "async" }}async{{ else }}all{{ end }}
+      routing:
+        algorithm: rendezvous
+        virtual_slots: 64
+        ranges: 32
+      storage_nodes:
+        {{- range $i := until (int .Values.cluster.storage.replicas) }}
+        - id: {{ include "zerometrics.fullname" $ }}-storage-{{ $i }}
+          zone: zone-{{ $i }}
+          address: "{{ include "zerometrics.fullname" $ }}-storage-{{ $i }}.{{ include "zerometrics.fullname" $ }}-headless:{{ $.Values.cluster.storage.rpcPort }}"
+          data_dir: /var/lib/zerometrics
+        {{- end }}
+    placement:
+      distinct_hosts: true
+      distinct_zones: 3
+    indexed_log: true
+    grouped_log: true
+    ingest:
+      replicas: {{ .Values.cluster.insert.replicas }}
+      http_addr: "0.0.0.0:{{ .Values.cluster.insert.httpPort }}"
+      grpc_addr: "0.0.0.0:{{ .Values.cluster.insert.grpcPort }}"
+    query:
+      replicas: {{ .Values.cluster.select.replicas }}
+      http_addr: "0.0.0.0:{{ .Values.cluster.select.httpPort }}"
+      require_complete: true
+      max_samples: 50000000
+      query_memory_mib: {{ .Values.queryMemoryMib }}
+      query_max_series: {{ .Values.queryMaxSeries }}
+    policy:
+      wal: {{ .Values.wal }}
+    auth:
+      mode: jwt
+      issuer: {{ .Values.auth.issuer | quote }}
+      audience: {{ .Values.auth.audience | quote }}
+      key_ref: /etc/zerometrics/identity/issuer.pub
+    tenants:
+    {{- toYaml .Values.tenants | nindent 6 }}
+    transport:
+      mutual_tls: true
+      identity_dir: /etc/zerometrics/identity
+      clients:
+        {{- range $i := until (int .Values.cluster.insert.replicas) }}
+        - insert-{{ $i }}
+        {{- end }}
+        {{- range $i := until (int .Values.cluster.select.replicas) }}
+        - select-{{ $i }}
+        {{- end }}
+        - admin-0
+        - repair-0
+        - backup-0
+      management:
+        {{- range $i := until (int .Values.cluster.insert.replicas) }}
+        insert-{{ $i }}: "{{ include "zerometrics.fullname" $ }}-insert:{{ $.Values.cluster.insert.mgmtPort }}"
+        {{- end }}
+        {{- range $i := until (int .Values.cluster.select.replicas) }}
+        select-{{ $i }}: "{{ include "zerometrics.fullname" $ }}-select:{{ $.Values.cluster.select.mgmtPort }}"
+        {{- end }}
+{{- end }}

@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-headless
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    {{- if eq .Values.mode "cluster" }}
+    app.kubernetes.io/component: storage
+    {{- else }}
+    app.kubernetes.io/component: standalone
+    {{- end }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    {{- if eq .Values.mode "cluster" }}
+    - name: rpc
+      port: {{ .Values.cluster.storage.rpcPort }}
+      targetPort: rpc
+      protocol: TCP
+    - name: http
+      port: {{ .Values.cluster.storage.httpPort }}
+      targetPort: http
+      protocol: TCP
+    {{- else }}
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- if eq .Values.mode "cluster" }}
+    {{- include "zerometrics.componentSelectorLabels" (list . "storage") | nindent 4 }}
+    {{- else }}
+    {{- include "zerometrics.componentSelectorLabels" (list . "standalone") | nindent 4 }}
+    {{- end }}

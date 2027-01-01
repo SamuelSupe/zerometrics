@@ -1,0 +1,109 @@
+# nFPM manifest for ZeroMetrics 0.7.0 (deb & rpm)
+# Example:
+#   ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb -t out/
+#   ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm.yaml -p rpm -t out/
+
+name: zerometrics
+arch: "${ZM_ARCH:-amd64}"
+platform: linux
+version: "0.7.0"
+release: "1"
+section: database
+priority: optional
+maintainer: "ZeroMetrics Maintainers <maintainers@zerometrics.dev>"
+description: |
+  High-performance Prometheus & OTLP time-series database.
+  ZeroMetrics provides standalone and shared-nothing clustered time-series
+  storage with native Linux io_uring I/O, statically verified Zerolang SIMD
+  kernels, pure-Rust PromQL evaluation, and multi-tenant cold/hot tiering.
+vendor: ZeroMetrics
+homepage: https://github.com/SamuelSupe/zerometrics
+license: Apache-2.0
+
+contents:
+  - src: "${ZM_BIN_DIR:-target/release}/zerometrics"
+    dst: /usr/bin/zerometrics
+    file_info:
+      mode: 0755
+  - src: "${ZM_BIN_DIR:-target/release}/zm-storage"
+    dst: /usr/bin/zm-storage
+    file_info:
+      mode: 0755
+  - src: "${ZM_BIN_DIR:-target/release}/zm-insert"
+    dst: /usr/bin/zm-insert
+    file_info:
+      mode: 0755
+  - src: "${ZM_BIN_DIR:-target/release}/zm-select"
+    dst: /usr/bin/zm-select
+    file_info:
+      mode: 0755
+  - src: "${ZM_BIN_DIR:-target/release}/zm-ops"
+    dst: /usr/bin/zm-ops
+    file_info:
+      mode: 0755
+  - src: "${ZM_BIN_DIR:-target/release}/zmmigrate"
+    dst: /usr/bin/zmmigrate
+    file_info:
+      mode: 0755
+
+  - src: packaging/systemd/zerometrics.yaml
+    dst: /etc/zerometrics/zerometrics.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  - src: packaging/systemd/zerometrics.env
+    dst: /etc/default/zerometrics
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+  - src: packaging/systemd/zerometrics.service
+    dst: /usr/lib/systemd/system/zerometrics.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/zerometrics-storage.service
+    dst: /usr/lib/systemd/system/zerometrics-storage.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/zerometrics-insert.service
+    dst: /usr/lib/systemd/system/zerometrics-insert.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/zerometrics-select.service
+    dst: /usr/lib/systemd/system/zerometrics-select.service
+    file_info:
+      mode: 0644
+
+  - src: README.md
+    dst: /usr/share/doc/zerometrics/README.md
+  - src: examples/
+    dst: /usr/share/doc/zerometrics/examples/
+  - src: docs/
+    dst: /usr/share/doc/zerometrics/docs/
+
+scripts:
+  postinstall: packaging/deb/postinst
+  preremove: packaging/deb/prerm
+  postremove: packaging/deb/postrm
+
+overrides:
+  deb:
+    contents:
+      - src: packaging/systemd/zerometrics.service
+        dst: /lib/systemd/system/zerometrics.service
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/zerometrics-storage.service
+        dst: /lib/systemd/system/zerometrics-storage.service
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/zerometrics-insert.service
+        dst: /lib/systemd/system/zerometrics-insert.service
+        file_info:
+          mode: 0644
+      - src: packaging/systemd/zerometrics-select.service
+        dst: /lib/systemd/system/zerometrics-select.service
+        file_info:
+          mode: 0644
+  rpm:
+    group: Applications/Databases

@@ -1,0 +1,83 @@
+# Standalone ZeroMetrics 0.7.0 + Grafana stack
+# Run from deploy/docker/:
+#   docker compose up -d
+#
+# Note on native Linux io_uring:
+#   memlock is set to unlimited. Some container runtimes block io_uring_setup under
+#   the default seccomp profile; ZeroMetrics automatically falls back to POSIX I/O
+#   when ZM_IO_ENGINE=auto, or you can attach a custom seccomp profile permitting
+#   io_uring_setup / io_uring_enter / io_uring_register.
+
+services:
+  zerometrics-init:
+    image: ${ZM_IMAGE:-zerometrics:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        mkdir -p /etc/zerometrics/auth
+        if [ ! -f /etc/zerometrics/auth/issuer.key ]; then
+          umask 077
+          dd if=/dev/urandom of=/etc/zerometrics/auth/issuer.key bs=32 count=1 2>/dev/null
+          echo "Initialized standalone JWT secret at /etc/zerometrics/auth/issuer.key"
+        fi
+    volumes:
+      - zerometrics_auth:/etc/zerometrics/auth
+    restart: "no"
+
+  zerometrics:
+    image: ${ZM_IMAGE:-zerometrics:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    depends_on:
+      zerometrics-init:
+        condition: service_completed_successfully
+    command: ["--config", "/etc/zerometrics/zerometrics.yaml"]
+    environment:
+      ZM_IO_ENGINE: ${ZM_IO_ENGINE:-auto}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "8428:8428"
+      - "4317:4317"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - zerometrics_data:/var/lib/zerometrics
+      - zerometrics_auth:/etc/zerometrics/auth:ro
+      - ../../packaging/systemd/zerometrics.yaml:/etc/zerometrics/zerometrics.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8428/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    depends_on:
+      zerometrics:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASSWORD:-admin}
+      ZM_READ_TOKEN: ${ZM_READ_TOKEN:-}
+    volumes:
+      - ./grafana-datasource.yaml:/etc/grafana/provisioning/datasources/zerometrics.yaml:ro
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  zerometrics_data:
+  zerometrics_auth:
+  grafana_data:

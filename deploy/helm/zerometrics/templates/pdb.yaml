@@ -1,0 +1,68 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- if eq .Values.mode "standalone" }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "zerometrics.fullname" . }}
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: standalone
+spec:
+  {{- if .Values.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "standalone") | nindent 6 }}
+{{- else }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-storage
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "storage") | nindent 6 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-insert
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: insert
+spec:
+  {{- if .Values.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "insert") | nindent 6 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "zerometrics.fullname" . }}-select
+  labels:
+    {{- include "zerometrics.labels" . | nindent 4 }}
+    app.kubernetes.io/component: select
+spec:
+  {{- if .Values.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zerometrics.componentSelectorLabels" (list . "select") | nindent 6 }}
+{{- end }}
+{{- end }}
