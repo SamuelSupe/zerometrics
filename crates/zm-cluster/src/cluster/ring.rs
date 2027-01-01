@@ -1,8 +1,8 @@
-//! Hash tokens never change their series identity. A range is the online
-//! unit of placement. Changing its owners is separate from changing its bounds.
-use super::config::{Deployment, NodeId, Shard, host_key};
+//! Hash tokens never change their series identity. Ranges are the online unit of placement.
+use super::config::{Deployment, Node, NodeId, Shard, host_key};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use smallvec::{SmallVec, smallvec};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,8 +25,6 @@ impl WriteMode {
             crate::config::WalMode::Sync
         }
     }
-    // Required storage completions, including BOTH rings during cutover.
-    // Async responds to the client earlier, at bounded queue admission.
     pub fn acks(self) -> usize {
         match self {
             Self::Fast => 1,
@@ -34,8 +32,6 @@ impl WriteMode {
             Self::All | Self::Async => 3,
         }
     }
-    // Every completed replication intersects every complete read. Queue
-    // admission alone gives no read-after-write guarantee.
     pub fn reads(self) -> usize {
         4 - self.acks()
     }
@@ -54,20 +50,13 @@ pub struct Spare {
     pub replaces: Vec<NodeId>,
 }
 impl Range {
-    /// Every successful W3 includes at least two native owners, even
-    /// when two writers observed different failed nodes. Requiring two
-    /// native readers intersects all such sets through hint retirement.
     pub fn reads(&self, mode: WriteMode) -> usize {
         mode.reads() + usize::from(!self.spares.is_empty())
     }
     pub fn votes(&self, present: impl Fn(NodeId) -> bool) -> usize {
-        let primary = self.owners.iter().filter(|n| present(**n)).count();
-        primary
-            + usize::from(
-                self.spares.iter().any(|s| {
-                    primary < 3 && present(s.node) && s.replaces.iter().any(|n| !present(*n))
-                }),
-            )
+        let p = self.owners.iter().filter(|n| present(**n)).count();
+        let handoff = |s: &Spare| present(s.node) && s.replaces.iter().any(|n| !present(*n));
+        p + usize::from(p < 3 && self.spares.iter().any(handoff))
     }
     fn possible(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.owners
@@ -76,6 +65,7 @@ impl Range {
             .chain(self.spares.iter().map(|s| s.node))
     }
 }
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Ring {
     pub version: u64,
@@ -93,19 +83,24 @@ pub struct Route {
     pub ring: Ring,
     pub pending: Option<Transition>,
 }
+
+fn dedup(nodes: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut out = Vec::with_capacity(4);
+    for n in nodes {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 impl Route {
     pub fn ranges(&self, slot: Shard) -> impl Iterator<Item = &Range> {
-        std::iter::once(self.ring.range(slot))
-            .chain(self.pending.iter().map(move |t| t.next.range(slot)))
+        let cur = std::iter::once(self.ring.range(slot));
+        cur.chain(self.pending.iter().map(move |t| t.next.range(slot)))
     }
     pub fn owners(&self, slot: Shard) -> Vec<NodeId> {
-        let mut result = Vec::with_capacity(4);
-        for n in self.ranges(slot).flat_map(Range::possible) {
-            if !result.contains(&n) {
-                result.push(n);
-            }
-        }
-        result
+        dedup(self.ranges(slot).flat_map(Range::possible))
     }
     pub fn primary(&self, slot: Shard, node: NodeId) -> bool {
         self.ranges(slot).any(|r| r.owners.contains(&node))
@@ -117,15 +112,7 @@ impl Route {
                 .any(|r| r.spares.iter().any(|s| s.node == node))
     }
     pub fn origins(&self, slot: Shard) -> Vec<NodeId> {
-        let mut active = self.ring.owners(slot).to_vec();
-        if let Some(t) = &self.pending {
-            for &n in t.next.owners(slot) {
-                if !active.contains(&n) {
-                    active.push(n);
-                }
-            }
-        }
-        active
+        dedup(self.ranges(slot).flat_map(|r| r.owners.iter().copied()))
     }
     pub fn nodes(&self) -> BTreeSet<NodeId> {
         let mut ids = self.ring.active.clone();
@@ -134,15 +121,11 @@ impl Route {
         }
         ids
     }
-    /// Number of slots for which *any* one storage may disappear
-    /// while preserving three synchronous copies on every engaged ring.
     pub fn protected_slots(&self) -> u32 {
+        let full =
+            |r: &Range| r.spares.iter().map(|s| s.replaces.len()).sum::<usize>() == r.owners.len();
         (0..self.ring.slots)
-            .filter(|slot| {
-                self.ranges(*slot).all(|r| {
-                    r.spares.iter().map(|s| s.replaces.len()).sum::<usize>() == r.owners.len()
-                })
-            })
+            .filter(|&s| self.ranges(s).all(full))
             .count() as u32
     }
     pub fn revision(&self) -> u64 {
@@ -156,122 +139,98 @@ impl Route {
                 pending: None,
             });
         }
-        ensure!(cfg.generation > 1, "initial route cannot be transitional");
-        let old = Ring::weighted(
-            cfg,
-            &cfg.previous,
-            cfg.previous_ranges.unwrap_or(cfg.initial_shards),
-        )?;
-        ensure!(
-            old.ranges != target.ranges || old.active != target.active,
-            "empty ownership transition"
-        );
+        ensure!(cfg.generation > 1, "initial route transitional");
+        let cnt = cfg.previous_ranges.unwrap_or(cfg.initial_shards);
+        let old = Ring::weighted(cfg, &cfg.previous, cnt)?;
+        let changed = old.ranges != target.ranges || old.active != target.active;
+        ensure!(changed, "empty transition");
+        let id = super::snapshot::name(&cfg.digest);
         Ok(Self {
             ring: old,
-            pending: Some(Transition {
-                id: super::snapshot::name(&cfg.digest),
-                next: target,
-            }),
+            pending: Some(Transition { id, next: target }),
         })
     }
     pub fn validate(&self, cfg: &Deployment) -> Result<()> {
-        ensure!(
-            self == &Self::configured(cfg)?,
-            "route differs from signed configuration"
-        );
+        ensure!(self == &Self::configured(cfg)?, "route mismatch");
         Ok(())
     }
 }
+
+fn replace_ok(cfg: &Deployment, owners: &[NodeId], failed: NodeId, node: NodeId) -> Result<()> {
+    let alt: SmallVec<[_; 3]> = owners
+        .iter()
+        .map(|&n| if n == failed { node } else { n })
+        .collect();
+    cfg.validate_placement(&alt)
+}
+
 impl Ring {
     pub fn initial(cfg: &Deployment) -> Result<Self> {
-        let weights = cfg
-            .storage
-            .iter()
-            .filter(|n| !n.standby)
-            .map(|n| (n.id.clone(), n.weight))
-            .collect();
-        Self::weighted(cfg, &weights, cfg.initial_shards)
+        let it = cfg.storage.iter().filter(|n| !n.standby);
+        let w = it.map(|n| (n.id.clone(), n.weight)).collect();
+        Self::weighted(cfg, &w, cfg.initial_shards)
     }
-    fn weighted(cfg: &Deployment, weights: &BTreeMap<String, u32>, ranges: Shard) -> Result<Self> {
-        let active = weights
-            .iter()
-            .map(|(id, w)| {
-                ensure!((1..=10000).contains(w), "invalid routing weight");
-                Ok(cfg.named(id)?.number())
-            })
-            .collect::<Result<BTreeSet<_>>>()?;
-        ensure!(active.len() >= 3, "RF3 needs three active storage nodes");
-        let width = cfg.shard_count / ranges;
-        let mut ring = Self {
-            version: cfg.generation,
-            slots: cfg.shard_count,
-            ranges: vec![],
-            active,
-        };
-        for i in 0..ranges {
-            let start = i * width;
-            let (owners, spares) = placement(cfg, weights, start)?;
-            ring.ranges.push(Range {
+    fn weighted(cfg: &Deployment, weights: &BTreeMap<String, u32>, count: Shard) -> Result<Self> {
+        let mut active = BTreeSet::new();
+        for (id, w) in weights {
+            ensure!((1..=10000).contains(w), "bad weight");
+            active.insert(cfg.named(id)?.number());
+        }
+        ensure!(active.len() >= 3, "need 3 active nodes");
+        let (width, mut ranges) = (cfg.shard_count / count, Vec::with_capacity(count as usize));
+        for i in 0..count {
+            let (start, (owners, spares)) = (i * width, placement(cfg, weights, i * width)?);
+            ranges.push(Range {
                 start,
                 end: start + width,
                 owners,
                 spares,
             });
         }
+        let ring = Self {
+            version: cfg.generation,
+            slots: cfg.shard_count,
+            ranges,
+            active,
+        };
         ring.validate(cfg)?;
         Ok(ring)
     }
     pub fn validate(&self, cfg: &Deployment) -> Result<()> {
-        ensure!(
-            self.slots == cfg.shard_count && (1..=u64::MAX / 2 - 1).contains(&self.version),
-            "invalid ring identity"
-        );
-        for &id in &self.active {
-            ensure!(
-                cfg.storage.iter().any(|n| n.number() == id),
-                "unknown ring member"
-            );
-        }
-        let mut expected = 0;
+        let ok = self.slots == cfg.shard_count && (1..=u64::MAX / 2 - 1).contains(&self.version);
+        let known = self
+            .active
+            .iter()
+            .all(|&id| cfg.storage.iter().any(|n| n.number() == id));
+        ensure!(ok && known, "invalid ring");
+        let mut exp = 0;
         for r in &self.ranges {
-            ensure!(
-                r.start == expected
-                    && r.end > r.start
-                    && r.end <= self.slots
-                    && (r.end - r.start).is_power_of_two()
-                    && r.start.is_multiple_of(r.end - r.start),
-                "ring gap, overlap or misalignment"
-            );
+            let w = r.end.saturating_sub(r.start);
+            let aligned = r.start == exp
+                && w > 0
+                && r.end <= self.slots
+                && w.is_power_of_two()
+                && r.start.is_multiple_of(w);
+            ensure!(aligned, "ring misalignment");
             cfg.validate_placement(&r.owners)?;
-            ensure!(
-                r.owners.iter().all(|n| self.active.contains(n)),
-                "inactive owner"
-            );
+            let own_ok = r.owners.iter().all(|n| self.active.contains(n));
+            ensure!(own_ok, "inactive owner");
             let mut assigned = BTreeSet::new();
             for s in &r.spares {
-                ensure!(
-                    cfg.write_mode == WriteMode::All
-                        && self.active.contains(&s.node)
-                        && !r.owners.contains(&s.node)
-                        && !s.replaces.is_empty(),
-                    "unexpected spare"
-                );
+                let valid = cfg.write_mode == WriteMode::All
+                    && self.active.contains(&s.node)
+                    && !r.owners.contains(&s.node)
+                    && !s.replaces.is_empty();
+                ensure!(valid, "unexpected spare");
                 for &failed in &s.replaces {
-                    ensure!(
-                        r.owners.contains(&failed) && assigned.insert(failed),
-                        "invalid or ambiguous handoff"
-                    );
-                    let alt = r
-                        .owners
-                        .iter()
-                        .map(|n| if *n == failed { s.node } else { *n })
-                        .collect::<Vec<_>>();
-                    cfg.validate_placement(&alt)?;
+                    let h_ok = r.owners.contains(&failed) && assigned.insert(failed);
+                    ensure!(h_ok, "bad handoff");
+                    replace_ok(cfg, &r.owners, failed, s.node)?;
                 }
             }
-            expected = r.end;
+            exp = r.end;
         }
-        ensure!(expected == self.slots, "incomplete ring");
+        ensure!(exp == self.slots, "incomplete ring");
         Ok(())
     }
     pub fn owners(&self, s: Shard) -> &[NodeId] {
@@ -284,105 +243,82 @@ impl Ring {
         mode.reads() + usize::from(self.ranges.iter().any(|r| !r.spares.is_empty()))
     }
 }
-// Keep the hash and identity as deterministic tie breakers. The rank
-// batches retain the full fixed-point mantissa on both architectures.
+
+fn pick_spares(cfg: &Deployment, ord: &[(&Node, NodeId, String)], owners: &[NodeId]) -> Vec<Spare> {
+    let mut spares: Vec<Spare> = Vec::new();
+    if cfg.write_mode != WriteMode::All || ord.len() <= 3 {
+        return spares;
+    }
+    for &failed in owners {
+        let can = |&&(_, n, _): &&(&Node, NodeId, String)| {
+            !owners.contains(&n) && replace_ok(cfg, owners, failed, n).is_ok()
+        };
+        if let Some(&(_, node, _)) = ord.iter().find(can) {
+            if let Some(sp) = spares.iter_mut().find(|s| s.node == node) {
+                sp.replaces.push(failed);
+            } else {
+                spares.push(Spare {
+                    node,
+                    replaces: vec![failed],
+                });
+            }
+        }
+    }
+    spares
+}
+
 fn placement(
     cfg: &Deployment,
     weights: &BTreeMap<String, u32>,
     start: u32,
 ) -> Result<(Vec<NodeId>, Vec<Spare>)> {
-    let mut nodes = cfg
+    let nodes: Vec<_> = cfg
         .storage
         .iter()
         .filter(|n| weights.contains_key(&n.id))
-        .collect::<Vec<_>>();
-    let hashes = nodes
-        .iter()
-        .map(|n| xxhash_rust::xxh3::xxh3_64_with_seed(&start.to_le_bytes(), n.number()))
-        .collect::<smallvec::SmallVec<[_; 16]>>();
-    let mut ranks = smallvec::SmallVec::<[u64; 16]>::new();
-    ranks.resize(nodes.len(), 0);
+        .collect();
+    let seed = start.to_le_bytes();
+    let hash = |n: &&Node| xxhash_rust::xxh3::xxh3_64_with_seed(&seed, n.number());
+    let hashes: SmallVec<[_; 16]> = nodes.iter().map(hash).collect();
+    let mut ranks: SmallVec<[u64; 16]> = smallvec![0u64; nodes.len()];
     crate::kernel::distributed::rendezvous(&hashes, &mut ranks);
-    let mut scored = nodes
+    let mut scored: SmallVec<[_; 16]> = nodes
         .iter()
         .enumerate()
-        .map(|(i, n)| {
+        .map(|(i, &n)| {
             (
                 (
                     (ranks[i] << 16) / u64::from(weights[&n.id]),
                     std::cmp::Reverse(hashes[i]),
                     n.number(),
                 ),
-                *n,
+                n,
             )
         })
-        .collect::<smallvec::SmallVec<[_; 16]>>();
+        .collect();
     scored.sort_unstable_by_key(|v| v.0);
-    for (dest, (_, n)) in nodes.iter_mut().zip(scored) {
-        *dest = n;
-    }
-    let complete = |owners: Vec<NodeId>| {
-        let mut spares = Vec::new();
-        if cfg.write_mode == WriteMode::All && nodes.len() > 3 {
-            // In three zones a single fourth placement cannot always
-            // cover all owners. Choose the highest-ranked legal spare
-            // for each failure; a quorum can count at most one of them.
-            for &failed in &owners {
-                let replacement = nodes.iter().map(|n| n.number()).find(|node| {
-                    if owners.contains(node) {
-                        return false;
-                    }
-                    let alt = owners
-                        .iter()
-                        .map(|v| if *v == failed { *node } else { *v })
-                        .collect::<smallvec::SmallVec<[_; 3]>>();
-                    cfg.validate_placement(&alt).is_ok()
-                });
-                if let Some(node) = replacement {
-                    if let Some(spare) = spares.iter_mut().find(|s: &&mut Spare| s.node == node) {
-                        spare.replaces.push(failed);
-                    } else {
-                        spares.push(Spare {
-                            node,
-                            replaces: vec![failed],
-                        });
-                    }
-                }
-            }
-        }
-        Ok((owners, spares))
-    };
-    let mut selected = Vec::new();
-    let mut zones = BTreeSet::new();
-    let mut hosts = BTreeSet::new();
-    for n in &nodes {
-        let host = host_key(&n.rpc);
-        if zones.contains(&n.zone) || hosts.contains(&host) {
-            continue;
-        }
-        zones.insert(n.zone.clone());
-        hosts.insert(host);
-        selected.push(n.number());
-        if selected.len() == 3 {
-            return complete(selected);
-        }
-    }
-    // A host can be listed in more than one zone. A greedy choice may
-    // strand the only host which could supply the third zone.
-    for (i, a) in nodes.iter().enumerate() {
-        for (j, b) in nodes.iter().enumerate().skip(i + 1) {
-            if a.zone == b.zone || host_key(&a.rpc) == host_key(&b.rpc) {
+    let ord: SmallVec<[_; 16]> = scored
+        .into_iter()
+        .map(|(_, n)| (n, n.number(), host_key(&n.rpc)))
+        .collect();
+    for (i, (a, na, ha)) in ord.iter().enumerate() {
+        for (j, (b, nb, hb)) in ord.iter().enumerate().skip(i + 1) {
+            if a.zone == b.zone || ha == hb {
                 continue;
             }
-            for c in &nodes[j + 1..] {
-                let owners = vec![a.number(), b.number(), c.number()];
+            for (c, nc, hc) in &ord[j + 1..] {
+                if c.zone == a.zone || c.zone == b.zone || hc == ha || hc == hb {
+                    continue;
+                }
+                let owners = vec![*na, *nb, *nc];
                 if cfg.validate_placement(&owners).is_ok() {
-                    return complete(owners);
+                    let spares = pick_spares(cfg, &ord, &owners);
+                    return Ok((owners, spares));
                 }
             }
         }
     }
-    bail!("RF3 requires three different hosts and zones")
+    bail!("RF3 needs 3 hosts and zones")
 }
 pub type Loads = BTreeMap<NodeId, super::wire::Health>;
 
@@ -401,7 +337,6 @@ mod tests {
             assert_eq!(mode.acks() + mode.reads(), 4);
             assert_eq!(mode.asynchronous(), mode == WriteMode::Async);
         }
-
         let range = Range {
             start: 0,
             end: 4,
@@ -417,21 +352,13 @@ mod tests {
                 },
             ],
         };
-        // Spares increase read requirement by 1 to maintain intersection under W3 handoff.
         assert_eq!(range.reads(WriteMode::All), 2);
         assert_eq!(range.reads(WriteMode::Quorum), 3);
-
-        // 3 primaries present: spare never inflates vote count above 3.
         assert_eq!(range.votes(|n| matches!(n, 1..=5)), 3);
-        // Primary 1 missing, spare 4 replaces 1 -> 3 votes.
         assert_eq!(range.votes(|n| matches!(n, 2..=4)), 3);
-        // Primary 3 missing, spare 4 only replaces {1,2} -> must NOT count spare 4!
         assert_eq!(range.votes(|n| matches!(n, 1 | 2 | 4)), 2);
-        // Primary 3 missing, spare 5 replaces 3 -> 3 votes.
         assert_eq!(range.votes(|n| matches!(n, 1 | 2 | 5)), 3);
-        // Two primaries missing (1 and 3) with BOTH spares 4 and 5 alive -> at most ONE spare counted!
         assert_eq!(range.votes(|n| matches!(n, 2 | 4 | 5)), 2);
-
         let ring = Ring {
             version: 2,
             slots: 4,
@@ -459,7 +386,6 @@ mod tests {
         assert!(!steady.hint(0, 1));
         assert!(steady.hint(0, 4));
         assert_eq!(steady.origins(0), vec![1, 2, 3]);
-
         let moving = Route {
             ring,
             pending: Some(Transition {
@@ -468,7 +394,6 @@ mod tests {
             }),
         };
         assert_eq!(moving.revision(), 5);
-        // Node 4 is primary on `next` so it is no longer hint-only during dual routing.
         assert!(moving.primary(0, 4));
         assert!(!moving.hint(0, 4));
         assert!(moving.hint(0, 5));

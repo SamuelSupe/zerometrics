@@ -1,18 +1,6 @@
-//! Operator-only, per-tenant histories. Expressions are reduced to a
-//! bounded shape at admission. No query text is used as a metric label.
 use super::*;
-use crate::{
-    query::{Profile, Query},
-    tenant::NodeResources,
-};
-use axum::extract::Path;
-use parking_lot::Mutex;
-use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::Duration,
-};
+use crate::query::{Profile, Query};
+use std::collections::VecDeque;
 use tokio::sync::Notify;
 
 pub(super) const CANCEL_PATH: &str = "/api/v1/admin/queries/{id}/cancel";
@@ -33,81 +21,42 @@ impl Stop {
         }
     }
 }
-
-// Quoted values can carry credentials, customer names and regexes.
-// Truncation is applied *after* redaction, at a UTF-8 boundary.
 fn shape(expr: &str) -> String {
-    let mut out = String::new();
-    let mut chars = expr.chars();
-    while let Some(c) = chars.next() {
-        if out.len() >= 512 {
-            out.push('…');
+    let (mut o, mut cs) = (String::new(), expr.chars());
+    while let Some(c) = cs.next() {
+        if o.len() >= 512 {
+            o.push('…');
             break;
         }
         match c {
             '"' | '\'' | '`' => {
-                out.push_str("\"?\"");
-                while let Some(x) = chars.next() {
+                o.push_str("\"?\"");
+                while let Some(x) = cs.next() {
                     if x == c {
                         break;
                     }
                     if x == '\\' && c != '`' {
-                        chars.next();
+                        cs.next();
                     }
                 }
             }
-            '#' => {
-                for ch in chars.by_ref() {
-                    if ch == '\n' {
-                        break;
-                    }
-                }
-            }
+            '#' => _ = cs.by_ref().find(|&x| x == '\n'),
             c if c.is_whitespace() || c.is_control() => {
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
+                o.push_str(if o.ends_with(' ') { "" } else { " " })
             }
-            c => out.push(c),
+            c => o.push(c),
         }
     }
-    out
+    o
 }
 
-struct Entry {
-    stop: Arc<Stop>,
-    profile: Arc<Profile>,
-    started: Instant,
-    wall_ms: i64,
-    kind: &'static str,
-    shape: String,
-    fingerprint: String,
-    version: u64,
-    span: u64,
-    points: u64,
-    execution: Option<Instant>,
-}
+#[derive(Default)]
+struct Meta(Arc<Profile>, String, String, u64, u64, u64, Option<Instant>);
+struct Entry(Arc<Stop>, Instant, i64, &'static str, Meta);
 impl Entry {
-    fn describe(
-        &self,
-        id: &str,
-        elapsed: Duration,
-        status: Option<u16>,
-        outcome: &str,
-        bytes: u64,
-    ) -> Value {
-        let queue = self
-            .execution
-            .map_or(elapsed, |i| i.duration_since(self.started));
-        json!({
-            "id":id,"range":self.kind=="range","kind":self.kind,"startedMs":self.wall_ms,
-            "durationMs":elapsed.as_millis() as u64,"queueMs":queue.as_millis() as u64,
-            "executionMs":elapsed.saturating_sub(queue).as_millis() as u64,
-            "snapshot":self.version,"httpStatus":status,"state":outcome,
-            "query":self.shape,"fingerprint":self.fingerprint,"rangeMs":self.span,"points":self.points,
-            "selectors":self.profile.selectors.load(Relaxed),"selectedSeries":self.profile.selected_series.load(Relaxed),
-            "selectionBytes":self.profile.selected_bytes.load(Relaxed),"cacheHit":self.profile.cache_hit.load(Relaxed),"responseBytes":bytes
-        })
+    fn describe(&self, id: &str, d: Duration, st: Option<u16>, out: &str, bytes: u64) -> Value {
+        let (m, q) = (&self.4, self.4.6.map_or(d, |i| i - self.1));
+        json!({"id": id, "range": self.3 == "range", "kind": self.3, "startedMs": self.2, "durationMs": d.as_millis() as u64, "queueMs": q.as_millis() as u64, "executionMs": d.saturating_sub(q).as_millis() as u64, "snapshot": m.3, "httpStatus": st, "state": out, "query": m.1, "fingerprint": m.2, "rangeMs": m.4, "points": m.5, "selectors": m.0.selectors.load(Relaxed), "selectedSeries": m.0.selected_series.load(Relaxed), "selectionBytes": m.0.selected_bytes.load(Relaxed), "cacheHit": m.0.cache_hit.load(Relaxed), "responseBytes": bytes})
     }
 }
 
@@ -117,98 +66,80 @@ pub(super) struct Tracker {
     live: BTreeMap<String, Entry>,
     slow: VecDeque<Value>,
     recent: VecDeque<Value>,
-    slow_count: u64,
-    completed: u64,
-    cancelled: u64,
-    timed_out: u64,
-    rejected: u64,
-    disconnected: u64,
+    counts: [u64; 6],
 }
 pub(super) struct Running {
-    tracker: Arc<Mutex<Tracker>>,
+    tracker: TrackerRef,
+    slow_ms: u64,
+    cap: usize,
     pub id: String,
     pub stop: Arc<Stop>,
     pub start: Instant,
-    slow: Duration,
-    cap: usize,
     pub status: Option<u16>,
     pub outcome: &'static str,
     pub bytes: u64,
 }
 #[derive(Clone)]
-pub(super) struct Execution {
-    pub profile: Arc<Profile>,
-    pub signal: Arc<AtomicBool>,
-    pub until: tokio::time::Instant,
-    // A dropped HTTP future must not make a still-running blocking job free.
-    pub permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+pub(super) struct Execution(
+    pub Arc<Profile>,
+    pub Arc<AtomicBool>,
+    pub TInstant,
+    pub Arc<OwnedSemaphorePermit>,
+);
+
+fn push_cap(q: &mut VecDeque<Value>, cap: usize, v: Value) {
+    if cap > 0 {
+        while q.len() >= cap {
+            q.pop_front();
+        }
+        q.push_back(v);
+    }
+}
+fn row_key(v: &Value) -> (Option<i64>, &str) {
+    (v["startedMs"].as_i64(), v["id"].as_str().unwrap_or(""))
 }
 impl Running {
-    pub fn new(
-        tracker: Arc<Mutex<Tracker>>,
-        node: &str,
-        request: [u8; 16],
-        kind: &'static str,
-        limits: &NodeResources,
-    ) -> Self {
-        let id = format!("{node}.{:032x}", u128::from_le_bytes(request));
-        let stop = Arc::new(Stop::default());
-        let start = Instant::now();
-        let mut active = tracker.lock();
-        if active.revoked {
-            stop.signal()
+    pub fn new(tr: TrackerRef, n: &str, req: [u8; 16], k: &'static str, l: &NodeResources) -> Self {
+        let id = format!("{n}.{:032x}", u128::from_le_bytes(req));
+        let (stop, start) = (Arc::new(Stop::default()), Instant::now());
+        {
+            let mut g = tr.lock();
+            if g.revoked {
+                stop.signal();
+            }
+            let e = Entry(stop.clone(), start, now_ms(), k, Meta::default());
+            g.live.insert(id.clone(), e);
         }
-        active.live.insert(
-            id.clone(),
-            Entry {
-                stop: stop.clone(),
-                profile: Default::default(),
-                started: start,
-                wall_ms: now_ms(),
-                kind,
-                shape: String::new(),
-                fingerprint: String::new(),
-                version: 0,
-                span: 0,
-                points: 0,
-                execution: None,
-            },
-        );
-        drop(active);
         Self {
-            tracker,
+            tracker: tr,
+            slow_ms: l.slow_query_ms,
+            cap: l.query_history,
             id,
             stop,
             start,
             status: None,
             outcome: "disconnected",
             bytes: 0,
-            slow: Duration::from_millis(limits.slow_query_ms),
-            cap: limits.query_history,
         }
     }
-    pub fn prepare(&self, query: &Query) {
-        let text = shape(&query.expr);
-        let fingerprint = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()));
+    pub fn prepare(&self, q: &Query) {
+        let text = shape(&q.expr);
+        let fp = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()));
         if let Some(v) = self.tracker.lock().live.get_mut(&self.id) {
-            (v.span, v.points) = query.extent();
-            v.profile = query.profile.clone();
-            v.shape = text;
-            v.fingerprint = fingerprint;
+            let (span, pts) = q.extent();
+            (v.4.0, v.4.1, v.4.2, v.4.4, v.4.5) = (q.profile.clone(), text, fp, span, pts);
         }
     }
     pub fn profile(&self) -> Arc<Profile> {
-        self.tracker
-            .lock()
-            .live
+        let g = self.tracker.lock();
+        g.live
             .get(&self.id)
-            .map(|e| e.profile.clone())
+            .map(|e| e.4.0.clone())
             .unwrap_or_default()
     }
-    pub fn execute(&self, version: u64) {
+    pub fn execute(&self, ver: u64) {
         if let Some(v) = self.tracker.lock().live.get_mut(&self.id) {
-            v.execution = Some(Instant::now());
-            v.version = version;
+            (v.4.6, v.4.3) = (Some(Instant::now()), ver);
         }
     }
 }
@@ -216,179 +147,109 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.stop.signal();
         let mut db = self.tracker.lock();
-        let Some(entry) = db.live.remove(&self.id) else {
+        let Some(e) = db.live.remove(&self.id) else {
             return;
         };
-        let elapsed = entry.started.elapsed();
-        let sample = entry.describe(&self.id, elapsed, self.status, self.outcome, self.bytes);
-        db.completed += 1;
-        match self.outcome {
-            "canceled" => db.cancelled += 1,
-            "timeout" => db.timed_out += 1,
-            "rejected" => db.rejected += 1,
-            "disconnected" => db.disconnected += 1,
-            _ => {}
+        let d = e.1.elapsed();
+        let s = e.describe(&self.id, d, self.status, self.outcome, self.bytes);
+        db.counts[1] += 1;
+        let tags = ["canceled", "timeout", "rejected", "disconnected"];
+        if let Some(i) = tags.iter().position(|&x| x == self.outcome) {
+            db.counts[i + 2] += 1;
         }
-        if elapsed >= self.slow {
-            db.slow_count += 1;
-            if self.cap > 0 {
-                while db.slow.len() >= self.cap {
-                    db.slow.pop_front();
-                }
-                db.slow.push_back(sample.clone());
-            }
+        if d >= Duration::from_millis(self.slow_ms) {
+            db.counts[0] += 1;
+            push_cap(&mut db.slow, self.cap, s.clone());
         }
-        if self.cap > 0 {
-            while db.recent.len() >= self.cap {
-                db.recent.pop_front();
-            }
-            db.recent.push_back(sample);
-        }
+        push_cap(&mut db.recent, self.cap, s);
     }
 }
-
 impl Tracker {
     pub fn counts(&self) -> (usize, u64) {
-        (self.live.len(), self.slow_count)
+        (self.live.len(), self.counts[0])
     }
     pub fn revoke(&mut self) {
         self.revoked = true;
-        for entry in self.live.values() {
-            entry.stop.signal();
-        }
+        self.live.values().for_each(|e| e.0.signal());
     }
-    pub fn report(&self, cancel: Option<&str>, limits: &NodeResources) -> Value {
+    pub fn report(&self, cancel: Option<&str>, lim: &NodeResources) -> Value {
         if let Some(id) = cancel {
-            let active = self.live.get(id);
-            if let Some(v) = active {
-                v.stop.signal();
+            let v = self.live.get(id);
+            if let Some(e) = v {
+                e.0.signal();
             }
-            return json!({"canceled":active.is_some()});
+            return json!({"canceled": v.is_some()});
         }
-        let live = self
-            .live
-            .iter()
-            .take(limits.query_history)
-            .map(|(id, e)| {
-                e.describe(
-                    id,
-                    e.started.elapsed(),
-                    None,
-                    if e.stop.flag.load(Relaxed) {
-                        "canceling"
-                    } else if e.execution.is_none() {
-                        "queued"
-                    } else {
-                        "running"
-                    },
-                    0,
-                )
-            })
-            .collect::<Vec<_>>();
-        json!({"active":live,"activeCount":self.live.len(),"slow":self.slow,"slowCount":self.slow_count,
-               "recent":self.recent,"completedCount":self.completed,"canceledCount":self.cancelled,
-               "timeoutCount":self.timed_out,"rejectedCount":self.rejected,"disconnectedCount":self.disconnected})
+        let mk = |(id, e): (&String, &Entry)| {
+            let st = match (e.0.flag.load(Relaxed), e.4.6.is_some()) {
+                (true, _) => "canceling",
+                (_, true) => "running",
+                _ => "queued",
+            };
+            e.describe(id, e.1.elapsed(), None, st, 0)
+        };
+        let live: Vec<_> = self.live.iter().take(lim.query_history).map(mk).collect();
+        let c = self.counts;
+        json!({"active": live, "activeCount": self.live.len(), "slow": self.slow, "slowCount": c[0], "recent": self.recent, "completedCount": c[1], "canceledCount": c[2], "timeoutCount": c[3], "rejectedCount": c[4], "disconnectedCount": c[5]})
     }
 }
-
-fn combine(parts: Vec<(String, Option<Value>)>, limits: &NodeResources) -> Value {
-    let mut data = json!({"thresholdMs":limits.slow_query_ms,"limit":limits.query_history});
-    let mut missing = vec![];
-    let mut nodes = vec![];
-    for (node, v) in &parts {
-        if v.is_some() {
-            nodes.push(node);
-        } else {
-            missing.push(node);
-        }
+fn combine(parts: Vec<(String, Option<Value>)>, lim: &NodeResources) -> Value {
+    let mut data = json!({"thresholdMs": lim.slow_query_ms, "limit": lim.query_history});
+    let (mut nodes, mut miss) = (Vec::new(), Vec::new());
+    for (n, v) in &parts {
+        (if v.is_some() { &mut nodes } else { &mut miss }).push(n);
     }
-    data["partial"] = json!(!missing.is_empty());
-    data["missingGateways"] = json!(missing);
-    data["gateways"] = json!(nodes);
-    for k in [
-        "activeCount",
-        "slowCount",
-        "completedCount",
-        "canceledCount",
-        "timeoutCount",
-        "rejectedCount",
-        "disconnectedCount",
-    ] {
-        data[k] = json!(
-            parts
-                .iter()
-                .filter_map(|(_, v)| v.as_ref()?[k].as_u64())
-                .sum::<u64>()
-        );
+    (data["partial"], data["missingGateways"], data["gateways"]) =
+        (json!(!miss.is_empty()), json!(miss), json!(nodes));
+    let ck = "activeCount,slowCount,completedCount,canceledCount,timeoutCount,rejectedCount,disconnectedCount";
+    for k in ck.split(',') {
+        let get = |(_, v): &(_, Option<Value>)| v.as_ref()?[k].as_u64();
+        data[k] = json!(parts.iter().filter_map(get).sum::<u64>());
     }
-    let mut slow_rows = Vec::new();
+    let mut slow = Vec::new();
     for k in ["active", "slow", "recent"] {
-        let mut rows = parts
-            .iter()
-            .filter_map(|(_, p)| p.as_ref()?[k].as_array())
-            .flatten()
-            .cloned()
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|v| {
-            std::cmp::Reverse((
-                v["startedMs"].as_i64(),
-                v["id"].as_str().unwrap_or("").to_owned(),
-            ))
-        });
-        rows.truncate(limits.query_history);
+        let it = parts.iter().filter_map(|(_, p)| p.as_ref()?[k].as_array());
+        let mut rows: Vec<_> = it.flatten().cloned().collect();
+        rows.sort_by(|a, b| row_key(b).cmp(&row_key(a)));
+        rows.truncate(lim.query_history);
         if k == "slow" {
-            slow_rows = rows.clone();
+            slow = rows.clone();
         }
         data[k] = Value::Array(rows);
     }
-    let mut groups = BTreeMap::<&str, (u64, u64, u64)>::new();
-    for v in &slow_rows {
-        let group = groups
-            .entry(v["fingerprint"].as_str().unwrap_or(""))
-            .or_default();
-        let ms = v["durationMs"].as_u64().unwrap_or_default();
-        group.0 += 1;
-        group.1 += ms;
-        group.2 = group.2.max(ms);
+    let mut gs = BTreeMap::<&str, (u64, u64, u64)>::new();
+    for v in &slow {
+        let ms = v["durationMs"].as_u64().unwrap_or(0);
+        let fp = v["fingerprint"].as_str().unwrap_or("");
+        let g = gs.entry(fp).or_default();
+        *g = (g.0 + 1, g.1 + ms, g.2.max(ms));
     }
-    let mut ranked=groups.into_iter().map(|(k,(count,total,max))|json!({"fingerprint":k,"count":count,"totalMs":total,"maxMs":max})).collect::<Vec<_>>();
-    ranked.sort_by_key(|v| std::cmp::Reverse(v["totalMs"].as_u64()));
-    data["slowGroups"] = Value::Array(ranked);
+    let row = |(k, (c, t, m))| json!({"fingerprint": k, "count": c, "totalMs": t, "maxMs": m});
+    let mut rk: Vec<_> = gs.into_iter().map(row).collect();
+    rk.sort_by_key(|v| std::cmp::Reverse(v["totalMs"].as_u64()));
+    data["slowGroups"] = Value::Array(rk);
     data
 }
-
-pub(super) async fn status(State(inlet): State<Inlet>) -> Response {
-    match inlet.query_reports(None).await {
-        Ok(reports) => success(combine(reports, inlet.limits())),
+pub(super) async fn status(S(i): S<Inlet>) -> Response {
+    match i.query_reports(None).await {
+        Ok(r) => success(combine(r, i.limits())),
         Err(e) => e.into_response(),
     }
 }
-pub(super) async fn cancel(State(inlet): State<Inlet>, Path(id): Path<String>) -> Response {
-    if id.len() > 200
-        || !id.rsplit_once('.').is_some_and(|(name, s)| {
-            !name.is_empty() && s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-    {
-        return error(StatusCode::BAD_REQUEST, "bad_data", "invalid query ID");
+pub(super) async fn cancel(S(i): S<Inlet>, Path(id): Path<String>) -> Response {
+    let ok = |(n, s): (&str, &str)| {
+        !n.is_empty() && s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if id.len() > 200 || !id.rsplit_once('.').is_some_and(ok) {
+        return bad("invalid query ID");
     }
-    match inlet.query_reports(Some(&id)).await {
-        Ok(reports)
-            if reports
-                .iter()
-                .any(|(_, v)| v.as_ref().is_some_and(|v| v["canceled"] == true)) =>
-        {
-            success(json!({"id":id,"canceled":true}))
+    let hit = |v: &Option<Value>| v.as_ref().is_some_and(|v| v["canceled"] == true);
+    match i.query_reports(Some(&id)).await {
+        Ok(r) if r.iter().any(|(_, v)| hit(v)) => success(json!({"id": id, "canceled": true})),
+        Ok(r) if r.iter().any(|(_, v)| v.is_none()) => {
+            unavail("unavailable", "query gateway unavailable")
         }
-        Ok(reports) if reports.iter().any(|(_, v)| v.is_none()) => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "query gateway unavailable",
-        ),
-        Ok(_) => error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no active query with this ID",
-        ),
+        Ok(_) => error(SC::NOT_FOUND, "not_found", "no active query with this ID"),
         Err(e) => e.into_response(),
     }
 }

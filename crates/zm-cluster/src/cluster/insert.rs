@@ -1,34 +1,116 @@
-use super::{
-    Gateway,
-    config::NodeId,
-    indexed::labels,
-    routing,
-    wire::{Call, Chunk, Id, Reply, STALE_WRITE, Write},
-};
-use crate::{
-    model::Batch,
-    storage::{Outcome, WriteError},
-};
-use anyhow::{Result, ensure};
+//! Replicated write gateway with dual-ring quorum confirmation, spare handoff, and async ingress buffer.
+use super::wire::{Call, Chunk, Id, Meta, Reply, STALE_WRITE, Write};
+use super::{Gateway, config::NodeId, indexed, routing, rpc::Metrics};
+use crate::model::Batch;
+use crate::storage::{Outcome, Stats, WriteError};
+use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering::Relaxed},
-    time::Duration,
-};
-use tokio::time::{Instant, sleep};
-mod buffer;
-pub(super) use buffer::Buffer;
+use std::collections::BTreeMap;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::time::Duration;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep, timeout_at};
 
-struct Submission {
-    original: Arc<Vec<Chunk>>,
-    // None once the write has passed admission and metadata publication.
-    metadata: Option<super::wire::Meta>,
-    received: i64,
-    id: Id,
-    now: Instant,
-    until: Instant,
-    permit: Arc<Queued>,
+const JOBS: u32 = 1024;
+
+pub(in crate::cluster) struct Buffer {
+    slots: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
+    delivery: Arc<Semaphore>,
+    bytes: u32,
+}
+impl Buffer {
+    pub(in crate::cluster) fn new(cap: usize) -> Self {
+        let bytes = (cap / 2).clamp(1, u32::MAX as usize) as u32;
+        Self {
+            slots: Arc::new(Semaphore::new(JOBS as usize)),
+            workers: Arc::new(Semaphore::new(128)),
+            delivery: Arc::new(Semaphore::new(bytes as usize)),
+            bytes,
+        }
+    }
+    async fn reserve(&self, cost: u32, until: Instant) -> Result<Reservation, WriteError> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WriteError::Busy)?;
+        let req = self
+            .delivery
+            .clone()
+            .acquire_many_owned(self.bytes.min(cost));
+        let delivery = timeout_at(until, req)
+            .await
+            .map_err(|_| WriteError::Busy)?
+            .expect("delivery open");
+        Ok(Reservation(slot, delivery))
+    }
+    async fn worker(&self) -> OwnedSemaphorePermit {
+        self.workers
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("workers open")
+    }
+    pub(in crate::cluster) async fn drain(&self) {
+        let _ = self.slots.acquire_many(JOBS).await.expect("queue open");
+    }
+}
+
+#[allow(dead_code)]
+struct Reservation(OwnedSemaphorePermit, OwnedSemaphorePermit);
+impl Reservation {
+    fn accept(self, m: Arc<Metrics>, samples: usize) -> Pending {
+        let n = samples as u64;
+        m.async_requests.fetch_add(1, Relaxed);
+        m.async_accepted.fetch_add(n, Relaxed);
+        m.async_pending_requests.fetch_add(1, Relaxed);
+        m.async_pending.fetch_add(n, Relaxed);
+        Pending(m, n, 0, self)
+    }
+}
+
+#[allow(dead_code)]
+struct Pending(Arc<Metrics>, u64, u64, Reservation);
+impl Pending {
+    fn record(&mut self, out: &Outcome) {
+        self.2 = (out.inserted + out.duplicate) as u64;
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let (m, applied) = (&self.0, self.2.min(self.1));
+        if applied != self.1 {
+            m.async_failed_requests.fetch_add(1, Relaxed);
+            m.async_failed.fetch_add(self.1 - applied, Relaxed);
+        }
+        m.async_applied.fetch_add(applied, Relaxed);
+        m.async_pending.fetch_sub(self.1, Relaxed);
+        m.async_pending_requests.fetch_sub(1, Relaxed);
+    }
+}
+
+type Chunks = Arc<Vec<Arc<Chunk>>>;
+type AdmGuard = Arc<Option<OwnedRwLockReadGuard<()>>>;
+struct Submission(Chunks, Option<Meta>, i64, Id, Instant, Instant, Arc<Queued>);
+
+#[allow(dead_code)]
+struct Queued(
+    Arc<super::Client>,
+    Arc<Stats>,
+    usize,
+    OwnedSemaphorePermit,
+    AdmGuard,
+);
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.1.queued_bytes.fetch_sub(self.2, Relaxed);
+    }
+}
+
+fn map_write_err(e: anyhow::Error, pfx: &str) -> WriteError {
+    e.downcast::<WriteError>()
+        .unwrap_or_else(|e| WriteError::Unavailable(format!("{pfx}{e}")))
 }
 
 impl Gateway {
@@ -38,72 +120,52 @@ impl Gateway {
         received: i64,
         release: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Outcome, WriteError> {
-        let admission = Arc::new(
+        let adm = Arc::new(
             self.client
                 .net
                 .admit(false)
                 .await
                 .map_err(|e| WriteError::Unavailable(e.to_string()))?,
         );
-        let bound = batch.journal_bound();
+        let (bound, max_b) = (batch.journal_bound(), self.config.max_ingest_mib << 20);
         let cost = batch.byte_size().max(bound);
-        if cost > self.config.max_ingest_mib << 20 || bound > 256 << 20 || cost > u32::MAX as usize
-        {
+        if cost > max_b || bound > 256 << 20 || cost > u32::MAX as usize {
             return Err(WriteError::TooLarge);
         }
-        let permit = self
+        let cap = self
             .ingest
             .clone()
             .try_acquire_many_owned(cost as u32)
             .map_err(|_| WriteError::Busy)?;
         self.stats.queued_bytes.fetch_add(cost, Relaxed);
-        let permit = Arc::new(Queued {
-            stats: self.stats.clone(),
+        let permit = Arc::new(Queued(
+            self.client.clone(),
+            self.stats.clone(),
             cost,
-            _capacity: permit,
-            _admission: admission.clone(),
-            _generation: self.client.clone(),
-        });
-        let now = Instant::now();
-        let until = self.client.deadline();
-        let grant = self.context.grant;
+            cap,
+            adm.clone(),
+        ));
+        let (now, until, g) = (Instant::now(), self.client.deadline(), self.context.grant);
         let id = Id(
-            u64::from_le_bytes([
-                grant.request[0],
-                grant.request[1],
-                grant.request[2],
-                grant.request[3],
-                grant.request[4],
-                grant.request[5],
-                grant.request[6],
-                grant.request[7],
-            ]),
-            u64::from_le_bytes([
-                grant.request[8],
-                grant.request[9],
-                grant.request[10],
-                grant.request[11],
-                grant.request[12],
-                grant.request[13],
-                grant.request[14],
-                grant.request[15],
-            ]),
+            u64::from_le_bytes(g.request[..8].try_into().unwrap()),
+            u64::from_le_bytes(g.request[8..16].try_into().unwrap()),
         );
+        let ha = self.context.record.tenant.ha.as_ref();
         let parts = routing::partition_for(
-            grant.tenant,
-            grant.dictionary,
+            g.tenant,
+            g.dictionary,
             &batch,
             self.client.cfg().shard_count,
             id,
-            self.config.max_ingest_mib << 20,
-            self.context.record.tenant.ha.as_ref(),
+            max_b,
+            ha,
         )
         .map_err(|_| WriteError::TooLarge)?;
-        let n = batch.len();
-        let cutoff = received.saturating_sub(self.config.backfill_window.as_millis() as i64);
-        // Keep per-point responses for stateful OTLP,
-        // histograms, summaries and partial/out-of-window submissions. Their
-        // replica commits still use the deployment's asynchronous WAL.
+        let original = Arc::new(parts.into_iter().map(Arc::new).collect());
+        let (n, cutoff) = (
+            batch.len(),
+            received.saturating_sub(self.config.backfill_window.as_millis() as i64),
+        );
         let defer = self.client.cfg().write_mode.asynchronous()
             && n != 0
             && batch.summaries.is_empty()
@@ -111,64 +173,51 @@ impl Gateway {
                 .points
                 .iter()
                 .all(|p| p.ts >= cutoff && batch.sample(p).detail.is_empty());
-        let mut job = Submission {
-            original: Arc::new(parts),
-            metadata: Some(batch.metadata.into_iter().collect()),
+        let mut job = Submission(
+            original,
+            Some(batch.metadata.into_iter().collect()),
             received,
             id,
             now,
             until,
             permit,
-        };
+        );
         if defer {
-            let reservation = self.client.buffered.reserve(cost as u32, until).await?;
-            // Remote Write v2 often carries metadata even for plain float
-            // series. Replicate metadata before admission, and don't
-            // replay an old description when a queued job is retried.
-            // Check the current write fence even on metadata-free requests.
-            // Obtaining queue space can overlap a backup or tenant change.
-            let metadata = job.metadata.take();
+            let res = self.client.buffered.reserve(cost as u32, until).await?;
+            let meta = job.1.take();
             self.client
-                .metadata(grant, metadata.as_ref(), received, id, until)
+                .metadata(g, meta.as_ref(), received, id, until)
                 .await
-                .map_err(|e| {
-                    e.downcast::<WriteError>()
-                        .unwrap_or_else(|e| WriteError::Unavailable(e.to_string()))
-                })?;
-            // A queued request can outlive a health observation or grant.
+                .map_err(|e| map_write_err(e, ""))?;
             if !self.client.ready_for_queue(until).await
-                || !grant.fresh(super::wall_ms())
+                || !g.fresh(super::wall_ms())
                 || Instant::now() >= until
             {
                 return Err(WriteError::Unavailable(
                     "replica set or admission unavailable".into(),
                 ));
             }
-            let mut pending = reservation.accept(self.client.net.metrics.clone(), n);
-            let gateway = self.clone();
+            let (mut pending, gw) = (res.accept(self.client.net.metrics.clone(), n), self.clone());
             tokio::spawn(async move {
-                let _admission = admission;
-                let result = tokio::time::timeout_at(until, async {
-                    let _worker = gateway.client.buffered.worker().await;
-                    gateway.replicate(job).await
-                })
-                .await;
-                match result {
+                let _adm = adm;
+                let work = async {
+                    let _w = gw.client.buffered.worker().await;
+                    gw.replicate(job).await
+                };
+                match timeout_at(until, work).await {
                     Ok(Ok(out)) => {
                         pending.record(&out);
                         if out.rejected != 0 {
-                            tracing::warn!(tenant=%grant.tenant,?id,rejected=out.rejected,
-                                reason=?out.first_error,"queued samples rejected by storage");
+                            tracing::warn!(tenant = %g.tenant, ?id, rejected = out.rejected, "queued samples rejected");
                         }
                     }
-                    err => tracing::error!(tenant=%grant.tenant,?id,count=n,?err,
-                        "asynchronous replication incomplete, result uncertain"),
+                    err => {
+                        tracing::error!(tenant = %g.tenant, ?id, count = n, ?err, "async replication incomplete")
+                    }
                 }
                 release.await;
                 drop(pending);
             });
-            // Remote Write v2 reports the number accepted at the receiver.
-            // The storage counters advance separately, after RF3 application.
             return Ok(Outcome {
                 inserted: n,
                 floats: n,
@@ -184,33 +233,23 @@ impl Gateway {
         }
         Ok(out)
     }
+
     async fn replicate(&self, job: Submission) -> Result<Outcome, WriteError> {
-        let Submission {
-            original,
-            metadata,
-            received,
-            id,
-            now,
-            until,
-            permit,
-        } = job;
-        let grant = self.context.grant;
-        let cfg = self.client.cfg();
+        let Submission(original, metadata, received, id, now, until, permit) = job;
+        let (grant, cfg, parts) = (self.context.grant, self.client.cfg(), &*original);
+        let use_ref = cfg.grouped_log && cfg.indexed_log;
         let compact: Vec<_> = original
             .iter()
-            .map(|chunk| {
-                if cfg.grouped_log && cfg.indexed_log {
-                    self.client.labels.compact(chunk)
-                } else {
-                    None
-                }
+            .map(|c| {
+                use_ref
+                    .then(|| self.client.labels.compact(c))
+                    .flatten()
+                    .map(Arc::new)
             })
             .collect();
-        let parts = &*original;
         let apply = async {
-            let mut backoff = 3;
-            let mut reason = String::from("insufficient replica acknowledgements");
-            let mut attempts = 0;
+            let (mut backoff, mut attempts) = (3u64, 0u32);
+            let mut reason = String::from("insufficient replica acks");
             loop {
                 ensure!(Instant::now() < until, "{reason}");
                 let d = self
@@ -220,78 +259,69 @@ impl Gateway {
                 if parts.is_empty() {
                     return Ok::<_, anyhow::Error>(Outcome::default());
                 }
-                let route = &d.route;
-                let mut dest = BTreeMap::<NodeId, Vec<(usize, Write)>>::new();
-                let mut backups = BTreeMap::<NodeId, Vec<(usize, Write)>>::new();
-                for (index, part) in parts.iter().enumerate() {
-                    let chunk = compact[index].as_ref().unwrap_or(part);
+                let (route, policy, epoch) = (&d.route, d.epoch(grant.tenant), d.route.revision());
+                let (mut dest, mut backups) = (
+                    BTreeMap::<NodeId, Vec<_>>::new(),
+                    BTreeMap::<NodeId, Vec<_>>::new(),
+                );
+                for (idx, part) in parts.iter().enumerate() {
+                    let chunk = compact[idx].as_ref().unwrap_or(part);
                     for owner in route.owners(chunk.shard) {
                         let hint = route.hint(chunk.shard, owner);
-                        let group = if hint { &mut backups } else { &mut dest };
-                        group.entry(owner).or_default().push((
-                            index,
-                            Write {
-                                handoff: hint.then(|| route.origins(chunk.shard)),
-                                grant,
-                                chunk: chunk.clone(),
-                                received,
-                                policy: d.epoch(grant.tenant),
-                                epoch: route.revision(),
-                            },
-                        ));
+                        let handoff = hint.then(|| route.origins(chunk.shard));
+                        let w = Write {
+                            handoff,
+                            grant,
+                            chunk: Arc::clone(chunk),
+                            received,
+                            policy,
+                            epoch,
+                        };
+                        (if hint { &mut backups } else { &mut dest })
+                            .entry(owner)
+                            .or_default()
+                            .push((idx, w));
                     }
                 }
-                // A detached third send retains its byte reservation. Returning
-                // W acknowledgements must not cancel the remaining delivery.
                 let mut tasks = FuturesUnordered::new();
-                let send = |node, items: Vec<(usize, Write)>| {
-                    let net = self.client.net.clone();
-                    let held = permit.clone();
-                    let original = original.clone();
+                let send = |node, items| {
+                    let (net, held, orig) =
+                        (self.client.net.clone(), permit.clone(), original.clone());
                     tokio::spawn(async move {
-                        let replies = deliver(net, node, items, &original, until).await;
+                        let r = deliver(net, node, items, &orig, until).await;
                         drop(held);
-                        (node, replies)
+                        (node, r)
                     })
                 };
                 for (node, items) in dest {
                     tasks.push(send(node, items));
                 }
-                let fallback_at = Instant::now()
-                    + (until.saturating_duration_since(Instant::now()) / 4)
-                        .min(Duration::from_millis(250));
-                let mut votes = vec![Vec::new(); parts.len()];
-                let mut answers = vec![None; parts.len()];
-                let mut left = parts.len();
-                let mut stale = false;
-                let mut quota = false;
-                // Never send four copies on the healthy path. A black-holed
-                // primary cannot spend the entire budget before handoff.
+                let quarter = until.saturating_duration_since(Instant::now()) / 4;
+                let fallback_at = Instant::now() + quarter.min(Duration::from_millis(250));
+                let (mut votes, mut answers) = (vec![vec![]; parts.len()], vec![None; parts.len()]);
+                let (mut left, mut stale, mut quota) = (parts.len(), false, false);
                 loop {
-                    let result = if backups.is_empty() {
+                    let item = if backups.is_empty() {
                         tasks.next().await
                     } else {
-                        tokio::time::timeout_at(fallback_at, tasks.next())
-                            .await
-                            .unwrap_or(None)
+                        timeout_at(fallback_at, tasks.next()).await.unwrap_or(None)
                     };
-                    let Some(result) = result else {
+                    let Some(item) = item else {
                         if backups.is_empty() || quota {
                             break;
                         }
                         for (node, mut items) in std::mem::take(&mut backups) {
-                            items.retain(|(index, w)| {
-                                if answers[*index].is_some() {
-                                    return false;
-                                }
-                                let seen = |id: &NodeId| votes[*index].iter().any(|(v, _)| v == id);
-                                route.ranges(w.chunk.shard).any(|r| {
-                                    r.spares.iter().any(|s| {
-                                        s.node == node
-                                            && (s.replaces.iter().any(|id| !seen(id))
-                                                || r.owners.iter().all(seen))
+                            items.retain(|(i, w)| {
+                                answers[*i].is_none() && {
+                                    let seen = |id: &NodeId| votes[*i].iter().any(|(v, _)| v == id);
+                                    route.ranges(w.chunk.shard).any(|r| {
+                                        r.spares.iter().any(|s| {
+                                            s.node == node
+                                                && (s.replaces.iter().any(|id| !seen(id))
+                                                    || r.owners.iter().all(seen))
+                                        })
                                     })
-                                })
+                                }
                             });
                             if !items.is_empty() {
                                 self.metrics()
@@ -302,29 +332,23 @@ impl Gateway {
                         }
                         continue;
                     };
-                    let (node, replies) = result?;
-                    let replies = match replies {
-                        Ok(v) => v,
-                        Err(e) => {
-                            reason = e.to_string();
-                            continue;
-                        }
+                    let (node, replies) = item?;
+                    let Ok(replies) = replies else {
+                        reason = replies.unwrap_err().to_string();
+                        continue;
                     };
-                    for (index, reply) in replies {
-                        if answers[index].is_some() {
+                    let need = cfg.write_mode.acks();
+                    for (idx, reply) in replies {
+                        if answers[idx].is_some() {
                             continue;
                         }
                         match reply {
                             Reply::Written(out) => {
-                                let slot = parts[index].shard;
-                                votes[index].push((node, out));
-                                if let Some(best) = confirmed(
-                                    &votes[index],
-                                    route,
-                                    slot,
-                                    self.client.cfg().write_mode.acks(),
-                                ) {
-                                    answers[index] = Some(best);
+                                votes[idx].push((node, out));
+                                if let Some(best) =
+                                    confirmed(&votes[idx], route, parts[idx].shard, need)
+                                {
+                                    answers[idx] = Some(best);
                                     left -= 1;
                                 }
                             }
@@ -333,114 +357,112 @@ impl Gateway {
                                 stale |= e == STALE_WRITE;
                                 reason = e;
                             }
-                            _ => reason = "invalid storage acknowledgement".into(),
+                            _ => reason = "invalid storage ack".into(),
                         }
                     }
                     if left == 0 {
-                        let mut total = Outcome::default();
-                        for out in answers.into_iter().flatten() {
-                            total.inserted += out.inserted;
-                            total.duplicate += out.duplicate;
-                            total.rejected += out.rejected;
-                            total.floats += out.floats;
-                            total.histograms += out.histograms;
-                            total.late += out.late;
-                            if total.first_error.is_none() {
-                                total.first_error = out.first_error;
-                            }
+                        let mut tot = Outcome::default();
+                        for o in answers.into_iter().flatten() {
+                            (tot.inserted, tot.duplicate, tot.rejected) = (
+                                tot.inserted + o.inserted,
+                                tot.duplicate + o.duplicate,
+                                tot.rejected + o.rejected,
+                            );
+                            (tot.floats, tot.histograms, tot.late) = (
+                                tot.floats + o.floats,
+                                tot.histograms + o.histograms,
+                                tot.late + o.late,
+                            );
+                            tot.first_error = tot.first_error.or(o.first_error);
                         }
-                        return Ok(total);
+                        return Ok(tot);
                     }
                 }
                 if quota {
                     return Err(WriteError::Quota.into());
                 }
                 attempts += 1;
+                let async_ok = cfg.write_mode.asynchronous() && grant.fresh(super::wall_ms());
                 ensure!(
-                    stale
-                        || route.pending.is_some()
-                        || attempts < 4
-                        || (cfg.write_mode.asynchronous() && grant.fresh(super::wall_ms())),
+                    stale || route.pending.is_some() || attempts < 4 || async_ok,
                     "{reason}"
                 );
                 sleep(Duration::from_millis(backoff + (id.1 % 4))).await;
                 backoff = (backoff * 2).min(100);
             }
         };
-        let out = tokio::time::timeout_at(until, apply)
+        let to = |_| {
+            WriteError::Unavailable(
+                "commit deadline, result uncertain; retry original batch".into(),
+            )
+        };
+        let out = timeout_at(until, apply)
             .await
-            .map_err(|_| {
-                WriteError::Unavailable(
-                    "commit deadline, result uncertain; retry original batch".into(),
-                )
-            })?
-            .map_err(|e| {
-                e.downcast::<WriteError>()
-                    .unwrap_or_else(|e| WriteError::Unavailable(format!("result uncertain: {e}")))
-            })?;
-        self.stats.written.fetch_add(out.inserted as u64, Relaxed);
-        self.stats
-            .duplicates
-            .fetch_add(out.duplicate as u64, Relaxed);
-        self.stats.rejected.fetch_add(out.rejected as u64, Relaxed);
-        self.stats.late.fetch_add(out.late as u64, Relaxed);
-        let metrics = &self.client.net.metrics;
-        metrics
-            .commit_ns
+            .map_err(to)?
+            .map_err(|e| map_write_err(e, "result uncertain: "))?;
+        let (st, m) = (&self.stats, &self.client.net.metrics);
+        st.written.fetch_add(out.inserted as u64, Relaxed);
+        st.duplicates.fetch_add(out.duplicate as u64, Relaxed);
+        st.rejected.fetch_add(out.rejected as u64, Relaxed);
+        st.late.fetch_add(out.late as u64, Relaxed);
+        m.commit_ns
             .fetch_add(now.elapsed().as_nanos() as u64, Relaxed);
-        metrics.commits.fetch_add(1, Relaxed);
+        m.commits.fetch_add(1, Relaxed);
         Ok(out)
     }
 }
-struct Queued {
-    _generation: Arc<super::Client>,
-    stats: Arc<crate::storage::Stats>,
-    cost: usize,
-    _capacity: tokio::sync::OwnedSemaphorePermit,
-    // Detached sends must drain before a configuration or backup cut.
-    _admission: Arc<Option<tokio::sync::OwnedRwLockReadGuard<()>>>,
-}
-impl Drop for Queued {
-    fn drop(&mut self) {
-        self.stats.queued_bytes.fetch_sub(self.cost, Relaxed);
-    }
-}
 
-fn confirmed(
+pub(crate) fn confirmed(
     votes: &[(NodeId, Outcome)],
     route: &super::ring::Route,
     slot: u32,
     need: usize,
 ) -> Option<Outcome> {
-    for (_, candidate) in votes {
+    votes.iter().find_map(|(_, c)| {
         let agrees = |node| {
-            votes.iter().any(|(voter, o)| {
-                *voter == node
-                    && o.rejection_order == candidate.rejection_order
-                    && o.rejected == candidate.rejected
-                    && o.inserted + o.duplicate == candidate.inserted + candidate.duplicate
+            votes.iter().any(|(v, o)| {
+                *v == node
+                    && o.rejection_order == c.rejection_order
+                    && o.rejected == c.rejected
+                    && o.inserted + o.duplicate == c.inserted + c.duplicate
             })
         };
-        if route.ranges(slot).all(|r| r.votes(agrees) >= need) {
-            return Some(candidate.clone());
-        }
-    }
-    None
+        route
+            .ranges(slot)
+            .all(|r| r.votes(agrees) >= need)
+            .then(|| c.clone())
+    })
 }
+
+async fn call_batch(
+    net: &super::Network,
+    node: NodeId,
+    call: &Call,
+    n: usize,
+    until: Instant,
+    tag: &str,
+) -> Result<Vec<Reply>> {
+    let Reply::Batch(replies) = net.call(node, call, until).await? else {
+        bail!("unexpected {tag}")
+    };
+    ensure!(replies.len() == n, "incomplete {tag}");
+    Ok(replies)
+}
+
 async fn deliver(
     net: Arc<super::Network>,
     node: NodeId,
     items: Vec<(usize, Write)>,
-    original: &[Chunk],
+    original: &[Arc<Chunk>],
     until: Instant,
 ) -> Result<Vec<(usize, Reply)>> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut items = items.into_iter().peekable();
-    while items.peek().is_some() {
-        let mut jobs = vec![];
-        let mut ids = vec![];
-        let mut bytes = 0;
-        while let Some((i, w)) = items.next_if(|(i, _)| {
+    let (mut out, mut iter) = (
+        Vec::with_capacity(items.len()),
+        items.into_iter().peekable(),
+    );
+    while iter.peek().is_some() {
+        let (mut jobs, mut ids, mut bytes) = (vec![], vec![], 0);
+        while let Some((i, w)) = iter.next_if(|(i, _)| {
             let cost = original[*i].payload.len() + 256;
             jobs.is_empty() || (bytes + cost <= 8 << 20 && jobs.len() < 4096)
         }) {
@@ -449,35 +471,30 @@ async fn deliver(
             jobs.push(w);
         }
         let call = Call::WriteBatch(jobs);
-        let Reply::Batch(mut replies) = net.call(node, &call, until).await? else {
-            anyhow::bail!("unexpected batch response")
-        };
-        ensure!(ids.len() == replies.len(), "incomplete acknowledgement");
-        // A restarted or repairing volume may lack the label sequence.
-        // Retry only explicit misses on that volume under the same grant,
-        // original digest and deadline. Never count a miss as an ACK.
+        let mut replies = call_batch(&net, node, &call, ids.len(), until, "batch response").await?;
         let Call::WriteBatch(jobs) = call else {
             unreachable!()
         };
-        let mut retry = Vec::new();
-        let mut indices = Vec::new();
+        let (mut retry, mut idxs) = (vec![], vec![]);
         for (i, mut job) in jobs.into_iter().enumerate() {
-            if matches!(&replies[i], Reply::Error(s) if s == labels::MISS)
-                && labels::referenced(&job.chunk)
-            {
-                job.chunk = original[ids[i]].clone();
+            let miss = matches!(&replies[i], Reply::Error(s) if s == indexed::MISS);
+            if miss && indexed::referenced(&job.chunk) {
+                job.chunk = Arc::clone(&original[ids[i]]);
                 retry.push(job);
-                indices.push(i);
+                idxs.push(i);
             }
         }
         if !retry.is_empty() {
-            let Reply::Batch(full) = net.call(node, &Call::WriteBatch(retry), until).await? else {
-                anyhow::bail!("unexpected label retry response")
-            };
-            ensure!(indices.len() == full.len(), "incomplete label retry");
-            for (i, reply) in indices.into_iter().zip(full) {
-                replies[i] = reply;
-            }
+            let full = call_batch(
+                &net,
+                node,
+                &Call::WriteBatch(retry),
+                idxs.len(),
+                until,
+                "label retry",
+            )
+            .await?;
+            idxs.into_iter().zip(full).for_each(|(i, r)| replies[i] = r);
         }
         out.extend(ids.into_iter().zip(replies));
     }
@@ -518,12 +535,8 @@ mod tests {
             ring: old_ring.clone(),
             pending: None,
         };
-
-        // Split outcomes on two replicas must NOT reach quorum (need = 2).
         let split = vec![(1, ok_outcome(5, 0)), (2, ok_outcome(4, 1))];
         assert!(confirmed(&split, &steady, 0, 2).is_none());
-
-        // Inserted + duplicate equivalence counts as agreement (idempotent retry).
         let retry_match = vec![
             (1, ok_outcome(5, 0)),
             (
@@ -536,16 +549,12 @@ mod tests {
             ),
         ];
         assert!(confirmed(&retry_match, &steady, 0, 2).is_some());
-
-        // W3 with primary 1 missing and spare 4 agreeing satisfies need = 3.
         let handoff_ok = vec![
             (2, ok_outcome(5, 0)),
             (3, ok_outcome(5, 0)),
             (4, ok_outcome(5, 0)),
         ];
         assert!(confirmed(&handoff_ok, &steady, 0, 3).is_some());
-
-        // During dual-ring cutover, BOTH old and pending rings must achieve quorum.
         let dual = Route {
             ring: old_ring,
             pending: Some(Transition {
@@ -563,15 +572,82 @@ mod tests {
                 },
             }),
         };
-        // Nodes 1 and 2 satisfy old ring (2/3) but only 1/3 on new ring -> not confirmed!
         let only_old = vec![(1, ok_outcome(5, 0)), (2, ok_outcome(5, 0))];
         assert!(confirmed(&only_old, &dual, 0, 2).is_none());
-        // Adding node 5 satisfies both rings -> confirmed!
         let both = vec![
             (1, ok_outcome(5, 0)),
             (2, ok_outcome(5, 0)),
             (5, ok_outcome(5, 0)),
         ];
         assert!(confirmed(&both, &dual, 0, 2).is_some());
+    }
+
+    #[tokio::test]
+    async fn saturated_delivery_backpressures_before_ack_and_releases_on_cancellation() {
+        let queue = Buffer::new(100);
+        let metrics = Arc::new(Metrics::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = queue
+            .reserve(45, deadline)
+            .await
+            .unwrap()
+            .accept(metrics.clone(), 7);
+        let second = queue.reserve(10, deadline);
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(matches!(
+            queue.reserve(6, Instant::now()).await,
+            Err(WriteError::Busy)
+        ));
+        assert_eq!(metrics.async_accepted.load(Relaxed), 7);
+        first.record(&Outcome {
+            inserted: 6,
+            duplicate: 1,
+            ..Outcome::default()
+        });
+        drop(first);
+        let accepted = second.await.unwrap().accept(metrics.clone(), 3);
+        assert_eq!(metrics.async_pending.load(Relaxed), 3);
+        drop(accepted);
+        let big = queue.reserve(100, deadline).await.unwrap();
+        drop(big);
+        timeout_at(deadline, queue.drain()).await.unwrap();
+        assert_eq!(metrics.async_applied.load(Relaxed), 7);
+        assert_eq!(metrics.async_failed.load(Relaxed), 3);
+        assert_eq!(metrics.async_failed_requests.load(Relaxed), 1);
+        assert_eq!(metrics.async_pending.load(Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_async_buffer_respects_caps_and_drains_without_leaks() {
+        let queue = Arc::new(Buffer::new(200));
+        let metrics = Arc::new(Metrics::default());
+        let mut tasks = Vec::new();
+        for i in 0..32u64 {
+            let (q, m) = (queue.clone(), metrics.clone());
+            tasks.push(tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut pending = q.reserve(25, deadline).await.unwrap().accept(m, 4);
+                let _worker = q.worker().await;
+                tokio::task::yield_now().await;
+                if i % 4 != 0 {
+                    pending.record(&Outcome {
+                        inserted: 3,
+                        duplicate: 1,
+                        ..Outcome::default()
+                    });
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        queue.drain().await;
+        assert_eq!(metrics.async_pending.load(Relaxed), 0);
+        assert_eq!(metrics.async_pending_requests.load(Relaxed), 0);
+        assert_eq!(metrics.async_accepted.load(Relaxed), 32 * 4);
+        assert_eq!(metrics.async_applied.load(Relaxed), 24 * 4);
+        assert_eq!(metrics.async_failed.load(Relaxed), 8 * 4);
+        assert_eq!(metrics.async_failed_requests.load(Relaxed), 8);
     }
 }

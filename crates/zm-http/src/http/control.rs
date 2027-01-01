@@ -1,191 +1,231 @@
-//! Tenant administration is separate from protocol handlers. A frozen
-//! tenant can still be inspected or unfrozen without opening its dictionary.
+//! Tenant administration, status, usage, and independent backup/restore.
 use super::{
     access::{Access, Backend},
     *,
 };
-use crate::tenant::{
-    Record, State as Lifecycle, Tenant, TenantId,
-    auth::{Action, Denied, Principal},
-    directory::{Audit, Revision},
-};
-use anyhow::{Result, ensure};
-use axum::extract::{Path, State as Shared};
+use crate::cluster::wire::Scan;
+use crate::storage::object::transfer::{Bundle, Stage};
+use crate::tenant::directory::{Audit, Revision};
+use crate::tenant::{Record, State as Lifecycle, Tenant};
+use axum::extract::{Query as QParams, State as Shared};
 use serde::Deserialize;
-use serde_json::json;
+use std::path::PathBuf;
 
-pub(super) fn ingress(a: Arc<Access>) -> Router {
-    Router::new()
-        .route("/api/v1/status/usage", get(usage))
-        .with_state(a)
+type SharedA = Shared<Arc<Access>>;
+type Reply<T = Response> = Result<T, CtrlErr>;
+type RespRes = Result<Response, Denied>;
+
+struct CtrlErr(Response);
+impl CtrlErr {
+    fn bad(e: impl Display) -> Self {
+        Self(bad(e))
+    }
+    fn fail(e: anyhow::Error) -> Self {
+        tracing::warn!(error = %e, "tenant backup operation incomplete");
+        Self(Denied::Unavailable.into_response())
+    }
+}
+impl From<Denied> for CtrlErr {
+    fn from(d: Denied) -> Self {
+        Self(d.into_response())
+    }
+}
+impl IntoResponse for CtrlErr {
+    fn into_response(self) -> Response {
+        self.0
+    }
 }
 
-pub(super) fn routes(a: Arc<Access>) -> Router {
-    let admin = matches!(a.backend, Backend::Local(_));
-    let router = Router::new()
-        .route("/api/v1/status/tenant", get(status))
-        .route("/api/v1/status/usage", get(usage))
-        .route("/api/v1/status/deletion", get(deletion));
-    if !admin {
-        return router.with_state(a);
+pub(super) fn routes(a: Arc<Access>, manage: bool) -> Router {
+    let mut r = Router::new().route("/api/v1/status/usage", get(usage));
+    if manage {
+        r = routes!(r; "/api/v1/status/tenant" => get(status), "/api/v1/status/deletion" => get(deletion));
+        if matches!(a.backend, Backend::Local(_)) {
+            r = routes!(r;
+                "/api/v1/admin/tenant/backup" => post(backup), "/api/v1/admin/tenant/restore" => post(restore),
+                "/api/v1/admin/tenant/{operation}" => post(change),
+            );
+        }
     }
-    router
-        .route("/api/v1/admin/tenant/backup", post(super::backup::backup))
-        .route("/api/v1/admin/tenant/restore", post(super::backup::restore))
-        .route("/api/v1/admin/tenant/{operation}", post(change))
-        .with_state(a)
+    r.with_state(a)
 }
-impl Access {
-    pub(super) async fn record(&self, id: TenantId) -> Result<Option<Record>, Denied> {
-        match &self.backend {
-            Backend::Local(n) => Ok(n.record(id)),
-            Backend::Cluster(n) => n.record(id).await,
+
+fn unav<E>(_: E) -> Denied {
+    Denied::Unavailable
+}
+fn valid_reason(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 1024
+}
+fn parse_json<T: serde::de::DeserializeOwned>(b: &[u8], msg: &str) -> Reply<T> {
+    serde_json::from_slice(b).map_err(|_| CtrlErr::bad(msg))
+}
+struct AuditOp<'a>(
+    &'a Access,
+    &'a Principal,
+    &'a str,
+    Option<TenantId>,
+    &'a str,
+);
+impl AuditOp<'_> {
+    fn ev_g(&self, grantee: Option<String>, res: &str) -> Audit {
+        let (p, operation, source, reason) = (self.1, self.2.into(), self.3, self.4.into());
+        Audit {
+            at: now_ms(),
+            request: p.request,
+            actor: p.subject.clone(),
+            grantee,
+            tenant: p.id,
+            source,
+            operation,
+            reason,
+            result: res.into(),
         }
     }
-    pub(super) async fn inspect(
-        &self,
-        h: &HeaderMap,
-        action: Action,
-    ) -> Result<(Principal, Record), Denied> {
-        let p = self.verifier.authenticate(h, action)?;
-        let r = self.record(p.id).await?.ok_or(Denied::Forbidden)?;
-        if p.epoch != r.auth_epoch {
-            return Err(Denied::Forbidden);
-        }
-        Ok((p, r))
+    fn ev(&self, res: &str) -> Audit {
+        self.ev_g(None, res)
     }
-    pub(super) async fn commit(&self, r: Revision) -> Result<(), Denied> {
-        let id = r.next.id();
-        let epoch = r.next.auth_epoch;
-        if r.next.auth_epoch == 1 {
-            let room = match &self.backend {
-                Backend::Local(n) => n.has_room(),
-                Backend::Cluster(_) => return Err(Denied::Forbidden),
-            };
-            if !room {
-                return Err(Denied::Quota);
+    async fn log(&self, res: &str) -> Reply<()> {
+        self.0.record_audit(self.ev(res)).await
+    }
+    async fn commit(&self, next: Record, res: &str) -> Result<(), Denied> {
+        let audit = self.ev(res);
+        self.0.commit(Revision { next, audit }).await
+    }
+    async fn run<T, E>(&self, tag: &str, r: Result<T, E>, f: fn(E) -> CtrlErr) -> Reply<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.log(tag).await?;
+                Err(f(e))
             }
+        }
+    }
+}
+
+impl Access {
+    fn local(&self) -> Result<&Arc<crate::tenant::local::Local>, Denied> {
+        either!(Backend &self.backend; n => Ok(n); _ => Err(Denied::Forbidden))
+    }
+    async fn record(&self, id: TenantId) -> Result<Option<Record>, Denied> {
+        either!(Backend &self.backend; n => Ok(n.record(id)); n => n.record(id).await)
+    }
+    async fn inspect(&self, h: &HeaderMap, act: Action) -> Result<(Principal, Record), Denied> {
+        let p = self.verifier.authenticate(h, act)?;
+        let r = self.record(p.id).await?.ok_or(Denied::Forbidden)?;
+        (p.epoch == r.auth_epoch)
+            .then_some((p, r))
+            .ok_or(Denied::Forbidden)
+    }
+    async fn record_audit(&self, a: Audit) -> Reply<()> {
+        self.local()?.audit(a).await.map_err(CtrlErr::fail)
+    }
+    fn backup_root(&self) -> Result<PathBuf, Denied> {
+        if let Some(p) = &self.platform().node_resources.backup_dir {
+            return Ok(p.clone());
+        }
+        either!(Backend &self.backend; n => Ok(n.cfg.data_dir.join("backups")); _ => Err(Denied::Unavailable))
+    }
+    pub async fn backup_retained(&self, id: TenantId) -> Result<bool> {
+        let Ok(dir) = self.backup_root() else {
+            return Ok(false);
+        };
+        spawn_blocking(move || Bundle::retained(&dir, id)).await?
+    }
+    async fn commit(&self, r: Revision) -> Result<(), Denied> {
+        let (n, id, ep) = (self.local()?, r.next.id(), r.next.auth_epoch);
+        if ep == 1 && !n.has_room() {
+            return Err(Denied::Quota);
         }
         if r.next.purging()
             && let Ok(dir) = self.backup_root()
         {
-            // Leave completed backups intact. A failed sweep remains visible
-            // as a blocker when the operator checks physical clearance.
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::storage::object::transfer::Stage::sweep(&dir, id)
-            })
-            .await;
+            let _ = spawn_blocking(move || Stage::sweep(&dir, id)).await;
         }
-        let result = match &self.backend {
-            Backend::Local(n) => n.revise(r).await,
-            Backend::Cluster(_) => return Err(Denied::Forbidden),
-        };
-        result.map_err(|e| {
-            tracing::warn!(tenant=%id,epoch,error=%format_args!("{e:#}"),"tenant barrier incomplete");
+        n.revise(r).await.map_err(|e| {
+            tracing::warn!(tenant = %id, epoch = ep, error = %format_args!("{e:#}"), "tenant barrier incomplete");
             Denied::Unavailable
         })?;
-        self.invalidate(id, epoch);
+        self.invalidate(id, ep);
         Ok(())
     }
-}
-async fn status(Shared(a): Shared<Arc<Access>>, headers: HeaderMap) -> Result<Response, Denied> {
-    let (p, record) = a.inspect(&headers, Action::Operate).await?;
-    let audit = match &a.backend {
-        Backend::Local(n) => n.history(p.id),
-        Backend::Cluster(n) => {
-            return Ok(success(json!({"record":record,
-        "generation":n.deployment().generation,"configuration_digest":crate::cluster::snapshot::name(&n.deployment().digest)})));
-        }
-    };
-    Ok(success(json!({"record":record,"audit":audit})))
-}
-async fn deletion(Shared(a): Shared<Arc<Access>>, headers: HeaderMap) -> Result<Response, Denied> {
-    let (p, r) = a.inspect(&headers, Action::Delete).await?;
-    let mut status = match &a.backend {
-        Backend::Local(n) => n.deletion(&r),
-        Backend::Cluster(n) => n.deletion(&p, &r).await?,
-    };
-    if status.logical_inaccessible {
-        match a.backup_retained(p.id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                status.blockers.insert("independent_tenant_backup".into());
-            }
-            _ => {
-                status.blockers.insert("backup_verification_pending".into());
+    async fn source(&self, h: &HeaderMap, id: TenantId) -> Result<Principal, Denied> {
+        let mut src = HeaderMap::new();
+        let org = HeaderValue::from_str(&id.to_string()).map_err(|_| Denied::Forbidden)?;
+        src.insert("x-scope-orgid", org);
+        let ps = "authorization:authorization,subject:x-zm-subject,scope:x-zm-scope,auth-epoch:x-zm-auth-epoch,expiry:x-zm-expiry";
+        for (f, t) in ps.split(',').filter_map(|kv| kv.split_once(':')) {
+            if let Ok(tn) = header::HeaderName::from_bytes(t.as_bytes()) {
+                for v in h.get_all(format!("x-zm-source-{f}")) {
+                    src.append(tn.clone(), v.clone());
+                }
             }
         }
+        Ok(self.inspect(&src, Action::Export).await?.0)
     }
-    if matches!(&a.backend, Backend::Cluster(_)) {
-        // The signed tombstone is immutable. Physical completion is a
-        // fresh observation from all volumes, never another config edit.
-        status.physical_complete = r.purging() && status.blockers.is_empty();
-    } else {
-        status.finish(&r);
-    }
-    Ok(success(status))
 }
+
+async fn status(Shared(a): SharedA, h: HeaderMap) -> RespRes {
+    let (p, r) = a.inspect(&h, Action::Operate).await?;
+    Ok(success(either!(Backend &a.backend;
+        n => json!({"record": r, "audit": n.history(p.id)});
+        n => json!({"record": r, "generation": n.deployment().generation, "configuration_digest": crate::cluster::snapshot::name(&n.deployment().digest)})
+    )))
+}
+async fn deletion(Shared(a): SharedA, h: HeaderMap) -> RespRes {
+    let (p, r) = a.inspect(&h, Action::Delete).await?;
+    let mut s = either!(Backend &a.backend; n => n.deletion(&r); n => n.deletion(&p, &r).await?);
+    if s.logical_inaccessible {
+        let b = match a.backup_retained(p.id).await {
+            Ok(false) => None,
+            Ok(true) => Some("independent_tenant_backup"),
+            Err(_) => Some("backup_verification_pending"),
+        };
+        if let Some(k) = b {
+            s.blockers.insert(k.into());
+        }
+    }
+    either!(Backend &a.backend; _ => s.finish(&r); _ => s.physical_complete = r.purging() && s.blockers.is_empty());
+    Ok(success(s))
+}
+
 #[derive(Deserialize)]
-struct UsageOptions {
+struct UsageOpts {
     #[serde(default)]
     local: bool,
 }
-
-async fn usage(
-    Shared(a): Shared<Arc<Access>>,
-    headers: HeaderMap,
-    axum::extract::Query(opts): axum::extract::Query<UsageOptions>,
-) -> Result<Response, Denied> {
-    let (p, r) = a.inspect(&headers, Action::Operate).await?;
-    let ledger = match &a.backend {
-        Backend::Local(n) => n.usage(p.id),
-        Backend::Cluster(n) => n.usage(&p, &r).await?,
-    };
-    let mut data = a.usage(p.id);
-    data["ledger"] = json!(ledger);
+async fn usage(Shared(a): SharedA, h: HeaderMap, QParams(o): QParams<UsageOpts>) -> RespRes {
+    let (p, r) = a.inspect(&h, Action::Operate).await?;
+    let ledger = either!(Backend &a.backend; n => n.usage(p.id); n => n.usage(&p, &r).await?);
+    let mut d = a.usage(p.id);
+    (d["ledger"], d["quotas"]) = (json!(ledger), json!(r.tenant.quotas));
     if let Backend::Cluster(n) = &a.backend {
-        data["ledgerScope"] = json!("gateway");
-        data["gateway"] = json!(n.name());
-        data["generation"] = json!(n.deployment().generation);
+        let g = n.deployment().generation;
+        (d["ledgerScope"], d["gateway"], d["generation"]) =
+            (json!("gateway"), json!(n.name()), json!(g));
     }
-    data["quotas"] = json!(r.tenant.quotas);
-    // Local accounting remains available while storage scans are
-    // stalled. Insert identities never acquire storage read tickets.
-    if opts.local || matches!(&a.backend, Backend::Cluster(n) if n.name().starts_with("insert-")) {
-        return Ok(success(data));
+    let ins = matches!(&a.backend, Backend::Cluster(n) if n.name().starts_with("insert-"));
+    if o.local || !r.tenant.state.readable() || ins {
+        return Ok(success(d));
     }
-    if r.tenant.state.readable() {
-        let shards = match &a.backend {
-            Backend::Local(n) => {
-                let b = n.bind(p.clone()).await?;
-                vec![
-                    tokio::task::spawn_blocking(move || b.db.snapshot().storage_usage())
-                        .await
-                        .map_err(|_| Denied::Unavailable)?
-                        .map_err(|_| Denied::Unavailable)?,
-                ]
-            }
-            Backend::Cluster(n) => {
-                let ctx = n.resolve(p.clone()).await?;
-                let gw = n.bind(ctx, Default::default());
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-                let views = gw
-                    .scan(crate::cluster::wire::Scan::Usage, deadline, Arc::default())
-                    .await
-                    .map_err(|_| Denied::Unavailable)?;
-                n.current(&gw.context).await?;
-                views
-                    .archives
-                    .iter()
-                    .map(|v| serde_json::from_slice(v))
-                    .collect::<Result<Vec<serde_json::Value>, _>>()
-                    .map_err(|_| Denied::Unavailable)?
-            }
-        };
-        data["shards"] = json!(shards);
-    }
-    Ok(success(data))
+    let shards = match &a.backend {
+        Backend::Local(n) => {
+            let b = n.bind(p).await?;
+            let j = spawn_blocking(move || b.db.snapshot().storage_usage()).await;
+            vec![j.map_err(unav)?.map_err(unav)?]
+        }
+        Backend::Cluster(n) => {
+            let gw = n.bind(n.resolve(p).await?, Default::default());
+            let dl = TInstant::now() + Duration::from_secs(15);
+            let sc = gw.scan(Scan::Usage, dl, Arc::default()).await;
+            let v = sc.map_err(unav)?;
+            n.current(&gw.context).await?;
+            decode_json_slices(&v.archives).map_err(unav)?
+        }
+    };
+    d["shards"] = json!(shards);
+    Ok(success(d))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
@@ -195,36 +235,24 @@ struct Change {
     subject: Option<String>,
     expires_at_ms: Option<i64>,
 }
-fn revision(
-    a: &Access,
-    p: Principal,
-    old: Option<&Record>,
-    op: &str,
-    body: Change,
-) -> Result<Revision> {
-    let at = now_ms();
+fn revision(a: &Access, p: Principal, o: Option<&Record>, op: &str, b: Change) -> Result<Revision> {
+    let (at, nr) = (now_ms(), &a.platform().node_resources);
     let next = if matches!(op, "create" | "update") {
-        let spec = body
-            .tenant
-            .ok_or_else(|| anyhow::anyhow!("tenant definition is required"))?;
+        let spec = b.tenant.context("tenant definition is required")?;
         ensure!(spec.id == p.id, "wrong target tenant");
-        let record = a.platform().record(spec, a.config())?;
-        if let Some(old) = old {
-            // Existing windows keep their original alignment. Adding two
-            // non-divisible intervals needs their shared UTC boundary.
-            let boundary = if let Some(value) = body.effective_at_ms {
-                value
-            } else {
-                old.tier_boundary(&record, at)?
-            };
-            ensure!(boundary <= at, "policy boundary is in the future");
-            old.revise(record, boundary)?
+        let rec = a.platform().record(spec, a.config())?;
+        if let Some(old) = o {
+            let eff = b
+                .effective_at_ms
+                .map_or_else(|| old.tier_boundary(&rec, at), Ok)?;
+            ensure!(eff <= at, "policy boundary is in the future");
+            old.revise(rec, eff)?
         } else {
-            record
+            rec
         }
     } else {
-        let old = old.ok_or_else(|| anyhow::anyhow!("unknown tenant"))?;
-        let state = match op {
+        let old = o.context("unknown tenant")?;
+        let st = match op {
             "activate" => Lifecycle::Active,
             "read-only" => Lifecycle::ReadOnly,
             "freeze" | "cancel-delete" => Lifecycle::Frozen,
@@ -233,101 +261,148 @@ fn revision(
             "revoke" | "grant-read" | "revoke-read" => old.tenant.state,
             _ => anyhow::bail!("unknown operation"),
         };
-        ensure!(
-            op != "cancel-delete" || old.tenant.state == Lifecycle::PendingDeletion,
-            "no pending deletion"
-        );
-        ensure!(
-            op != "freeze" || old.tenant.state != Lifecycle::PendingDeletion,
-            "use cancel-delete"
-        );
-        let mut next = old.transition(
-            state,
-            at,
-            a.platform().node_resources.deletion_grace.as_millis() as i64,
-        )?;
+        let pend = old.tenant.state == Lifecycle::PendingDeletion;
+        ensure!(op != "cancel-delete" || pend, "no pending deletion");
+        ensure!(op != "freeze" || !pend, "use cancel-delete");
+        let mut next = old.transition(st, at, nr.deletion_grace.as_millis() as i64)?;
         if op == "revoke" {
             next.auth_epoch += 1;
             next.temporary_reads.clear();
         } else if matches!(op, "grant-read" | "revoke-read") {
-            let subject = body
-                .subject
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing grant subject"))?;
-            ensure!(
-                state.readable()
-                    && !subject.trim().is_empty()
-                    && subject.len() <= 256
-                    && !subject.chars().any(char::is_control),
-                "invalid temporary read grant"
-            );
-            next.temporary_reads.retain(|_, until| *until > at);
+            let sub = b.subject.as_ref().context("missing grant subject")?;
+            let ok = st.readable()
+                && !sub.trim().is_empty()
+                && sub.len() <= 256
+                && !sub.chars().any(char::is_control);
+            ensure!(ok, "invalid temporary read grant");
+            next.temporary_reads.retain(|_, u| *u > at);
             if op == "grant-read" {
-                let limit = at.saturating_add(
-                    a.platform().node_resources.max_temporary_read.as_millis() as i64,
-                );
-                let until = body.expires_at_ms.unwrap_or_default();
-                ensure!(
-                    at < until && until <= limit,
-                    "invalid temporary read expiry"
-                );
-                next.temporary_reads.insert(subject.clone(), until);
+                let lim = at.saturating_add(nr.max_temporary_read.as_millis() as i64);
+                let u = b.expires_at_ms.unwrap_or(0);
+                ensure!(at < u && u <= lim, "invalid temporary read expiry");
+                next.temporary_reads.insert(sub.clone(), u);
             } else {
-                next.temporary_reads.remove(subject);
+                next.temporary_reads.remove(sub);
             }
             next.auth_epoch += 1;
         }
         next
     };
-    let audit = Audit {
-        at,
-        request: p.request,
-        actor: p.subject,
-        grantee: body.subject,
-        tenant: p.id,
-        source: None,
-        operation: op.to_owned(),
-        reason: body.reason,
-        result: "committed".into(),
-    };
+    let audit = AuditOp(a, &p, op, None, &b.reason).ev_g(b.subject, "committed");
     let r = Revision { next, audit };
-    r.check(old)?;
+    r.check(o)?;
     Ok(r)
 }
-async fn change(
-    Shared(a): Shared<Arc<Access>>,
-    Path(op): Path<String>,
-    h: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Denied> {
-    let action = match op.as_str() {
+
+async fn change(Shared(a): SharedA, Path(op): Path<String>, h: HeaderMap, b: Bytes) -> Reply {
+    let act = match op.as_str() {
         "create" | "update" | "revoke" => Action::Platform,
         "delete" | "cancel-delete" | "purge" => Action::Delete,
         "grant-read" | "revoke-read" => Action::Grant,
         _ => Action::Operate,
     };
-    let p = a.verifier.authenticate(&h, action)?;
+    let p = a.verifier.authenticate(&h, act)?;
     let old = a.record(p.id).await?;
-    if op == "create" {
-        if p.epoch != 0 || old.is_some() {
-            return Err(Denied::Forbidden);
-        }
-    } else if old.as_ref().is_none_or(|r| r.auth_epoch != p.epoch) {
-        return Err(Denied::Forbidden);
+    let ep = old.as_ref().map(|r| r.auth_epoch);
+    let want = if op == "create" { None } else { Some(p.epoch) };
+    if ep != want || (op == "create" && p.epoch != 0) {
+        return Err(Denied::Forbidden.into());
     }
-    let Ok(body) = serde_json::from_slice::<Change>(&body) else {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
-            "bad_data",
-            "invalid change request",
-        ));
-    };
-    let result = revision(&a, p, old.as_ref(), &op, body);
-    let r = match result {
-        Ok(v) => v,
-        Err(e) => return Ok(error(StatusCode::BAD_REQUEST, "bad_data", e)),
-    };
-    let record = r.next.clone();
+    let body = parse_json(&b, "invalid change request")?;
+    let r = revision(&a, p, old.as_ref(), &op, body).map_err(CtrlErr::bad)?;
+    let rec = r.next.clone();
     a.commit(r).await?;
-    Ok(success(record))
+    Ok(success(rec))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    reason: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restore {
+    source_tenant: TenantId,
+    backup_id: String,
+    tenant: Tenant,
+    reason: String,
+}
+
+async fn backup(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
+    let p = a.verifier.authenticate(&h, Action::Export)?;
+    let Backup { reason } = parse_json(&b, "invalid backup request")?;
+    if !valid_reason(&reason) {
+        return Err(CtrlErr::bad("a reason is required"));
+    }
+    let (root, n) = (a.backup_root()?, a.local()?);
+    let rec = n.record(p.id).ok_or(Denied::Forbidden)?;
+    let ctx = p.clone().bind(&n.cfg.cluster_id, rec)?;
+    let op = AuditOp(&a, &p, "backup", None, &reason);
+    op.log("started").await?;
+    let res = n.backup(ctx, root).await;
+    op.log(["failed", "verified"][res.is_ok() as usize]).await?;
+    let id = res.map_err(CtrlErr::fail)?;
+    let v = json!({"backup_id": id, "tenant": p.id, "independent": true});
+    Ok(success(v))
+}
+
+async fn restore(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
+    let p = a.verifier.authenticate(&h, Action::Restore)?;
+    let req: Restore = parse_json(&b, "invalid restore request")?;
+    if !valid_reason(&req.reason) || req.tenant.id != p.id || req.source_tenant == p.id {
+        return Err(CtrlErr::bad("invalid target or reason"));
+    }
+    let old = a.record(p.id).await?;
+    let ok = old.as_ref().map_or(p.epoch == 0, |r| {
+        r.restoring.is_some() && [0, r.auth_epoch].contains(&p.epoch)
+    });
+    if !ok {
+        return Err(Denied::Forbidden.into());
+    }
+    let op = AuditOp(&a, &p, "restore", Some(req.source_tenant), &req.reason);
+    let r = a.source(&h, req.source_tenant).await;
+    let src = op.run("denied", r, CtrlErr::from).await?;
+    let (until, root, sid) = (src.until.min(p.until), a.backup_root()?, src.id);
+    let mut opened = AuditOp(&a, &src, "restore-source", Some(p.id), &req.reason).ev("authorized");
+    opened.request = p.request;
+    a.record_audit(opened).await?;
+    let job = spawn_blocking(move || Bundle::open(&root, &req.backup_id, sid)).await;
+    let r = job.map_err(unav)?;
+    let bundle = op.run("invalid_backup", r, CtrlErr::fail).await?;
+    let reserve = (|| -> Result<Record> {
+        let new = req.tenant.id == p.id
+            && req.tenant.id != src.id
+            && req.tenant.state == Lifecycle::Active;
+        ensure!(new, "restore requires a new target tenant");
+        let same = req.tenant.policy == bundle.record().tenant.policy;
+        ensure!(same, "restore requires matching source policy");
+        let mut t = a.platform().record(req.tenant, a.config())?;
+        let br = bundle.record();
+        (t.tenant.state, t.restoring, t.effective_at) =
+            (Lifecycle::Creating, Some(bundle.digest), br.effective_at);
+        t.tier_since.clone_from(&br.tier_since);
+        Ok(t)
+    })();
+    let target = op.run("invalid_target", reserve, CtrlErr::bad).await?;
+    if let Some(ex) = old {
+        if ex != target {
+            return Err(Denied::Forbidden.into());
+        }
+    } else {
+        op.commit(target.clone(), "reserved").await?;
+    }
+    let (t, s) = (target.clone(), src.clone());
+    let res = a.local()?.restore(bundle, t, s, until).await;
+    op.run("failed", res, CtrlErr::fail).await?;
+    let sr = a.record(src.id).await?;
+    if now_ms() >= until || sr.is_none_or(|r| r.auth_epoch != src.epoch) {
+        op.log("revoked").await?;
+        return Err(Denied::Forbidden.into());
+    }
+    let mut next = target;
+    (next.restoring, next.tenant.state, next.auth_epoch) =
+        (None, Lifecycle::Active, next.auth_epoch + 1);
+    op.commit(next.clone(), "verified").await?;
+    Ok(success(next))
 }

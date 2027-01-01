@@ -1,6 +1,6 @@
-use super::wire::sha256;
+use super::{hash_id, wire::sha256};
 use crate::config::{Config, WalMode};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +15,46 @@ pub const FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_RPC: usize = 300 * 1024 * 1024;
 pub(super) const ASYNC_FLUSH_MS: u64 = 1_000;
 pub(super) const ASYNC_FLUSH_BYTES: u64 = 64 << 20;
+
+fn weight() -> u32 {
+    100
+}
+fn indexed() -> bool {
+    true
+}
+fn burst() -> u64 {
+    25
+}
+
+pub(super) fn is_gateway(name: &str) -> bool {
+    name.starts_with("insert-") || name.starts_with("select-")
+}
+pub(super) fn hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+pub(super) fn host_key(rpc: &str) -> String {
+    let host = rpc.rsplit_once(':').map_or("", |v| v.0);
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical().to_string())
+        .unwrap_or_else(|_| host.trim_end_matches('.').to_ascii_lowercase())
+}
+pub fn valid_id(id: &str) -> bool {
+    let ok = id
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    (1..=63).contains(&id.len()) && ok && !id.starts_with('-') && !id.ends_with('-')
+}
+
+macro_rules! default_struct {
+    ($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident : $t:ty = $d:expr),* $(,)? }) => {
+        $(#[$m])*
+        $vis struct $name { $($fvis $f: $t),* }
+        impl Default for $name {
+            fn default() -> Self { Self { $($f: $d),* } }
+        }
+    };
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -36,28 +76,15 @@ pub struct Node {
     #[serde(default)]
     pub capacity_bytes: Option<u64>,
 }
-fn weight() -> u32 {
-    100
-}
-pub(super) fn host_key(rpc: &str) -> String {
-    let host = rpc.rsplit_once(':').map_or("", |v| v.0);
-    host.trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.to_canonical().to_string())
-        .unwrap_or_else(|_| host.trim_end_matches('.').to_ascii_lowercase())
-}
 impl Node {
     pub fn volume(&self) -> Result<super::wire::Id> {
-        ensure!(
-            self.volume_id.len() == 32 && self.volume_id.bytes().all(|c| c.is_ascii_hexdigit()),
-            "expected 128-bit volume ID"
-        );
+        ensure!(hex_len(&self.volume_id, 32), "bad volume ID");
         let id = u128::from_str_radix(&self.volume_id, 16)?;
-        ensure!(id != 0, "invalid volume ID");
+        ensure!(id != 0, "zero volume ID");
         Ok(super::wire::Id(id as u64, (id >> 64) as u64))
     }
     pub fn number(&self) -> NodeId {
-        xxhash_rust::xxh3::xxh3_64(self.id.as_bytes())
+        hash_id(&self.id)
     }
     fn host(&self) -> &str {
         self.rpc.rsplit_once(':').map_or("", |v| v.0)
@@ -87,19 +114,12 @@ pub struct Select {
     pub query_memory_mib: usize,
     pub query_max_series: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Policy {
-    pub wal: Option<WalMode>,
-    pub max_series_per_shard: usize,
-}
-impl Default for Policy {
-    fn default() -> Self {
-        let cfg = Config::default();
-        Self {
-            wal: None,
-            max_series_per_shard: cfg.max_series,
-        }
+default_struct! {
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Policy {
+        pub wal: Option<WalMode> = None,
+        pub max_series_per_shard: usize = Config::default().max_series,
     }
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -112,49 +132,34 @@ pub struct Transport {
     #[serde(default)]
     pub management: BTreeMap<String, String>,
 }
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Resources {
-    pub repair_mib_per_sec: u64,
-    pub repair_interval_secs: u64,
-    pub handoff_grace_secs: u64,
-    pub snapshot_entries: u64,
-    pub working_set_mib: usize,
-    pub snapshot_bytes: usize,
-    pub block_cache_mib: usize,
-    pub max_ingest_mib: usize,
-    pub query_concurrency: usize,
-    pub max_clock_skew_ms: u64,
-    pub request_timeout_ms: u64,
-    pub transfer_mib_per_sec: usize,
-    pub checkpoint_mib_per_sec: usize,
-    pub commit_batch_us: u64,
-}
-impl Default for Resources {
-    fn default() -> Self {
-        Self {
-            repair_mib_per_sec: 32,
-            repair_interval_secs: 60,
-            handoff_grace_secs: 300,
-            snapshot_entries: 16384,
-            working_set_mib: 512,
-            snapshot_bytes: 64 << 20,
-            block_cache_mib: 512,
-            max_ingest_mib: 256,
-            query_concurrency: 8,
-            max_clock_skew_ms: 2000,
-            request_timeout_ms: 12_000,
-            transfer_mib_per_sec: 128,
-            checkpoint_mib_per_sec: 128,
-            commit_batch_us: 0,
-        }
+default_struct! {
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Resources {
+        pub repair_mib_per_sec: u64 = 32,
+        pub repair_interval_secs: u64 = 60,
+        pub handoff_grace_secs: u64 = 300,
+        pub snapshot_entries: u64 = 16384,
+        pub working_set_mib: usize = 512,
+        pub snapshot_bytes: usize = 64 << 20,
+        pub block_cache_mib: usize = 512,
+        pub max_ingest_mib: usize = 256,
+        pub query_concurrency: usize = 8,
+        pub max_clock_skew_ms: u64 = 2000,
+        pub request_timeout_ms: u64 = 12_000,
+        pub transfer_mib_per_sec: usize = 128,
+        pub checkpoint_mib_per_sec: usize = 128,
+        pub commit_batch_us: u64 = 0,
+        pub query_result_cache: bool = false,
     }
 }
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Deployment {
     #[serde(flatten)]
     pub platform: crate::tenant::Platform,
     pub cluster_id: String,
+    #[serde(default)]
     pub routing_version: u32,
     #[serde(default)]
     pub restore_from: Option<String>,
@@ -190,7 +195,7 @@ pub struct Deployment {
     pub indexed_log: bool,
     #[serde(default = "indexed")]
     pub grouped_log: bool,
-    #[serde(rename = "shard_count")]
+    #[serde(default, rename = "shard_count")]
     pub initial_shards: Shard,
     #[serde(default, rename = "virtual_slots")]
     pub shard_count: Shard,
@@ -205,106 +210,76 @@ pub struct Deployment {
     #[serde(default)]
     pub resources: Resources,
 }
-fn indexed() -> bool {
-    true
-}
-pub fn valid_id(id: &str) -> bool {
-    (1..=63).contains(&id.len())
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        && !id.starts_with('-')
-        && !id.ends_with('-')
-}
+
 impl Deployment {
     pub fn blocked(&self, id: crate::tenant::TenantId, actor: [u8; 32]) -> bool {
         !self.blocked.is_empty()
             && (self.blocked.contains(&(None, actor)) || self.blocked.contains(&(Some(id), actor)))
     }
     pub fn verifier(&self) -> Result<crate::tenant::auth::Verifier> {
-        use base64::Engine;
+        use base64::{Engine, engine::general_purpose::STANDARD};
         let read = |p: &PathBuf| -> Result<[u8; 32]> {
-            let data = self
-                .jwt_keys
-                .get(p)
-                .context("public key missing from signed deployment")?;
-            base64::engine::general_purpose::STANDARD
-                .decode(data)?
+            let d = self.jwt_keys.get(p).context("missing JWT key")?;
+            STANDARD
+                .decode(d)?
                 .try_into()
-                .map_err(|_| anyhow::anyhow!("expected a raw 32 byte Ed25519 public key"))
+                .map_err(|_| anyhow!("bad Ed25519 key"))
         };
-        let auth = &self.platform.auth;
+        let (auth, mut keys) = (&self.platform.auth, BTreeMap::new());
         let jwt = auth.mode == crate::tenant::AuthMode::Jwt;
-        let mut keys = BTreeMap::new();
-        for (id, settings) in &self.access {
-            if let Some(p) = &settings.public_key {
-                ensure!(
-                    jwt,
-                    "cannot combine per-tenant JWT keys and trusted gateway mTLS"
-                );
-                keys.insert(*id, read(p)?);
+        for (&id, s) in &self.access {
+            if let Some(p) = &s.public_key {
+                ensure!(jwt, "cannot mix JWT and mTLS");
+                keys.insert(id, read(p)?);
             }
         }
-        let default = if jwt {
-            Some(read(&auth.key_ref)?)
-        } else {
-            None
-        };
+        let default = jwt.then(|| read(&auth.key_ref)).transpose()?;
         crate::tenant::auth::Verifier::cluster(auth, default, keys, self.blocked.clone())
     }
     pub fn current(&self) -> bool {
         let now = super::wall_ms().div_euclid(1000);
-        self.issued_at <= now + 2 && now < self.valid_until
+        let skew = self.resources.max_clock_skew_ms.div_ceil(1000) as i64;
+        self.issued_at <= now + skew && now < self.valid_until
     }
     pub fn records(&self) -> Result<BTreeMap<crate::tenant::TenantId, crate::tenant::Record>> {
         let mut records = self.platform.records(&self.engine())?;
-        for (id, record) in &mut records {
-            let access = self.access.get(id).context("tenant versions missing")?;
-            record.auth_epoch = access.auth_epoch;
-            record.policy_version = access.policy_version;
-            record.quota_version = access.quota_version;
-            record.tier_since.clone_from(&access.tier_since);
-            for (name, &boundary) in &record.tier_since {
-                let tier = record
-                    .tenant
-                    .policy
-                    .tiers
+        for (id, r) in &mut records {
+            let a = self.access.get(id).context("missing tenant")?;
+            (r.auth_epoch, r.policy_version, r.quota_version) =
+                (a.auth_epoch, a.policy_version, a.quota_version);
+            r.tier_since.clone_from(&a.tier_since);
+            for (name, &b) in &r.tier_since {
+                let tiers = &r.tenant.policy.tiers;
+                let t = tiers
                     .iter()
                     .find(|t| &t.name == name)
-                    .context("unknown rollup activation")?;
-                ensure!(
-                    boundary <= self.issued_at * 1000
-                        && boundary.rem_euclid(tier.interval.as_millis() as i64) == 0,
-                    "invalid rollup activation boundary"
-                );
-                record.effective_at = record.effective_at.max(boundary);
+                    .context("bad rollup")?;
+                let step = t.interval.as_millis() as i64;
+                let ok = b <= self.issued_at * 1000 && b.rem_euclid(step) == 0;
+                ensure!(ok, "bad rollup boundary");
+                r.effective_at = r.effective_at.max(b);
             }
-            for (name, versions) in &access.binding_history {
-                for &version in versions {
-                    let store = self
+            for (name, vs) in &a.binding_history {
+                for &v in vs {
+                    let st = self
                         .platform
                         .object_stores
                         .get(name)
-                        .and_then(|s| s.version(version))
-                        .context("missing historical storage binding")?;
-                    ensure!(
-                        store.allowed_tenants.is_empty() || store.allowed_tenants.contains(id),
-                        "historical binding not authorized for tenant"
-                    );
-                    record
-                        .bindings
+                        .and_then(|s| s.version(v));
+                    let s = st.context("missing binding")?;
+                    let ok = s.allowed_tenants.is_empty() || s.allowed_tenants.contains(id);
+                    ensure!(ok, "unauthorized binding");
+                    r.bindings
                         .entry(name.clone())
                         .or_default()
-                        .insert(version, store.fingerprint());
+                        .insert(v, s.fingerprint());
                 }
             }
-            if let Some(at) = access.delete_after {
-                record.tenant.state = crate::tenant::State::PendingDeletion;
-                record.delete_after = Some(at);
-                record.deletion_generation = access.auth_epoch;
-                if access.purge {
-                    record.purge_started_at = Some(at);
-                }
+            if let Some(at) = a.delete_after {
+                r.tenant.state = crate::tenant::State::PendingDeletion;
+                r.delete_after = Some(at);
+                r.deletion_generation = a.auth_epoch;
+                r.purge_started_at = a.purge.then_some(at);
             }
         }
         Ok(records)
@@ -313,22 +288,18 @@ impl Deployment {
         super::ring::Route::configured(self)
     }
     pub fn layout(&self) -> [u8; 32] {
-        // Membership and active ranges are versioned separately. A new
-        // standby must be able to join without changing a volume identity.
-        sha256(
-            &serde_json::to_vec(&(
-                VERSION,
-                &self.cluster_id,
-                self.indexed_log,
-                self.grouped_log,
-                self.shard_count,
-                self.replication_factor,
-                &self.placement,
-                self.write_mode,
-                &self.policy,
-            ))
-            .expect("canonical layout serialization"),
-        )
+        let k = (
+            VERSION,
+            &self.cluster_id,
+            self.indexed_log,
+            self.grouped_log,
+            self.shard_count,
+            self.replication_factor,
+            &self.placement,
+            self.write_mode,
+            &self.policy,
+        );
+        sha256(&serde_json::to_vec(&k).expect("layout json"))
     }
     pub fn endpoints(&self) -> impl Iterator<Item = &Node> {
         self.storage.iter()
@@ -336,56 +307,39 @@ impl Deployment {
     pub fn node(&self, num: NodeId) -> Result<&Node> {
         self.endpoints()
             .find(|n| n.number() == num)
-            .context("unknown storage member")
+            .context("unknown storage")
     }
     pub fn named(&self, id: &str) -> Result<&Node> {
         self.endpoints()
             .find(|n| n.id == id)
-            .with_context(|| format!("unknown storage member {id}"))
+            .with_context(|| format!("unknown storage {id}"))
     }
     pub fn endpoint(&self, name: &str) -> Result<&str> {
-        if let Ok(node) = self.named(name) {
-            return Ok(&node.rpc);
+        if let Ok(n) = self.named(name) {
+            return Ok(&n.rpc);
         }
         self.transport
             .management
             .get(name)
             .map(String::as_str)
-            .context("gateway management listener not configured")
+            .context("no mgmt addr")
     }
     pub fn destination(&self, id: NodeId) -> Result<&str> {
         if let Ok(n) = self.node(id) {
             return Ok(&n.id);
         }
-        self.transport
-            .management
-            .keys()
-            .find(|k| xxhash_rust::xxh3::xxh3_64(k.as_bytes()) == id)
-            .map(String::as_str)
-            .context("unknown destination")
+        let found = self.transport.management.keys().find(|k| hash_id(k) == id);
+        found.map(String::as_str).context("unknown destination")
     }
     pub fn validate_placement(&self, ids: &[NodeId]) -> Result<()> {
-        let wanted = self.replication_factor;
-        ensure!(ids.len() == wanted, "wrong replica count");
-        let members: Vec<_> = ids.iter().map(|id| self.node(*id)).collect::<Result<_>>()?;
-        ensure!(
-            members
-                .iter()
-                .map(|n| host_key(&n.rpc))
-                .collect::<BTreeSet<_>>()
-                .len()
-                == wanted,
-            "replicas require distinct hosts"
-        );
-        ensure!(
-            members
-                .iter()
-                .map(|n| &n.zone)
-                .collect::<BTreeSet<_>>()
-                .len()
-                >= self.placement.distinct_zones.min(wanted),
-            "insufficient failure domains"
-        );
+        let rf = self.replication_factor;
+        ensure!(ids.len() == rf, "wrong replica count");
+        let ms: Vec<_> = ids.iter().map(|&id| self.node(id)).collect::<Result<_>>()?;
+        let hosts: BTreeSet<_> = ms.iter().map(|n| host_key(&n.rpc)).collect();
+        let zones: BTreeSet<_> = ms.iter().map(|n| &n.zone).collect();
+        ensure!(hosts.len() == rf, "distinct hosts required");
+        let z_ok = zones.len() >= self.placement.distinct_zones.min(rf);
+        ensure!(z_ok, "insufficient zones");
         Ok(())
     }
     pub fn engine(&self) -> Config {
@@ -394,7 +348,7 @@ impl Deployment {
             cluster_id: self.cluster_id.clone(),
             expected_series: 1024,
             max_series: self.policy.max_series_per_shard,
-            query_result_cache: false,
+            query_result_cache: self.resources.query_result_cache,
             query_concurrency: self.resources.query_concurrency,
             query_block_cache_mib: self.resources.block_cache_mib,
             query_memory_mib: self.query.query_memory_mib,
@@ -404,197 +358,133 @@ impl Deployment {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(valid_id(&self.cluster_id), "invalid cluster_id");
-        ensure!(
-            self.restore_from
-                .as_ref()
-                .is_none_or(|d| d.len() == 64 && d.bytes().all(|v| v.is_ascii_hexdigit())),
-            "expected a SHA-256 recovery digest"
+        let (r, g, sc, is) = (
+            &self.resources,
+            self.generation,
+            self.shard_count,
+            self.initial_shards,
         );
-        ensure!(
-            self.initial_shards.is_power_of_two() && self.initial_shards <= self.shard_count,
-            "shard_count must be a power of two within virtual_slots"
-        );
-        ensure!(
-            self.previous_ranges
-                .is_none_or(|count| !self.previous.is_empty()
-                    && count.is_power_of_two()
-                    && count <= self.shard_count),
-            "invalid previous range count"
-        );
-        ensure!(self.routing_version == VERSION, "unknown routing_version");
-        ensure!(
-            self.shard_count.is_power_of_two() && self.shard_count <= 16384,
-            "virtual_slots must be a power of two in 1..16384"
-        );
-        ensure!(self.replication_factor == 3, "replication_factor must be 3");
-        ensure!(
-            self.placement.distinct_hosts && self.placement.distinct_zones == 3,
-            "invalid placement policy"
-        );
-        ensure!(
-            !self.storage.is_empty() && self.storage.len() <= 1024,
-            "invalid storage count"
-        );
-        let mut names = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        let mut endpoints = BTreeSet::new();
-        let mut volumes = BTreeSet::new();
-        ensure!(
-            (1..(u64::MAX / 2 - 1)).contains(&self.generation),
-            "invalid generation"
-        );
-        ensure!(
-            self.issued_at > 0
-                && self.issued_at <= i64::MAX / 1000 - 604800
-                && self.valid_until > self.issued_at
-                && self.valid_until - self.issued_at <= 7 * 86400,
-            "configuration lease must be at most seven days"
-        );
-        ensure!(
-            (self.generation == 1 && self.parent_digest.is_empty())
-                || (self.generation > 1
-                    && self.parent_digest.len() == 64
-                    && self.parent_digest.bytes().all(|b| b.is_ascii_hexdigit())),
-            "invalid generation parent"
-        );
-        ensure!(self.burst_percent <= 1000, "invalid local burst");
-        ensure!(
-            self.ingest.replicas
-                == self
-                    .transport
-                    .clients
-                    .iter()
-                    .filter(|id| id.starts_with("insert-"))
-                    .count()
-                && self.query.replicas
-                    == self
-                        .transport
-                        .clients
-                        .iter()
-                        .filter(|id| id.starts_with("select-"))
-                        .count(),
-            "gateway identities must match allocated shares"
-        );
+        let clients = &self.transport.clients;
+        let cnt = |p| clients.iter().filter(|id| id.starts_with(p)).count();
+        let in_r = |v: u64, lo, hi| (lo..=hi).contains(&v);
+        let res_ok = in_r(r.repair_mib_per_sec, 1, 65536)
+            && in_r(r.repair_interval_secs, 1, 86400)
+            && in_r(r.handoff_grace_secs, 1, 604800)
+            && in_r(r.request_timeout_ms, 1000, 120000)
+            && in_r(r.max_clock_skew_ms, 100, 60000)
+            && r.snapshot_entries >= 2
+            && in_r(r.working_set_mib as u64, 8, 65536)
+            && in_r(r.snapshot_bytes as u64, 65536, 512 << 20)
+            && in_r(r.transfer_mib_per_sec as u64, 1, 4096)
+            && r.checkpoint_mib_per_sec <= 4096
+            && r.commit_batch_us <= 10_000
+            && in_r(r.query_concurrency as u64, 1, 256);
+        let lease_ok = self.issued_at > 0
+            && self.issued_at <= i64::MAX / 1000 - 604800
+            && self.valid_until > self.issued_at
+            && self.valid_until - self.issued_at <= 7 * 86400;
+        let parent_ok = (g == 1 && self.parent_digest.is_empty())
+            || (g > 1 && hex_len(&self.parent_digest, 64));
+        let prev_ok = self
+            .previous_ranges
+            .is_none_or(|c| !self.previous.is_empty() && c.is_power_of_two() && c <= sc);
+        let wal_ok = self.policy.wal.is_none_or(|w| w == self.write_mode.wal());
+        ensure!(wal_ok, "WAL mode conflicts with write_mode");
+        let core_ok = valid_id(&self.cluster_id)
+            && self.restore_from.as_deref().is_none_or(|d| hex_len(d, 64))
+            && is.is_power_of_two()
+            && is <= sc
+            && sc.is_power_of_two()
+            && sc <= 16384
+            && prev_ok
+            && self.routing_version == VERSION
+            && self.replication_factor == 3
+            && self.placement.distinct_hosts
+            && self.placement.distinct_zones == 3
+            && !self.storage.is_empty()
+            && self.storage.len() <= 1024
+            && (1..(u64::MAX / 2 - 1)).contains(&g)
+            && lease_ok
+            && parent_ok
+            && self.burst_percent <= 1000
+            && self.ingest.replicas > 0
+            && self.query.replicas > 0
+            && self.ingest.replicas == cnt("insert-")
+            && self.query.replicas == cnt("select-")
+            && self.transport.mutual_tls
+            && !self.transport.identity_dir.as_os_str().is_empty()
+            && self.query.require_complete
+            && self.query.max_samples == 50_000_000
+            && (1..=256).contains(&self.query.query_memory_mib)
+            && (1..=1_000_000).contains(&self.query.query_max_series)
+            && res_ok;
+        ensure!(core_ok, "invalid cluster deployment");
+        let (mut names, mut eps) = (BTreeSet::new(), BTreeSet::new());
+        let (mut ids, mut vols) = (BTreeSet::new(), BTreeSet::new());
         for n in self.endpoints() {
-            ensure!(
-                valid_id(&n.id)
-                    && (1..=10000).contains(&n.weight)
-                    && volumes.insert(n.volume()?)
-                    && !n.zone.is_empty()
-                    && n.number() != 0
-                    && names.insert(&n.id)
-                    && ids.insert(n.number()),
-                "invalid or duplicate storage id {}",
-                n.id
-            );
-            ensure!(
-                !host_key(&n.rpc).is_empty()
-                    && n.host()
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-                    && n.rpc
-                        .rsplit_once(':')
-                        .and_then(|(_, p)| p.parse::<u16>().ok())
-                        .is_some_and(|p| p > 0)
-                    && endpoints.insert(&n.rpc),
-                "invalid or duplicate RPC endpoint"
-            );
-            ensure!(
-                !n.data_dir.as_os_str().is_empty(),
-                "missing storage data_dir"
-            );
+            let port = n
+                .rpc
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .is_some_and(|p| p > 0);
+            let h_ch = n
+                .host()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+            let ok = valid_id(&n.id)
+                && (1..=10000).contains(&n.weight)
+                && vols.insert(n.volume()?)
+                && !n.zone.is_empty()
+                && n.number() != 0
+                && names.insert(&n.id)
+                && ids.insert(n.number())
+                && !host_key(&n.rpc).is_empty()
+                && h_ch
+                && port
+                && eps.insert(&n.rpc)
+                && !n.data_dir.as_os_str().is_empty();
+            ensure!(ok, "invalid storage {}", n.id);
         }
-        for name in &self.transport.clients {
-            if name.starts_with("insert-") || name.starts_with("select-") {
-                ensure!(
-                    self.instance_hosts
-                        .get(name)
-                        .is_some_and(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit())),
-                    "gateway {name} requires a host binding"
-                );
-                ensure!(
-                    self.transport.management.contains_key(name),
-                    "gateway {name} needs a management endpoint"
-                );
+        for name in clients {
+            if is_gateway(name) {
+                let bound = self
+                    .instance_hosts
+                    .get(name)
+                    .is_some_and(|v| hex_len(v, 64));
+                let ok = bound && self.transport.management.contains_key(name);
+                ensure!(ok, "invalid gateway {name}");
             }
             super::rpc::role(self, name)?;
-            ensure!(
-                valid_id(name) && names.insert(name),
-                "invalid or duplicate RPC identity"
-            );
+            ensure!(valid_id(name) && names.insert(name), "bad client");
         }
-        ensure!(
-            self.transport.mutual_tls && !self.transport.identity_dir.as_os_str().is_empty(),
-            "cluster RPC requires mutual TLS"
-        );
-        for (gateway, address) in &self.transport.management {
-            ensure!(
-                self.transport.clients.contains(gateway)
-                    && (gateway.starts_with("insert-") || gateway.starts_with("select-"))
-                    && ids.insert(xxhash_rust::xxh3::xxh3_64(gateway.as_bytes()))
-                    && !host_key(address).is_empty()
-                    && endpoints.insert(address),
-                "invalid gateway management endpoint"
-            );
+        for (gw, addr) in &self.transport.management {
+            let ok = clients.contains(gw)
+                && is_gateway(gw)
+                && ids.insert(hash_id(gw))
+                && !host_key(addr).is_empty()
+                && eps.insert(addr);
+            ensure!(ok, "invalid management endpoint");
         }
         self.route()?;
-        ensure!(
-            self.policy
-                .wal
-                .is_none_or(|wal| wal == self.write_mode.wal()),
-            "fast, quorum and all require sync WAL; async requires async WAL"
-        );
-        ensure!(
-            self.query.require_complete && self.query.max_samples == 50_000_000,
-            "cluster requires complete results and the 50M PromQL limit"
-        );
-        ensure!(
-            self.ingest.replicas > 0 && self.query.replicas > 0,
-            "missing gateways"
-        );
-        ensure!(
-            (1..=256).contains(&self.query.query_memory_mib)
-                && (1..=1_000_000).contains(&self.query.query_max_series),
-            "invalid global query limits"
-        );
-        let r = &self.resources;
-        ensure!(
-            (1..=65536).contains(&r.repair_mib_per_sec)
-                && (1..=86400).contains(&r.repair_interval_secs)
-                && (1..=604800).contains(&r.handoff_grace_secs)
-                && (1000..=120000).contains(&r.request_timeout_ms)
-                && (100..=60000).contains(&r.max_clock_skew_ms)
-                && r.snapshot_entries >= 2
-                && (8..=65536).contains(&r.working_set_mib)
-                && (65536..=512 << 20).contains(&r.snapshot_bytes)
-                && (1..=4096).contains(&r.transfer_mib_per_sec)
-                && r.checkpoint_mib_per_sec <= 4096
-                && r.commit_batch_us <= 10_000
-                && (1..=256).contains(&r.query_concurrency),
-            "invalid cluster resource limits"
-        );
         let engine = self.engine();
         engine.validate()?;
         self.platform.validate(&self.cluster_id, &engine)?;
         self.verifier()?;
         let global = self.records()?;
-        for node in &self.storage {
-            if let Some(srv) = &node.dns_srv {
-                super::discovery::validate(srv)?;
+        for n in &self.storage {
+            if let Some(srv) = &n.dns_srv {
+                super::rpc::validate_srv(srv)?;
             }
-            if !node.object_stores.is_empty() {
+            if !n.object_stores.is_empty() {
                 let mut scoped = self.clone();
                 scoped
                     .platform
                     .object_stores
-                    .extend(node.object_stores.clone());
+                    .extend(n.object_stores.clone());
                 scoped.platform.validate(&self.cluster_id, &engine)?;
-                for (id, record) in scoped.records()? {
-                    ensure!(
-                        global[&id].binding_version == record.binding_version,
-                        "use the same binding version across node-local destinations"
-                    );
+                for (id, r) in scoped.records()? {
+                    let same = global[&id].binding_version == r.binding_version;
+                    ensure!(same, "mismatched binding version");
                 }
             }
         }
@@ -609,35 +499,19 @@ pub enum QuotaStrategy {
     StrictStatic,
     ElasticLocal,
 }
-fn burst() -> u64 {
-    25
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Access {
-    pub auth_epoch: u64,
-    pub policy_version: u64,
-    pub quota_version: u64,
-    pub public_key: Option<PathBuf>,
-    pub revoked_subjects: BTreeSet<String>,
-    pub delete_after: Option<i64>,
-    pub purge: bool,
-    pub tier_since: BTreeMap<String, i64>,
-    pub binding_history: BTreeMap<String, BTreeSet<u64>>,
-}
-impl Default for Access {
-    fn default() -> Self {
-        Self {
-            auth_epoch: 1,
-            policy_version: 1,
-            quota_version: 1,
-            public_key: None,
-            revoked_subjects: Default::default(),
-            delete_after: None,
-            purge: false,
-            tier_since: Default::default(),
-            binding_history: Default::default(),
-        }
+default_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Access {
+        pub auth_epoch: u64 = 1,
+        pub policy_version: u64 = 1,
+        pub quota_version: u64 = 1,
+        pub public_key: Option<PathBuf> = None,
+        pub revoked_subjects: BTreeSet<String> = Default::default(),
+        pub delete_after: Option<i64> = None,
+        pub purge: bool = false,
+        pub tier_since: BTreeMap<String, i64> = Default::default(),
+        pub binding_history: BTreeMap<String, BTreeSet<u64>> = Default::default(),
     }
 }

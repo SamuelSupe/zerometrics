@@ -1,14 +1,113 @@
+//! Checkpoints, non-starving snapshot GC (Bugs #3 & #5), async GDPR purge & detached GC (Bugs #4 & #15a).
 use super::*;
-use crate::{cluster::objects::Local, tenant::State};
+use crate::cluster::wire::Digest;
+use crate::storage::object::{Operation, Publisher};
+use crate::tenant::State;
+use std::ops::Bound;
+use tokio::time::timeout;
 
-pub(super) struct Finished {
-    slot: Shard,
-    bytes: u64,
-    image: Result<Image>,
+struct LocalPublisher(Sender<Request>, Shard, u64);
+impl Publisher for LocalPublisher {
+    fn submit(&self, op: Operation) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        let until = Instant::now() + Duration::from_secs(10);
+        let req = Request::new(
+            Job::Archive(self.1, self.2, Box::new(op)),
+            until,
+            reply,
+            None,
+        );
+        ensure!(self.0.try_send(req).is_ok(), "local publication queue full");
+        match tokio::runtime::Handle::current().block_on(timeout_at(until, rx))?? {
+            Ok(Reply::Done) => Ok(true),
+            Ok(Reply::Error(_)) => Ok(false),
+            _ => bail!("local archive commit unavailable"),
+        }
+    }
 }
+
+pub(super) struct Finished(Shard, u64, Result<Image>, snapshot::PinGuard);
+pub(crate) enum PurgeCheck {
+    InFlight(Receiver<Result<BTreeSet<String>>>),
+    Done {
+        at: Tick,
+        blockers: BTreeSet<String>,
+    },
+}
+#[derive(Default)]
+pub(super) struct Collection {
+    in_flight: Option<Receiver<Vec<Digest>>>,
+    after: Option<Digest>,
+}
+type ReaperTask = (crate::storage::Snapshot, crate::tenant::Record);
+type PurgeScan = (BTreeSet<String>, Vec<(Shard, Command)>, Vec<ReaperTask>);
+type CheckMap = BTreeMap<(TenantId, u64), PurgeCheck>;
+
+pub(crate) fn poll_purge_check(
+    checks: &mut CheckMap,
+    key: (TenantId, u64),
+    blockers: &mut BTreeSet<String>,
+    spawn: impl FnOnce(Sender<Result<BTreeSet<String>>>),
+) -> Result<()> {
+    use PurgeCheck::*;
+    use crossbeam_channel::TryRecvError::*;
+    if let Some(Done { at, blockers: b }) = checks.get(&key)
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        blockers.extend(b.iter().cloned());
+        return Ok(());
+    }
+    if let Some(InFlight(rx)) = checks.remove(&key) {
+        match rx.try_recv() {
+            Ok(Ok(b)) => {
+                if b.is_empty() {
+                    let done = Done {
+                        at: Tick::now(),
+                        blockers: BTreeSet::new(),
+                    };
+                    checks.insert(key, done);
+                }
+                blockers.extend(b);
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(Empty) => {
+                checks.insert(key, InFlight(rx));
+                blockers.insert("remote_reclamation".into());
+                return Ok(());
+            }
+            Err(Disconnected) => {}
+        }
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    checks.insert(key, InFlight(rx));
+    spawn(tx);
+    blockers.insert("remote_reclamation".into());
+    Ok(())
+}
+
+async fn run_reapers(reapers: Vec<ReaperTask>, delete: bool) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for (snap, rec) in reapers {
+        if let Some(r) = snap.reaper().check(&rec, delete).await? {
+            out.insert(r.into());
+        }
+    }
+    Ok(out)
+}
+fn blockers_reply(b: BTreeSet<String>) -> Reply {
+    Reply::Blockers(b.into_iter().collect())
+}
+
 impl Volume {
+    fn expiry_margin(&self) -> i64 {
+        let r = &self.cfg.resources;
+        (r.request_timeout_ms + 2 * r.max_clock_skew_ms) as i64
+    }
     fn checkpoint(&mut self, slot: Shard) -> Result<()> {
-        let c = &mut self.cells[slot as usize];
+        let (store, tx) = (self.handle.images.clone(), self.completed.clone());
+        let rate = self.cfg.resources.checkpoint_mib_per_sec;
+        let c = self.cell_mut(slot);
         if c.busy() || c.damaged {
             return Ok(());
         }
@@ -16,185 +115,197 @@ impl Volume {
         if c.applied == c.checkpoint() {
             return Ok(());
         }
-        let store = self.handle.images.clone();
         let cut = store.freeze(&mut c.machine, c.applied)?;
-        c.machine.head_estimate = 0;
-        c.cutting = true;
-        let bytes = c.bytes;
-        let tx = self.completed.clone();
-        let rate = self.cfg.resources.checkpoint_mib_per_sec;
+        (c.machine.head_estimate, c.cutting) = (0, true);
+        let (bytes, pin) = (c.bytes, store.begin_pin());
         tokio::task::spawn_blocking(move || {
-            let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                store.write_cut(cut, rate)
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("checkpoint worker stopped")));
-            let _ = tx.send(Finished { slot, bytes, image });
+            let run = std::panic::AssertUnwindSafe(|| store.write_cut(cut, rate, Some(&pin)));
+            let err = |_| Err(anyhow::anyhow!("checkpoint worker stopped"));
+            let image = std::panic::catch_unwind(run).unwrap_or_else(err);
+            let _ = tx.send(Finished(slot, bytes, image, pin));
         });
         Ok(())
     }
-    pub(super) fn finish(&mut self, done: Finished) -> Result<()> {
-        let c = &mut self.cells[done.slot as usize];
-        c.cutting = false;
-        let image = done.image?;
+    pub(super) fn finish(&mut self, Finished(slot, bytes, image, pin): Finished) -> Result<()> {
+        self.cell_mut(slot).cutting = false;
+        let image = image?;
         let start = Tick::now();
         self.wal.publish(&image)?;
+        let c = self.cell_mut(slot);
+        let (n, ms) = (image.index - c.checkpoint(), start.elapsed().as_millis());
         tracing::debug!(
-            slot = done.slot,
-            entries = image.index - c.checkpoint(),
-            retired_bytes = done.bytes,
-            elapsed_ms = start.elapsed().as_millis(),
-            "advanced local checkpoint"
+            slot,
+            entries = n,
+            retired_bytes = bytes,
+            elapsed_ms = ms,
+            "advanced checkpoint"
         );
-        c.image = Some(image);
-        c.bytes = c.bytes.saturating_sub(done.bytes);
+        (c.image, c.bytes) = (Some(image), c.bytes.saturating_sub(bytes));
+        drop(pin);
         self.gc = true;
         Ok(())
     }
-    fn reclaim(&mut self) -> Result<()> {
-        if self.gc && self.cells.iter().all(|c| !c.busy()) {
-            self.handle.images.reclaim(
-                self.cells
-                    .iter()
-                    .filter_map(|c| c.image.as_ref().map(|i| i.hash))
-                    .collect(),
-            )?;
+    pub(crate) fn reclaim(&mut self) -> Result<()> {
+        if self.gc {
+            let hash = |c: &Cell| c.image.as_ref().filter(|_| !c.damaged).map(|i| i.hash);
+            self.handle
+                .images
+                .reclaim(self.cells().filter_map(hash).collect())?;
             self.gc = false;
         }
         Ok(())
     }
-    pub(super) fn maintain(&mut self) -> Result<()> {
-        if self.capture.as_ref().is_some_and(|c| c.stamp.expired()) {
-            self.capture = None;
+    fn collect_detached(&mut self) -> Result<()> {
+        if let Some(rx) = &self.collection.in_flight {
+            match rx.try_recv() {
+                Ok(done) if !done.is_empty() => self.wal.forget(&done)?,
+                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(()),
+                _ => {}
+            }
+            self.collection.in_flight = None;
         }
-        if self.capture.as_ref().is_some_and(archive::Capture::busy) {
+        let grace = self.cfg.platform.node_resources.gc_grace.as_millis() as i64;
+        let (now, mut work) = (wall_ms(), vec![]);
+        let pending = self.wal.retired.lock();
+        let after = self.collection.after.take();
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        for (i, (&hash, (at, r))) in pending.range((start, Bound::Unbounded)).enumerate() {
+            if i == 128 || work.len() == 16 {
+                break;
+            }
+            self.collection.after = Some(hash);
+            let id = &r.header.identity;
+            if at.saturating_add(grace) > now || id.shard >= self.cfg.shard_count {
+                continue;
+            }
+            let c = self.cell(id.shard);
+            if c.damaged || c.repairing.is_some() {
+                continue;
+            }
+            if let Ok(Some(b)) = c.machine.engine(id.tenant).map(|e| e.archive) {
+                work.push((b, r.clone()));
+            }
+        }
+        drop(pending);
+        if !work.is_empty() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            self.collection.in_flight = Some(rx);
+            tokio::spawn(async move {
+                let mut done = vec![];
+                for (b, r) in work {
+                    let ok = timeout(Duration::from_secs(15), b.collect_detached(&r)).await;
+                    if matches!(ok, Ok(Ok(true))) {
+                        done.push(r.digest);
+                    }
+                }
+                let _ = tx.send(done);
+            });
+        }
+        Ok(())
+    }
+    fn tick_periodic(&mut self) -> Result<()> {
+        self.tick = Tick::now();
+        self.handle.view.expire();
+        self.expire_repairs();
+        let valid_time = self.handle.view.clock.valid() && self.cfg.current();
+        if valid_time {
+            self.collect_detached()?;
+            if !self.pending_purges.is_empty() && !self.cells().any(|v| v.damaged) {
+                for (tenant, epoch) in self.pending_purges.clone() {
+                    match self.apply_patch(Patch::Purge { tenant, epoch }) {
+                        Ok(Reply::Done) => {
+                            self.pending_purges.remove(&tenant);
+                            self.purge_checks.remove(&(tenant, epoch));
+                        }
+                        Ok(Reply::Blockers(_)) => {}
+                        Ok(_) => bail!("unexpected reclamation result"),
+                        Err(e) if self.poisoned => return Err(e),
+                        Err(e) => tracing::warn!(%tenant, %e, "reclamation will retry"),
+                    }
+                }
+            }
+        }
+        self.reclaim()?;
+        self.report()?;
+        if !valid_time {
+            return Ok(());
+        }
+        let (refill, now) = (self.maintenance_queue.is_empty(), wall_ms());
+        let rate = self.cfg.resources.checkpoint_mib_per_sec;
+        let margin = self.expiry_margin();
+        let (node, route, tx, prep) = (self.node, &self.route, &self.handle.tx, &self.preparing);
+        let mq = &mut self.maintenance_queue;
+        for c in all_cells(&mut self.groups) {
+            let slot = c.machine.shard;
+            if c.damaged || c.defer_maintenance() || !route.owners(slot).contains(&node) {
+                continue;
+            }
+            c.retention_waiting = false;
+            for (&id, l) in &mut c.machine.live {
+                let p = &c.machine.state.tenants[&id];
+                if !p.record.tenant.state.maintenance() {
+                    continue;
+                }
+                if !c.cutting {
+                    c.requested |= l.db.archive_due(now) || l.db.needs_preview_cut(now);
+                    if let Some(h) = l.db.archive_handle(l.orders.clone()) {
+                        h.schedule(LocalPublisher(tx.clone(), slot, c.incarnation));
+                    }
+                }
+                if !p.needs_maintenance() {
+                    continue;
+                }
+                if !c.cutting {
+                    l.db.prepare_window(now, prep, rate);
+                }
+                let lim = l.db.expiry_limit(c.verified_at, margin);
+                c.retention_waiting |= l.db.waiting_for_repair(now, lim);
+                if refill {
+                    mq.push_back((slot, id));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn maintain(&mut self) -> Result<()> {
+        self.capture.take_if(|c| c.stamp.expired());
+        if self.capture.as_ref().is_some_and(reconcile::Capture::busy) {
             self.maintenance_queue.clear();
             self.handle.view.expire();
             return Ok(());
         }
         self.retire_one()?;
-        let periodic = self.tick.elapsed() >= Duration::from_millis(250);
-        if periodic {
-            self.tick = Tick::now();
-            self.handle.view.expire();
-            self.expire_repairs();
-            let valid_time = self.handle.view.clock.valid() && self.cfg.current();
-            if valid_time {
-                self.collect_detached()?;
-                // A committed tombstone remains fenced across restarts.
-                // Checkpoints, retired objects and active readers may all
-                // outlive its first reclamation attempt.
-                if !self.pending_purges.is_empty() && !self.cells.iter().any(|v| v.damaged) {
-                    for (tenant, epoch) in self.pending_purges.clone() {
-                        match self.apply_patch(Patch::Purge { tenant, epoch }) {
-                            Ok(Reply::Done) => {
-                                self.pending_purges.remove(&tenant);
-                            }
-                            Ok(Reply::Blockers(_)) => {}
-                            Ok(_) => bail!("unexpected reclamation result"),
-                            Err(e) if self.poisoned => return Err(e),
-                            Err(e) => {
-                                tracing::warn!(%tenant,error=%e,"tenant reclamation will retry")
-                            }
-                        }
-                    }
-                }
-            }
-            self.reclaim()?;
-            self.report()?;
-            let refill = self.maintenance_queue.is_empty();
-            let now = crate::cluster::wall_ms();
-            for c in &mut self.cells {
-                let slot = c.machine.shard;
-                if !valid_time
-                    || c.damaged
-                    || c.defer_maintenance()
-                    || !self.route.owners(slot).contains(&self.node)
-                {
-                    continue;
-                }
-                c.retention_waiting = false;
-                let m = &mut c.machine;
-                for (&id, l) in &mut m.live {
-                    let p = &m.state.tenants[&id];
-                    if !p.record.tenant.state.maintenance() {
-                        continue;
-                    }
-                    if !c.cutting && (l.db.archive_due(now) || l.db.needs_preview_cut(now)) {
-                        c.requested = true;
-                    }
-                    if !c.cutting
-                        && let Some(h) = l.db.archive_handle(l.orders.clone())
-                    {
-                        h.schedule(Local {
-                            tx: self.handle.tx.clone(),
-                            shard: slot,
-                            incarnation: c.incarnation,
-                        });
-                    }
-                    if !p.needs_maintenance() {
-                        continue;
-                    }
-                    if !c.cutting {
-                        l.db.prepare_window(
-                            now,
-                            &self.preparing,
-                            self.cfg.resources.checkpoint_mib_per_sec,
-                        );
-                    }
-                    // An in-flight write can have been received a request
-                    // timeout earlier. Include both ends' allowed clock skew.
-                    let r = &self.cfg.resources;
-                    let margin = (r.request_timeout_ms + 2 * r.max_clock_skew_ms) as i64;
-                    let expiry_limit = l.db.expiry_limit(c.verified_at, margin);
-                    c.retention_waiting |= l.db.waiting_for_repair(now, expiry_limit);
-                    if refill {
-                        self.maintenance_queue.push_back((slot, id));
-                    }
-                }
-            }
+        if self.tick.elapsed() >= Duration::from_millis(250) {
+            self.tick_periodic()?;
         }
         self.maintain_one()?;
-        let r = &self.cfg.resources;
-        let max_cuts = self.wal.group_count().clamp(2, 4);
-        let n = self.cells.iter().filter(|c| c.cutting).count();
-        let mut heads = 0;
-        let mut largest = None;
-        let mut queue = vec![];
-        if n < max_cuts {
-            for c in &self.cells {
-                if c.busy() || c.damaged {
-                    continue;
-                }
-                let slot = c.machine.shard;
-                let head = c.machine.head_estimate;
-                heads += head;
-                if c.requested
-                    || c.applied - c.checkpoint() >= r.snapshot_entries
-                    || c.bytes >= r.snapshot_bytes as u64
-                {
-                    queue.push(slot);
-                    if queue.len() + n == max_cuts {
-                        break;
-                    }
-                } else if head != 0 && largest.is_none_or(|(sz, _)| head > sz) {
-                    largest = Some((head, slot));
-                }
-            }
-            if queue.len() + n < max_cuts
-                && heads >= r.working_set_mib << 20
-                && let Some((_, slot)) = largest
-            {
+        let (r, max_cuts) = (&self.cfg.resources, self.wal.group_count.clamp(2, 4));
+        let n = self.cells().filter(|c| c.cutting).count();
+        if n >= max_cuts {
+            return Ok(());
+        }
+        let (mut heads, mut largest, mut queue) = (0usize, None, vec![]);
+        for c in self.cells().filter(|c| !c.busy() && !c.damaged) {
+            let (slot, head) = (c.machine.shard, c.machine.head_estimate);
+            heads += head;
+            let due = c.requested
+                || c.bytes >= r.snapshot_bytes as u64
+                || c.applied - c.checkpoint() >= r.snapshot_entries;
+            if due {
                 queue.push(slot);
-            }
-            for slot in queue {
-                self.checkpoint(slot)?;
+                if queue.len() + n == max_cuts {
+                    break;
+                }
+            } else if head != 0 && largest.is_none_or(|(sz, _)| head > sz) {
+                largest = Some((head, slot));
             }
         }
-        Ok(())
+        let over = queue.len() + n < max_cuts && heads >= r.working_set_mib << 20;
+        if let Some((_, s)) = largest.filter(|_| over) {
+            queue.push(s);
+        }
+        queue.into_iter().try_for_each(|s| self.checkpoint(s))
     }
-    // A rollup may synchronously seal several windows. Re-evaluate time,
-    // placement and tenant state at execution, since a checkpoint, repair
-    // or policy change can intervene while the slot is queued.
     fn maintain_one(&mut self) -> Result<()> {
         if self.maintenance_queue.is_empty() {
             return Ok(());
@@ -203,9 +314,9 @@ impl Volume {
             self.maintenance_queue.clear();
             return Ok(());
         }
-        let now = crate::cluster::wall_ms();
+        let (now, margin) = (wall_ms(), self.expiry_margin());
         while let Some((slot, tenant)) = self.maintenance_queue.pop_front() {
-            let c = &self.cells[slot as usize];
+            let c = self.cell(slot);
             if c.damaged || c.defer_maintenance() || !self.route.owners(slot).contains(&self.node) {
                 continue;
             }
@@ -213,70 +324,52 @@ impl Volume {
                 continue;
             };
             let p = &c.machine.state.tenants[&tenant];
-            if !p.record.tenant.state.maintenance()
+            let skip = !p.record.tenant.state.maintenance()
                 || !p.needs_maintenance()
                 || now <= p.maintenance_at
                 || (p.blocked && now.saturating_sub(p.maintenance_at) < 5000)
-                || (c.cutting && l.db.maintenance_conflicts(now))
-            {
+                || (c.cutting && l.db.maintenance_conflicts(now));
+            if skip {
                 continue;
             }
-            let r = &self.cfg.resources;
-            let margin = (r.request_timeout_ms + 2 * r.max_clock_skew_ms) as i64;
             let expiry_limit = l.db.expiry_limit(c.verified_at, margin);
             if l.db.maintenance_due(now, expiry_limit) {
-                self.commit(vec![(
-                    slot,
-                    Command::Maintenance {
-                        tenant,
-                        at: now,
-                        expiry_limit,
-                    },
-                )])?;
+                let cmd = Command::Maintenance {
+                    tenant,
+                    at: now,
+                    expiry_limit,
+                };
+                self.commit(vec![(slot, cmd)])?;
                 break;
             }
         }
         Ok(())
     }
-    // A drain acknowledgement lets the operator power off the old node.
-    // Keep it on the deletion roster until it has no remaining obligations.
     pub(super) fn vacate(&mut self) -> Result<Reply> {
-        ensure!(
-            self.previous.is_none()
-                && !self.route.nodes().contains(&self.node)
-                && self.capture.is_none()
-                && self.pending_purges.is_empty(),
-            "cannot retire a serving or unreclaimed volume"
-        );
+        let ok = self.previous.is_none()
+            && !self.route.nodes().contains(&self.node)
+            && self.capture.is_none()
+            && self.pending_purges.is_empty();
+        ensure!(ok, "cannot retire serving volume");
         self.handle.view.expire();
-        if !self.wal.retired.lock().is_empty()
-            || self.handle.view.lease_count() != 0
-            || self
-                .cells
-                .iter()
-                .any(|c| c.busy() || c.damaged || !c.machine.live.is_empty())
-        {
+        let live = self
+            .cells()
+            .any(|c| c.busy() || c.damaged || !c.machine.live.is_empty());
+        if !self.wal.retired.lock().is_empty() || self.handle.view.lease_count() != 0 || live {
             return Ok(Reply::Blockers(vec!["awaiting_local_reclamation".into()]));
         }
         self.handle.work.clear_staging()?;
-        if let Some(cell) = self.cells.first() {
-            for &t in cell.machine.state.tenants.keys() {
-                self.handle.images.clear_cache(t)?;
-            }
+        if let Some(c) = self.cells().next() {
+            c.tenants()
+                .keys()
+                .try_for_each(|&t| self.handle.images.clear_cache(t))?;
         }
         let records = self.cfg.records()?;
         self.wal.vacate(&records)?;
-        for c in &mut self.cells {
-            c.machine.state.tenants = records
-                .iter()
-                .map(|(&t, r)| (t, Partition::new(r.clone())))
-                .collect();
-            c.applied = 0;
-            c.image = None;
-            c.bytes = 0;
-            c.requested = false;
-            c.reads = 0;
-            c.writes = 0;
+        for c in all_cells(&mut self.groups) {
+            c.machine.state.tenants = partitions(&records);
+            (c.applied, c.image, c.bytes) = (0, None, 0);
+            (c.requested, c.reads, c.writes) = (false, 0, 0);
             c.incarnation += 1;
         }
         self.handle.images.reclaim(vec![])?;
@@ -285,134 +378,102 @@ impl Volume {
         Ok(Reply::Done)
     }
     pub(super) fn apply_patch(&mut self, patch: Patch) -> Result<Reply> {
+        use Patch::*;
         let mut commands = vec![];
         match patch {
-            Patch::Route(route) => {
+            Route(route) => {
                 route.validate(&self.cfg)?;
-                ensure!(
-                    route.revision() >= self.route.revision(),
-                    "expired routing version"
-                );
-                if route.revision() == self.route.revision() {
+                let rev = self.route.revision();
+                ensure!(route.revision() >= rev, "expired routing version");
+                if route.revision() == rev {
                     ensure!(self.route == route, "ring fork");
                     return Ok(Reply::Done);
                 }
-                ensure!(
-                    !self.cells.iter().any(|c| c.repairing.is_some()),
-                    "repair cut in progress"
-                );
+                let idle = !self.cells().any(|c| c.repairing.is_some());
+                ensure!(idle, "repair cut in progress");
                 self.wal.route(&route)?;
                 self.route = route;
                 self.report()?;
             }
-            Patch::Record(record) => {
-                let id = record.id();
-                for c in &self.cells {
+            Record(rec) => {
+                let id = rec.id();
+                for c in self.cells() {
                     if c.damaged {
-                        // The persistent quarantine excludes this slot from
-                        // reads and writes. Replacement installs current policy.
-                        ensure!(!c.busy(), "quarantined slot is being repaired");
+                        ensure!(!c.busy(), "quarantined slot repairing");
                         continue;
                     }
-                    let p = c.machine.state.tenants.get(&id);
-                    if p.is_some_and(|p| p.record == *record) {
+                    let p = c.tenants().get(&id);
+                    if p.is_some_and(|p| p.record == *rec) {
                         continue;
                     }
-                    // A new tenant has no files in the frozen checkpoint.
-                    // Its first catalog record is a normal WAL suffix entry.
-                    // Existing records can reopen files, and a repair only
-                    // replays data and metadata, so keep both fences there.
-                    ensure!(
-                        c.repairing.is_none() && (p.is_none() || !c.cutting),
-                        "tenant cut in progress"
-                    );
-                    ensure!(
-                        p.is_none_or(|p| p.record.auth_epoch + 1 == record.auth_epoch),
-                        "unexpected authorization epoch"
-                    );
-                    commands.push((c.machine.shard, Command::Barrier(record.clone())));
+                    let ok = c.repairing.is_none() && (p.is_none() || !c.cutting);
+                    ensure!(ok, "tenant cut in progress");
+                    let seq = p.is_none_or(|p| p.record.auth_epoch + 1 == rec.auth_epoch);
+                    ensure!(seq, "unexpected auth epoch");
+                    commands.push((c.machine.shard, Command::Barrier(rec.clone())));
                 }
                 if !commands.is_empty() {
-                    self.handle.view.leases.lock().retain(|_, lease| {
-                        if lease.ticket.grant.tenant == id {
-                            lease.close();
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    self.handle.view.close_tenant(id);
                 }
             }
-            Patch::Metadata {
+            Metadata {
                 tenant,
                 version,
                 values,
             } => {
-                crate::cluster::wire::check_metadata(&values)?;
-                let metadata = Arc::new(values);
-                for c in &self.cells {
-                    if c.damaged {
-                        continue;
-                    }
-                    let Some(p) = c.machine.state.tenants.get(&tenant) else {
-                        bail!("missing metadata tenant")
-                    };
+                wire::check_metadata(&values)?;
+                let meta = Arc::new(values);
+                for c in self.cells().filter(|c| !c.damaged) {
+                    let p = c.tenants().get(&tenant);
+                    let p = p.context("missing metadata tenant")?;
                     if p.metadata_version >= version {
                         continue;
                     }
-                    ensure!(
-                        !matches!(
-                            p.record.tenant.state,
-                            State::Purged | State::PendingDeletion
-                        ),
-                        "metadata tenant unavailable"
-                    );
-                    commands.push((
-                        c.machine.shard,
-                        Command::Install {
-                            tenant,
-                            version,
-                            metadata: metadata.clone(),
-                        },
-                    ));
+                    let st = p.record.tenant.state;
+                    let ok = !matches!(st, State::Purged | State::PendingDeletion);
+                    ensure!(ok, "tenant unavailable");
+                    let cmd = Command::Install {
+                        tenant,
+                        version,
+                        metadata: meta.clone(),
+                    };
+                    commands.push((c.machine.shard, cmd));
                 }
             }
-            Patch::Purge { tenant, epoch } => return self.purge(tenant, epoch, true),
+            Purge { tenant, epoch } => return self.purge(tenant, epoch),
         }
         if !commands.is_empty() {
-            let result = self.commit(commands)?;
-            self.refresh_records();
-            for r in result {
+            for r in self.commit(commands)? {
                 if !matches!(r, Reply::Done) {
                     return Ok(r);
                 }
             }
+            self.refresh_records();
         }
         Ok(Reply::Done)
     }
-    fn purge(&mut self, tenant: TenantId, epoch: u64, execute: bool) -> Result<Reply> {
-        let mut blockers = BTreeSet::new();
-        let mut clear = Vec::new();
-        if self
-            .wal
-            .retired
-            .lock()
+    fn scan_purge(&self, tenant: TenantId, epoch: u64, collect_clear: bool) -> Result<PurgeScan> {
+        let (mut blockers, mut clear, mut reapers) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let ret = self.wal.retired.lock();
+        if ret
             .values()
             .any(|(_, r)| r.header.identity.tenant == tenant)
         {
-            return Ok(Reply::Blockers(vec!["retired_archive_objects".into()]));
+            blockers.insert("retired_archive_objects".into());
+            return Ok((blockers, clear, reapers));
         }
+        drop(ret);
         self.handle.view.expire();
-        for c in &self.cells {
-            let m = &c.machine;
+        for c in self.cells() {
             ensure!(!c.damaged, "unverified slot during purge");
-            let p = m
-                .state
-                .tenants
-                .get(&tenant)
-                .context("unknown purge tenant")?;
+            let s = c.machine.shard;
+            let p = c.tenants().get(&tenant).context("unknown purge tenant")?;
             ensure!(p.record.auth_epoch == epoch, "stale purge");
             if p.record.tenant.state == State::Purged {
+                let at = p.cleared_at;
+                if !collect_clear && (c.checkpoint() < at || self.wal.has_prefix(s, at)) {
+                    blockers.insert("wal_reclamation".into());
+                }
                 continue;
             }
             ensure!(p.record.purging(), "deletion not committed");
@@ -420,115 +481,153 @@ impl Volume {
                 blockers.insert("snapshot_busy".into());
                 continue;
             }
-            if let Some(l) = m.live.get(&tenant) {
-                let reaper = l.db.snapshot(0).reaper();
-                if let Some(reason) =
-                    tokio::runtime::Handle::current().block_on(reaper.check(&p.record, execute))?
-                {
-                    blockers.insert(reason.into());
-                }
+            if let Some(l) = c.machine.live.get(&tenant) {
+                reapers.push((l.db.snapshot(0), p.record.clone()));
             }
-            clear.push((
-                m.shard,
-                Command::ClearTenant {
+            if collect_clear {
+                let cmd = Command::ClearTenant {
                     tenant,
                     epoch,
                     through: c.applied + 1,
-                },
-            ));
-        }
-        if !execute && !clear.is_empty() {
-            blockers.insert("local_reclamation".into());
-        }
-        if execute && blockers.is_empty() && !clear.is_empty() {
-            for r in self.commit(clear)? {
-                ensure!(matches!(r, Reply::Done), "tenant reclamation pending");
+                };
+                clear.push((s, cmd));
+            } else {
+                blockers.insert("local_reclamation".into());
             }
+        }
+        Ok((blockers, clear, reapers))
+    }
+    pub(super) fn respond_deletion(&mut self, grant: Grant, reply: AnswerTx) {
+        let prep = (|| -> Result<_> {
+            let (mut b, _, rs) = self.scan_purge(grant.tenant, grant.auth_epoch, false)?;
+            if !b.contains("retired_archive_objects") {
+                self.reclaim()?;
+                if self.handle.images.retained(grant.tenant)? {
+                    b.insert("retained_snapshots".into());
+                }
+            }
+            Ok((b, rs))
+        })();
+        let (mut b, rs) = match prep {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = reply.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
+        let pending = self.pending_purges.contains_key(&grant.tenant);
+        let finish = move |mut b: BTreeSet<String>| {
+            if pending && b.is_empty() {
+                b.insert("local_reclamation".into());
+            }
+            blockers_reply(b)
+        };
+        if rs.is_empty() {
+            let _ = reply.send(Ok(finish(b)));
+            return;
+        }
+        tokio::spawn(async move {
+            let res = run_reapers(rs, false).await.map(|x| {
+                b.extend(x);
+                finish(b)
+            });
+            let _ = reply.send(res.map_err(|e| format!("{e:#}")));
+        });
+    }
+    pub(super) fn purge(&mut self, tenant: TenantId, epoch: u64) -> Result<Reply> {
+        let (mut b, clear, reapers) = self.scan_purge(tenant, epoch, true)?;
+        if b.contains("retired_archive_objects") {
+            return Ok(blockers_reply(b));
+        }
+        let key = (tenant, epoch);
+        if !reapers.is_empty() {
+            let spawn = |tx: Sender<_>| {
+                tokio::spawn(async move {
+                    let _ = tx.send(run_reapers(reapers, true).await);
+                });
+            };
+            poll_purge_check(&mut self.purge_checks, key, &mut b, spawn)?;
+        }
+        if b.is_empty() && !clear.is_empty() {
+            for r in self.commit(clear)? {
+                ensure!(matches!(r, Reply::Done), "reclamation pending");
+            }
+            self.purge_checks.remove(&key);
             self.refresh_records();
         }
-        for c in &mut self.cells {
-            if c.machine.state.tenants[&tenant].record.tenant.state == State::Purged {
-                let through = c.machine.state.tenants[&tenant].cleared_at;
-                if c.checkpoint() < through {
-                    if execute {
-                        c.requested = true;
-                    }
-                    blockers.insert("wal_reclamation".into());
-                } else if self.wal.has_prefix(c.machine.shard, through) {
-                    // A published cut makes replay safe. Physical tenant
-                    // deletion must additionally wait for the old log rows.
-                    blockers.insert("wal_reclamation".into());
+        let mut pin_targets = Vec::new();
+        for c in all_cells(&mut self.groups) {
+            let p = &c.tenants()[&tenant];
+            if p.record.tenant.state == State::Purged {
+                if c.checkpoint() < p.cleared_at {
+                    c.requested = true;
+                    b.insert("wal_reclamation".into());
+                } else if self.wal.has_prefix(c.machine.shard, p.cleared_at) {
+                    pin_targets.extend(self.wal.pinning_slots(c.machine.shard, p.cleared_at)?);
+                    b.insert("wal_reclamation".into());
                 }
             }
         }
+        for s in pin_targets {
+            if let Some(c) = self.get_cell_mut(s).filter(|c| !c.damaged) {
+                c.requested = true;
+            }
+        }
         self.reclaim()?;
-        if execute && blockers.is_empty() {
+        if b.is_empty() {
             self.handle.work.purge(tenant)?;
         }
         if self.handle.images.retained(tenant)? {
-            blockers.insert("retained_snapshots".into());
+            b.insert("retained_snapshots".into());
         }
-        if execute && blockers.is_empty() {
+        if b.is_empty() {
             return Ok(Reply::Done);
         }
-        Ok(Reply::Blockers(blockers.into_iter().collect()))
+        Ok(blockers_reply(b))
     }
     pub(super) fn dispatch(&mut self, call: Call) -> Result<Reply> {
+        use Call::*;
         match call {
-            Call::PutMetadata { .. } | Call::Schema { .. } | Call::MergeSchema { .. } => {
-                self.schema(call)
-            }
-            Call::Capture { stamp, revision } => self.capture(stamp, revision),
-            Call::Thaw { id } => {
+            PutMetadata { .. } | Schema { .. } | MergeSchema { .. } => self.schema(call),
+            Capture { stamp, revision } => self.capture(stamp, revision),
+            Thaw { id } => {
                 let c = self.archive(id)?;
                 ensure!(c.stamp.frozen() || c.stamp.ready, "backup fence expired");
                 c.stamp.ready = true;
                 Ok(Reply::Done)
             }
-            Call::DropCapture { id } => {
-                if self.capture.as_ref().is_some_and(|c| c.stamp.id == id) {
-                    self.capture = None;
-                }
+            DropCapture { id } => {
+                self.capture.take_if(|c| c.stamp.id == id);
                 Ok(Reply::Done)
             }
-            Call::Inventory { id, slot } => self.archive(id)?.inventory(slot),
-            Call::BackupData {
+            Inventory { id, slot } => self.archive(id)?.inventory(slot),
+            BackupData {
                 id,
                 slot,
                 tenant,
                 offset,
             } => self.archive(id)?.fetch(slot, tenant, offset),
-            Call::Status => Ok(Reply::Status(Box::new(self.report()?))),
-            Call::Checkpoint { shards } => {
+            Status => Ok(Reply::Status(Box::new(self.report()?))),
+            Checkpoint { shards } => {
                 for s in shards {
-                    let c = self.cells.get_mut(s as usize).context("invalid slot")?;
+                    let c = self.get_cell_mut(s).context("invalid slot")?;
                     ensure!(!c.damaged, "cannot checkpoint quarantined slot");
                     c.requested = true;
                 }
                 Ok(Reply::Done)
             }
-            Call::Deletion { grant, .. } => {
-                let mut result = self.purge(grant.tenant, grant.auth_epoch, false)?;
-                if self.pending_purges.contains_key(&grant.tenant)
-                    && let Reply::Blockers(ref mut blockers) = result
-                    && blockers.is_empty()
-                {
-                    blockers.push("local_reclamation".into());
-                }
-                Ok(result)
-            }
-            Call::Inspect {
+            Inspect {
                 revision,
                 shard,
                 id,
             } => self.inspect(revision, shard, id),
-            Call::Replace {
+            Replace {
                 revision,
                 shard,
                 id,
                 parts,
             } => self.replace(revision, shard, id, parts),
-            Call::Release {
+            Release {
                 id,
                 verified_at,
                 handoff,

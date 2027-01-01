@@ -1,33 +1,23 @@
-//! Access is the only public protocol boundary. No database or cache is
-//! selected until the caller, the canonical header and the directory agree.
+//! Access is the only public protocol boundary.
 use super::*;
-use crate::{
-    cluster::{Gateway, Hub},
-    config::Config,
-    ingest::Destination,
-    model::Batch,
-    storage::Stats,
-    tenant::{
-        Platform, TenantId,
-        auth::{Action, Denied, Principal, TenantContext, Verifier},
-        local::{Bound, Local},
-        quota::Charge,
-    },
+use crate::cluster::wire::sha256;
+use crate::ingest::Destination;
+use crate::model::{Batch, Labels};
+use crate::tenant::{
+    Platform,
+    auth::{Grant, TenantContext, Verifier},
+    local::{Bound, Local},
+    quota::{Candidate, Charge},
 };
-use axum::{
-    extract::Request,
-    middleware::{Next, from_fn_with_state},
-};
-use parking_lot::Mutex;
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Duration,
-};
+use axum::body::{HttpBody, to_bytes};
+use axum::extract::{MatchedPath, Request, State as AxState};
+use axum::middleware::{Next, from_fn_with_state};
 
-mod admission;
-mod ha;
-use admission::dispatch;
+type Reports = Vec<(String, Option<Value>)>;
+type RunCtx<'a> = Option<(&'a queries::Running, TInstant)>;
+type WriteRes = Result<(Outcome, usize), WriteError>;
+type PqlRes = Result<(Request, Duration), Response>;
+type RespRes = Result<Response, Denied>;
 
 pub(super) enum Backend {
     Local(Arc<Local>),
@@ -41,127 +31,116 @@ pub struct Access {
     queries: Arc<Semaphore>,
     pub(super) started: Instant,
 }
-
 impl crate::cluster::LocalQueries for Access {
-    fn local_queries(
-        &self,
-        grant: crate::tenant::auth::Grant,
-        cancel: Option<&str>,
-    ) -> serde_json::Value {
-        Access::local_queries(self, grant, cancel)
+    fn local_queries(&self, g: Grant, c: Option<&str>) -> Value {
+        Access::local_queries(self, g, c)
     }
 }
-struct Lane {
+pub(super) struct Lane {
     epoch: u64,
     pending: Semaphore,
-    tracker: Arc<Mutex<queries::Tracker>>,
-    cache: Arc<crate::query::RangeCache>,
+    pub(super) tracker: TrackerRef,
+    pub(super) cache: Arc<RangeCache>,
     stats: Arc<Stats>,
     slots: Arc<Semaphore>,
-    queued: AtomicU64,
-    limited: AtomicU64,
-    waiting: AtomicU64,
-    wait_ms: AtomicU64,
+    c: [AtomicU64; 4], // [queued, limited, waiting, wait_ms]
 }
 #[derive(Clone)]
-enum Target {
+pub(super) enum Target {
     Local(Arc<Bound>),
     Cluster(Arc<Gateway>),
 }
 #[derive(Clone)]
 pub struct Inlet {
-    target: Target,
-    lane: Arc<Lane>,
-    access: Arc<Access>,
+    pub(super) target: Target,
+    pub(super) lane: Arc<Lane>,
+    pub(super) access: Arc<Access>,
 }
+
+fn map_denied(e: Denied) -> WriteError {
+    if e == Denied::Quota {
+        WriteError::Quota
+    } else {
+        WriteError::Unavailable(e.to_string())
+    }
+}
+fn rem_ms(until: i64) -> u64 {
+    until.saturating_sub(now_ms()).max(0) as u64
+}
+fn cap(v: Option<u64>, m: usize) -> usize {
+    v.and_then(|n| n.try_into().ok()).map_or(m, |n| m.min(n))
+}
+fn try_sem(s: &Semaphore) -> Result<tokio::sync::SemaphorePermit<'_>, Denied> {
+    s.try_acquire().map_err(|_| Denied::Quota)
+}
+async fn acq(s: &Arc<Semaphore>, lim: Duration) -> Result<OwnedSemaphorePermit, Denied> {
+    let r = timeout(lim, s.clone().acquire_owned()).await;
+    r.map_err(|_| Denied::Quota)?
+        .map_err(|_| Denied::Unavailable)
+}
+
 impl Access {
-    pub(super) fn new(backend: Backend) -> anyhow::Result<Arc<Self>> {
-        let (authentication, concurrency) = match &backend {
-            Backend::Local(n) => (&n.cfg.platform.auth, n.cfg.query_concurrency),
-            Backend::Cluster(n) => (&n.platform().auth, n.config.query_concurrency),
-        };
-        let verifier = match &backend {
-            Backend::Local(_) => Verifier::new(authentication)?,
-            Backend::Cluster(h) => h.deployment().verifier()?,
-        };
-        let queue = match &backend {
-            Backend::Local(n) => n.cfg.platform.node_resources.query_queue_capacity,
-            Backend::Cluster(n) => n.platform().node_resources.query_queue_capacity,
-        };
+    pub(super) fn new(backend: Backend) -> Result<Arc<Self>> {
+        let (verifier, conc, q) = either!(Backend &backend;
+            n => (Verifier::new(&n.cfg.platform.auth)?, n.cfg.query_concurrency, n.cfg.platform.node_resources.query_queue_capacity);
+            h => (h.deployment().verifier()?, h.config.query_concurrency, h.platform().node_resources.query_queue_capacity)
+        );
         Ok(Arc::new(Self {
             backend,
-            pending: Semaphore::new(queue.saturating_add(concurrency)),
             verifier,
             lanes: Default::default(),
-            queries: Arc::new(Semaphore::new(concurrency)),
+            pending: Semaphore::new(q.saturating_add(conc)),
+            queries: Arc::new(Semaphore::new(conc)),
             started: Instant::now(),
         }))
     }
     pub fn config(&self) -> &Config {
-        match &self.backend {
-            Backend::Local(n) => &n.cfg,
-            Backend::Cluster(n) => n.base(),
-        }
+        either!(Backend &self.backend; n => &n.cfg; n => n.base())
     }
     pub fn platform(&self) -> &Platform {
-        match &self.backend {
-            Backend::Local(n) => &n.cfg.platform,
-            Backend::Cluster(n) => n.platform(),
-        }
+        either!(Backend &self.backend; n => &n.cfg.platform; n => n.platform())
     }
     pub fn ready(&self) -> bool {
-        match &self.backend {
-            Backend::Local(n) => n.ready(),
-            Backend::Cluster(n) => n.ready(),
+        either!(Backend &self.backend; n => n.ready(); n => n.ready())
+    }
+    pub fn local_queries(&self, g: Grant, cancel: Option<&str>) -> Value {
+        let lim = &self.platform().node_resources;
+        let l = self.lanes.lock().get(&g.tenant).cloned();
+        match l.filter(|l| l.epoch == g.auth_epoch) {
+            Some(l) => l.tracker.lock().report(cancel, lim),
+            None => queries::Tracker::default().report(cancel, lim),
         }
     }
-    fn lane(&self, context: &TenantContext) -> Result<Arc<Lane>, Denied> {
-        let mut lanes = self.lanes.lock();
-        let grant = context.grant;
-        if let Some(lane) = lanes.get(&grant.tenant)
-            && lane.epoch >= grant.auth_epoch
+    fn lane(&self, ctx: &TenantContext) -> Result<Arc<Lane>, Denied> {
+        let (mut lanes, g) = (self.lanes.lock(), ctx.grant);
+        if let Some(l) = lanes.get(&g.tenant)
+            && l.epoch >= g.auth_epoch
         {
-            // A stale bind finishing after a new epoch must not evict
-            // the new tracker, cancel its work or resurrect its old cache.
-            return if lane.epoch == grant.auth_epoch {
-                Ok(lane.clone())
+            return if l.epoch == g.auth_epoch {
+                Ok(l.clone())
             } else {
                 Err(Denied::Forbidden)
             };
         }
-        let config = self.config();
-        let q = &context.record.tenant.quotas;
-        let slots = q
-            .concurrent_queries
-            .unwrap_or(config.query_concurrency as u64)
-            .min(config.query_concurrency as u64);
-        let slots_usize = usize::try_from(slots).unwrap_or(usize::MAX);
-        let capacity = config.query_memory_mib.min(
-            q.query_memory_mib
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(usize::MAX),
-        );
-        let queued_cap = self.platform().node_resources.query_queue_capacity.min(
-            q.queued_queries
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(usize::MAX),
-        );
+        let (cfg, nr) = (self.config(), &self.platform().node_resources);
+        let q = &ctx.record.tenant.quotas;
+        let slots = cap(q.concurrent_queries, cfg.query_concurrency);
+        let queued = cap(q.queued_queries, nr.query_queue_capacity);
+        let m = cap(q.query_memory_mib, cfg.query_memory_mib);
+        let mem = either!(Backend &self.backend; _ => m; _ => 0);
         let lane = Arc::new(Lane {
-            epoch: grant.auth_epoch,
-            pending: Semaphore::new(queued_cap.saturating_add(slots_usize)),
+            epoch: g.auth_epoch,
+            pending: Semaphore::new(queued.saturating_add(slots)),
             tracker: Default::default(),
             stats: Default::default(),
-            queued: AtomicU64::new(0),
-            limited: AtomicU64::new(0),
-            waiting: AtomicU64::new(0),
-            wait_ms: AtomicU64::new(0),
-            slots: Arc::new(Semaphore::new(slots_usize)),
-            cache: Arc::new(crate::query::RangeCache::new(capacity)),
+            c: Default::default(),
+            slots: Arc::new(Semaphore::new(slots)),
+            cache: Arc::new(RangeCache::new(mem)),
         });
-        if let Some(old) = lanes.insert(grant.tenant, lane.clone()) {
+        if let Some(old) = lanes.insert(g.tenant, lane.clone()) {
             old.tracker.lock().revoke();
         }
-        self.rebalance_results(&lanes);
+        self.rebalance(&lanes);
         Ok(lane)
     }
     pub(super) fn invalidate(&self, id: TenantId, epoch: u64) {
@@ -171,36 +150,32 @@ impl Access {
         {
             old.tracker.lock().revoke();
         }
-        self.rebalance_results(&lanes);
+        self.rebalance(&lanes);
     }
-    fn rebalance_results(&self, lanes: &BTreeMap<TenantId, Arc<Lane>>) {
+    fn rebalance(&self, lanes: &BTreeMap<TenantId, Arc<Lane>>) {
         if matches!(self.backend, Backend::Local(_)) {
-            let total = crate::query::RangeCache::limit(self.config().query_memory_mib);
-            let share = total / lanes.len().max(1);
-            for lane in lanes.values() {
-                lane.cache.resize(share);
-            }
+            let share = RangeCache::limit(self.config().query_memory_mib) / lanes.len().max(1);
+            lanes.values().for_each(|l| l.cache.resize(share));
         }
     }
-    pub(super) fn usage(&self, id: TenantId) -> serde_json::Value {
-        self.lanes.lock().get(&id).map_or_else(||serde_json::json!({"queuedBytes":0,"throttled":0}),|l|{
-            let(hits,bytes,shifts)=l.cache.usage();
-            serde_json::json!({"queuedBytes":l.queued.load(Relaxed),"throttled":l.limited.load(Relaxed),
-                "waitingQueries":l.waiting.load(Relaxed),"queueWaitMsTotal":l.wait_ms.load(Relaxed),
-                "cacheBytes":bytes,"resultCacheHits":hits,"resultCacheShifts":shifts})
-        })
+    pub(super) fn usage(&self, id: TenantId) -> Value {
+        let Some(l) = self.lanes.lock().get(&id).cloned() else {
+            return json!({"queuedBytes": 0, "throttled": 0});
+        };
+        let (h, b, s) = l.cache.usage();
+        json!({"queuedBytes": l.c[0].load(Relaxed), "throttled": l.c[1].load(Relaxed), "waitingQueries": l.c[2].load(Relaxed), "queueWaitMsTotal": l.c[3].load(Relaxed), "cacheBytes": b, "resultCacheHits": h, "resultCacheShifts": s})
     }
     async fn bind(self: &Arc<Self>, p: Principal) -> Result<Inlet, Denied> {
         let (target, lane) = match &self.backend {
             Backend::Local(n) => {
-                let b = n.bind(p).await?;
-                let lane = self.lane(&b.context)?;
-                (Target::Local(Arc::new(b)), lane)
+                let b = Arc::new(n.bind(p).await?);
+                let l = self.lane(&b.context)?;
+                (Target::Local(b), l)
             }
-            Backend::Cluster(hub) => {
-                let c = hub.resolve(p).await?;
-                let lane = self.lane(&c)?;
-                (Target::Cluster(hub.bind(c, lane.stats.clone())), lane)
+            Backend::Cluster(h) => {
+                let c = h.resolve(p).await?;
+                let l = self.lane(&c)?;
+                (Target::Cluster(h.bind(c, l.stats.clone())), l)
             }
         };
         Ok(Inlet {
@@ -209,80 +184,199 @@ impl Access {
             access: self.clone(),
         })
     }
-    pub async fn writer(self: &Arc<Self>, headers: &HeaderMap) -> Result<Inlet, Denied> {
-        self.bind(self.verifier.authenticate(headers, Action::Write)?)
+    pub async fn writer(self: &Arc<Self>, h: &HeaderMap) -> Result<Inlet, Denied> {
+        self.bind(self.verifier.authenticate(h, Action::Write)?)
             .await
     }
     pub(super) fn routes(self: &Arc<Self>, data: Router, manage: bool) -> Router {
-        let data = data
-            .layer(DefaultBodyLimit::max(self.config().max_request_mib << 20))
-            .route_layer(from_fn_with_state(self.clone(), authorize));
-        let access = self.clone();
-        let mut router = Router::new()
-            .route("/-/healthy", get(|| async { "healthy\n" }))
-            .route(
-                "/-/ready",
-                get(move || async move {
-                    if access.ready() {
-                        (StatusCode::OK, "ready\n")
-                    } else {
-                        (StatusCode::SERVICE_UNAVAILABLE, "service unavailable\n")
-                    }
-                }),
-            )
-            .merge(data);
-        if manage {
-            router = router.merge(super::control::routes(self.clone()));
-        } else {
-            router = router.merge(super::control::ingress(self.clone()));
-        }
-        router
+        let lim = DefaultBodyLimit::max(self.config().max_request_mib << 20);
+        let auth = from_fn_with_state(self.clone(), authorize);
+        let data = data.layer(lim).route_layer(auth);
+        let a = self.clone();
+        let ready = move || async move {
+            let unav = (SC::SERVICE_UNAVAILABLE, "service unavailable\n");
+            if a.ready() { (SC::OK, "ready\n") } else { unav }
+        };
+        let base = routes!(Router::new(); "/-/healthy" => get(|| async { "healthy\n" }), "/-/ready" => get(ready));
+        base.merge(data)
+            .merge(control::routes(self.clone(), manage))
     }
 }
+
 impl Inlet {
     pub fn max_body(&self) -> usize {
         self.config().max_request_mib << 20
     }
+    pub(super) fn db(&self) -> &Database {
+        either!(Target &self.target; b => &b.db; _ => unreachable!())
+    }
+    pub(super) fn gw(&self) -> &Arc<Gateway> {
+        either!(Target &self.target; _ => unreachable!(); g => g)
+    }
     pub(super) fn context(&self) -> &TenantContext {
-        match &self.target {
-            Target::Local(b) => &b.context,
-            Target::Cluster(g) => &g.context,
-        }
+        either!(Target &self.target; b => &b.context; g => &g.context)
     }
-    fn app<D>(&self, db: D) -> App<D> {
-        App {
-            db,
-            started: self.access.started,
-            queries: self.access.queries.clone(),
-            range_cache: self.lane.cache.clone(),
-            tracker: self.lane.tracker.clone(),
-        }
+    pub(super) fn limits(&self) -> &NodeResources {
+        &self.access.platform().node_resources
     }
-    async fn check(&self) -> Result<(), Denied> {
-        let c = self.context();
-        match &self.access.backend {
-            Backend::Local(n) => {
-                if n.current(c) {
-                    Ok(())
-                } else {
-                    Err(Denied::Forbidden)
-                }
+    fn node(&self) -> &str {
+        either!(Backend &self.access.backend; _ => "standalone"; h => h.name())
+    }
+    pub(super) async fn query_reports(&self, cancel: Option<&str>) -> Result<Reports, Denied> {
+        let g = self.context().grant;
+        let tgt = cancel.and_then(|s| s.rsplit_once('.').map(|v| v.0));
+        if tgt.is_none_or(|n| n == self.node()) {
+            let r = self.access.local_queries(g, cancel);
+            let mut out = vec![(self.node().into(), Some(r))];
+            if cancel.is_none()
+                && let Backend::Cluster(h) = &self.access.backend
+            {
+                out.extend(h.query_reports(g, None).await?);
             }
-            Backend::Cluster(n) => n.current(c).await,
+            return Ok(out);
         }
+        either!(Backend &self.access.backend; _ => Ok(vec![]); h => h.query_reports(g, cancel).await)
     }
     async fn charge(&self, op: Charge) -> Result<(), Denied> {
         let c = self.context();
-        let result = match &self.access.backend {
-            Backend::Local(n) => n.charge(c, op).await,
-            Backend::Cluster(n) => n.charge(c, op).await,
-        };
-        if result == Err(Denied::Quota) {
-            self.lane.limited.fetch_add(1, Relaxed);
+        let res = either!(Backend &self.access.backend; n => n.charge(c, op).await; n => n.charge(c, op).await);
+        if res == Err(Denied::Quota) {
+            self.lane.c[1].fetch_add(1, Relaxed);
         }
-        result
+        res
+    }
+    pub(super) async fn ha(&self, mut batch: Batch) -> Result<(Batch, usize), WriteError> {
+        let (Backend::Local(node), Some(pol)) =
+            (&self.access.backend, &self.context().record.tenant.ha)
+        else {
+            return Ok((batch, 0));
+        };
+        let (cl, rl) = (&pol.cluster_label, &pol.replica_label);
+        let (mut idx, mut cands, mut assign) = (hashbrown::HashMap::new(), Vec::new(), Vec::new());
+        for pts in batch.points.chunk_by(|a, b| a.key == b.key) {
+            let key = batch.key_bytes(pts[0].key);
+            let (g, r) = (model::label(key, cl), model::label(key, rl));
+            if g.is_empty() || r.is_empty() {
+                assign.push(None);
+                continue;
+            }
+            let i = *idx.entry((g, r)).or_insert_with(|| {
+                let (group, replica) = (sha256(g.as_bytes()), sha256(r.as_bytes()));
+                cands.push(Candidate {
+                    group,
+                    replica,
+                    samples: 0,
+                });
+                cands.len() - 1
+            });
+            if i >= 65536 {
+                return Err(WriteError::TooLarge);
+            }
+            cands[i].samples += pts.len() as u64;
+            assign.push(Some(i));
+        }
+        drop(idx);
+        if cands.is_empty() {
+            return Ok((batch, 0));
+        }
+        let n = cands.len();
+        let res = node.elect(self.context().grant, cands).await;
+        let elected = res.map_err(map_denied)?;
+        if elected.len() != n {
+            return Err(WriteError::Unavailable(
+                "incomplete collector election".into(),
+            ));
+        }
+        let meta = std::mem::take(&mut batch.metadata);
+        let (mut out, mut dropped, mut acc) = (Batch::default(), 0, BTreeSet::new());
+        let big = |_| WriteError::TooLarge;
+        for (pts, src) in batch.points.chunk_by(|a, b| a.key == b.key).zip(assign) {
+            if src.is_some_and(|i| !elected[i]) {
+                dropped += pts.len();
+                continue;
+            }
+            let key = batch.key_bytes(pts[0].key);
+            if !meta.is_empty() {
+                acc.insert(model::label(key, model::NAME));
+            }
+            let new = if src.is_some() {
+                let mut ls: Labels<'_> = model::labels(key).filter(|(k, _)| k != rl).collect();
+                out.key(&mut ls)
+            } else {
+                out.canonical_key(key)
+            }
+            .map_err(big)?;
+            for p in pts {
+                out.push(new, batch.sample(p)).map_err(big)?;
+            }
+        }
+        let keep = |(k, _): &(String, _)| dropped == 0 || acc.contains(k.as_str());
+        out.metadata = meta.into_iter().filter(keep).collect();
+        Ok((out, dropped))
+    }
+    pub(super) async fn write_ha(&self, b: Batch, ts: i64, bytes: usize) -> WriteRes {
+        let (batch, dropped) = self.ha(b).await?;
+        if dropped > 0 && batch.is_empty() {
+            return Ok((Outcome::default(), dropped));
+        }
+        let q = &self.context().record.tenant.quotas;
+        let charge = batch.byte_size().max(batch.journal_bound()) as u64;
+        let cap_q = q.queued_bytes;
+        let fits = |n: u64| {
+            n.checked_add(charge)
+                .filter(|s| cap_q.is_none_or(|m| *s <= m))
+        };
+        if self.lane.c[0].try_update(Relaxed, Relaxed, fits).is_err() {
+            self.lane.c[1].fetch_add(1, Relaxed);
+            return Err(WriteError::Quota);
+        }
+        let (g, mut res) = (self.context().grant, Reservation(None));
+        let queue = Queue::Write(self.lane.clone(), charge);
+        if [q.samples_per_second, q.decoded_bytes_per_second, cap_q]
+            .iter()
+            .any(Option::is_some)
+        {
+            if cap_q.is_some() {
+                res.0 = Some(self.clone());
+            }
+            let op = Charge::Write {
+                id: g.request,
+                expires: g.until,
+                queued: charge,
+                samples: batch.len() as u64,
+                decoded: bytes as u64,
+            };
+            self.charge(op).await.map_err(|e| {
+                if e == Denied::Quota {
+                    res.0 = None;
+                }
+                map_denied(e)
+            })?;
+        }
+        let out = match &self.target {
+            Target::Local(d) => {
+                let o = d.db.write_at(batch, ts).await?;
+                res.release().await;
+                o
+            }
+            Target::Cluster(d) => {
+                d.submit(batch, ts, async move {
+                    res.release().await;
+                    drop(queue);
+                })
+                .await?
+            }
+        };
+        let cap = q.registered_series.is_some() || q.new_series_per_second.is_some();
+        let active_lim = out.first_error.as_deref() == Some("active series limit reached");
+        if cap && out.rejected > 0 && out.inserted + out.duplicate == 0 && active_lim {
+            self.lane.c[1].fetch_add(1, Relaxed);
+            return Err(WriteError::Quota);
+        }
+        Ok((out, dropped))
     }
 }
+
 enum Queue<'a> {
     Write(Arc<Lane>, u64),
     Waiting(&'a AtomicU64),
@@ -290,131 +384,47 @@ enum Queue<'a> {
 impl Drop for Queue<'_> {
     fn drop(&mut self) {
         match self {
-            Self::Write(lane, bytes) => lane.queued.fetch_sub(*bytes, Relaxed),
-            Self::Waiting(count) => count.fetch_sub(1, Relaxed),
+            Self::Write(l, b) => l.c[0].fetch_sub(*b, Relaxed),
+            Self::Waiting(c) => c.fetch_sub(1, Relaxed),
         };
     }
 }
 impl Destination for Inlet {
     fn config(&self) -> &Config {
-        match &self.target {
-            Target::Local(d) => d.db.config(),
-            Target::Cluster(d) => &d.config,
-        }
+        either!(Target &self.target; d => d.db.config(); d => &d.config)
     }
-    async fn write_decoded(
-        &self,
-        batch: Batch,
-        received: i64,
-        decoded_bytes: usize,
-    ) -> Result<Outcome, WriteError> {
-        let q = &self.context().record.tenant.quotas;
-        let charge = batch.byte_size().max(batch.journal_bound()) as u64;
-        if self
-            .lane
-            .queued
-            .try_update(Relaxed, Relaxed, |n| {
-                n.checked_add(charge)
-                    .filter(|sum| q.queued_bytes.is_none_or(|max| *sum <= max))
-            })
-            .is_err()
-        {
-            self.lane.limited.fetch_add(1, Relaxed);
-            return Err(WriteError::Quota);
-        }
-        let queue = Queue::Write(self.lane.clone(), charge);
-        let grant = self.context().grant;
-        let mut reservation = Reservation(None);
-        if q.samples_per_second.is_some()
-            || q.decoded_bytes_per_second.is_some()
-            || q.queued_bytes.is_some()
-        {
-            if q.queued_bytes.is_some() {
-                reservation.0 = Some(self.clone());
-            }
-            self.charge(Charge::Write {
-                id: grant.request,
-                expires: grant.until,
-                queued: charge,
-                samples: batch.len() as u64,
-                decoded: decoded_bytes as u64,
-            })
-            .await
-            .map_err(|e| {
-                if e == Denied::Quota {
-                    reservation.0 = None;
-                    WriteError::Quota
-                } else {
-                    WriteError::Unavailable(e.to_string())
-                }
-            })?;
-        }
-        let out = match &self.target {
-            Target::Local(d) => {
-                let out = d.db.write_at(batch, received).await?;
-                reservation.release().await;
-                out
-            }
-            Target::Cluster(d) => {
-                d.submit(batch, received, async move {
-                    reservation.release().await;
-                    drop(queue);
-                })
-                .await?
-            }
-        };
-        if out.rejected > 0
-            && out.inserted + out.duplicate == 0
-            && out.first_error.as_deref() == Some("active series limit reached")
-            && (q.registered_series.is_some() || q.new_series_per_second.is_some())
-        {
-            self.lane.limited.fetch_add(1, Relaxed);
-            return Err(WriteError::Quota);
-        }
-        Ok(out)
+    async fn write_decoded(&self, b: Batch, ts: i64, bytes: usize) -> Result<Outcome, WriteError> {
+        Ok(self.write_ha(b, ts, bytes).await?.0)
     }
 }
-
-/// A cancelled HTTP future must return the reservation too. Missing releases
-/// after process death expire at the grant deadline in the persistent ledger.
 struct Reservation(Option<Inlet>);
 impl Reservation {
+    async fn send(i: Inlet) {
+        let id = i.context().grant.request;
+        let _ = i.charge(Charge::Release { id }).await;
+    }
     async fn release(&mut self) {
-        if let Some(i) = self.0.as_ref() {
-            let _ = i
-                .charge(Charge::Release {
-                    id: i.context().grant.request,
-                })
-                .await;
-            self.0 = None;
+        if let Some(i) = self.0.take() {
+            Self::send(i).await;
         }
     }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(i) = self.0.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(async move {
-                let _ = i
-                    .charge(Charge::Release {
-                        id: i.context().grant.request,
-                    })
-                    .await;
-            });
+            h.spawn(Self::send(i));
         }
     }
 }
-async fn authorize(
-    axum::extract::State(access): axum::extract::State<Arc<Access>>,
-    req: Request,
-    next: Next,
-) -> Result<Response, Denied> {
-    let action = match req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or(req.uri().path(), |p| p.as_str())
-    {
+
+fn matched_path(req: &Request) -> &str {
+    let p = req.extensions().get::<MatchedPath>();
+    p.map_or(req.uri().path(), MatchedPath::as_str)
+}
+async fn authorize(AxState(a): AxState<Arc<Access>>, req: Request, next: Next) -> RespRes {
+    let act = match matched_path(&req) {
         "/api/v1/write" | "/v1/metrics" => Action::Write,
         "/api/v1/status/cluster" | "/metrics" => Action::Platform,
         "/api/v1/status/archive" => Action::Archive,
@@ -426,135 +436,164 @@ async fn authorize(
         | "/api/v1/status/tsdb" => Action::Operate,
         _ => Action::Read,
     };
-    let p = access.verifier.authenticate(req.headers(), action)?;
-    let inlet = access.bind(p).await?;
-    let (revocation, rejection) = match &inlet.target {
-        Target::Local(b) => (b.revocation.clone(), Denied::Forbidden),
-        // A gateway fence can also interrupt an unaffected tenant.
-        // Ask it to retry against the replacement catalog.
-        Target::Cluster(g) => (g.read_revocation(), Denied::Unavailable),
-    };
-    if let Some(mut revoked) = revocation {
-        return tokio::select! {
-            biased;
-            _ = revoked.changed() => Err(rejection),
-            response = dispatch(inlet, req, next) => response,
-        };
+    let inlet = a.bind(a.verifier.authenticate(req.headers(), act)?).await?;
+    let (rev, rej) = either!(Target &inlet.target; b => (b.revocation.clone(), Denied::Forbidden); g => (g.read_revocation(), Denied::Unavailable));
+    if let Some(mut r) = rev {
+        tokio::select! { biased; _ = r.changed() => Err(rej), v = dispatch(inlet, req, next) => v }
+    } else {
+        dispatch(inlet, req, next).await
     }
-    dispatch(inlet, req, next).await
 }
 
-async fn serve(
-    inlet: &Inlet,
-    mut req: Request,
-    next: Next,
-    running: Option<(&queries::Running, tokio::time::Instant)>,
-) -> Result<Response, Denied> {
-    let c = inlet.context();
-    let action = c.grant.action;
-    tracing::debug!(tenant=%c.grant.tenant,request=?c.grant.request,subject=%c.principal.subject,?action,"admitted tenant request");
-    let mut reservation = Reservation(None);
-    let mut permit = None;
-    let quotas = &c.record.tenant.quotas;
-    if action == Action::Read && (quotas.concurrent_queries.is_some() || quotas.meter_reads()) {
-        let lane = &inlet.lane;
-        let start = Instant::now();
-        let wait = quotas
-            .query_queue_timeout_ms
-            .unwrap_or(0)
-            .min(c.grant.until.saturating_sub(now_ms()).max(0) as u64);
-        let limit = Duration::from_millis(wait);
-        lane.waiting.fetch_add(1, Relaxed);
-        let _waiting = Queue::Waiting(&lane.waiting);
-        let queued = quotas.concurrent_queries.is_some() && quotas.queued_queries.is_some();
+async fn parse_promql(i: &Inlet, req: Request, rng: bool, live: &queries::Running) -> PqlRes {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, i.max_body()).await else {
+        let m = "query body exceeds request limit";
+        return Err(error(SC::PAYLOAD_TOO_LARGE, "bad_data", m));
+    };
+    let p = api::Params::parse(parts.uri.query().map(str::to_owned), bytes);
+    let q = p.query(rng, &parts.headers).map_err(bad)?;
+    let (span, pts) = q.extent();
+    live.prepare(&q);
+    let lim = &i.context().record.tenant.quotas;
+    if lim.query_max_range_ms.is_some_and(|v| span > v)
+        || lim.query_max_points.is_some_and(|v| pts > v)
+    {
+        return Err(Denied::Quota.into_response());
+    }
+    let cap = q.timeout.min(Duration::from_secs(120));
+    let mut req = Request::from_parts(parts, Body::empty());
+    req.extensions_mut().insert(q);
+    Ok((req, cap))
+}
+
+async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
+    let kind = match matched_path(&req) {
+        "/api/v1/query" => "instant",
+        "/api/v1/query_range" => "range",
+        "/api/v1/read" => "remote_read",
+        "/api/v1/series" => "series",
+        "/api/v1/labels" => "labels",
+        "/api/v1/metadata" => "metadata",
+        p if p.starts_with("/api/v1/label/") && p.ends_with("/values") => "label_values",
+        _ => return serve(&inlet, req, next, None).await,
+    };
+    let (c, lim) = (inlet.context(), inlet.limits());
+    let q = &c.record.tenant.quotas;
+    let tr = inlet.lane.tracker.clone();
+    let mut live = queries::Running::new(tr, inlet.node(), c.grant.request, kind, lim);
+    let qmax = q.query_timeout_ms.unwrap_or(u64::MAX);
+    let max = lim.query_timeout_ms.min(qmax).min(rem_ms(c.grant.until));
+    let deadline = TInstant::from_std(live.start + Duration::from_millis(max));
+    let cancel = live.stop.clone();
+    let work = async {
+        let _t = try_sem(&inlet.lane.pending)?;
+        let _n = try_sem(&inlet.access.pending)?;
+        let (mut req, mut until) = (req, deadline);
+        if matches!(kind, "instant" | "range") {
+            let (r, cap) = match parse_promql(&inlet, req, kind == "range", &live).await {
+                Ok(v) => v,
+                Err(r) => return Ok::<_, Denied>((r, false)),
+            };
+            (req, until) = (r, until.min(TInstant::from_std(live.start + cap)));
+        }
+        match timeout_at(until, serve(&inlet, req, next, Some((&live, until)))).await {
+            Ok(res) => res.map(|r| (r, false)),
+            Err(_) => Ok((unavail("timeout", "query timed out"), true)),
+        }
+    };
+    let (mut resp, mut out) = tokio::select! {
+        biased;
+        _ = cancel.wait() => (unavail("canceled", "query canceled"), "canceled"),
+        _ = sleep_until(deadline) => (unavail("timeout", "query timed out"), "timeout"),
+        v = work => match v {
+            Ok((r, true)) => (r, "timeout"),
+            Ok((r, false)) => (r, "finished"),
+            Err(e) => (e.into_response(), "error"),
+        },
+    };
+    let cl = |r: &Response| hdr(r.headers(), header::CONTENT_LENGTH)?.parse().ok();
+    let size = |r: &Response| r.body().size_hint().exact().or_else(|| cl(r));
+    let max_b = q.query_max_response_bytes;
+    if resp.status().is_success() && max_b.is_some_and(|m| size(&resp).is_none_or(|n| n > m)) {
+        resp = Denied::Quota.into_response();
+    }
+    if resp.status() == SC::TOO_MANY_REQUESTS {
+        out = "rejected";
+    } else if out == "finished" && !resp.status().is_success() {
+        out = "error";
+    }
+    (live.status, live.outcome, live.bytes) =
+        (Some(resp.status().as_u16()), out, size(&resp).unwrap_or(0));
+    if let Ok(id) = live.id.parse() {
+        resp.headers_mut().insert("x-zerometrics-query-id", id);
+    }
+    Ok(resp)
+}
+
+async fn serve(i: &Inlet, mut req: Request, next: Next, run: RunCtx<'_>) -> RespRes {
+    let (c, mut res, mut permit) = (i.context(), Reservation(None), None);
+    let (g, q) = (c.grant, &c.record.tenant.quotas);
+    let (id, expires) = (g.request, g.until);
+    if g.action == Action::Read && (q.concurrent_queries.is_some() || q.meter_reads()) {
+        let (lane, start) = (&i.lane, Instant::now());
+        let lim = Duration::from_millis(q.query_queue_timeout_ms.unwrap_or(0).min(rem_ms(expires)));
+        lane.c[2].fetch_add(1, Relaxed);
+        let _w = Queue::Waiting(&lane.c[2]);
+        let queued = q.concurrent_queries.is_some() && q.queued_queries.is_some();
         if queued {
-            reservation.0 = Some(inlet.clone());
-            inlet
-                .charge(Charge::Queue {
-                    id: c.grant.request,
-                    expires: c.grant.until,
-                })
-                .await?;
+            res.0 = Some(i.clone());
+            i.charge(Charge::Queue { id, expires }).await?;
         }
-        if quotas.concurrent_queries.is_some() {
-            permit = Some(
-                tokio::time::timeout(limit, lane.slots.clone().acquire_owned())
-                    .await
-                    .map_err(|_| {
-                        lane.limited.fetch_add(1, Relaxed);
-                        Denied::Quota
-                    })?
-                    .map_err(|_| Denied::Unavailable)?,
-            );
+        if q.concurrent_queries.is_some() {
+            let p = acq(&lane.slots, lim).await.inspect_err(|e| {
+                if *e == Denied::Quota {
+                    lane.c[1].fetch_add(1, Relaxed);
+                }
+            })?;
+            permit = Some(p);
         }
-        let op = Charge::Query {
-            id: c.grant.request,
-            expires: c.grant.until,
-        };
         loop {
-            // Cancellation can arrive after the directory commits but before
-            // the acknowledgement reaches this gateway.
-            reservation.0 = Some(inlet.clone());
-            match inlet.charge(op).await {
+            res.0 = Some(i.clone());
+            match i.charge(Charge::Query { id, expires }).await {
                 Err(Denied::Quota) => {
                     if !queued {
-                        reservation.0 = None;
+                        res.0 = None;
                     }
-                    if start.elapsed() >= limit {
+                    if start.elapsed() >= lim {
                         return Err(Denied::Quota);
                     }
-                    tokio::time::sleep(
-                        Duration::from_millis(25).min(limit.saturating_sub(start.elapsed())),
-                    )
-                    .await;
+                    let wait = Duration::from_millis(25).min(lim.saturating_sub(start.elapsed()));
+                    sleep(wait).await;
                 }
-                result => {
-                    result?;
+                r => {
+                    r?;
                     break;
                 }
             }
         }
-        lane.wait_ms
-            .fetch_add(start.elapsed().as_millis() as u64, Relaxed);
+        lane.c[3].fetch_add(start.elapsed().as_millis() as u64, Relaxed);
     }
-    if let Some((live, until)) = running {
-        let started = live.start;
-        let limit = quotas
-            .query_queue_timeout_ms
-            .map(|v| Duration::from_millis(v).saturating_sub(started.elapsed()))
-            .unwrap_or_else(|| until.saturating_duration_since(tokio::time::Instant::now()));
-        let permit = tokio::time::timeout(limit, inlet.access.queries.clone().acquire_owned())
-            .await
-            .map_err(|_| Denied::Quota)?
-            .map_err(|_| Denied::Unavailable)?;
-        live.execute(match &inlet.target {
-            Target::Local(b) => b.db.snapshot().version(),
-            Target::Cluster(g) => g.version(),
+    let ext = req.extensions_mut();
+    if let Some((live, until)) = run {
+        let rem = until.saturating_duration_since(TInstant::now());
+        let lim = q.query_queue_timeout_ms.map_or(rem, |v| {
+            Duration::from_millis(v).saturating_sub(live.start.elapsed())
         });
-        req.extensions_mut().insert(queries::Execution {
-            profile: live.profile(),
-            signal: live.stop.flag.clone(),
-            until,
-            permit: Arc::new(permit),
-        });
+        let gp = acq(&i.access.queries, lim).await?;
+        let ver = either!(Target &i.target; b => b.db.snapshot().version(); gw => gw.version());
+        live.execute(ver);
+        let ex = queries::Execution(live.profile(), live.stop.flag.clone(), until, Arc::new(gp));
+        ext.insert(ex);
     }
-    match &inlet.target {
-        Target::Local(b) => {
-            req.extensions_mut().insert(inlet.app(b.db.clone()));
-        }
-        Target::Cluster(g) => {
-            req.extensions_mut().insert(inlet.app(g.clone()));
-        }
-    }
-    req.extensions_mut().insert(Inlet::clone(inlet));
-    let remaining = c.grant.until.saturating_sub(now_ms()).max(0) as u64;
-    let response = tokio::time::timeout(Duration::from_millis(remaining), next.run(req))
-        .await
-        .map_err(|_| Denied::Unavailable)?;
-    reservation.release().await;
+    ext.insert(Inlet::clone(i));
+    let rem = Duration::from_millis(rem_ms(expires));
+    let resp = timeout(rem, next.run(req)).await;
+    let resp = resp.map_err(|_| Denied::Unavailable)?;
+    res.release().await;
     drop(permit);
-    if action != Action::Write {
-        inlet.check().await?;
+    if g.action != Action::Write {
+        either!(Backend &i.access.backend; n => n.current(c).then_some(()).ok_or(Denied::Forbidden)?; n => n.current(c).await?);
     }
-    Ok(response)
+    Ok(resp)
 }

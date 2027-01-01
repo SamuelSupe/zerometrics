@@ -1,832 +1,351 @@
-//! Prometheus 3.17.0 HTTP API v1 helpers: `/api/v1/format_query`, `/api/v1/parse_query`,
-//! UTF-8 `U__` label unescaping, and spec-aligned HTTP timestamp parsing.
+//! Prometheus 3.17.0 HTTP API v1: `/format_query`, `/parse_query`, `U__`, timestamps.
 use super::{api::Params, *};
-use anyhow::{Result, bail, ensure};
-use axum::extract::RawQuery;
-use serde_json::{Value, json};
-use std::borrow::Cow;
-use zm_promql::{
-    ast::{
-        BinOp, DurNode, DurOp, DurationExpr, Expr, MatchCardinality, MatrixSelector, StartOrEnd,
-        SubqueryExpr, UnaryOp, ValueType, VectorMatching, VectorSelector, lookup_function,
-    },
-    format::format_float_fixed_go,
-    matcher::{MatchOp, Matcher},
-};
+use std::{borrow::Cow, fmt::Write};
+use zm_promql::{ast::*, format::format_float_fixed_go as fmt_f, matcher::MatchOp};
 
-const MIN_TIME_FORMATTED: &str = "-292273086-05-16T16:47:06Z";
-const MAX_TIME_FORMATTED: &str = "292277025-08-18T07:12:54.999999999Z";
-const MIN_TIME_MS: i64 = -9_223_309_901_257_974_000;
-const MAX_TIME_MS: i64 = 9_223_309_901_257_974_999;
+const DUR_OPS: [&str; 6] = ["+", "-", "*", "/", "%", "^"];
 
-/// Parse a Prometheus HTTP API timestamp (Unix seconds float, RFC3339Nano, or Go boundary strings).
-pub(super) fn parse_http_timestamp(value: &str) -> Result<i64> {
-    if value == MIN_TIME_FORMATTED {
-        return Ok(MIN_TIME_MS);
+pub(super) fn parse_http_timestamp(v: &str) -> Result<i64> {
+    match v {
+        "-292273086-05-16T16:47:06Z" => Ok(-9_223_309_901_257_974_000),
+        "292277025-08-18T07:12:54.999999999Z" => Ok(9_223_309_901_257_974_999),
+        _ => {
+            let ns = zm_promql::options::parse_http_time_ns(v)?.div_euclid(1_000_000);
+            i64::try_from(ns)
+                .map_err(|_| anyhow::anyhow!("cannot parse {v:?} to a valid timestamp"))
+        }
     }
-    if value == MAX_TIME_FORMATTED {
-        return Ok(MAX_TIME_MS);
-    }
-    let ns = zm_promql::options::parse_http_time_ns(value)?;
-    let ms = ns.div_euclid(1_000_000);
-    i64::try_from(ms).map_err(|_| anyhow::anyhow!("cannot parse {value:?} to a valid timestamp"))
 }
-
-/// Prometheus 3.x `model.UnescapeName(name, model.ValueEncodingEscaping)` for `/label/{name}/values`.
-/// If the input is not a valid `U__`-encoded name, returns it unchanged (matching Prometheus).
 pub(super) fn unescape_label_name(name: &str) -> Cow<'_, str> {
-    let Some(escaped) = name.strip_prefix("U__") else {
+    let Some(mut r) = name.strip_prefix("U__") else {
         return Cow::Borrowed(name);
     };
-    let bytes = escaped.as_bytes();
-    let mut out = String::with_capacity(escaped.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'_' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'_' {
-                i += 1;
-            }
-            out.push_str(&escaped[start..i]);
-            continue;
-        }
-        i += 1;
-        if i >= bytes.len() {
+    let mut o = String::with_capacity(r.len());
+    while let Some(i) = r.find('_') {
+        o.push_str(&r[..i]);
+        r = &r[i + 1..];
+        if let Some(a) = r.strip_prefix('_') {
+            o.push('_');
+            r = a;
+        } else if let Some((h, a)) = r.split_once('_')
+            && (1..=6).contains(&h.len())
+            && h.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Some(c) = u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
+        {
+            o.push(c);
+            r = a;
+        } else {
             return Cow::Borrowed(name);
         }
-        if bytes[i] == b'_' {
-            out.push('_');
-            i += 1;
-            continue;
-        }
-        let mut code: u32 = 0;
-        let mut digits = 0usize;
-        let mut closed = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'_' {
-                closed = digits > 0;
-                i += 1;
-                break;
-            }
-            if digits >= 6 {
-                return Cow::Borrowed(name);
-            }
-            let hex = match b {
-                b'0'..=b'9' => (b - b'0') as u32,
-                b'a'..=b'f' => (b - b'a' + 10) as u32,
-                b'A'..=b'F' => (b - b'A' + 10) as u32,
-                _ => return Cow::Borrowed(name),
-            };
-            code = (code << 4) | hex;
-            digits += 1;
-            i += 1;
-        }
-        if !closed {
-            return Cow::Borrowed(name);
-        }
-        let Some(ch) = char::from_u32(code) else {
-            return Cow::Borrowed(name);
-        };
-        out.push(ch);
     }
-    Cow::Owned(out)
+    o.push_str(r);
+    Cow::Owned(o)
 }
-
-pub(super) async fn format_query(RawQuery(raw): RawQuery, body: Bytes) -> Response {
-    let p = Params::parse(raw, body);
-    let query = p.get("query").unwrap_or("");
-    match zm_promql::parse_expr(query) {
-        Ok(expr) => success(format_expr(&expr)),
-        Err(e) => error(
-            StatusCode::BAD_REQUEST,
-            "bad_data",
-            format!("invalid parameter \"query\": {e}"),
-        ),
+pub(super) fn normalize_label_name(raw: &str) -> Result<String> {
+    let n = unescape_label_name(raw);
+    ensure!(!n.is_empty(), "invalid label name: {raw:?}");
+    Ok(n.into_owned())
+}
+fn eval_query<T: Serialize>(r: Option<String>, b: Bytes, f: fn(&Expr) -> T) -> Response {
+    let q = Params::parse(r, b);
+    match zm_promql::parse_expr(q.get("query").unwrap_or("")) {
+        Ok(e) => success(f(&e)),
+        Err(e) => bad(format!("invalid parameter \"query\": {e}")),
     }
 }
-
-pub(super) async fn parse_query(RawQuery(raw): RawQuery, body: Bytes) -> Response {
-    let p = Params::parse(raw, body);
-    let query = p.get("query").unwrap_or("");
-    match zm_promql::parse_expr(query) {
-        Ok(expr) => success(translate_ast(&expr)),
-        Err(e) => error(
-            StatusCode::BAD_REQUEST,
-            "bad_data",
-            format!("invalid parameter \"query\": {e}"),
-        ),
-    }
+pub(super) async fn format_query(RawQuery(r): RawQuery, b: Bytes) -> Response {
+    eval_query(r, b, format_expr)
+}
+pub(super) async fn parse_query(RawQuery(r): RawQuery, b: Bytes) -> Response {
+    eval_query(r, b, translate_ast)
 }
 
-fn is_legacy_metric_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
+fn legacy(s: &str, col: bool) -> bool {
+    let ok = |(i, b): (usize, u8)| {
+        b.is_ascii_alphabetic() || b == b'_' || (col && b == b':') || (i > 0 && b.is_ascii_digit())
     };
-    (first.is_ascii_alphabetic() || first == '_' || first == ':')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    !s.is_empty() && s.bytes().enumerate().all(ok)
 }
-
-fn is_legacy_label_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn quote_promql_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
+fn quote(s: &str) -> String {
+    let mut o = String::from('"');
     for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
+        if let Some(i) = "\\\"\n\r\t".find(c) {
+            let _ = write!(o, "\\{}", ['\\', '"', 'n', 'r', 't'][i]);
+        } else if c.is_control() {
+            let _ = write!(o, "\\x{:02x}", c as u32);
+        } else {
+            o.push(c);
         }
     }
-    out.push('"');
-    out
+    o.push('"');
+    o
+}
+fn join<T>(xs: &[T], f: impl Fn(&T) -> String) -> String {
+    xs.iter().map(f).collect::<Vec<_>>().join(", ")
+}
+fn lbl(n: &str) -> String {
+    if legacy(n, false) { n.into() } else { quote(n) }
+}
+fn lbls(xs: &[String]) -> String {
+    join(xs, |s| lbl(s))
+}
+fn mop(op: u8) -> &'static str {
+    MatchOp::from_u8(op).map_or("=", MatchOp::as_str)
+}
+fn is_vv(l: &Expr, r: &Expr) -> bool {
+    l.value_type() == ValueType::Vector && r.value_type() == ValueType::Vector
 }
 
-fn format_label_name(name: &str) -> Cow<'_, str> {
-    if is_legacy_label_name(name) {
-        Cow::Borrowed(name)
-    } else {
-        Cow::Owned(quote_promql_string(name))
-    }
-}
-
-fn format_duration_ms(ms: i64) -> String {
-    if ms == 0 {
-        return "0s".into();
-    }
-    let neg = ms < 0;
-    let mut rem = ms.unsigned_abs();
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    const UNITS: &[(u64, &str)] = &[
-        (365 * 24 * 3600 * 1000, "y"),
-        (7 * 24 * 3600 * 1000, "w"),
-        (24 * 3600 * 1000, "d"),
-        (3600 * 1000, "h"),
-        (60 * 1000, "m"),
-        (1000, "s"),
-        (1, "ms"),
-    ];
-    for &(unit_ms, suffix) in UNITS {
-        if rem >= unit_ms {
-            use std::fmt::Write;
-            let _ = write!(out, "{}{suffix}", rem / unit_ms);
-            rem %= unit_ms;
+fn dur_ms(ms: i64) -> String {
+    let mut r = ms.unsigned_abs();
+    let mut o = String::from(if ms < 0 { "-" } else { "" });
+    let us = [31_536_000u64, 604_800, 86_400, 3_600, 60, 1];
+    for (u, s) in us.into_iter().zip(["y", "w", "d", "h", "m", "s"]) {
+        if r >= u * 1000 {
+            let _ = write!(o, "{}{s}", r / (u * 1000));
+            r %= u * 1000;
         }
     }
-    out
-}
-
-fn dur_op_prec(op: DurOp) -> u8 {
-    match op {
-        DurOp::Add | DurOp::Sub => 1,
-        DurOp::Mul | DurOp::Div | DurOp::Mod => 2,
-        DurOp::Pow => 3,
+    if r > 0 {
+        let _ = write!(o, "{r}ms");
     }
+    if o.is_empty() { "0s".into() } else { o }
 }
-
-fn format_dur_node(node: &DurNode, outer_prec: u8) -> String {
-    match node {
-        DurNode::ConstSecs(v) => {
-            let ms = (*v * 1000.0).round() as i64;
-            format_duration_ms(ms)
-        }
+fn fmt_dn(n: &DurNode, outer: u8) -> String {
+    match n {
+        DurNode::ConstSecs(v) => dur_ms((*v * 1000.0).round() as i64),
         DurNode::Step => "step()".into(),
         DurNode::Range => "range()".into(),
-        DurNode::Neg(inner) => match inner.as_ref() {
-            DurNode::Bin { .. } | DurNode::Neg(_) => format!("-({})", format_dur_node(inner, 0)),
-            _ => format!("-{}", format_dur_node(inner, 0)),
-        },
-        DurNode::MinOf(args) => format!(
-            "min_of({})",
-            args.iter()
-                .map(|a| format_dur_node(a, 0))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        DurNode::MaxOf(args) => format!(
-            "max_of({})",
-            args.iter()
-                .map(|a| format_dur_node(a, 0))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        DurNode::Neg(i) => {
+            let s = fmt_dn(i, 0);
+            let p = matches!(i.as_ref(), DurNode::Bin { .. } | DurNode::Neg(_));
+            format!("-{}", if p { format!("({s})") } else { s })
+        }
+        DurNode::MinOf(a) | DurNode::MaxOf(a) => {
+            let tag = ["max_of", "min_of"][matches!(n, DurNode::MinOf(_)) as usize];
+            format!("{tag}({})", join(a, |x| fmt_dn(x, 0)))
+        }
         DurNode::Bin { op, lhs, rhs } => {
-            let prec = dur_op_prec(*op);
-            let op_s = match op {
-                DurOp::Add => "+",
-                DurOp::Sub => "-",
-                DurOp::Mul => "*",
-                DurOp::Div => "/",
-                DurOp::Mod => "%",
-                DurOp::Pow => "^",
-            };
-            let lhs_prec = if *op == DurOp::Pow { prec + 1 } else { prec };
-            let rhs_prec = match op {
-                DurOp::Sub | DurOp::Div | DurOp::Mod => prec + 1,
-                _ => prec,
-            };
-            let body = format!(
-                "{} {op_s} {}",
-                format_dur_node(lhs, lhs_prec),
-                format_dur_node(rhs, rhs_prec)
-            );
-            if prec < outer_prec {
-                format!("({body})")
-            } else {
-                body
-            }
+            let (p, sym) = ([1, 1, 2, 2, 2, 3][*op as usize], DUR_OPS[*op as usize]);
+            let lp = p + u8::from(*op == DurOp::Pow);
+            let rp = p + u8::from(matches!(op, DurOp::Sub | DurOp::Div | DurOp::Mod));
+            let s = format!("{} {sym} {}", fmt_dn(lhs, lp), fmt_dn(rhs, rp));
+            if p < outer { format!("({s})") } else { s }
         }
     }
 }
-
-fn format_duration_expr(ms: i64, expr: Option<&DurationExpr>, is_offset: bool) -> String {
-    match expr {
-        Some(DurationExpr::Dynamic(node)) => format_dur_node(node, if is_offset { 4 } else { 0 }),
-        _ => format_duration_ms(ms),
+fn dur(ms: i64, e: &Option<DurationExpr>, off: bool) -> String {
+    if let Some(DurationExpr::Dynamic(n)) = e {
+        fmt_dn(n, if off { 4 } else { 0 })
+    } else {
+        dur_ms(ms)
     }
 }
-
-fn format_modifiers(
-    out: &mut String,
-    timestamp_ms: Option<i64>,
-    start_or_end: Option<StartOrEnd>,
-    offset_ms: i64,
-    offset_expr: Option<&DurationExpr>,
-) {
-    if let Some(soe) = start_or_end {
-        out.push_str(match soe {
-            StartOrEnd::Start => " @ start()",
-            StartOrEnd::End => " @ end()",
-        });
-    } else if let Some(ts) = timestamp_ms {
-        use std::fmt::Write;
-        let _ = write!(out, " @ {:.3}", ts as f64 / 1000.0);
+fn mods(ts: Option<i64>, soe: Option<StartOrEnd>, off: i64, oe: &Option<DurationExpr>) -> String {
+    let mut o = match (soe, ts) {
+        (Some(s), _) => format!(" @ {}()", ["start", "end"][s as usize]),
+        (None, Some(t)) => format!(" @ {:.3}", t as f64 / 1000.0),
+        _ => String::new(),
+    };
+    if off != 0 || oe.is_some() {
+        let _ = write!(o, " offset {}", dur(off, oe, true));
     }
-    if offset_ms != 0 || offset_expr.is_some() {
-        out.push_str(" offset ");
-        out.push_str(&format_duration_expr(offset_ms, offset_expr, true));
-    }
+    o
 }
-
-fn format_vector_selector_core(vs: &VectorSelector) -> String {
-    let mut out = String::new();
-    let inline_name = !vs.name.is_empty() && is_legacy_metric_name(&vs.name);
-    if inline_name {
-        out.push_str(&vs.name);
-    }
-    let mut parts = Vec::new();
-    if !inline_name && !vs.name.is_empty() {
-        parts.push(quote_promql_string(&vs.name));
+fn fmt_sel(vs: &VectorSelector, range: Option<(i64, &Option<DurationExpr>)>) -> String {
+    let inl = !vs.name.is_empty() && legacy(&vs.name, true);
+    let mut ps = Vec::new();
+    if !inl && !vs.name.is_empty() {
+        ps.push(quote(&vs.name));
     }
     for m in &vs.matchers {
-        if m.name == crate::model::NAME
-            && m.op == MatchOp::Equal as u8
-            && !m.value.is_empty()
-            && m.value == vs.name
-        {
-            continue;
+        let eq = m.op == MatchOp::Equal as u8 && !m.value.is_empty() && m.value == vs.name;
+        if !(m.name == model::NAME && eq) {
+            ps.push(format!("{}{}{}", lbl(&m.name), mop(m.op), quote(&m.value)));
         }
-        let op = MatchOp::from_u8(m.op).map_or("=", MatchOp::as_str);
-        parts.push(format!(
-            "{}{op}{}",
-            format_label_name(&m.name),
-            quote_promql_string(&m.value)
-        ));
     }
-    if !parts.is_empty() || !inline_name {
-        out.push('{');
-        out.push_str(&parts.join(", "));
-        out.push('}');
-    }
-    out
+    let h = if inl { vs.name.as_str() } else { "" };
+    let b = if !ps.is_empty() || !inl {
+        format!("{{{}}}", ps.join(", "))
+    } else {
+        String::new()
+    };
+    let r = range.map_or(String::new(), |(ms, e)| format!("[{}]", dur(ms, e, false)));
+    let a = ["", " anchored"][vs.anchored as usize];
+    let s = ["", " smoothed"][vs.smoothed as usize];
+    let (ts, soe, off) = (vs.timestamp_ms, vs.start_or_end, vs.offset_ms);
+    let m = mods(ts, soe, off, &vs.offset_expr);
+    format!("{h}{b}{r}{a}{s}{m}")
 }
-
-fn prints_with_sign(expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(v, _) => v.is_sign_negative() || (*v == f64::INFINITY),
-        Expr::Unary { .. } => true,
-        _ => false,
-    }
-}
-
-pub(super) fn format_expr(expr: &Expr) -> String {
-    match expr {
-        Expr::NumberLiteral(v, _) => format_float_fixed_go(*v),
-        Expr::StringLiteral(s, _, _) => quote_promql_string(s),
-        Expr::Paren(inner, _) => format!("({})", format_expr(inner)),
-        Expr::Unary { op, expr, .. } => {
-            if let Expr::NumberLiteral(v, _) = expr.as_ref()
-                && *v == f64::INFINITY
-            {
-                return match op {
-                    UnaryOp::Add => "+Inf".into(),
-                    UnaryOp::Sub => "-Inf".into(),
-                };
-            }
-            let sym = match op {
-                UnaryOp::Add => "+",
-                UnaryOp::Sub => "-",
+pub(super) fn format_expr(e: &Expr) -> String {
+    use {Expr::*, MatchCardinality as C};
+    let f = format_expr;
+    match e {
+        NumberLiteral(v, _) => fmt_f(*v),
+        StringLiteral(s, _, _) => quote(s),
+        Paren(i, _) => format!("({})", f(i)),
+        Unary { op, expr, .. } => {
+            let inf = matches!(expr.as_ref(), NumberLiteral(v, _) if *v == f64::INFINITY);
+            let s = ["+", "-"][*op as usize];
+            format!("{s}{}", if inf { "Inf".into() } else { f(expr) })
+        }
+        VectorSelector(vs) => fmt_sel(vs, None),
+        MatrixSelector(ms) => fmt_sel(&ms.vector, Some((ms.range_ms, &ms.range_expr))),
+        Subquery(sq) => {
+            let r = dur(sq.range_ms, &sq.range_expr, false);
+            let st = if sq.step_ms != 0 || sq.step_expr.is_some() {
+                dur(sq.step_ms, &sq.step_expr, false)
+            } else {
+                String::new()
             };
-            format!("{sym}{}", format_expr(expr))
+            let (ts, soe, off) = (sq.timestamp_ms, sq.start_or_end, sq.offset_ms);
+            let m = mods(ts, soe, off, &sq.offset_expr);
+            format!("{}[{r}:{st}]{m}", f(&sq.expr))
         }
-        Expr::VectorSelector(vs) => {
-            let mut out = format_vector_selector_core(vs);
-            if vs.anchored {
-                out.push_str(" anchored");
-            }
-            if vs.smoothed {
-                out.push_str(" smoothed");
-            }
-            format_modifiers(
-                &mut out,
-                vs.timestamp_ms,
-                vs.start_or_end,
-                vs.offset_ms,
-                vs.offset_expr.as_ref(),
-            );
-            out
-        }
-        Expr::MatrixSelector(MatrixSelector {
-            vector,
-            range_ms,
-            range_expr,
-            ..
-        }) => {
-            let mut out = format_vector_selector_core(vector);
-            out.push('[');
-            out.push_str(&format_duration_expr(*range_ms, range_expr.as_ref(), false));
-            out.push(']');
-            if vector.anchored {
-                out.push_str(" anchored");
-            }
-            if vector.smoothed {
-                out.push_str(" smoothed");
-            }
-            format_modifiers(
-                &mut out,
-                vector.timestamp_ms,
-                vector.start_or_end,
-                vector.offset_ms,
-                vector.offset_expr.as_ref(),
-            );
-            out
-        }
-        Expr::Subquery(SubqueryExpr {
-            expr,
-            range_ms,
-            range_expr,
-            step_ms,
-            step_expr,
-            offset_ms,
-            offset_expr,
-            timestamp_ms,
-            start_or_end,
-            ..
-        }) => {
-            let mut out = format!(
-                "{}[{}:",
-                format_expr(expr),
-                format_duration_expr(*range_ms, range_expr.as_ref(), false)
-            );
-            if *step_ms != 0 || step_expr.is_some() {
-                out.push_str(&format_duration_expr(*step_ms, step_expr.as_ref(), false));
-            }
-            out.push(']');
-            format_modifiers(
-                &mut out,
-                *timestamp_ms,
-                *start_or_end,
-                *offset_ms,
-                offset_expr.as_ref(),
-            );
-            out
-        }
-        Expr::Binary {
+        Binary {
             op,
-            lhs,
-            rhs,
-            matching,
-            return_bool,
+            lhs: l,
+            rhs: r,
+            matching: mg,
+            return_bool: rb,
             ..
         } => {
-            let lhs_str = if *op == BinOp::Pow && prints_with_sign(lhs) {
-                format!("({})", format_expr(lhs))
-            } else {
-                format_expr(lhs)
-            };
-            let mut out = format!("{lhs_str} {}", op.as_str());
-            if *return_bool {
-                out.push_str(" bool");
-            }
-            if lhs.value_type() == ValueType::Vector
-                && rhs.value_type() == ValueType::Vector
-                && let Some(VectorMatching {
-                    card,
-                    matching_labels,
-                    on,
-                    include,
-                    ..
-                }) = matching
+            let neg = matches!(l.as_ref(), NumberLiteral(v, _) if v.is_sign_negative() || *v == f64::INFINITY);
+            let wrap = *op == BinOp::Pow && (neg || matches!(l.as_ref(), Unary { .. }));
+            let s = f(l);
+            let ls = if wrap { format!("({s})") } else { s };
+            let mut m = String::new();
+            if is_vv(l, r)
+                && let Some(v) = mg
             {
-                let labels_str = matching_labels
-                    .iter()
-                    .map(|l| format_label_name(l).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if *on
-                    || !matching_labels.is_empty()
-                    || matches!(
-                        card,
-                        MatchCardinality::ManyToOne | MatchCardinality::OneToMany
-                    )
-                {
-                    let clause = if *on { "on" } else { "ignoring" };
-                    out.push_str(&format!(" {clause} ({labels_str})"));
+                let kw = ["ignoring", "on"][v.on as usize];
+                let need = v.on
+                    || !v.matching_labels.is_empty()
+                    || matches!(v.card, C::ManyToOne | C::OneToMany);
+                if need {
+                    let _ = write!(m, " {kw} ({})", lbls(&v.matching_labels));
                 }
-                let inc_str = include
-                    .iter()
-                    .map(|l| format_label_name(l).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                match card {
-                    MatchCardinality::ManyToOne => {
-                        out.push_str(&format!(" group_left ({inc_str})"));
-                    }
-                    MatchCardinality::OneToMany => {
-                        out.push_str(&format!(" group_right ({inc_str})"));
-                    }
-                    MatchCardinality::OneToOne | MatchCardinality::ManyToMany => {}
+                let g = ["", "group_left", "group_right", ""][v.card as usize];
+                if !g.is_empty() {
+                    let _ = write!(m, " {g} ({})", lbls(&v.include));
                 }
             }
-            out.push(' ');
-            out.push_str(&format_expr(rhs));
-            out
+            let b = ["", " bool"][*rb as usize];
+            format!("{ls} {}{b}{m} {}", op.as_str(), f(r))
         }
-        Expr::Aggregate {
+        Aggregate {
             op,
-            expr,
-            param,
-            grouping,
-            without,
+            expr: x,
+            param: p,
+            grouping: g,
+            without: w,
             ..
         } => {
-            let mut out = op.as_str().to_owned();
-            if *without || !grouping.is_empty() {
-                let clause = if *without { "without" } else { "by" };
-                let labels = grouping
-                    .iter()
-                    .map(|l| format_label_name(l).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.push_str(&format!(" {clause} ({labels}) "));
-            }
-            out.push('(');
-            if let Some(p) = param {
-                out.push_str(&format_expr(p));
-                out.push_str(", ");
-            }
-            out.push_str(&format_expr(expr));
-            out.push(')');
-            out
-        }
-        Expr::Call { func, args, .. } => {
-            let formatted = args.iter().map(format_expr).collect::<Vec<_>>().join(", ");
-            format!("{func}({formatted})")
-        }
-    }
-}
-
-fn translate_matchers(matchers: &[Matcher]) -> Value {
-    Value::Array(
-        matchers
-            .iter()
-            .map(|m| {
-                let op = MatchOp::from_u8(m.op).map_or("=", MatchOp::as_str);
-                json!({
-                    "name": m.name,
-                    "value": m.value,
-                    "type": op,
-                })
-            })
-            .collect(),
-    )
-}
-
-fn translate_start_or_end(soe: Option<StartOrEnd>) -> Value {
-    match soe {
-        None => Value::Null,
-        Some(StartOrEnd::Start) => Value::String("start".into()),
-        Some(StartOrEnd::End) => Value::String("end".into()),
-    }
-}
-
-fn translate_dur_node(node: &DurNode) -> Value {
-    match node {
-        DurNode::ConstSecs(v) => json!({
-            "type": "numberLiteral",
-            "val": format_float_fixed_go(*v),
-            "duration": true,
-        }),
-        DurNode::Step => json!({
-            "type": "durationExpr",
-            "op": "step",
-            "lhs": Value::Null,
-            "rhs": Value::Null,
-            "wrapped": false,
-        }),
-        DurNode::Range => json!({
-            "type": "durationExpr",
-            "op": "range",
-            "lhs": Value::Null,
-            "rhs": Value::Null,
-            "wrapped": false,
-        }),
-        DurNode::Neg(inner) => json!({
-            "type": "durationExpr",
-            "op": "-",
-            "lhs": Value::Null,
-            "rhs": translate_dur_node(inner),
-            "wrapped": false,
-        }),
-        DurNode::MinOf(args) => translate_dur_minmax("min_of", args),
-        DurNode::MaxOf(args) => translate_dur_minmax("max_of", args),
-        DurNode::Bin { op, lhs, rhs } => {
-            let op_s = match op {
-                DurOp::Add => "+",
-                DurOp::Sub => "-",
-                DurOp::Mul => "*",
-                DurOp::Div => "/",
-                DurOp::Mod => "%",
-                DurOp::Pow => "^",
-            };
-            json!({
-                "type": "durationExpr",
-                "op": op_s,
-                "lhs": translate_dur_node(lhs),
-                "rhs": translate_dur_node(rhs),
-                "wrapped": false,
-            })
-        }
-    }
-}
-
-fn translate_dur_minmax(op: &str, args: &[DurNode]) -> Value {
-    let mut it = args.iter().map(translate_dur_node);
-    let Some(first) = it.next() else {
-        return json!({
-            "type": "durationExpr",
-            "op": op,
-            "lhs": Value::Null,
-            "rhs": Value::Null,
-            "wrapped": false,
-        });
-    };
-    let Some(second) = it.next() else {
-        return json!({
-            "type": "durationExpr",
-            "op": op,
-            "lhs": first,
-            "rhs": Value::Null,
-            "wrapped": false,
-        });
-    };
-    it.fold(
-        json!({
-            "type": "durationExpr",
-            "op": op,
-            "lhs": first,
-            "rhs": second,
-            "wrapped": false,
-        }),
-        |acc, next| {
-            json!({
-                "type": "durationExpr",
-                "op": op,
-                "lhs": acc,
-                "rhs": next,
-                "wrapped": false,
-            })
-        },
-    )
-}
-
-fn translate_duration_expr(expr: Option<&DurationExpr>) -> Value {
-    match expr {
-        Some(DurationExpr::Dynamic(node)) => translate_dur_node(node),
-        _ => Value::Null,
-    }
-}
-
-fn cardinality_str(card: MatchCardinality) -> &'static str {
-    match card {
-        MatchCardinality::OneToOne => "one-to-one",
-        MatchCardinality::ManyToOne => "many-to-one",
-        MatchCardinality::OneToMany => "one-to-many",
-        MatchCardinality::ManyToMany => "many-to-many",
-    }
-}
-
-pub(super) fn translate_ast(expr: &Expr) -> Value {
-    match expr {
-        Expr::Aggregate {
-            op,
-            expr,
-            param,
-            grouping,
-            without,
-            ..
-        } => json!({
-            "type": "aggregation",
-            "op": op.as_str(),
-            "expr": translate_ast(expr),
-            "param": param.as_deref().map_or(Value::Null, translate_ast),
-            "grouping": grouping,
-            "without": without,
-        }),
-        Expr::Binary {
-            op,
-            lhs,
-            rhs,
-            matching,
-            return_bool,
-            ..
-        } => {
-            let matching_json =
-                if lhs.value_type() == ValueType::Vector && rhs.value_type() == ValueType::Vector {
-                    match matching {
-                        Some(VectorMatching {
-                            card,
-                            matching_labels,
-                            on,
-                            include,
-                            ..
-                        }) => json!({
-                            "card": cardinality_str(*card),
-                            "labels": matching_labels,
-                            "on": on,
-                            "include": include,
-                            "fillValues": {
-                                "lhs": Value::Null,
-                                "rhs": Value::Null,
-                            },
-                        }),
-                        None => {
-                            let card = if matches!(op, BinOp::And | BinOp::Or | BinOp::Unless) {
-                                "many-to-many"
-                            } else {
-                                "one-to-one"
-                            };
-                            json!({
-                                "card": card,
-                                "labels": [],
-                                "on": false,
-                                "include": [],
-                                "fillValues": {
-                                    "lhs": Value::Null,
-                                    "rhs": Value::Null,
-                                },
-                            })
-                        }
-                    }
-                } else {
-                    Value::Null
-                };
-            json!({
-                "type": "binaryExpr",
-                "op": op.as_str(),
-                "lhs": translate_ast(lhs),
-                "rhs": translate_ast(rhs),
-                "matching": matching_json,
-                "bool": return_bool,
-            })
-        }
-        Expr::Call { func, args, .. } => {
-            let func_meta = if let Some(spec) = lookup_function(func) {
-                json!({
-                    "name": spec.name,
-                    "argTypes": spec.arg_types.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
-                    "variadic": spec.variadic,
-                    "returnType": spec.return_type.as_str(),
-                })
+            let kw = ["by", "without"][*w as usize];
+            let gs = if *w || !g.is_empty() {
+                format!(" {kw} ({}) ", lbls(g))
             } else {
-                json!({
-                    "name": func,
-                    "argTypes": [],
-                    "variadic": 0,
-                    "returnType": "vector",
-                })
+                String::new()
             };
-            json!({
-                "type": "call",
-                "func": func_meta,
-                "args": args.iter().map(translate_ast).collect::<Vec<_>>(),
-            })
+            let ps = p
+                .as_deref()
+                .map_or(String::new(), |v| format!("{}, ", f(v)));
+            format!("{}{gs}({ps}{})", op.as_str(), f(x))
         }
-        Expr::MatrixSelector(MatrixSelector {
-            vector,
-            range_ms,
-            range_expr,
-            ..
-        }) => json!({
-            "type": "matrixSelector",
-            "name": vector.name,
-            "range": range_ms,
-            "rangeExpr": translate_duration_expr(range_expr.as_ref()),
-            "offset": vector.offset_ms,
-            "offsetExpr": translate_duration_expr(vector.offset_expr.as_ref()),
-            "matchers": translate_matchers(&vector.matchers),
-            "timestamp": vector.timestamp_ms,
-            "startOrEnd": translate_start_or_end(vector.start_or_end),
-            "anchored": vector.anchored,
-            "smoothed": vector.smoothed,
-        }),
-        Expr::Subquery(SubqueryExpr {
-            expr,
-            range_ms,
-            range_expr,
-            step_ms,
-            step_expr,
-            offset_ms,
-            offset_expr,
-            timestamp_ms,
-            start_or_end,
-            ..
-        }) => json!({
-            "type": "subquery",
-            "expr": translate_ast(expr),
-            "range": range_ms,
-            "rangeExpr": translate_duration_expr(range_expr.as_ref()),
-            "offset": offset_ms,
-            "offsetExpr": translate_duration_expr(offset_expr.as_ref()),
-            "step": step_ms,
-            "stepExpr": translate_duration_expr(step_expr.as_ref()),
-            "timestamp": timestamp_ms,
-            "startOrEnd": translate_start_or_end(*start_or_end),
-        }),
-        Expr::NumberLiteral(v, _) => json!({
-            "type": "numberLiteral",
-            "val": format_float_fixed_go(*v),
-        }),
-        Expr::Paren(inner, _) => json!({
-            "type": "parenExpr",
-            "expr": translate_ast(inner),
-        }),
-        Expr::StringLiteral(s, _, _) => json!({
-            "type": "stringLiteral",
-            "val": s,
-        }),
-        Expr::Unary { op, expr, .. } => json!({
-            "type": "unaryExpr",
-            "op": match op { UnaryOp::Add => "+", UnaryOp::Sub => "-" },
-            "expr": translate_ast(expr),
-        }),
-        Expr::VectorSelector(vs) => json!({
-            "type": "vectorSelector",
-            "name": vs.name,
-            "offset": vs.offset_ms,
-            "offsetExpr": translate_duration_expr(vs.offset_expr.as_ref()),
-            "matchers": translate_matchers(&vs.matchers),
-            "timestamp": vs.timestamp_ms,
-            "startOrEnd": translate_start_or_end(vs.start_or_end),
-            "anchored": vs.anchored,
-            "smoothed": vs.smoothed,
-        }),
+        Call { func, args, .. } => format!("{func}({})", join(args, f)),
     }
 }
-
-/// Validate and normalize a `/label/{name}/values` path parameter per Prometheus 3.17.0.
-pub(super) fn normalize_label_name(raw: &str) -> Result<String> {
-    let name = unescape_label_name(raw);
-    ensure!(!name.is_empty(), "invalid label name: {raw:?}");
-    Ok(name.into_owned())
+fn dobj(op: &str, l: Value, r: Value) -> Value {
+    json!({"type": "durationExpr", "op": op, "lhs": l, "rhs": r, "wrapped": false})
 }
-
-/// Validate optional `limit_per_metric` parameter on `/api/v1/metadata`.
-pub(super) fn parse_metadata_limit(val: Option<&str>, param: &str) -> Result<Option<i64>> {
-    match val {
-        None | Some("") => Ok(None),
-        Some(s) => match s.parse::<i64>() {
-            Ok(n) => Ok(Some(n)),
-            Err(_) => bail!("{param} must be a number"),
-        },
+fn tr_dn(n: &DurNode) -> Value {
+    match n {
+        DurNode::ConstSecs(v) => {
+            json!({"type": "numberLiteral", "val": fmt_f(*v), "duration": true})
+        }
+        DurNode::Step => dobj("step", Value::Null, Value::Null),
+        DurNode::Range => dobj("range", Value::Null, Value::Null),
+        DurNode::Neg(i) => dobj("-", Value::Null, tr_dn(i)),
+        DurNode::MinOf(a) | DurNode::MaxOf(a) => {
+            let op = ["max_of", "min_of"][matches!(n, DurNode::MinOf(_)) as usize];
+            if a.len() <= 1 {
+                dobj(op, a.first().map_or(Value::Null, tr_dn), Value::Null)
+            } else {
+                a.iter().map(tr_dn).reduce(|l, r| dobj(op, l, r)).unwrap()
+            }
+        }
+        DurNode::Bin { op, lhs, rhs } => dobj(DUR_OPS[*op as usize], tr_dn(lhs), tr_dn(rhs)),
+    }
+}
+fn tr_dur(e: &Option<DurationExpr>) -> Value {
+    if let Some(DurationExpr::Dynamic(n)) = e {
+        tr_dn(n)
+    } else {
+        Value::Null
+    }
+}
+fn tr_soe(s: Option<StartOrEnd>) -> Value {
+    s.map_or(Value::Null, |x| ["start", "end"][x as usize].into())
+}
+fn tr_sel(vs: &VectorSelector, range: Option<(i64, &Option<DurationExpr>)>) -> Value {
+    let m = |m: &zm_promql::matcher::Matcher| json!({"name": m.name, "value": m.value, "type": mop(m.op)});
+    let ms: Vec<_> = vs.matchers.iter().map(m).collect();
+    let ty = ["vectorSelector", "matrixSelector"][range.is_some() as usize];
+    let mut v = json!({"type": ty, "name": vs.name, "offset": vs.offset_ms, "offsetExpr": tr_dur(&vs.offset_expr), "matchers": ms, "timestamp": vs.timestamp_ms, "startOrEnd": tr_soe(vs.start_or_end), "anchored": vs.anchored, "smoothed": vs.smoothed});
+    if let Some((r, re)) = range {
+        (v["range"], v["rangeExpr"]) = (json!(r), tr_dur(re));
+    }
+    v
+}
+pub(super) fn translate_ast(e: &Expr) -> Value {
+    use Expr::*;
+    let tr = translate_ast;
+    match e {
+        Aggregate {
+            op,
+            expr: x,
+            param: p,
+            grouping: g,
+            without: w,
+            ..
+        } => {
+            json!({"type": "aggregation", "op": op.as_str(), "expr": tr(x), "param": p.as_deref().map_or(Value::Null, tr), "grouping": g, "without": w})
+        }
+        Binary {
+            op,
+            lhs: l,
+            rhs: r,
+            matching: mg,
+            return_bool: rb,
+            ..
+        } => {
+            let cs = ["one-to-one", "many-to-one", "one-to-many", "many-to-many"];
+            let m = is_vv(l, r).then(|| {
+                let (c, ls, on, inc) = mg.as_ref().map_or_else(
+                    || (cs[if op.is_set() { 3 } else { 0 }], &[][..], false, &[][..]),
+                    |v| (cs[v.card as usize], &v.matching_labels[..], v.on, &v.include[..]),
+                );
+                json!({"card": c, "labels": ls, "on": on, "include": inc, "fillValues": {"lhs": null, "rhs": null}})
+            });
+            json!({"type": "binaryExpr", "op": op.as_str(), "lhs": tr(l), "rhs": tr(r), "matching": m, "bool": rb})
+        }
+        Call { func, args, .. } => {
+            let f = lookup_function(func).map_or_else(
+                || json!({"name": func, "argTypes": [], "variadic": 0, "returnType": "vector"}),
+                |s| json!({"name": s.name, "argTypes": s.arg_types.iter().map(|t| t.as_str()).collect::<Vec<_>>(), "variadic": s.variadic, "returnType": s.return_type.as_str()}),
+            );
+            json!({"type": "call", "func": f, "args": args.iter().map(tr).collect::<Vec<_>>()})
+        }
+        VectorSelector(vs) => tr_sel(vs, None),
+        MatrixSelector(ms) => tr_sel(&ms.vector, Some((ms.range_ms, &ms.range_expr))),
+        Subquery(sq) => {
+            json!({"type": "subquery", "expr": tr(&sq.expr), "range": sq.range_ms, "rangeExpr": tr_dur(&sq.range_expr), "offset": sq.offset_ms, "offsetExpr": tr_dur(&sq.offset_expr), "step": sq.step_ms, "stepExpr": tr_dur(&sq.step_expr), "timestamp": sq.timestamp_ms, "startOrEnd": tr_soe(sq.start_or_end)})
+        }
+        NumberLiteral(v, _) => json!({"type": "numberLiteral", "val": fmt_f(*v)}),
+        Paren(i, _) => json!({"type": "parenExpr", "expr": tr(i)}),
+        StringLiteral(s, _, _) => json!({"type": "stringLiteral", "val": s}),
+        Unary { op, expr, .. } => {
+            json!({"type": "unaryExpr", "op": (["+", "-"][*op as usize]), "expr": tr(expr)})
+        }
     }
 }

@@ -1,105 +1,81 @@
-//! Private WAL encoding for scalar points in an already published dictionary.
-//! An insert endpoint never supplies IDs. The dictionary is append-only and
-//! snapshots keep its order, so a committed prefix binds each ID to this volume.
-use super::wire::Chunk;
-use crate::{
-    catalog::Catalog,
-    kernel,
-    model::{self, Batch},
-    storage::packed,
-};
+//! Private WAL encoding for scalar points plus streaming SHA-256 label-reference cache (Cliff #6).
+use super::routing;
+use super::wire::{Chunk, Digest};
+use crate::catalog::Catalog;
+use crate::model::{self, Batch};
+use crate::{kernel, storage::packed, tenant::TenantId};
 use anyhow::{Result, ensure};
-
-pub(super) mod labels;
+use hashbrown::{HashMap, HashSet};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 
 const SCATTER: u8 = 0;
 const SEQUENTIAL: u8 = 1;
 const PACKED: u8 = 2;
+const MAGIC: &[u8; 8] = b"\xff\xff\xff\xffZML1";
+const HEADER: usize = 80;
+pub(in crate::cluster) const MISS: &str = "full scalar labels required";
 
-// A local worker processes writes serially. Reuse the workspace across
-// shards without keeping any borrowed key or catalog across calls.
+pub(in crate::cluster) fn referenced(chunk: &Chunk) -> bool {
+    chunk.payload.starts_with(MAGIC)
+}
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
+fn le64(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[..8].try_into().unwrap())
+}
+
 #[derive(Default)]
 pub struct Encoder {
     coordinates: Vec<(u32, i64)>,
     values: Vec<u64>,
 }
-
 impl Encoder {
-    /// Leave the source untouched on a miss or error. The general decoder
-    /// must still see all labels, runs, summaries and structured samples.
     pub fn encode(&mut self, chunk: &mut Chunk, cat: &Catalog) -> Result<bool> {
         self.coordinates.clear();
         self.values.clear();
-        let result = self.try_encode(chunk, cat);
+        let res = self.try_encode(chunk, cat);
         if self.values.capacity() > *packed::LENGTHS.end() {
             *self = Self::default();
         }
-        result
+        res
     }
-
     fn try_encode(&mut self, chunk: &mut Chunk, cat: &Catalog) -> Result<bool> {
         let mut data = chunk.payload.as_slice();
-        if cat.is_empty()
+        let bad = cat.is_empty()
             || data.is_empty()
             || data.len() != chunk.logical as usize
-            || data.len() > super::routing::MAX_GROUP
-        {
+            || data.len() > routing::MAX_GROUP;
+        if bad {
             return Ok(false);
         }
-        let mut prior = None;
-        let mut next = None;
-        let mut sequential = true;
-        let mut timestamp = 0;
+        let (mut prior, mut next, mut seq, mut ts0) = (None, None, true, 0);
         while !data.is_empty() {
-            let Some(header) = data.split_off(..10) else {
+            let Some((ord, _, key, ts, bits)) = routing::next_scalar(&mut data) else {
                 return Ok(false);
             };
-            let ordinal = u32::from_le_bytes(header[..4].try_into()?);
-            if header[4..8] != [0; 4]
-                || ordinal as usize >= model::MAX_POINTS
-                || prior.is_some_and(|p| ordinal <= p)
-            {
+            if prior.is_some_and(|p| ord <= p) {
                 return Ok(false);
             }
-            prior = Some(ordinal);
-            let len = u16::from_le_bytes(header[8..].try_into()?) as usize;
-            let Some(key) = data.split_off(..len) else {
+            let pred = next.filter(|&id| (id as usize) < cat.len() && cat.key_equals(id, key));
+            let Some(id) = pred.or_else(|| cat.find(model::fingerprint(key), key)) else {
                 return Ok(false);
             };
-            let Some(point) = data.split_off(..20) else {
-                return Ok(false);
-            };
-            if point[16..] != [0; 4] {
-                return Ok(false);
-            }
-            // Exact equality against a validated key in *this shard* proves both
-            // canonical form and placement. Neither a hash nor a guessed ID suffices.
-            let predicted = next.filter(|&id| (id as usize) < cat.len() && cat.key_equals(id, key));
-            let Some(id) = predicted.or_else(|| cat.find(model::fingerprint(key), key)) else {
-                return Ok(false);
-            };
-            let ts = i64::from_le_bytes(point[..8].try_into()?);
             if next.is_none() {
-                timestamp = ts;
+                ts0 = ts;
             } else {
-                sequential &= next == Some(id) && timestamp == ts;
+                seq &= next == Some(id) && ts0 == ts;
             }
-            next = Some(id + 1);
+            (prior, next) = (Some(ord), Some(id + 1));
             self.coordinates.push((id, ts));
-            self.values
-                .push(u64::from_le_bytes(point[8..16].try_into()?));
+            self.values.push(le64(bits));
         }
-        ensure!(
-            super::routing::authentic(chunk),
-            "sub-batch digest mismatch"
-        );
-        self.finish(chunk, sequential, timestamp);
+        ensure!(routing::authentic(chunk), "sub-batch digest mismatch");
+        self.finish(chunk, seq, ts0);
         Ok(true)
     }
-
     fn finish(&self, chunk: &mut Chunk, sequential: bool, timestamp: i64) {
-        // The indexed representation is smaller than the authenticated input.
-        // Reuse that allocation until the proposal has been serialized.
         let out = &mut chunk.payload;
         out.clear();
         if sequential {
@@ -107,11 +83,11 @@ impl Encoder {
             out.extend_from_slice(&self.coordinates[0].0.to_le_bytes());
             out.extend_from_slice(&timestamp.to_le_bytes());
             if packed::LENGTHS.contains(&self.values.len())
-                && let Some(window) = packed::Window::from_mask(kernel::variation(&self.values))
+                && let Some(w) = packed::Window::from_mask(kernel::variation(&self.values))
             {
                 out[0] = PACKED;
                 out.extend_from_slice(&(self.values.len() as u32).to_le_bytes());
-                window.append(out, &self.values);
+                w.append(out, &self.values);
                 return;
             }
             for bits in &self.values {
@@ -130,58 +106,214 @@ impl Encoder {
 
 pub fn decode(chunk: &Chunk, series: usize, out: &mut Batch) -> Result<()> {
     let data = chunk.payload.as_slice();
+    let logical = chunk.logical as usize;
     ensure!(
-        !data.is_empty() && chunk.logical as usize <= super::routing::MAX_GROUP,
+        !data.is_empty() && logical <= routing::MAX_GROUP,
         "invalid indexed write"
     );
-    let valid = |n: usize| n > 0 && n <= model::MAX_POINTS && n * 30 <= chunk.logical as usize;
+    let valid = |n: usize| n > 0 && n <= model::MAX_POINTS && n * 30 <= logical;
     match data[0] {
         SEQUENTIAL | PACKED if data.len() >= 13 => {
-            let start = u32::from_le_bytes(data[1..5].try_into()?);
-            let ts = i64::from_le_bytes(data[5..13].try_into()?);
+            let (start, ts) = (le32(&data[1..]), le64(&data[5..]) as i64);
             let run = if data[0] == PACKED {
-                ensure!(data.len() >= 17, "short packed series header");
-                let n = u32::from_le_bytes(data[13..17].try_into()?) as usize;
+                ensure!(data.len() >= 17, "short packed header");
+                let n = le32(&data[13..]) as usize;
                 ensure!(
                     valid(n) && start as usize + n <= series,
-                    "invalid packed series range"
+                    "invalid packed range"
                 );
                 let mut body = &data[17..];
                 let values = packed::take(&mut body, n)?;
-                ensure!(body.is_empty(), "trailing packed series data");
+                ensure!(body.is_empty(), "trailing packed data");
                 values
             } else {
-                let (values, tail) = data[13..].as_chunks::<8>();
-                ensure!(
-                    tail.is_empty()
-                        && valid(values.len())
-                        && start as usize + values.len() <= series,
-                    "invalid sequential series range"
-                );
-                packed::Run::literal(values)
+                let (vals, tail) = data[13..].as_chunks::<8>();
+                let ok =
+                    tail.is_empty() && valid(vals.len()) && start as usize + vals.len() <= series;
+                ensure!(ok, "invalid seq range");
+                packed::Run::literal(vals)
             };
             kernel::indexed::expand(out, start, ts, run);
         }
         SCATTER => {
-            let (points, tail) = data[1..].as_chunks::<20>();
-            let id = |p: &[u8; 20]| u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-            ensure!(
-                tail.is_empty()
-                    && valid(points.len())
-                    && points.iter().all(|p| (id(p) as usize) < series),
-                "invalid scattered series range"
+            let (pts, tail) = data[1..].as_chunks::<20>();
+            let ok = tail.is_empty()
+                && valid(pts.len())
+                && pts.iter().all(|p| (le32(p) as usize) < series);
+            ensure!(ok, "invalid scatter");
+            out.replace_resolved(
+                pts.iter()
+                    .map(|p| (le32(p), le64(&p[4..]) as i64, le64(&p[12..]))),
             );
-            out.replace_resolved(points.iter().map(|p| {
-                (
-                    id(p),
-                    i64::from_le_bytes([p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]),
-                    u64::from_le_bytes([p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19]]),
-                )
-            }));
         }
         _ => anyhow::bail!("unknown indexed write"),
     }
     Ok(())
+}
+
+fn layout(c: &Chunk, mut visit: impl FnMut(u32, &[u8])) -> Option<(Digest, i64)> {
+    let mut data = c.payload.as_slice();
+    if data.len() != c.logical as usize || data.len() > routing::MAX_GROUP {
+        return None;
+    }
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    h.update(&c.tenant.get().to_le_bytes());
+    h.update(&c.dictionary.to_le_bytes());
+    h.update(&c.shard.to_le_bytes());
+    let (mut count, mut time, mut last) = (0, None, None);
+    while !data.is_empty() {
+        let (ord, labels, _, ts, bits) = routing::next_scalar(&mut data)?;
+        if last.is_some_and(|v| v >= ord)
+            || time.is_some_and(|v| v != ts)
+            || count == *packed::LENGTHS.end()
+        {
+            return None;
+        }
+        h.update(labels);
+        visit(ord, bits);
+        (last, time, count) = (Some(ord), Some(ts), count + 1);
+    }
+    let ok = packed::LENGTHS.contains(&count);
+    ok.then(|| Some((h.finish().as_ref().try_into().ok()?, time?)))
+        .flatten()
+}
+
+#[derive(Default)]
+pub(in crate::cluster) struct Seen(Mutex<HashSet<Digest>>);
+impl Seen {
+    pub(in crate::cluster) fn compact(&self, c: &Chunk) -> Option<Chunk> {
+        let mut payload = vec![0; HEADER];
+        let (key, ts) = layout(c, |_, bits| payload.extend_from_slice(bits))?;
+        {
+            let mut seen = self.0.lock();
+            if seen.len() >= 131_072 {
+                seen.clear();
+            }
+            if seen.insert(key) {
+                return None;
+            }
+        }
+        payload[..8].copy_from_slice(MAGIC);
+        payload[8..40].copy_from_slice(&key);
+        payload[40..72].copy_from_slice(&c.digest);
+        payload[72..80].copy_from_slice(&ts.to_le_bytes());
+        let digest = routing::digest(c.tenant, c.dictionary, c.shard, c.id, c.sequence, &payload);
+        Some(Chunk {
+            digest,
+            payload,
+            ..*c
+        })
+    }
+}
+
+type Key = (TenantId, u64, Digest);
+struct Entry(u32, Box<[(u32, u32)]>);
+impl Entry {
+    fn cost(&self) -> usize {
+        256 + size_of_val(self.1.as_ref())
+    }
+}
+
+#[derive(Default)]
+pub(in crate::cluster) struct Cache {
+    entries: HashMap<Key, Entry>,
+    fifo: VecDeque<Key>,
+    bytes: usize,
+}
+impl Cache {
+    pub(in crate::cluster) fn clear(&mut self, tenant: TenantId) {
+        self.fifo.retain(|k| k.0 != tenant);
+        self.entries.retain(|k, _| k.0 != tenant);
+        self.bytes = self.entries.values().map(Entry::cost).sum();
+    }
+    pub(in crate::cluster) fn encode(
+        &mut self,
+        inst: u64,
+        c: &mut Chunk,
+        cat: &Catalog,
+        enc: &mut Encoder,
+        lim: usize,
+    ) -> Result<bool> {
+        if lim == 0 || cat.is_empty() {
+            return enc.encode(c, cat);
+        }
+        let mut ords = Vec::new();
+        let shape = layout(c, |i, _| ords.push(i));
+        if !enc.encode(c, cat)? {
+            return Ok(false);
+        }
+        let Some((key, _)) = shape else {
+            return Ok(true);
+        };
+        let key = (c.tenant, inst, key);
+        if self.entries.contains_key(&key) || ords.len() != enc.coordinates.len() {
+            return Ok(true);
+        }
+        let coords = ords
+            .into_iter()
+            .zip(enc.coordinates.iter().map(|&(id, _)| id))
+            .collect();
+        let entry = Entry(c.logical, coords);
+        if entry.cost() > lim {
+            return Ok(true);
+        }
+        while self.bytes.saturating_add(entry.cost()) > lim {
+            let Some(v) = self.fifo.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&v) {
+                self.bytes = self.bytes.saturating_sub(old.cost());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(entry.cost());
+        self.fifo.push_back(key);
+        self.entries.insert(key, entry);
+        Ok(true)
+    }
+    pub(in crate::cluster) fn resolve(
+        &self,
+        inst: u64,
+        c: &mut Chunk,
+        cat: &Catalog,
+        enc: &mut Encoder,
+    ) -> Result<bool> {
+        let data = &c.payload;
+        let ok = referenced(c) && data.len() >= HEADER && routing::authentic(c);
+        ensure!(ok, "invalid label reference");
+        let Some(entry) = self.entries.get(&(c.tenant, inst, data[8..40].try_into()?)) else {
+            return Ok(false);
+        };
+        let ok = entry.0 == c.logical && data.len() == HEADER + 8 * entry.1.len();
+        ensure!(ok, "inconsistent label ref");
+        let (digest, ts): (Digest, i64) = (data[40..72].try_into()?, le64(&data[72..]) as i64);
+        let ts_bytes = ts.to_le_bytes();
+        let mut h = routing::digest_header(c.tenant, c.dictionary, c.shard, c.id, c.sequence);
+        let (mut logical, mut next, mut seq) = (0usize, None, true);
+        enc.coordinates.clear();
+        enc.values.clear();
+        for (&(ord, id), val) in entry.1.iter().zip(data[HEADER..].as_chunks::<8>().0) {
+            ensure!((id as usize) < cat.len(), "retired label reference");
+            let key = cat.key(id);
+            let (mut hdr, mut pt) = ([0u8; 10], [0u8; 20]);
+            hdr[..4].copy_from_slice(&ord.to_le_bytes());
+            hdr[8..10].copy_from_slice(&u16::try_from(key.len())?.to_le_bytes());
+            pt[..8].copy_from_slice(&ts_bytes);
+            pt[8..16].copy_from_slice(val);
+            h.update(&hdr);
+            h.update(&key);
+            h.update(&pt);
+            logical += 30 + key.len();
+            seq &= next.is_none_or(|n| n == id);
+            next = Some(id + 1);
+            enc.coordinates.push((id, ts));
+            enc.values.push(u64::from_le_bytes(*val));
+        }
+        let ok = logical == c.logical as usize && h.finish().as_ref() == digest.as_slice();
+        ensure!(ok, "original digest mismatch");
+        c.digest = digest;
+        enc.finish(c, seq, ts);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -209,9 +341,9 @@ mod tests {
                 },
             )?;
         }
-        let mut labels = labels::Cache::default();
+        let mut labels = Cache::default();
         let mut encoder = Encoder::default();
-        let sender = labels::Seen::default();
+        let sender = Seen::default();
         for reverse in [false, true] {
             if reverse {
                 input.points.reverse();
@@ -272,7 +404,6 @@ mod tests {
             for id in 0..263u64 {
                 let k = input.key(&mut [(NAME, "packed"), ("host", &id.to_string())])?;
                 cat.insert(k.hash, input.key_bytes(k))?;
-                // Prefix IDs are valid but not part of this submission.
                 if id >= 5 {
                     let bits =
                         kernel::STALE_BITS ^ ((id - 5).wrapping_mul(0x1b34_acd0_a17f_7293) & mask);
@@ -397,8 +528,6 @@ mod tests {
         let mut restored = Batch::default();
         for reversed in [false, true] {
             if reversed {
-                // Decoding a shorter scatter after a failed frame must not
-                // leak the trailing points of the previous sequential run.
                 input.points.reverse();
                 input.points.truncate(3);
                 input.points[0].ts = i64::MAX;
@@ -436,5 +565,39 @@ mod tests {
             chunk.payload.pop();
             assert!(decode(&chunk, cat.len(), &mut restored).is_err());
         }
+    }
+
+    #[test]
+    fn label_cache_eviction_and_tenant_clear_keep_byte_budget_exact() -> Result<()> {
+        let mut cat = Catalog::default();
+        let mut batch = Batch::default();
+        for i in 0..20 {
+            let key = batch.key(&mut [(NAME, "cpu"), ("host", &format!("h{i}"))])?;
+            cat.insert(key.hash, batch.key_bytes(key))?;
+            batch.push(key, SampleRef::float(1_000, i as f64))?;
+        }
+        let mut cache = Cache::default();
+        let mut encoder = Encoder::default();
+        let t1: TenantId = "101".parse().unwrap();
+        let t2: TenantId = "202".parse().unwrap();
+        let entry_cost = 256 + 20 * size_of::<(u32, u32)>();
+        let limit = entry_cost * 2;
+        for (inst, tenant) in [(1, t1), (2, t1), (3, t2)] {
+            let mut chunk = routing::partition(tenant, 1, &batch, 1, Id(inst, 1), 65536)?
+                .pop()
+                .unwrap();
+            assert!(cache.encode(inst, &mut chunk, &cat, &mut encoder, limit)?);
+            assert!(cache.bytes <= limit);
+        }
+        assert_eq!(cache.entries.len(), 2);
+        cache.clear(t1);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, entry_cost);
+        let mut chunk = routing::partition(t1, 1, &batch, 1, Id(9, 1), 65536)?
+            .pop()
+            .unwrap();
+        assert!(cache.encode(9, &mut chunk, &cat, &mut encoder, 1)?);
+        assert_eq!(cache.entries.len(), 1);
+        Ok(())
     }
 }

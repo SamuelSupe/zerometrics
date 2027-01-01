@@ -1,18 +1,16 @@
-//! Signed, immutable inputs to a generation. The trust anchor is supplied
-//! separately from the deployment and is never selected by the document.
-mod history;
+//! Signed, immutable inputs to a generation. The trust anchor is supplied separately.
 use super::{
-    config::{Access, Deployment},
-    ring::Route,
+    config::{Access, Deployment, VERSION, hex_len, is_gateway},
+    ring::{Ring, Route},
     snapshot,
     wire::{self, Digest, Id},
 };
 use crate::tenant::{Record, TenantId};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -24,6 +22,54 @@ use std::{
 const FORMAT: &str = "zerometrics/v6";
 const DOMAIN: &[u8] = b"ZeroMetrics deployment v6\0";
 const COMMIT: &[u8] = b"ZeroMetrics activation v6\0";
+const TOP_KEYS: &[&str] = &[
+    "auth",
+    "object_stores",
+    "node_resources",
+    "tenants",
+    "ingest",
+    "query",
+    "policy",
+    "placement",
+    "resources",
+    "transport",
+    "restore_from",
+    "indexed_log",
+    "grouped_log",
+];
+const CLUSTER_KEYS: &[&str] = &[
+    "generation",
+    "parent_digest",
+    "issued_at",
+    "valid_until",
+    "replication_factor",
+    "write_mode",
+    "quota_strategy",
+    "burst_percent",
+    "instance_hosts",
+    "jwt_keys",
+    "revoked_subjects",
+];
+const ACCESS_KEYS: &[&str] = &[
+    "auth_epoch",
+    "policy_version",
+    "quota_version",
+    "revoked_subjects",
+    "delete_after",
+    "purge",
+    "tier_since",
+    "binding_history",
+];
+const ROLL_SKIP: &[&str] = &[
+    "routing",
+    "storage_nodes",
+    "configuration_digest",
+    "signature",
+    "generation",
+    "parent_digest",
+    "issued_at",
+    "valid_until",
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,249 +80,259 @@ struct Approval {
     completed: bool,
     signature: String,
 }
-fn activation_message(
-    hash: Digest,
-    coverage: &Option<String>,
-    isolated: &BTreeSet<String>,
-    rolling: bool,
-    completed: bool,
-) -> Result<Vec<u8>> {
-    let mut bytes = COMMIT.to_vec();
-    bytes.extend_from_slice(&hash);
-    serde_json::to_writer(&mut bytes, &(coverage, isolated, rolling, completed))?;
-    Ok(bytes)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRouting {
+    algorithm: String,
+    virtual_slots: Option<u32>,
+    ranges: Option<u32>,
+    #[serde(default)]
+    previous: BTreeMap<String, u32>,
+    previous_ranges: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTenantAuth {
+    #[serde(rename = "type")]
+    kind: String,
+    public_key: PathBuf,
+}
+
+fn activation_msg(hash: Digest, a: &Approval) -> Result<Vec<u8>> {
+    let mut b = [COMMIT, &hash].concat();
+    serde_json::to_writer(&mut b, &(&a.coverage, &a.isolated, a.rolling, a.completed))?;
+    Ok(b)
 }
 
 pub(super) fn keygen(secret: &Path, public: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    ensure!(
-        secret != public && !public.try_exists()?,
-        "choose new key paths"
-    );
-    let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
-        .map_err(|_| anyhow::anyhow!("Ed25519 key generation failed"))?;
-    let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref())
-        .map_err(|_| anyhow::anyhow!("invalid generated key"))?;
-    for (path, contents, mode) in [
+    let ok = secret != public && !public.try_exists()?;
+    ensure!(ok, "choose new key paths");
+    let rng = ring::rand::SystemRandom::new();
+    let doc = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("keygen failed"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref()).map_err(|_| anyhow!("invalid key"))?;
+    let items = [
         (secret, doc.as_ref(), 0o600),
         (public, pair.public_key().as_ref(), 0o644),
-    ] {
+    ];
+    for (p, data, mode) in items {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .mode(mode)
             .create_new(true)
-            .open(path)?;
-        f.write_all(contents)?;
+            .open(p)?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
     Ok(())
 }
+
 pub(super) fn private(path: &Path) -> Result<Ed25519KeyPair> {
-    Ed25519KeyPair::from_pkcs8(&fs::read(path)?)
-        .map_err(|_| anyhow::anyhow!("expected Ed25519 PKCS#8 signing key"))
+    let raw = fs::read(path)?;
+    Ed25519KeyPair::from_pkcs8(&raw).map_err(|_| anyhow!("bad Ed25519 PKCS#8 key"))
 }
 
 fn parse(raw: &[u8]) -> Result<Value> {
     ensure!(raw.len() <= 8 << 20, "deployment exceeds 8 MiB");
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_slice(raw)?;
-    let value = serde_json::to_value(value)?;
-    ensure!(value["cluster"].is_object(), "expected cluster definition");
-    Ok(value)
+    let v = serde_json::to_value(serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(raw)?)?;
+    ensure!(v["cluster"].is_object(), "expected cluster");
+    Ok(v)
 }
+
 fn canonical(v: &mut Value) {
-    if let Some(map) = v.as_object_mut() {
-        map.sort_keys();
-        for val in map.values_mut() {
-            canonical(val)
+    match v {
+        Value::Object(m) => {
+            m.sort_keys();
+            m.values_mut().for_each(canonical);
         }
-    } else if let Some(a) = v.as_array_mut() {
-        for val in a {
-            canonical(val)
-        }
+        Value::Array(a) => a.iter_mut().for_each(canonical),
+        _ => {}
     }
 }
+
 fn digest(v: &mut Value) -> Result<Digest> {
     canonical(v);
-    let mut bytes = DOMAIN.to_vec();
-    serde_json::to_writer(&mut bytes, v)?;
-    Ok(wire::sha256(&bytes))
+    let mut b = DOMAIN.to_vec();
+    serde_json::to_writer(&mut b, v)?;
+    Ok(wire::sha256(&b))
+}
+
+fn tenant_id(row: &Value) -> Result<TenantId> {
+    let raw = row.get("id").context("missing tenant id")?;
+    let v = raw
+        .as_u64()
+        .map_or_else(|| raw.clone(), |n| json!(n.to_string()));
+    Ok(serde_json::from_value(v)?)
+}
+
+fn move_keys(
+    src: &mut Map<String, Value>,
+    dst: &mut Map<String, Value>,
+    keys: &[&str],
+) -> Result<()> {
+    for &k in keys {
+        if let Some(val) = src.remove(k) {
+            ensure!(dst.insert(k.into(), val).is_none(), "dup {k}");
+        }
+    }
+    Ok(())
+}
+
+fn parse_tenant(row: &mut Value) -> Result<(TenantId, Access)> {
+    let id = tenant_id(row)?;
+    let t = row.as_object_mut().context("expected tenant")?;
+    if let Some(n) = t.get("id").and_then(Value::as_u64) {
+        t.insert("id".into(), json!(n.to_string()));
+    }
+    let mut cfg = Map::new();
+    move_keys(t, &mut cfg, ACCESS_KEYS)?;
+    let mut a: Access = serde_json::from_value(Value::Object(cfg))?;
+    if let Some(auth) = t.remove("authentication") {
+        let ta: RawTenantAuth = serde_json::from_value(auth)?;
+        ensure!(ta.kind == "jwt", "expected tenant JWT");
+        a.public_key = Some(ta.public_key);
+    }
+    let gen_ok = a.auth_epoch > 0 && a.policy_version > 0 && a.quota_version > 0;
+    ensure!(
+        gen_ok && (!a.purge || a.delete_after.is_some()),
+        "bad tenant"
+    );
+    if let Some(en) = t.remove("enabled") {
+        ensure!(t.get("state").is_none(), "use enabled or state");
+        let st = if en.as_bool().context("boolean enabled")? {
+            "active"
+        } else {
+            "frozen"
+        };
+        t.insert("state".into(), json!(st));
+    }
+    if a.delete_after.is_some() {
+        t.insert("state".into(), json!("frozen"));
+    }
+    Ok((id, a))
 }
 
 fn unpack(mut v: Value, hash: Digest) -> Result<Deployment> {
     let doc = v.as_object_mut().context("expected deployment")?;
-    ensure!(
-        doc.remove("api_version") == Some(json!(FORMAT)),
-        "expected api_version zerometrics/v6"
-    );
+    let ver_ok = doc.remove("api_version") == Some(json!(FORMAT));
+    ensure!(ver_ok, "bad api_version");
     let mut cluster = doc.remove("cluster").context("no cluster")?;
     for k in doc.keys() {
-        ensure!(
-            matches!(
-                k.as_str(),
-                "auth"
-                    | "object_stores"
-                    | "node_resources"
-                    | "tenants"
-                    | "ingest"
-                    | "query"
-                    | "policy"
-                    | "placement"
-                    | "resources"
-                    | "transport"
-                    | "restore_from"
-                    | "indexed_log"
-                    | "grouped_log"
-            ),
-            "unknown deployment field {k}"
-        );
+        ensure!(TOP_KEYS.contains(&k.as_str()), "unknown {k}");
     }
     let fields = cluster.as_object_mut().context("invalid cluster")?;
-    for key in [
-        "generation",
-        "parent_digest",
-        "issued_at",
-        "valid_until",
-        "replication_factor",
-        "write_mode",
-        "quota_strategy",
-        "burst_percent",
-        "instance_hosts",
-        "jwt_keys",
-        "revoked_subjects",
-    ] {
-        if let Some(val) = fields.remove(key) {
-            ensure!(doc.insert(key.into(), val).is_none(), "duplicate {key}");
-        }
-    }
-    doc.insert(
-        "cluster_id".into(),
-        fields.remove("id").context("missing cluster.id")?,
-    );
-    doc.insert(
-        "storage".into(),
-        fields
-            .remove("storage_nodes")
-            .context("missing cluster.storage_nodes")?,
-    );
-    let mut route = fields
-        .remove("routing")
-        .context("missing cluster.routing")?;
-    let route = route.as_object_mut().context("invalid routing")?;
-    ensure!(
-        route.remove("algorithm") == Some(json!("rendezvous")),
-        "expected rendezvous"
-    );
-    let slots = route.remove("virtual_slots").unwrap_or(json!(16384));
-    doc.insert(
-        "shard_count".into(),
-        route.remove("ranges").unwrap_or_else(|| slots.clone()),
-    );
-    doc.insert("virtual_slots".into(), slots);
-    doc.insert("routing_version".into(), json!(super::config::VERSION));
-    for key in ["previous", "previous_ranges"] {
-        if let Some(value) = route.remove(key) {
-            doc.insert(key.into(), value);
-        }
-    }
-    ensure!(
-        fields.is_empty() && route.is_empty(),
-        "unknown cluster or routing setting"
-    );
+    move_keys(fields, doc, CLUSTER_KEYS)?;
+    let cid = fields.remove("id").context("no cluster.id")?;
+    let st = fields.remove("storage_nodes").context("no storage_nodes")?;
+    doc.insert("cluster_id".into(), cid);
+    doc.insert("storage".into(), st);
+    let route: RawRouting =
+        serde_json::from_value(fields.remove("routing").context("no routing")?)?;
+    let r_ok = route.algorithm == "rendezvous" && fields.is_empty();
+    ensure!(r_ok, "bad cluster/routing");
     let mut access = BTreeMap::new();
-    for row in doc
+    let rows = doc
         .get_mut("tenants")
         .and_then(Value::as_array_mut)
-        .context("missing tenants")?
-    {
-        let tenant = row.as_object_mut().context("expected tenant")?;
-        if let Some(n) = tenant.get("id").and_then(Value::as_u64) {
-            tenant.insert("id".into(), json!(n.to_string()));
-        }
-        let id: TenantId =
-            serde_json::from_value(tenant.get("id").context("missing tenant id")?.clone())?;
-        let mut settings = json!({});
-        for key in [
-            "auth_epoch",
-            "policy_version",
-            "quota_version",
-            "revoked_subjects",
-            "delete_after",
-            "purge",
-            "tier_since",
-            "binding_history",
-        ] {
-            if let Some(v) = tenant.remove(key) {
-                settings[key] = v;
-            }
-        }
-        if let Some(mut auth) = tenant.remove("authentication") {
-            let a = auth
-                .as_object_mut()
-                .context("invalid tenant authentication")?;
-            ensure!(
-                a.remove("type") == Some(json!("jwt")),
-                "expected tenant JWT"
-            );
-            settings["public_key"] = a.remove("public_key").context("missing JWT public key")?;
-            ensure!(a.is_empty(), "unknown tenant authentication setting");
-        }
-        let a: Access = serde_json::from_value(settings)?;
-        ensure!(
-            a.auth_epoch > 0 && a.policy_version > 0 && a.quota_version > 0,
-            "invalid tenant generation"
-        );
-        ensure!(
-            !a.purge || a.delete_after.is_some(),
-            "purge requires a deletion deadline"
-        );
-        if let Some(enabled) = tenant.remove("enabled") {
-            ensure!(tenant.get("state").is_none(), "use enabled or state");
-            tenant.insert(
-                "state".into(),
-                json!(if enabled.as_bool().context("expected boolean enabled")? {
-                    "active"
-                } else {
-                    "frozen"
-                }),
-            );
-        }
-        if a.delete_after.is_some() {
-            tenant.insert("state".into(), json!("frozen"));
-        }
+        .context("no tenants")?;
+    for row in rows {
+        let (id, a) = parse_tenant(row)?;
         ensure!(access.insert(id, a).is_none(), "duplicate tenant");
     }
-    let mut deployment: Deployment = serde_json::from_value(v)?;
-    deployment.digest = hash;
-    deployment.access = access;
-    for subject in &deployment.revoked_subjects {
-        deployment
-            .blocked
-            .insert((None, wire::sha256(subject.as_bytes())));
+    let mut d: Deployment = serde_json::from_value(v)?;
+    let slots = route.virtual_slots.unwrap_or(16384);
+    d.routing_version = VERSION;
+    d.shard_count = slots;
+    d.initial_shards = route.ranges.unwrap_or(slots);
+    d.previous = route.previous;
+    d.previous_ranges = route.previous_ranges;
+    (d.digest, d.access) = (hash, access);
+    for s in &d.revoked_subjects {
+        d.blocked.insert((None, wire::sha256(s.as_bytes())));
     }
-    for (&id, a) in &deployment.access {
+    for (&id, a) in &d.access {
         for actor in &a.revoked_subjects {
-            deployment
-                .blocked
-                .insert((Some(id), wire::sha256(actor.as_bytes())));
+            d.blocked.insert((Some(id), wire::sha256(actor.as_bytes())));
         }
     }
-    deployment.storage.sort_by(|a, b| a.id.cmp(&b.id));
-    deployment.transport.clients.sort();
-    deployment
-        .policy
-        .wal
-        .get_or_insert(deployment.write_mode.wal());
-    deployment.validate()?;
-    ensure!(
-        deployment.generation > 1
-            || deployment.restore_from.is_some()
-            || deployment.access.values().all(|a| !a.purge
+    d.storage.sort_by(|a, b| a.id.cmp(&b.id));
+    d.transport.clients.sort();
+    d.policy.wal.get_or_insert(d.write_mode.wal());
+    d.validate()?;
+    let fresh = d.generation > 1
+        || d.restore_from.is_some()
+        || d.access.values().all(|a| {
+            !a.purge
                 && a.delete_after.is_none()
                 && a.tier_since.is_empty()
-                && a.binding_history.is_empty()),
-        "start a fresh cluster without tenant history"
-    );
-    Ok(deployment)
+                && a.binding_history.is_empty()
+        });
+    ensure!(fresh, "fresh cluster has history");
+    Ok(d)
+}
+
+fn revise_record(old: &Record, mut new: Record, at: i64) -> Result<Record> {
+    new.tenant.state = old.tenant.state;
+    let boundary = old.tier_boundary(&new, at)?;
+    old.revise(new, boundary)
+}
+
+fn preserve_history(raw: &mut Value, parent: &Signed) -> Result<()> {
+    let (prev, draft) = (parent.cfg.records()?, unpack(raw.clone(), [0; 32])?);
+    let next = draft.records()?;
+    for row in raw["tenants"].as_array_mut().context("bad tenants")? {
+        let id = tenant_id(row)?;
+        let Some(old) = prev.get(&id) else { continue };
+        let cur = &next[&id];
+        let hist = if old.delete_after.is_none() && cur.delete_after.is_none() {
+            revise_record(old, cur.clone(), draft.issued_at * 1000)?
+        } else {
+            old.clone()
+        };
+        let mut bindings = BTreeMap::new();
+        for (name, stored) in &hist.bindings {
+            let same =
+                |v| cur.tenant.storage_binding.as_ref() == Some(name) && cur.binding_version == v;
+            let vs: Vec<_> = stored.keys().copied().filter(|&v| !same(v)).collect();
+            if !vs.is_empty() {
+                bindings.insert(name, vs);
+            }
+        }
+        (row["binding_history"], row["tier_since"]) = (json!(bindings), json!(hist.tier_since));
+    }
+    Ok(())
+}
+
+fn check_bindings(parent: &Signed, next: &Signed) -> Result<()> {
+    for n in &parent.cfg.storage {
+        let Ok(new) = next.cfg.named(&n.id) else {
+            continue;
+        };
+        if n.object_stores.is_empty() && new.object_stores.is_empty() {
+            continue;
+        }
+        let (before, after) = (
+            parent.for_node(&n.id)?.records()?,
+            next.for_node(&n.id)?.records()?,
+        );
+        for (id, r) in before {
+            let cur = after.get(&id).context("missing tenant")?;
+            for (name, vs) in &r.bindings {
+                for (v, d) in vs {
+                    let got = cur.bindings.get(name).and_then(|m| m.get(v));
+                    ensure!(got == Some(d), "cannot relocate binding");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_ed25519(key: &[u8], msg: &[u8], b64: &str, err: &str) -> Result<()> {
+    let raw = STANDARD.decode(b64)?;
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(msg, &raw)
+        .map_err(|_| anyhow!("{err}"))
 }
 
 #[derive(Clone)]
@@ -288,57 +344,29 @@ pub(super) struct Signed {
     pub rolling: bool,
     pub completed: bool,
 }
+
 impl Signed {
     pub fn verify(data: impl Into<Arc<[u8]>>, key: &[u8]) -> Result<Self> {
         let data = data.into();
-        let mut value = parse(&data)?;
-        let approval = value
-            .as_object_mut()
-            .context("invalid deployment")?
-            .remove("activation")
-            .map(serde_json::from_value::<Approval>)
-            .transpose()?;
-        let cluster = value["cluster"]
-            .as_object_mut()
-            .context("cluster missing")?;
-        let named = cluster
-            .remove("configuration_digest")
-            .context("missing configuration_digest")?;
-        let sig = cluster.remove("signature").context("unsigned deployment")?;
-        let hash = digest(&mut value)?;
-        ensure!(
-            named == snapshot::name(&hash),
-            "configuration digest mismatch"
-        );
-        UnparsedPublicKey::new(&ED25519, key)
-            .verify(
-                &hash,
-                &STANDARD.decode(sig.as_str().context("invalid signature")?)?,
-            )
-            .map_err(|_| anyhow::anyhow!("configuration signature rejected"))?;
-        let mut cfg = unpack(value, hash)?;
+        let mut v = parse(&data)?;
+        let act = v.as_object_mut().context("bad doc")?.remove("activation");
+        let approval = act.map(serde_json::from_value::<Approval>).transpose()?;
+        let c = v["cluster"].as_object_mut().context("no cluster")?;
+        let named = c.remove("configuration_digest").context("no digest")?;
+        let sig = c.remove("signature").context("unsigned")?;
+        let hash = digest(&mut v)?;
+        ensure!(named == snapshot::name(&hash), "digest mismatch");
+        verify_ed25519(key, &hash, sig.as_str().context("bad sig")?, "sig rejected")?;
+        let mut cfg = unpack(v, hash)?;
         let active = cfg.generation == 1 || approval.is_some();
-        let mut isolated = BTreeSet::new();
-        let mut rolling = false;
+        let (mut isolated, mut rolling) = (BTreeSet::new(), false);
         let mut completed = cfg.generation == 1;
-        if let Some(approval) = approval {
-            ensure!(cfg.generation > 1, "unexpected genesis endorsement");
-            UnparsedPublicKey::new(&ED25519, key)
-                .verify(
-                    &activation_message(
-                        hash,
-                        &approval.coverage,
-                        &approval.isolated,
-                        approval.rolling,
-                        approval.completed,
-                    )?,
-                    &STANDARD.decode(approval.signature)?,
-                )
-                .map_err(|_| anyhow::anyhow!("activation signature rejected"))?;
-            cfg.coverage_digest = approval.coverage;
-            isolated = approval.isolated;
-            rolling = approval.rolling;
-            completed = approval.completed;
+        if let Some(a) = approval {
+            ensure!(cfg.generation > 1, "genesis endorsement");
+            let msg = activation_msg(hash, &a)?;
+            verify_ed25519(key, &msg, &a.signature, "activation sig")?;
+            cfg.coverage_digest = a.coverage;
+            (isolated, rolling, completed) = (a.isolated, a.rolling, a.completed);
         }
         Ok(Self {
             data,
@@ -349,8 +377,7 @@ impl Signed {
             completed,
         })
     }
-    /// A signed candidate can be staged but cannot serve traffic. The
-    /// publisher signs this second domain after votes and coverage checks.
+
     pub fn endorse(
         &self,
         key: &Ed25519KeyPair,
@@ -359,258 +386,174 @@ impl Signed {
         rolling: bool,
         completed: bool,
     ) -> Result<Self> {
-        ensure!(!self.active, "deployment is already active");
-        let signature = STANDARD.encode(
-            key.sign(&activation_message(
-                self.cfg.digest,
-                &coverage,
-                &isolated,
-                rolling,
-                completed,
-            )?)
-            .as_ref(),
-        );
-        let mut value = parse(&self.data)?;
-        value["activation"] = json!(Approval {
+        ensure!(!self.active, "already active");
+        let mut a = Approval {
             coverage,
             isolated,
             rolling,
             completed,
-            signature
-        });
-        Self::verify(
-            serde_yaml_ng::to_string(&value)?.into_bytes(),
-            key.public_key().as_ref(),
-        )
+            signature: String::new(),
+        };
+        let msg = activation_msg(self.cfg.digest, &a)?;
+        a.signature = STANDARD.encode(key.sign(&msg).as_ref());
+        let mut v = parse(&self.data)?;
+        v["activation"] = json!(a);
+        let raw = serde_yaml_ng::to_string(&v)?.into_bytes();
+        Self::verify(raw, key.public_key().as_ref())
     }
+
     pub fn load(path: &Path, key: &[u8]) -> Result<Self> {
-        Self::verify(
-            fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-            key,
-        )
+        let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        Self::verify(raw, key)
     }
+
     pub fn for_node(&self, id: &str) -> Result<Arc<Deployment>> {
         let mut cfg = (*self.cfg).clone();
-        if let Ok(node) = cfg.named(id) {
-            let override_stores = node.object_stores.clone();
-            cfg.platform.object_stores.extend(override_stores);
+        if let Ok(n) = cfg.named(id) {
+            let ov = n.object_stores.clone();
+            cfg.platform.object_stores.extend(ov);
         }
         cfg.platform.validate(&cfg.cluster_id, &cfg.engine())?;
         Ok(Arc::new(cfg))
     }
-    /// Only route changes may overlap. Authentication, limits, storage
-    /// bindings and the identity of every surviving listener stay fixed.
+
     pub fn can_roll(&self, next: &Self) -> Result<bool> {
-        let normalized = |doc: &Self| -> Result<Value> {
+        let norm = |doc: &Self| -> Result<Value> {
             let mut v = parse(&doc.data)?;
-            let doc = v.as_object_mut().context("invalid deployment")?;
-            doc.remove("activation");
-            // Signing materializes empty history maps even on the first
-            // renewal. Compare parsed tenants and grants below.
-            doc.remove("tenants");
-            let c = v["cluster"].as_object_mut().context("invalid cluster")?;
-            for key in [
-                "routing",
-                "storage_nodes",
-                "configuration_digest",
-                "signature",
-                "generation",
-                "parent_digest",
-                "issued_at",
-                "valid_until",
-            ] {
-                c.remove(key);
+            let o = v.as_object_mut().context("bad doc")?;
+            o.remove("activation");
+            o.remove("tenants");
+            let c = v["cluster"].as_object_mut().context("bad cluster")?;
+            for k in ROLL_SKIP {
+                c.remove(*k);
             }
             Ok(v)
         };
-        if normalized(self)? != normalized(next)?
-            || self.cfg.access != next.cfg.access
-            || self.cfg.records()? != next.cfg.records()?
-        {
-            return Ok(false);
-        }
-        for node in &self.cfg.storage {
-            if let Ok(new) = next.cfg.named(&node.id) {
-                let mut comparable = node.clone();
-                comparable.weight = new.weight;
-                comparable.standby = new.standby;
-                if &comparable != new {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        let ok = norm(self)? == norm(next)?
+            && self.cfg.access == next.cfg.access
+            && self.cfg.records()? == next.cfg.records()?;
+        Ok(ok
+            && self.cfg.storage.iter().all(|n| {
+                next.cfg.named(&n.id).ok().is_none_or(|new| {
+                    let mut cmp = n.clone();
+                    (cmp.weight, cmp.standby) = (new.weight, new.standby);
+                    &cmp == new
+                })
+            }))
     }
+
     pub fn successor(&self, next: &Self) -> Result<()> {
-        let a = &self.cfg;
-        let b = &next.cfg;
+        let (a, b) = (&self.cfg, &next.cfg);
+        let (old, new) = (a.route()?, b.route()?);
+        let moves = old.pending.is_some() != new.pending.is_some();
+        let meta_ok = a.layout() == b.layout()
+            && a.cluster_id == b.cluster_id
+            && b.generation == a.generation + 1
+            && b.parent_digest == snapshot::name(&a.digest)
+            && b.issued_at >= a.issued_at
+            && (b.restore_from.is_none() || b.restore_from == a.restore_from)
+            && (a.restore_from.is_none() || b.previous.is_empty());
+        ensure!(meta_ok, "invalid successor metadata");
+        let roll_ok = !(moves || next.rolling) || self.can_roll(next)?;
         ensure!(
-            a.layout() == b.layout() && a.cluster_id == b.cluster_id,
-            "immutable deployment layout changed"
+            roll_ok && (!moves || !next.active || next.rolling),
+            "bad roll"
         );
-        ensure!(
-            b.generation == a.generation + 1 && b.parent_digest == snapshot::name(&a.digest),
-            "generation rollback, gap or fork"
-        );
-        ensure!(b.issued_at >= a.issued_at, "issuance time regressed");
-        ensure!(
-            b.restore_from.is_none() || b.restore_from == a.restore_from,
-            "cannot select a different recovery source"
-        );
-        if a.restore_from.is_some() {
-            ensure!(
-                b.previous.is_empty(),
-                "finish disaster recovery before moving slots"
-            );
-        }
-        for old in &a.storage {
-            if let Ok(n) = b.named(&old.id) {
-                ensure!(
-                    n.volume()? == old.volume()?
-                        && n.zone == old.zone
-                        && n.data_dir == old.data_dir,
-                    "storage identity changed"
-                );
+        for n in &a.storage {
+            if let Ok(m) = b.named(&n.id) {
+                let ok = m.volume()? == n.volume()? && m.zone == n.zone && m.data_dir == n.data_dir;
+                ensure!(ok, "storage identity changed");
             }
         }
-        let old = a.route()?;
-        let new = b.route()?;
-        let moves = old.pending.is_some() != new.pending.is_some();
-        ensure!(
-            !(moves || next.rolling) || self.can_roll(next)?,
-            "publish a routing change separately from policy, identity or resource changes"
-        );
-        ensure!(
-            !moves || !next.active || next.rolling,
-            "route change needs rolling activation"
-        );
-        let same = |x: &super::ring::Ring, y: &super::ring::Ring| {
-            x.ranges == y.ranges && x.active == y.active
-        };
+        let same = |x: &Ring, y: &Ring| x.ranges == y.ranges && x.active == y.active;
         if let Some(t) = &old.pending
             && new.pending.is_none()
         {
-            ensure!(
-                same(&t.next, &new.ring),
-                "finish the current transition first"
-            );
-            ensure!(
-                !next.active
-                    || b.coverage_digest
-                        .as_ref()
-                        .is_some_and(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit())),
-                "verified transition coverage is required"
-            );
+            ensure!(same(&t.next, &new.ring), "finish transition");
+            let cov = !next.active || b.coverage_digest.as_deref().is_some_and(|v| hex_len(v, 64));
+            ensure!(cov, "coverage required");
         } else {
-            ensure!(
-                same(&old.ring, &new.ring),
-                "membership changes require dual routing from the current ring"
-            );
+            ensure!(same(&old.ring, &new.ring), "needs dual route");
             if let Some(t) = &old.pending {
-                ensure!(
-                    new.pending.as_ref().is_some_and(|u| same(&t.next, &u.next)),
-                    "cannot change an in-progress transition"
-                );
+                let keep = new.pending.as_ref().is_some_and(|u| same(&t.next, &u.next));
+                ensure!(keep, "transition changed");
             }
-            ensure!(
-                b.coverage_digest.is_none(),
-                "unexpected cutover endorsement"
-            );
+            ensure!(b.coverage_digest.is_none(), "unexpected cutover");
         }
-        history::check_bindings(self, next)?;
-        let before = a.records()?;
-        let after = b.records()?;
+        check_bindings(self, next)?;
+        let (before, after) = (a.records()?, b.records()?);
+        let issued_ms = b.issued_at * 1000;
+        let grace_ms = b.platform.node_resources.deletion_grace.as_millis() as i64;
         for (id, r) in &after {
             if !before.contains_key(id) {
-                ensure!(
-                    r.auth_epoch == 1
-                        && r.policy_version == 1
-                        && r.quota_version == 1
-                        && r.delete_after.is_none(),
-                    "new tenant must start at epoch and versions 1"
-                );
+                let v1 = r.auth_epoch == 1
+                    && r.policy_version == 1
+                    && r.quota_version == 1
+                    && r.delete_after.is_none();
+                ensure!(v1, "new tenant must be v1");
             }
         }
         for (id, prev) in &before {
-            let following = after
-                .get(id)
-                .context("retain disabled tenant IDs as tombstones")?;
-            let access = &b.access[id];
-            let existing = &a.access[id];
-            ensure!(
-                prev.tenant.ha == following.tenant.ha,
-                "HA projection is part of the tenant's on-disk routing identity"
-            );
-            if prev == following && existing == access {
-                continue;
-            }
-            ensure!(
-                access.auth_epoch == existing.auth_epoch + 1,
-                "tenant {id} requires the next auth_epoch"
-            );
-            ensure!(
-                access.policy_version >= existing.policy_version
-                    && access.quota_version >= existing.quota_version,
-                "tenant policy regressed"
-            );
-            if following.tenant.policy != prev.tenant.policy
-                || following.tenant.storage_binding != prev.tenant.storage_binding
-                || following.binding_version != prev.binding_version
-            {
-                ensure!(
-                    access.policy_version == existing.policy_version + 1,
-                    "bump policy_version with policy changes"
-                );
-            }
-            if following.tenant.quotas != prev.tenant.quotas {
-                ensure!(
-                    access.quota_version == existing.quota_version + 1,
-                    "bump quota_version with quota changes"
-                );
-            }
-            ensure!(!existing.purge, "purged tenant ID is reserved");
-            if access.purge {
-                ensure!(
-                    existing
-                        .delete_after
-                        .is_some_and(|at| at <= b.issued_at * 1000)
-                        && access.delete_after == existing.delete_after
-                        && !prev.tenant.retention_hold,
-                    "deletion grace or hold active"
-                );
-            } else if let Some(at) = access.delete_after {
-                ensure!(
-                    existing.delete_after == Some(at)
-                        || at
-                            >= (b.issued_at * 1000).saturating_add(
-                                b.platform.node_resources.deletion_grace.as_millis() as i64
-                            ),
-                    "deletion grace too short"
-                );
-            }
-            if existing.delete_after.is_none() && access.delete_after.is_none() {
-                let mut candidate = following.clone();
-                candidate.tenant.state = prev.tenant.state;
-                let revised = history::revise(prev, candidate, b.issued_at * 1000)?;
-                ensure!(
-                    following.tier_since == revised.tier_since
-                        && following.bindings == revised.bindings,
-                    "changed historical policy or binding"
-                );
-            } else {
-                ensure!(
-                    prev.tenant.policy == following.tenant.policy
-                        && prev.tenant.quotas == following.tenant.quotas
-                        && prev.tier_since == following.tier_since
-                        && prev.bindings == following.bindings
-                        && prev.tenant.storage_binding == following.tenant.storage_binding
-                        && prev.binding_version == following.binding_version,
-                    "do not change policy during deletion"
-                );
-            }
+            let fol = after.get(id).context("retain tombstones")?;
+            check_tenant_step(
+                *id,
+                prev,
+                fol,
+                &a.access[id],
+                &b.access[id],
+                issued_ms,
+                grace_ms,
+            )?;
         }
         Ok(())
     }
+}
+
+fn check_tenant_step(
+    id: TenantId,
+    prev: &Record,
+    fol: &Record,
+    ex: &Access,
+    ac: &Access,
+    issued_ms: i64,
+    grace_ms: i64,
+) -> Result<()> {
+    ensure!(prev.tenant.ha == fol.tenant.ha, "HA changed");
+    if prev == fol && ex == ac {
+        return Ok(());
+    }
+    ensure!(ac.auth_epoch == ex.auth_epoch + 1, "bad auth_epoch {id}");
+    let mono = ac.policy_version >= ex.policy_version && ac.quota_version >= ex.quota_version;
+    ensure!(mono, "policy regressed");
+    let pol = fol.tenant.policy != prev.tenant.policy
+        || fol.tenant.storage_binding != prev.tenant.storage_binding
+        || fol.binding_version != prev.binding_version;
+    let p_ok = !pol || ac.policy_version == ex.policy_version + 1;
+    let q_ok = fol.tenant.quotas == prev.tenant.quotas || ac.quota_version == ex.quota_version + 1;
+    ensure!(p_ok && q_ok && !ex.purge, "bad version bump");
+    if ac.purge {
+        let ok = ex.delete_after.is_some_and(|at| at <= issued_ms)
+            && ac.delete_after == ex.delete_after
+            && !prev.tenant.retention_hold;
+        ensure!(ok, "grace or hold active");
+    } else if let Some(at) = ac.delete_after {
+        let ok = ex.delete_after == Some(at) || at >= issued_ms.saturating_add(grace_ms);
+        ensure!(ok, "grace too short");
+    }
+    if ex.delete_after.is_none() && ac.delete_after.is_none() {
+        let rev = revise_record(prev, fol.clone(), issued_ms)?;
+        let ok = fol.tier_since == rev.tier_since && fol.bindings == rev.bindings;
+        ensure!(ok, "history changed");
+    } else {
+        let same = prev.tenant.policy == fol.tenant.policy
+            && prev.tenant.quotas == fol.tenant.quotas
+            && prev.tier_since == fol.tier_since
+            && prev.bindings == fol.bindings
+            && prev.tenant.storage_binding == fol.tenant.storage_binding
+            && prev.binding_version == fol.binding_version;
+        ensure!(same, "policy changed in delete");
+    }
+    Ok(())
 }
 
 pub(super) fn sign(path: &Path, previous: Option<&Path>, key: &Ed25519KeyPair) -> Result<Signed> {
@@ -618,109 +561,90 @@ pub(super) fn sign(path: &Path, previous: Option<&Path>, key: &Ed25519KeyPair) -
         .map(|p| Signed::load(p, key.public_key().as_ref()))
         .transpose()?;
     let mut raw = parse(&fs::read(path)?)?;
-    ensure!(
-        raw.is_object() && raw["cluster"].is_object() && raw["cluster"]["routing"].is_object(),
-        "invalid cluster deployment or routing section"
-    );
+    let shape =
+        raw.is_object() && raw["cluster"].is_object() && raw["cluster"]["routing"].is_object();
+    ensure!(shape, "invalid deployment");
     raw["api_version"] = json!(FORMAT);
-    raw.as_object_mut()
-        .context("invalid deployment")?
-        .remove("activation");
+    raw.as_object_mut().context("bad doc")?.remove("activation");
     if let Some(p) = &parent {
-        ensure!(p.completed, "unpublished parent configuration");
+        ensure!(p.completed, "unpublished parent");
     }
     let mut keys = BTreeMap::new();
     if raw["auth"]["mode"].as_str().unwrap_or("jwt") == "jwt" {
-        let mut paths = vec![
-            raw["auth"]["key_ref"]
-                .as_str()
-                .context("auth.key_ref requires an Ed25519 public key")?,
-        ];
-        for t in raw["tenants"].as_array().context("missing tenants")? {
-            if let Some(key) = t["authentication"]["public_key"].as_str() {
-                paths.push(key);
-            }
-        }
-        for key in paths {
-            if !keys.contains_key(key) {
-                let bytes = fs::read(key).with_context(|| format!("JWT verification key {key}"))?;
-                ensure!(
-                    bytes.len() == 32,
-                    "expected a raw 32 byte Ed25519 public key"
-                );
-                keys.insert(key.to_string(), STANDARD.encode(bytes));
+        let def = raw["auth"]["key_ref"]
+            .as_str()
+            .context("auth.key_ref required")?;
+        let ts = raw["tenants"].as_array().context("no tenants")?;
+        let extra = ts
+            .iter()
+            .filter_map(|t| t["authentication"]["public_key"].as_str());
+        for k in std::iter::once(def).chain(extra) {
+            if !keys.contains_key(k) {
+                let bytes = fs::read(k).with_context(|| format!("JWT key {k}"))?;
+                ensure!(bytes.len() == 32, "bad Ed25519 key");
+                keys.insert(k.to_string(), STANDARD.encode(bytes));
             }
         }
     }
-    let ids = raw["transport"]["clients"]
+    let clients = raw["transport"]["clients"]
         .as_array()
-        .context("missing client list")?
+        .context("no clients")?;
+    let gw_it = clients
         .iter()
-        .filter_map(|n| n.as_str())
-        .filter(|s| s.starts_with("insert-") || s.starts_with("select-"))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let cluster = &mut raw["cluster"];
-    if cluster.get("instance_hosts").is_none() {
+        .filter_map(Value::as_str)
+        .filter(|s| is_gateway(s));
+    let gw: Vec<_> = gw_it.map(str::to_owned).collect();
+    let c = &mut raw["cluster"];
+    if c.get("instance_hosts").is_none() {
         let host = super::publication::host_id()?;
-        cluster["instance_hosts"] =
-            json!(ids.iter().map(|n| (n, &host)).collect::<BTreeMap<_, _>>());
+        let hosts: BTreeMap<_, _> = gw.iter().map(|n| (n, &host)).collect();
+        c["instance_hosts"] = json!(hosts);
     }
     if let Some(p) = &parent
-        && cluster["routing"].get("previous").is_some()
+        && c["routing"].get("previous").is_some()
     {
-        cluster["routing"]["previous_ranges"] = json!(p.cfg.route()?.ring.ranges.len());
+        c["routing"]["previous_ranges"] = json!(p.cfg.route()?.ring.ranges.len());
     }
-    cluster["jwt_keys"] = json!(keys);
-    let generation = parent.as_ref().map_or(1, |p| p.cfg.generation + 1);
     let now = super::wall_ms() / 1000;
-    cluster["generation"] = json!(generation);
-    cluster["parent_digest"] = json!(
-        parent
-            .as_ref()
-            .map(|p| snapshot::name(&p.cfg.digest))
-            .unwrap_or_default()
-    );
-    cluster["issued_at"] = json!(now);
-    let cluster_obj = cluster.as_object_mut().context("invalid cluster")?;
-    let ttl = cluster_obj
+    c["jwt_keys"] = json!(keys);
+    c["generation"] = json!(parent.as_ref().map_or(1, |p| p.cfg.generation + 1));
+    let p_dig = parent
+        .as_ref()
+        .map(|p| snapshot::name(&p.cfg.digest))
+        .unwrap_or_default();
+    (c["parent_digest"], c["issued_at"]) = (json!(p_dig), json!(now));
+    let obj = c.as_object_mut().context("bad cluster")?;
+    let ttl = obj
         .remove("lease_seconds")
-        .map_or(Ok(86400), |x| x.as_i64().context("invalid lease"))?;
-    ensure!((1..=604800).contains(&ttl), "invalid lease_seconds");
-    cluster_obj.insert("valid_until".into(), json!(now + ttl));
+        .map_or(Ok(86400), |x| x.as_i64().context("bad lease"))?;
+    ensure!((1..=604800).contains(&ttl), "bad lease_seconds");
+    obj.insert("valid_until".into(), json!(now + ttl));
     for name in ["configuration_digest", "signature", "coverage_digest"] {
-        cluster_obj.remove(name);
+        obj.remove(name);
     }
-
-    for n in cluster["storage_nodes"]
-        .as_array_mut()
-        .context("missing storage nodes")?
-    {
-        let id = n["id"].as_str().context("missing storage id")?;
-        let old = parent
-            .as_ref()
-            .and_then(|s| s.cfg.named(id).ok())
-            .map(|n| n.volume_id.clone());
+    for n in c["storage_nodes"].as_array_mut().context("no storage")? {
+        let id = n["id"].as_str().context("no storage id")?;
         if n.get("volume_id").is_none() {
-            n["volume_id"] = json!(
-                old.unwrap_or_else(|| format!("{:032x}", u128::from_le_bytes(Id::new().bytes())))
-            );
+            let old_v = parent
+                .as_ref()
+                .and_then(|s| s.cfg.named(id).ok())
+                .map(|n| n.volume_id.clone());
+            let vol =
+                old_v.unwrap_or_else(|| format!("{:032x}", u128::from_le_bytes(Id::new().bytes())));
+            n["volume_id"] = json!(vol);
         }
     }
     if let Some(p) = &parent {
-        history::preserve(&mut raw, p)?;
+        preserve_history(&mut raw, p)?;
     }
     let hash = digest(&mut raw)?;
     raw["cluster"]["configuration_digest"] = json!(snapshot::name(&hash));
     raw["cluster"]["signature"] = json!(STANDARD.encode(key.sign(&hash).as_ref()));
-    let next = Signed::verify(
-        serde_yaml_ng::to_string(&raw)?.into_bytes(),
-        key.public_key().as_ref(),
-    )?;
-    if let Some(old) = parent {
-        old.successor(&next)?;
-    } else {
-        ensure!(next.cfg.generation == 1, "initial generation required");
+    let yaml = serde_yaml_ng::to_string(&raw)?.into_bytes();
+    let next = Signed::verify(yaml, key.public_key().as_ref())?;
+    match parent {
+        Some(old) => old.successor(&next)?,
+        None => ensure!(next.cfg.generation == 1, "genesis required"),
     }
     Ok(next)
 }
@@ -738,15 +662,15 @@ pub struct Catalog {
 }
 impl Catalog {
     pub fn local(cfg: &Deployment) -> Result<Self> {
+        let mut volumes = BTreeMap::new();
+        for n in &cfg.storage {
+            volumes.insert(n.number(), n.volume()?);
+        }
         Ok(Self {
             version: cfg.generation,
             records: cfg.records()?,
             route: cfg.route()?,
-            volumes: cfg
-                .storage
-                .iter()
-                .map(|n| Ok((n.number(), n.volume()?)))
-                .collect::<Result<_>>()?,
+            volumes,
         })
     }
     pub fn available(&self, id: TenantId) -> Option<&Record> {

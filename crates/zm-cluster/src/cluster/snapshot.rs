@@ -1,101 +1,115 @@
-//! v6 Content-Addressed Storage (CAS) Blob Pool + Lightweight Manifest checkpoints.
-//! Immutable `.zms` and `.idx` files are stored once in `root/blobs/<sha256>` and
-//! hardlinked zero-copy both on checkpoint publication and on crash recovery.
-//! Only lightweight manifests (`ZMSN06CS`) live in `root/snapshots/<sha256>`.
-mod members;
-use super::machine::tenant_path;
-use super::{
-    Orders,
-    config::{Deployment, Shard, VERSION},
-    machine::{Machine, State},
-    wire::{self, Digest, Image, Order},
-};
-use crate::{storage::replica::Shared, tenant::TenantId};
+//! v6 Content-Addressed Storage (CAS) Blob Pool + Lightweight Manifest checkpoints (Bug #5).
+use super::Orders;
+use super::config::{Deployment, Shard, VERSION, hex_len};
+use super::machine::{Machine, State, tenant_path};
+use super::wire::{self, Digest, Image, Order};
+use crate::query::WindowCache;
+use crate::storage::replica::{ImageCut, Shared, validate_scope};
+use crate::storage::{Pacer, object::Pool};
+use crate::tenant::TenantId;
 use anyhow::{Context, Result, ensure};
 use hashbrown::{HashMap, HashSet};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tempfile::{NamedTempFile, TempDir};
 
 pub const PIECE: usize = 1024 * 1024;
 const MAGIC_V6: &[u8; 8] = b"ZMSN06CS";
+type HashOut<'a> = BufWriter<ImageWriter<'a>>;
+type Pin<'a> = Option<&'a PinGuard>;
+type Published = (Digest, u64, bool);
 
 pub fn name(hash: &Digest) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
-
 pub fn hash(path: &Path) -> Result<Digest> {
-    let mut file = File::open(path)?;
-    let mut h = ShaContext::new(&SHA256);
-    let mut buf = vec![0; 256 << 10];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish().as_ref().try_into()?)
+    hash_paced(path, &mut Pacer::new(0))
 }
-
-fn hash_paced(path: &Path, pacer: &mut crate::storage::Pacer) -> Result<Digest> {
-    let mut file = File::open(path)?;
-    let mut h = ShaContext::new(&SHA256);
-    let mut buf = vec![0; 256 << 10];
+fn hash_paced(path: &Path, pacer: &mut Pacer) -> Result<Digest> {
+    let mut f = File::open(path)?;
+    let (mut h, mut buf) = (ShaContext::new(&SHA256), vec![0; 256 << 10]);
     loop {
-        let n = file.read(&mut buf)?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(h.finish().as_ref().try_into()?);
         }
         h.update(&buf[..n]);
         pacer.account_read(n)?;
     }
-    Ok(h.finish().as_ref().try_into()?)
+}
+fn verify_file(path: &Path, len: u64, digest: Digest, msg: &str) -> Result<()> {
+    let ok = path.try_exists()? && path.metadata()?.len() == len && hash(path)? == digest;
+    ensure!(ok, "{msg}");
+    Ok(())
+}
+fn write_u32_bytes(w: &mut impl Write, data: &[u8]) -> Result<()> {
+    w.write_all(&u32::try_from(data.len())?.to_le_bytes())?;
+    w.write_all(data)?;
+    Ok(())
 }
 
 struct ImageWriter<'a> {
     file: &'a mut NamedTempFile,
     sha: &'a mut ShaContext,
-    pacer: crate::storage::Pacer,
+    pacer: Pacer,
 }
 impl Write for ImageWriter<'_> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let n = self
-            .file
-            .write(&data[..data.len().min(self.pacer.chunk_size())])?;
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let max = data.len().min(self.pacer.chunk_size());
+        let n = self.file.write(&data[..max])?;
         self.sha.update(&data[..n]);
         self.pacer.account(self.file.as_file(), n)?;
         Ok(n)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
 }
-
+fn write_hashed(
+    dir: &Path,
+    rate: usize,
+    fill: impl FnOnce(&mut HashOut<'_>) -> Result<()>,
+) -> Result<(NamedTempFile, Digest)> {
+    let (mut file, mut sha) = (NamedTempFile::new_in(dir)?, ShaContext::new(&SHA256));
+    let iw = ImageWriter {
+        file: &mut file,
+        sha: &mut sha,
+        pacer: Pacer::new(rate),
+    };
+    let mut w = BufWriter::with_capacity(256 << 10, iw);
+    fill(&mut w)?;
+    w.flush()?;
+    drop(w);
+    Ok((file, sha.finish().as_ref().try_into()?))
+}
 pub fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
-
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("missing parent")?;
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
+    let mut dir = path.parent().context("missing parent")?;
+    if dir.as_os_str().is_empty() {
+        dir = Path::new(".");
+    }
     let mut f = NamedTempFile::new_in(dir)?;
     f.write_all(bytes)?;
     f.as_file().sync_all()?;
     f.persist(path)?;
     sync_dir(dir)
+}
+fn persist_unique(tmp: NamedTempFile, dst: &Path) -> Result<bool> {
+    match tmp.persist_noclobber(dst) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error.into()),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,8 +119,7 @@ struct BlobRef {
     digest: Digest,
     len: u64,
 }
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct Header {
     version: u32,
     layout: Digest,
@@ -118,47 +131,50 @@ struct Header {
     manifests: BTreeMap<TenantId, Vec<u8>>,
     blobs: Vec<BlobRef>,
 }
-
 fn allowed(f: &str) -> bool {
-    !f.is_empty()
-        && f.len() <= 160
-        && f.bytes()
-            .all(|v| v.is_ascii_alphanumeric() || b".-_".contains(&v))
-        && (matches!(f, "MANIFEST" | "series.log")
-            || f.ends_with(".zms")
-            || f.starts_with("latest-") && f.ends_with(".idx"))
+    let ok_ch = |v: u8| v.is_ascii_alphanumeric() || b".-_".contains(&v);
+    let ext = matches!(f, "MANIFEST" | "series.log")
+        || f.ends_with(".zms")
+        || (f.starts_with("latest-") && f.ends_with(".idx"));
+    !f.is_empty() && f.len() <= 160 && f.bytes().all(ok_ch) && ext
 }
 
+struct TenantCut(Arc<RwLock<Orders>>, u64, ImageCut);
 pub(super) struct Cut {
     work: Option<Arc<TempDir>>,
     header: Header,
     parts: BTreeMap<TenantId, TenantCut>,
 }
-
-struct TenantCut {
-    orders: Arc<parking_lot::RwLock<Orders>>,
-    dictionary_bytes: u64,
-    frozen: crate::storage::replica::ImageCut,
-}
-
+type BlobKey = (u64, u64, u64, i64, i64);
 #[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64, u64, i64, i64)> {
+fn file_identity(m: &fs::Metadata) -> Option<BlobKey> {
     use std::os::unix::fs::MetadataExt;
-    Some((
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    ))
+    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
-
 #[cfg(not(unix))]
-fn file_identity(_: &fs::Metadata) -> Option<(u64, u64, u64, i64, i64)> {
+fn file_identity(_: &fs::Metadata) -> Option<BlobKey> {
     None
 }
 
-type BlobKey = (u64, u64, u64, i64, i64);
+#[derive(Default)]
+struct InFlight(HashSet<Digest>, HashSet<Digest>);
+pub(super) struct PinGuard {
+    images: Arc<Images>,
+    id: u64,
+}
+impl PinGuard {
+    pub(crate) fn pin(&self, digest: Digest, manifest: bool) {
+        if let Some(s) = self.images.in_flight.lock().get_mut(&self.id) {
+            let set = if manifest { &mut s.0 } else { &mut s.1 };
+            set.insert(digest);
+        }
+    }
+}
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        self.images.in_flight.lock().remove(&self.id);
+    }
+}
 
 pub struct Images {
     pub dir: PathBuf,
@@ -166,33 +182,30 @@ pub struct Images {
     cache: PathBuf,
     cfg: Arc<Deployment>,
     shared: Shared,
-    windows: Arc<crate::query::WindowCache>,
-    /// Cache `(dev, ino, len, mtime, mtime_nsec) -> Digest` for immutable `.zms`/`.idx` blobs
-    /// so repeated checkpoints skip re-hashing and re-linking unchanged SSTables.
-    blob_hashes: parking_lot::Mutex<HashMap<BlobKey, Digest>>,
+    windows: Arc<WindowCache>,
+    blob_hashes: Mutex<HashMap<BlobKey, Digest>>,
+    next_pin: AtomicU64,
+    in_flight: Mutex<BTreeMap<u64, InFlight>>,
+    gc_gate: RwLock<()>,
 }
-
 impl Images {
     pub fn new(root: &Path, cfg: Arc<Deployment>, node: &str) -> Result<Arc<Self>> {
         let dir = root.join("snapshots");
         let blobs = root.join("blobs");
+        let cache = root.join("working");
         fs::create_dir_all(&dir)?;
         fs::create_dir_all(&blobs)?;
-        let cache = root.join("working");
-        // Only called after validating the durable node identity and taking
-        // the exclusive store lock. This directory contains no authority.
         if cache.exists() {
             fs::remove_dir_all(&cache)?;
         }
         fs::create_dir(&cache)?;
         sync_dir(root)?;
-        let windows_mib = (cfg.resources.block_cache_mib / 2).min(128);
-        let windows = Arc::new(crate::query::WindowCache::new(windows_mib << 20));
-        let shared = Shared::new(
-            cfg.resources.block_cache_mib,
-            crate::storage::object::Pool::scoped(&cfg.platform, &cfg.cluster_id, root, Some(node)),
-            windows.clone(),
-        );
+        let cap = (cfg.resources.block_cache_mib / 2).min(128) << 20;
+        let windows = Arc::new(WindowCache::new(cap));
+        let pool = Pool::scoped(&cfg.platform, &cfg.cluster_id, root, Some(node));
+        let shared = Shared::new(cfg.resources.block_cache_mib, pool, windows.clone());
+        let (blob_hashes, next_pin) = (Mutex::default(), AtomicU64::new(1));
+        let (in_flight, gc_gate) = (Mutex::default(), RwLock::new(()));
         Ok(Arc::new(Self {
             dir,
             blobs,
@@ -200,14 +213,52 @@ impl Images {
             cfg,
             shared,
             windows,
-            blob_hashes: parking_lot::Mutex::new(HashMap::new()),
+            blob_hashes,
+            next_pin,
+            in_flight,
+            gc_gate,
         }))
     }
-
+    #[cfg(test)]
+    pub(crate) fn valid_manifest_bytes(
+        shard: Shard,
+        index: u64,
+        blobs: Vec<(TenantId, String, Digest, u64)>,
+    ) -> Result<(Digest, Vec<u8>)> {
+        let mk = |(tenant, name, digest, len)| BlobRef {
+            tenant,
+            name,
+            digest,
+            len,
+        };
+        let h = Header {
+            version: VERSION,
+            layout: [1; 32],
+            shard,
+            index,
+            blobs: blobs.into_iter().map(mk).collect(),
+            ..Default::default()
+        };
+        let mut raw = MAGIC_V6.to_vec();
+        write_u32_bytes(&mut raw, &wire::encode(&h)?)?;
+        Ok((wire::sha256(&raw), raw))
+    }
+    #[cfg(test)]
+    pub(crate) fn new_for_test(root: &Path, cfg: Arc<Deployment>) -> Result<Arc<Self>> {
+        Self::new(root, cfg, "store-0")
+    }
+    pub(super) fn begin_pin(self: &Arc<Self>) -> PinGuard {
+        let id = self.next_pin.fetch_add(1, Relaxed);
+        self.in_flight.lock().insert(id, InFlight::default());
+        PinGuard {
+            images: self.clone(),
+            id,
+        }
+    }
     pub fn clear_cache(&self, id: TenantId) -> Result<()> {
         self.shared.clear(id)
     }
-    pub fn windows(&self) -> Arc<crate::query::WindowCache> {
+    pub fn windows(&self) -> Arc<WindowCache> {
         self.windows.clone()
     }
     pub fn shared_bytes(&self) -> usize {
@@ -216,249 +267,172 @@ impl Images {
     pub async fn drain_archives(&self) {
         self.shared.1.drain_workers().await;
     }
-    pub fn path(&self, digest: &Digest) -> PathBuf {
-        self.dir.join(name(digest))
+    pub fn path(&self, d: &Digest) -> PathBuf {
+        self.dir.join(name(d))
     }
-    fn blob_path(&self, digest: &Digest) -> PathBuf {
-        self.blobs.join(name(digest))
+    pub(crate) fn blob_path(&self, d: &Digest) -> PathBuf {
+        self.blobs.join(name(d))
     }
-
     pub fn empty(&self, shard: Shard) -> Result<Machine> {
-        // Lazy slot instantiation: zero TempDir / mkdir overhead for empty or unowned slots!
-        Machine::open(
-            shard,
-            self.cfg.clone(),
-            &self.shared,
-            self.cache.clone(),
-            None,
-            State::new(&self.cfg)?,
-            Default::default(),
-        )
+        let (cfg, cache) = (self.cfg.clone(), self.cache.clone());
+        let (state, all) = (State::new(&self.cfg)?, BTreeMap::new());
+        Machine::open(shard, cfg, &self.shared, cache, None, state, all)
     }
-
-    pub fn save(&self, machine: &mut Machine, index: u64) -> Result<Image> {
-        self.write_cut(self.freeze(machine, index)?, 0)
+    pub fn save(self: &Arc<Self>, m: &mut Machine, index: u64) -> Result<Image> {
+        Ok(self.save_pin(m, index)?.0)
     }
-
-    pub(super) fn freeze(&self, machine: &mut Machine, index: u64) -> Result<Cut> {
-        // Pin the window directory, archive manifest, admission and both
-        // dictionary lengths before allowing the next applied command.
-        let mut parts = BTreeMap::new();
-        let mut series = BTreeMap::new();
-        for (&id, live) in &mut machine.live {
-            let work = machine
+    pub(super) fn save_pin(self: &Arc<Self>, m: &mut Machine, i: u64) -> Result<(Image, PinGuard)> {
+        let pin = self.begin_pin();
+        Ok((self.write_cut(self.freeze(m, i)?, 0, Some(&pin))?, pin))
+    }
+    pub(super) fn freeze(&self, m: &mut Machine, index: u64) -> Result<Cut> {
+        let (mut parts, mut series) = (BTreeMap::new(), BTreeMap::new());
+        for (&id, live) in &mut m.live {
+            let wd = m
                 .work
                 .as_ref()
                 .context("live tenant missing work directory")?;
-            let dictionary_bytes = tenant_path(work.path(), id)
+            let dict = tenant_path(wd.path(), id)
                 .join("series.log")
                 .metadata()?
                 .len();
             series.insert(id, live.orders.read().len() as u64);
-            parts.insert(
-                id,
-                TenantCut {
-                    orders: live.orders.clone(),
-                    dictionary_bytes,
-                    frozen: live.db.image_cut(),
-                },
-            );
+            let tc = TenantCut(live.orders.clone(), dict, live.db.image_cut());
+            parts.insert(id, tc);
         }
         let header = Header {
             version: VERSION,
             layout: self.cfg.layout(),
-            shard: machine.shard,
+            shard: m.shard,
             index,
-            state: machine.encode_state()?,
+            state: m.encode_state()?,
             series,
-            manifests: BTreeMap::new(),
-            blobs: Vec::new(),
+            ..Default::default()
         };
         Ok(Cut {
-            header,
-            work: machine.work.clone(),
+            work: m.work.clone(),
             parts,
+            header,
         })
     }
-
-    /// Publish an immutable file (`.zms` / `latest-*.idx`) into `root/blobs/<sha256>`
-    /// using hardlinks for O(1) zero-copy incremental checkpoints.
-    fn publish_immutable_blob(
+    fn copy_prefix(&self, src: &Path, len: u64, rate: usize) -> Result<(NamedTempFile, Digest)> {
+        write_hashed(&self.blobs, rate, |w| {
+            let copied = io::copy(&mut File::open(src)?.take(len), w)?;
+            ensure!(copied == len, "checkpoint changed during publication");
+            Ok(())
+        })
+    }
+    fn pin_gate(&self, d: Digest, m: bool, pin: Pin<'_>) -> RwLockReadGuard<'_, ()> {
+        let g = self.gc_gate.read();
+        if let Some(p) = pin {
+            p.pin(d, m);
+        }
+        g
+    }
+    fn commit_blob(&self, t: NamedTempFile, d: Digest, n: u64, p: Pin<'_>) -> Result<Published> {
+        let _gc = self.pin_gate(d, false, p);
+        let dst = self.blob_path(&d);
+        if dst.try_exists()? {
+            return Ok((d, n, false));
+        }
+        t.as_file().sync_all()?;
+        Ok((d, n, persist_unique(t, &dst)?))
+    }
+    fn publish_blob(
         &self,
         src: &Path,
-        pacer: &mut crate::storage::Pacer,
-    ) -> Result<(Digest, u64, bool)> {
+        pfx: Option<u64>,
+        rate: usize,
+        pacer: &mut Pacer,
+        pin: Pin<'_>,
+    ) -> Result<Published> {
+        if let Some(len) = pfx {
+            let (tmp, digest) = self.copy_prefix(src, len, rate)?;
+            return self.commit_blob(tmp, digest, len, pin);
+        }
         let meta = src.metadata()?;
-        let len = meta.len();
-        let id_key = file_identity(&meta);
-        if let Some(key) = id_key
-            && let Some(&cached) = self.blob_hashes.lock().get(&key)
-            && self.blob_path(&cached).try_exists()?
-        {
-            return Ok((cached, len, false));
+        let (len, key) = (meta.len(), file_identity(&meta));
+        if let Some(cached) = key.and_then(|k| self.blob_hashes.lock().get(&k).copied()) {
+            let _gc = self.pin_gate(cached, false, pin);
+            if self.blob_path(&cached).try_exists()? {
+                return Ok((cached, len, false));
+            }
         }
         let digest = hash_paced(src, pacer)?;
-        if let Some(key) = id_key {
-            let mut cache = self.blob_hashes.lock();
-            if cache.len() > 65_536 {
-                cache.clear();
+        if let Some(k) = key {
+            let mut c = self.blob_hashes.lock();
+            if c.len() > 65_536 {
+                c.clear();
             }
-            cache.insert(key, digest);
+            c.insert(k, digest);
         }
+        let gc = self.pin_gate(digest, false, pin);
         let dst = self.blob_path(&digest);
         if dst.try_exists()? {
             return Ok((digest, len, false));
         }
-        // Prefer O(1) zero-copy hardlink on the same filesystem.
         match fs::hard_link(src, &dst) {
             Ok(()) => {
-                // Ensure the underlying file data is synced before referencing it.
-                File::open(&dst)
-                    .and_then(|f| f.sync_all())
-                    .with_context(|| format!("syncing CAS blob {}", dst.display()))?;
+                File::open(&dst)?.sync_all()?;
                 return Ok((digest, len, true));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok((digest, len, false));
-            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok((digest, len, false)),
             Err(_) => {}
         }
-        // Fallback: copy atomically into blob pool.
-        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
-        let mut sha = ShaContext::new(&SHA256);
-        let mut scratch = vec![0; 256 << 10];
-        {
-            let mut writer = BufWriter::with_capacity(
-                256 << 10,
-                ImageWriter {
-                    file: &mut tmp,
-                    sha: &mut sha,
-                    pacer: crate::storage::Pacer::new(0),
-                },
-            );
-            members::write(&mut writer, File::open(src)?, len, false, &mut scratch)?;
-            writer.flush()?;
-        }
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&dst) {
-            Ok(_) => Ok((digest, len, true)),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Ok((digest, len, false))
-            }
-            Err(e) => Err(e.error.into()),
-        }
+        drop(gc);
+        let (tmp, _) = self.copy_prefix(src, len, 0)?;
+        self.commit_blob(tmp, digest, len, pin)
     }
-
-    /// Publish an immutable `len`-byte prefix of growing `series.log` into `root/blobs/<sha256>`.
-    fn publish_prefix_blob(&self, src: &Path, len: u64, rate: usize) -> Result<(Digest, bool)> {
-        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
-        let mut sha = ShaContext::new(&SHA256);
-        let mut scratch = vec![0; 256 << 10];
-        {
-            let mut writer = BufWriter::with_capacity(
-                256 << 10,
-                ImageWriter {
-                    file: &mut tmp,
-                    sha: &mut sha,
-                    pacer: crate::storage::Pacer::new(rate),
-                },
-            );
-            members::write(&mut writer, File::open(src)?, len, false, &mut scratch)?;
-            writer.flush()?;
-        }
-        let digest: Digest = sha.finish().as_ref().try_into()?;
-        let dst = self.blob_path(&digest);
-        if dst.try_exists()? {
-            return Ok((digest, false));
-        }
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&dst) {
-            Ok(_) => Ok((digest, true)),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok((digest, false)),
-            Err(e) => Err(e.error.into()),
-        }
-    }
-
-    pub(super) fn write_cut(&self, mut cut: Cut, rate: usize) -> Result<Image> {
+    pub(super) fn write_cut(&self, mut cut: Cut, rate: usize, pin: Pin<'_>) -> Result<Image> {
         let mut h = cut.header;
         #[cfg(feature = "fault-injection")]
-        super::pause_before(
-            self.dir.parent().unwrap_or(Path::new(".")),
-            &format!("DATA_IMAGE_{}", h.shard),
-            h.index,
-        )?;
-        let mut pacer = crate::storage::Pacer::new(rate);
-        let mut blobs_added = false;
+        {
+            let root = self.dir.parent().unwrap_or(Path::new("."));
+            super::pause_before(root, &format!("DATA_IMAGE_{}", h.shard), h.index)?;
+        }
+        let (mut pacer, mut added_any) = (Pacer::new(rate), false);
         if let Some(work) = &cut.work {
-            let source = work.path();
-            for (&id, part) in &mut cut.parts {
-                let dir = tenant_path(source, id);
-                let (manifest, files) = part.frozen.files(rate)?;
-                h.manifests.insert(id, manifest);
-                for file in files {
-                    ensure!(allowed(&file), "unexpected checkpoint filename");
-                    let src = dir.join(&file);
-                    if file == "series.log" {
-                        let len = part.dictionary_bytes;
-                        let (digest, added) = self.publish_prefix_blob(&src, len, rate)?;
-                        blobs_added |= added;
-                        h.blobs.push(BlobRef {
-                            tenant: id,
-                            name: file,
-                            digest,
-                            len,
-                        });
-                    } else {
-                        let (digest, len, added) = self.publish_immutable_blob(&src, &mut pacer)?;
-                        blobs_added |= added;
-                        h.blobs.push(BlobRef {
-                            tenant: id,
-                            name: file,
-                            digest,
-                            len,
-                        });
-                    }
+            for (&tenant, part) in &mut cut.parts {
+                let dir = tenant_path(work.path(), tenant);
+                let (manifest, files) = part.2.files(rate)?;
+                h.manifests.insert(tenant, manifest);
+                for name in files {
+                    ensure!(allowed(&name), "unexpected checkpoint filename");
+                    let pfx = (name == "series.log").then_some(part.1);
+                    let p = dir.join(&name);
+                    let (digest, len, added) = self.publish_blob(&p, pfx, rate, &mut pacer, pin)?;
+                    added_any |= added;
+                    h.blobs.push(BlobRef {
+                        tenant,
+                        name,
+                        digest,
+                        len,
+                    });
                 }
             }
         }
-        if blobs_added {
+        if added_any {
             sync_dir(&self.blobs)?;
         }
-
         let body = wire::encode(&h)?;
-        let mut f = NamedTempFile::new_in(&self.dir)?;
-        let mut sha = ShaContext::new(&SHA256);
-        {
-            let mut writer = BufWriter::with_capacity(
-                256 * 1024,
-                ImageWriter {
-                    file: &mut f,
-                    sha: &mut sha,
-                    pacer: crate::storage::Pacer::new(rate),
-                },
-            );
-            writer.write_all(MAGIC_V6)?;
-            writer.write_all(&u32::try_from(body.len())?.to_le_bytes())?;
-            writer.write_all(&body)?;
-            for (&tenant, &count) in &h.series {
+        let (f, hash) = write_hashed(&self.dir, rate, |w| {
+            w.write_all(MAGIC_V6)?;
+            write_u32_bytes(w, &body)?;
+            for (&t, &count) in &h.series {
                 for start in (0..count as usize).step_by(8192) {
                     let end = (start + 8192).min(count as usize);
-                    let orders = cut.parts[&tenant].orders.read().block(start..end);
-                    let b = lz4_flex::block::compress(&wire::encode(&orders)?);
-                    writer.write_all(&u32::try_from(b.len())?.to_le_bytes())?;
-                    writer.write_all(&b)?;
+                    let ord = cut.parts[&t].0.read().block(start..end);
+                    let enc = lz4_flex::block::compress(&wire::encode(&ord)?);
+                    write_u32_bytes(w, &enc)?;
                 }
             }
-            writer.flush()?;
-        }
+            Ok(())
+        })?;
         f.as_file().sync_all()?;
         let size = f.as_file().metadata()?.len();
-        let hash: Digest = sha.finish().as_ref().try_into()?;
-        match f.persist_noclobber(self.path(&hash)) {
-            Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.error.into()),
-        }
+        let gc = self.pin_gate(hash, true, pin);
+        persist_unique(f, &self.path(&hash))?;
+        drop(gc);
         sync_dir(&self.dir)?;
         Ok(Image {
             hash,
@@ -467,173 +441,109 @@ impl Images {
             shard: h.shard,
         })
     }
-
-    /// Verify both the lightweight manifest and all referenced CAS blobs on disk.
-    pub fn verify(&self, img: &Image) -> Result<()> {
+    fn read_verified_header(&self, img: &Image) -> Result<(BufReader<File>, Header)> {
         let path = self.path(&img.hash);
-        ensure!(
-            path.try_exists()? && path.metadata()?.len() == img.size && hash(&path)? == img.hash,
-            "snapshot digest mismatch"
-        );
-        let head = read_header(&path)?;
-        ensure!(
-            head.version == VERSION
-                && head.layout == self.cfg.layout()
-                && head.shard == img.shard
-                && head.index == img.index,
-            "snapshot identity mismatch"
-        );
+        verify_file(&path, img.size, img.hash, "snapshot digest mismatch")?;
+        let mut input = BufReader::with_capacity(256 << 10, File::open(&path)?);
+        let head = read_header_from(&mut input)?;
+        let ok = head.version == VERSION
+            && head.layout == self.cfg.layout()
+            && head.shard == img.shard
+            && head.index == img.index;
+        ensure!(ok, "snapshot identity mismatch");
+        Ok((input, head))
+    }
+    pub fn verify(&self, img: &Image) -> Result<()> {
+        let (_, head) = self.read_verified_header(img)?;
         for b in &head.blobs {
-            let bp = self.blob_path(&b.digest);
-            ensure!(
-                bp.try_exists()? && bp.metadata()?.len() == b.len && hash(&bp)? == b.digest,
-                "snapshot blob digest mismatch"
-            );
+            let p = self.blob_path(&b.digest);
+            verify_file(&p, b.len, b.digest, "snapshot blob mismatch")?;
         }
         Ok(())
     }
-
     pub fn load(&self, img: &Image) -> Result<Machine> {
-        let path = self.path(&img.hash);
-        ensure!(
-            path.metadata()?.len() == img.size && hash(&path)? == img.hash,
-            "snapshot digest mismatch"
-        );
-        let mut input = BufReader::with_capacity(256 * 1024, File::open(path)?);
-        let mut magic = [0; 8];
-        input.read_exact(&mut magic)?;
-        ensure!(&magic == MAGIC_V6, "unknown snapshot format");
-        let mut bytes = vec![];
-        read_bytes(&mut input, &mut bytes, 256 << 20)?;
-        let head: Header = wire::decode(&bytes)?;
-        ensure!(
-            head.version == VERSION
-                && head.layout == self.cfg.layout()
-                && head.shard == img.shard
-                && head.index == img.index,
-            "snapshot identity mismatch"
-        );
+        let (mut input, head) = self.read_verified_header(img)?;
         let state: State = wire::decode(&head.state)?;
-        let work = (!head.series.is_empty())
-            .then(|| TempDir::new_in(&self.cache))
-            .transpose()?;
-        let mut all = BTreeMap::new();
-        let mut decoded = vec![];
+        let has = !head.series.is_empty();
+        let work = has.then(|| TempDir::new_in(&self.cache)).transpose()?;
+        let (mut all, mut bytes, mut dec) = (BTreeMap::new(), vec![], vec![]);
+        let max_s = self.cfg.policy.max_series_per_shard as u64;
         for (&id, &series) in &head.series {
-            ensure!(
-                state.tenants.contains_key(&id)
-                    && series <= self.cfg.policy.max_series_per_shard as u64,
-                "unknown tenant or oversized dictionary"
-            );
-            let work_dir = work.as_ref().context("missing snapshot work directory")?;
-            fs::create_dir_all(tenant_path(work_dir.path(), id))?;
+            let ok = state.tenants.contains_key(&id) && series <= max_s;
+            ensure!(ok, "invalid dictionary");
+            let wd = work.as_ref().context("missing snapshot work directory")?;
+            fs::create_dir_all(tenant_path(wd.path(), id))?;
             let mut orders = Orders::with_capacity((series as usize).min(1 << 20));
             while orders.len() < series as usize {
                 read_bytes(&mut input, &mut bytes, 1 << 20)?;
-                decoded.resize(1 << 20, 0);
-                let n = lz4_flex::block::decompress_into(&bytes, &mut decoded)?;
-                let block: Vec<Order> = wire::decode(&decoded[..n])?;
-                ensure!(
-                    !block.is_empty()
-                        && block.len() <= 8192
-                        && orders.len() + block.len() <= series as usize,
-                    "invalid ordering block"
-                );
-                for order in block {
-                    orders.push(order);
-                }
+                dec.resize(1 << 20, 0);
+                let n = lz4_flex::block::decompress_into(&bytes, &mut dec)?;
+                let blk: Vec<Order> = wire::decode(&dec[..n])?;
+                let ok = !blk.is_empty()
+                    && blk.len() <= 8192
+                    && orders.len() + blk.len() <= series as usize;
+                ensure!(ok, "invalid ordering block");
+                blk.into_iter().for_each(|o| orders.push(o));
             }
             all.insert(id, orders);
         }
         ensure!(input.read(&mut [0])? == 0, "trailing checkpoint data");
-
-        if let Some(work_dir) = &work {
-            for (&id, manifest_bytes) in &head.manifests {
-                ensure!(all.contains_key(&id), "invalid snapshot manifest");
-                let mut dst = File::create_new(tenant_path(work_dir.path(), id).join("MANIFEST"))?;
-                dst.write_all(manifest_bytes)?;
-            }
-            for b in head.blobs {
-                ensure!(
-                    allowed(&b.name) && all.contains_key(&b.tenant),
-                    "invalid snapshot member"
-                );
-                let bp = self.blob_path(&b.digest);
-                ensure!(
-                    bp.metadata()?.len() == b.len && hash(&bp)? == b.digest,
-                    "snapshot blob digest mismatch"
-                );
-                let dst = tenant_path(work_dir.path(), b.tenant).join(&b.name);
-                if b.name == "series.log" {
-                    // `series.log` is mutated by subsequent live dictionary appends: never hardlink.
-                    fs::copy(&bp, &dst)?;
-                } else {
-                    // Immutable `.zms` and `.idx` files recover in O(1) via hardlink!
-                    if fs::hard_link(&bp, &dst).is_err() {
-                        fs::copy(&bp, &dst)?;
-                    }
-                }
-            }
-            for &id in all.keys() {
-                let dir = tenant_path(work_dir.path(), id);
-                ensure!(
-                    dir.join("MANIFEST").is_file() && dir.join("series.log").is_file(),
-                    "missing tenant manifest or dictionary"
-                );
-                let mut target = state.tenants[&id].record.engine(
-                    &self.cfg.engine(),
-                    img.shard,
-                    self.cfg.shard_count,
-                );
-                self.shared
-                    .1
-                    .attach(&mut target, &state.tenants[&id].record)?;
-                crate::storage::replica::validate_scope(&dir, &target)?;
+        let (cfg, cache) = (self.cfg.clone(), self.cache.clone());
+        let Some(wd) = &work else {
+            return Machine::open(img.shard, cfg, &self.shared, cache, None, state, all);
+        };
+        for (&id, mbytes) in &head.manifests {
+            ensure!(all.contains_key(&id), "invalid snapshot manifest");
+            let mp = tenant_path(wd.path(), id).join("MANIFEST");
+            File::create_new(mp)?.write_all(mbytes)?;
+        }
+        for b in head.blobs {
+            let ok = allowed(&b.name) && all.contains_key(&b.tenant);
+            ensure!(ok, "invalid snapshot member");
+            let bp = self.blob_path(&b.digest);
+            verify_file(&bp, b.len, b.digest, "snapshot blob mismatch")?;
+            let dst = tenant_path(wd.path(), b.tenant).join(&b.name);
+            if b.name == "series.log" || fs::hard_link(&bp, &dst).is_err() {
+                fs::copy(&bp, &dst)?;
             }
         }
-        Machine::open(
-            img.shard,
-            self.cfg.clone(),
-            &self.shared,
-            self.cache.clone(),
-            work,
-            state,
-            all,
-        )
+        for &id in all.keys() {
+            let dir = tenant_path(wd.path(), id);
+            let ok = dir.join("MANIFEST").is_file() && dir.join("series.log").is_file();
+            ensure!(ok, "missing tenant manifest");
+            let rec = &state.tenants[&id].record;
+            let mut tgt = rec.engine(&self.cfg.engine(), img.shard, self.cfg.shard_count);
+            self.shared.1.attach(&mut tgt, rec)?;
+            validate_scope(&dir, &tgt)?;
+        }
+        Machine::open(img.shard, cfg, &self.shared, cache, work, state, all)
     }
-
-    /// Only called while no cut is being published. Every committed WAL
-    /// reference is protected until its replacement is durable.
-    pub fn reclaim(&self, protected: Vec<Digest>) -> Result<()> {
-        let (removed, bytes, blobs_removed, blob_bytes) =
-            reclaim_dirs(&self.dir, &self.blobs, &protected)?;
-        if blobs_removed != 0 {
+    pub fn reclaim(&self, mut protected: Vec<Digest>) -> Result<()> {
+        let _gc = self.gc_gate.write();
+        let mut pinned = HashSet::new();
+        for p in self.in_flight.lock().values() {
+            protected.extend(p.0.iter().copied());
+            pinned.extend(p.1.iter().map(name));
+        }
+        let (rm, bytes, brm, bbytes) =
+            reclaim_dirs_pin(&self.dir, &self.blobs, &protected, &pinned)?;
+        if brm != 0 {
             self.blob_hashes.lock().clear();
         }
-        if removed != 0 || blobs_removed != 0 {
+        if rm != 0 || brm != 0 {
             tracing::debug!(
-                removed,
+                removed = rm,
                 bytes,
-                blobs_removed,
-                blob_bytes,
+                blobs_removed = brm,
+                blob_bytes = bbytes,
                 "reclaimed expired v6 CAS snapshots"
             );
         }
         Ok(())
     }
-
-    /// Account for all immutable headers before acknowledging deletion.
     pub(super) fn retained(&self, tenant: TenantId) -> Result<bool> {
-        for item in fs::read_dir(&self.dir)? {
-            let file = item?;
-            let name = file.file_name();
-            let name = name.to_string_lossy();
-            let base = name.strip_suffix(".partial").unwrap_or(&name);
-            if base.len() != 64 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let h = read_header(&file.path())?;
-            if h.series.contains_key(&tenant) {
+        for (path, _, _) in hex_files(&self.dir, true)? {
+            if read_header(&path)?.series.contains_key(&tenant) {
                 return Ok(true);
             }
         }
@@ -641,101 +551,84 @@ impl Images {
     }
 }
 
-fn reclaim_dirs(
-    dir: &Path,
-    blobs: &Path,
-    protected: &[Digest],
-) -> Result<(usize, u64, usize, u64)> {
-    let keep = protected.iter().map(name).collect::<HashSet<_>>();
-    let mut removed = 0;
-    let mut bytes = 0_u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        let base = file.strip_suffix(".partial").unwrap_or(file);
-        if base.len() != 64 || !base.bytes().all(|v| v.is_ascii_hexdigit()) || keep.contains(base) {
-            continue;
+fn hex_files(dir: &Path, partial: bool) -> Result<Vec<(PathBuf, String, u64)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let n = e.file_name();
+        let Some(s) = n.to_str() else { continue };
+        let base = s.strip_suffix(".partial").filter(|_| partial).unwrap_or(s);
+        if hex_len(base, 64) {
+            out.push((e.path(), base.to_owned(), e.metadata()?.len()));
         }
-        let metadata = entry.metadata()?;
-        fs::remove_file(entry.path())?;
-        removed += 1;
-        bytes += metadata.len();
+    }
+    Ok(out)
+}
+type ReclaimStats = (usize, u64, usize, u64);
+#[cfg(test)]
+fn reclaim_dirs(dir: &Path, blobs: &Path, prot: &[Digest]) -> Result<ReclaimStats> {
+    reclaim_dirs_pin(dir, blobs, prot, &HashSet::new())
+}
+fn sweep_dir(dir: &Path, partial: bool, keep: &HashSet<String>) -> Result<(usize, u64)> {
+    let (mut removed, mut bytes) = (0, 0u64);
+    for (path, base, len) in hex_files(dir, partial)? {
+        if !keep.contains(&base) {
+            fs::remove_file(path)?;
+            bytes += len;
+            removed += 1;
+        }
     }
     if removed != 0 {
         sync_dir(dir)?;
     }
-
-    // Sweep unreferenced CAS blobs across all surviving manifests.
-    // Never skip an unreadable protected manifest, or live blobs could be deleted.
-    let mut live_blobs = HashSet::<String>::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        if file.len() != 64 || !file.bytes().all(|v| v.is_ascii_hexdigit()) {
-            continue;
-        }
-        let h = read_header(&entry.path())
-            .with_context(|| format!("reading surviving snapshot manifest {file}"))?;
-        for b in h.blobs {
-            live_blobs.insert(name(&b.digest));
-        }
+    Ok((removed, bytes))
+}
+fn reclaim_dirs_pin(
+    d: &Path,
+    b: &Path,
+    p: &[Digest],
+    pins: &HashSet<String>,
+) -> Result<ReclaimStats> {
+    let keep: HashSet<String> = p.iter().map(name).collect();
+    let (removed, bytes) = sweep_dir(d, true, &keep)?;
+    let mut live_blobs = pins.clone();
+    for (path, file, _) in hex_files(d, false)? {
+        let h = read_header(&path).with_context(|| format!("reading surviving manifest {file}"))?;
+        live_blobs.extend(h.blobs.into_iter().map(|b| name(&b.digest)));
     }
-    let mut blobs_removed = 0;
-    let mut blob_bytes = 0_u64;
-    for entry in fs::read_dir(blobs)? {
-        let entry = entry?;
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        if file.len() != 64
-            || !file.bytes().all(|v| v.is_ascii_hexdigit())
-            || live_blobs.contains(file)
-        {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        fs::remove_file(entry.path())?;
-        blobs_removed += 1;
-        blob_bytes += metadata.len();
-    }
-    if blobs_removed != 0 {
-        sync_dir(blobs)?;
-    }
+    let (blobs_removed, blob_bytes) = sweep_dir(b, false, &live_blobs)?;
     Ok((removed, bytes, blobs_removed, blob_bytes))
 }
-
 fn read_header(path: &Path) -> Result<Header> {
-    let mut input = BufReader::new(File::open(path)?);
+    read_header_from(&mut BufReader::new(File::open(path)?))
+}
+fn read_header_from(input: &mut impl Read) -> Result<Header> {
     let mut magic = [0u8; 8];
     input.read_exact(&mut magic)?;
     ensure!(&magic == MAGIC_V6, "unknown snapshot format");
     let mut bytes = vec![];
-    read_bytes(&mut input, &mut bytes, 256 << 20)?;
+    read_bytes(input, &mut bytes, 256 << 20)?;
     wire::decode(&bytes)
 }
-
 fn read_bytes(input: &mut impl Read, buf: &mut Vec<u8>, max: usize) -> Result<()> {
     let mut raw = [0; 4];
     input.read_exact(&mut raw)?;
     let n = u32::from_le_bytes(raw) as usize;
     ensure!(n <= max, "oversized snapshot block");
-    // Stream through `take` so a corrupt length prefix in a short file cannot
-    // trigger an upfront multi-hundred-MiB allocation before hitting EOF.
     buf.clear();
     buf.reserve(n.min(1 << 20));
-    let read = input.take(n as u64).read_to_end(buf)?;
-    ensure!(read == n, "truncated snapshot block");
+    let got = input.take(n as u64).read_to_end(buf)?;
+    ensure!(got == n, "truncated snapshot block");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
 
     #[test]
     fn read_bytes_rejects_huge_truncated_prefix_without_oom() {
-        // 8-byte buffer claiming a 200 MiB block must fail cleanly with truncation error.
         let mut raw = Vec::new();
         raw.extend_from_slice(&(200u32 << 20).to_le_bytes());
         raw.extend_from_slice(b"tiny");
@@ -748,12 +641,10 @@ mod tests {
     #[test]
     fn reclaim_aborts_instead_of_deleting_blobs_when_surviving_manifest_is_corrupt() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let dir = tmp.path().join("snapshots");
-        let blobs = tmp.path().join("blobs");
+        let (dir, blobs) = (tmp.path().join("snapshots"), tmp.path().join("blobs"));
         fs::create_dir_all(&dir)?;
         fs::create_dir_all(&blobs)?;
 
-        // Write one protected manifest that is corrupted/unreadable, and one live CAS blob.
         let manifest_digest = [0xABu8; 32];
         let blob_digest = [0xCDu8; 32];
         let stale_blob = [0xEFu8; 32];
@@ -763,13 +654,10 @@ mod tests {
         fs::write(&blob_path, b"live-blob-bytes")?;
         fs::write(&stale_path, b"stale-blob-bytes")?;
 
-        // Reclaim MUST return Err and leave all blobs intact when a protected manifest is unreadable.
         assert!(reclaim_dirs(&dir, &blobs, &[manifest_digest]).is_err());
         assert!(blob_path.exists());
         assert!(stale_path.exists());
 
-        // Now write a valid protected manifest referencing only `blob_digest` and verify reclaim
-        // keeps `blob_digest` while removing `stale_blob`.
         let valid_header = Header {
             version: VERSION,
             layout: [1u8; 32],
@@ -799,5 +687,40 @@ mod tests {
         assert!(blob_path.exists());
         assert!(!stale_path.exists());
         Ok(())
+    }
+
+    #[test]
+    fn aligned_members_exclude_growing_suffix_and_hash_the_exact_transfer_stream() {
+        const BLOCK: usize = 4096;
+        let mut image = NamedTempFile::new().unwrap();
+        let mut dictionary = NamedTempFile::new().unwrap();
+        let bytes: Vec<u8> = (0..BLOCK * 8 + 13).map(|i| (i % 251) as u8).collect();
+        dictionary.write_all(&bytes).unwrap();
+        let sizes = [0, 1, BLOCK - 1, BLOCK, BLOCK + 7, BLOCK * 5 + 23];
+        let mut digest = ShaContext::new(&SHA256);
+        {
+            let mut out = BufWriter::new(ImageWriter {
+                file: &mut image,
+                sha: &mut digest,
+                pacer: crate::storage::Pacer::new(0),
+            });
+            out.write_all(b"header").unwrap();
+            for n in sizes {
+                let copied =
+                    std::io::copy(&mut dictionary.reopen().unwrap().take(n as u64), &mut out)
+                        .unwrap();
+                assert_eq!(copied, n as u64);
+            }
+            out.flush().unwrap();
+        }
+        dictionary.write_all(b"new records").unwrap();
+        assert_eq!(digest.finish().as_ref(), hash(image.path()).unwrap());
+        let mut input = BufReader::new(image.reopen().unwrap());
+        input.seek(SeekFrom::Start(6)).unwrap();
+        for n in sizes {
+            let mut out = Vec::new();
+            input.by_ref().take(n as u64).read_to_end(&mut out).unwrap();
+            assert_eq!(out, &bytes[..n]);
+        }
     }
 }

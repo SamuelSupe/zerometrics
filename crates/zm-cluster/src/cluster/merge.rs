@@ -1,16 +1,179 @@
-//! Replica identity is the full binary label set. Resolve timestamp
-//! collisions before constructing a Prometheus iterator or folding a window.
-mod collectors;
-mod fold;
-use super::wire::{Order, Row, Scan, ScanResult, Source};
-use crate::{
-    model::Point,
-    storage::{Columns, Contribution, SelectionLimit},
-};
+//! Distributed replica merge with HA projection, whole/partial window fold verification,
+//! `result.derived` accounting (Bug #10), and `hashbrown` + Rayon raw merge (Cliff #6).
+use super::config::Shard;
+use super::wire::{Digest, Fold, Order, Row, Scan, ScanResult, Source};
+use crate::model::Point;
+use crate::storage::{Columns, Contribution, SelectionLimit};
+use crate::tenant::Ha;
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use hashbrown::{HashMap, hash_map::Entry as HEntry};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry as BEntry};
 
 pub use crate::history::{history, points};
+
+fn pt([ts, bits]: [u64; 2]) -> Point {
+    Point {
+        ts: ts as i64,
+        bits,
+        detail: Box::default(),
+    }
+}
+fn unpack_into(s: &Source, scratch: &mut Vec<[u64; 2]>, out: &mut Vec<Point>) -> Result<()> {
+    Columns::unpack(&s.packed, s.count as usize, scratch, |p| {
+        out.extend(p.iter().copied().map(pt));
+    })
+}
+fn sat_sum(it: impl Iterator<Item = u64>) -> u64 {
+    it.fold(0u64, u64::saturating_add)
+}
+
+fn project_ha(
+    inputs: HashMap<Vec<u8>, Vec<Source>>,
+    ha: &Ha,
+    check: &impl Fn() -> Result<()>,
+) -> Result<HashMap<Vec<u8>, Vec<Source>>> {
+    struct Logical(Order, i64, Vec<Point>, Vec<(String, Vec<Point>)>);
+    let mut groups = HashMap::<Vec<u8>, Logical>::new();
+    let mut scratch = vec![];
+    for (key, sources) in inputs {
+        check()?;
+        let f = sources.first().context("empty replica set")?;
+        let lkey = ha.logical(&key).into_owned();
+        let g = groups
+            .entry(lkey)
+            .or_insert_with(|| Logical(f.order, f.floor, vec![], vec![]));
+        let (mut data, mut prefixes) = (vec![], vec![]);
+        for mut s in sources {
+            (g.0, g.1) = (g.0.min(s.order), g.1.max(s.floor));
+            if let Some(p) = s.prefix.take() {
+                prefixes.push(p);
+            }
+            if s.count != 0 {
+                unpack_into(&s, &mut scratch, &mut data)?;
+            } else {
+                data.extend(s.points);
+            }
+        }
+        let (data, pfx) = history(data, prefixes)?;
+        if let Some(p) = pfx {
+            g.2.push(p);
+        }
+        g.3.push((ha.source(&key).unwrap_or("").to_owned(), data));
+    }
+    groups
+        .into_iter()
+        .map(|(key, g)| {
+            check()?;
+            let (points, prefix) = history(ha.resolve(g.3), g.2)?;
+            let src = Source {
+                order: g.0,
+                floor: g.1,
+                points,
+                prefix,
+                key: vec![],
+                packed: vec![],
+                count: 0,
+            };
+            Ok((key, vec![src]))
+        })
+        .collect()
+}
+
+fn combine_fold(
+    plan: &[u8],
+    parts: Vec<ScanResult>,
+    bytes: usize,
+    series: usize,
+    check: impl Fn() -> Result<()>,
+) -> Result<ScanResult> {
+    let partial = parts.iter().any(|p| !p.proofs.is_empty());
+    let mut res = ScanResult::default();
+    let mut digs = BTreeMap::<Shard, Digest>::new();
+    let mut costs = BTreeMap::<Shard, (u64, u64)>::new();
+    let (mut evals, mut all) = (BTreeSet::new(), BTreeSet::new());
+    let (mut partials, mut total_rows) = (vec![], 0u64);
+    for mut part in parts {
+        check()?;
+        let Some(vote) = part.fold.take() else {
+            res.fallback = true;
+            continue;
+        };
+        let wc = &part.window_costs;
+        let msum = wc.iter().try_fold(0u64, |a, c| a.checked_add(c.1));
+        let bsum = wc.iter().try_fold(0u64, |a, c| a.checked_add(c.2));
+        let ok = part.rows.is_empty()
+            && (partial || part.proofs.is_empty())
+            && wc
+                .iter()
+                .map(|c| c.0)
+                .eq(part.coverage.iter().map(|t| t.shard))
+            && msum == Some(part.matched)
+            && bsum.is_some_and(|s| part.charge >= s)
+            && vote.rows <= part.matched;
+        ensure!(ok, "invalid folded-window accounting");
+        res.fallback |= part.fallback;
+        res.coverage.append(&mut part.coverage);
+        if partial {
+            let is_eval = !vote.data.is_empty();
+            let (mut ps, mut pr) = (BTreeSet::new(), BTreeSet::new());
+            for &(s, m, b) in &part.window_costs {
+                let clash = *costs.entry(s).or_insert((m, b)) != (m, b);
+                res.fallback |= !ps.insert(s) || clash || (is_eval && !evals.insert(s));
+                all.insert(s);
+            }
+            for (s, d) in part.proofs {
+                res.fallback |= !pr.insert(s) || *digs.entry(s).or_insert(d) != d;
+            }
+            res.fallback |= pr != ps;
+            if is_eval {
+                total_rows = total_rows.saturating_add(vote.rows);
+                partials.push(vote.data);
+            }
+        } else {
+            res.charge = res.charge.max(part.charge);
+            res.matched = res.matched.max(part.matched);
+            if let Some(prior) = &mut res.fold {
+                res.fallback |= prior.digest != vote.digest
+                    || prior.rows != vote.rows
+                    || res.window_costs != part.window_costs;
+                if prior.data.is_empty() {
+                    prior.data = vote.data;
+                } else if !vote.data.is_empty() && prior.data != vote.data {
+                    res.fallback = true;
+                }
+            } else {
+                (res.window_costs, res.fold) = (part.window_costs, Some(vote));
+            }
+        }
+    }
+    if partial {
+        res.fallback |= evals != all || all.is_empty();
+        res.matched = sat_sum(costs.values().map(|c| c.0));
+        res.charge = sat_sum(costs.values().map(|c| c.1));
+    } else if res.fold.as_ref().is_none_or(|f| f.data.is_empty()) {
+        res.fallback = true;
+    }
+    ensure!(res.charge <= bytes as u64, SelectionLimit::Memory);
+    ensure!(res.matched <= series as u64, SelectionLimit::Series(series));
+    if partial && !res.fallback {
+        let ok = crate::query::check_window_sample_budget(plan, res.matched, res.charge).is_ok();
+        if !ok {
+            res.fallback = true;
+        } else if let Ok(data) = crate::query::combine_partial(plan, &partials, bytes, &check) {
+            res.fold = Some(Box::new(Fold {
+                digest: [0; 32],
+                rows: total_rows,
+                data,
+            }));
+        } else {
+            check()?;
+            res.fallback = true;
+        }
+    }
+    check()?;
+    Ok(res)
+}
 
 fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
     let order = inputs
@@ -18,15 +181,15 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
         .map(|s| s.order)
         .min()
         .context("empty source set")?;
-    let identical = inputs.iter().skip(1).all(|other| {
-        let a = &inputs[0];
-        a.count == other.count
-            && a.floor == other.floor
-            && a.prefix == other.prefix
-            && crate::kernel::distributed::same_points(&a.points, &other.points)
-            && crate::kernel::key_equal(&a.packed, &other.packed)
+    let a = &inputs[0];
+    let same = inputs.iter().skip(1).all(|o| {
+        a.count == o.count
+            && a.floor == o.floor
+            && a.prefix == o.prefix
+            && crate::kernel::distributed::same_points(&a.points, &o.points)
+            && crate::kernel::key_equal(&a.packed, &o.packed)
     });
-    if identical {
+    if same {
         inputs.truncate(1);
     }
     let key = std::mem::take(&mut inputs[0].key);
@@ -44,25 +207,23 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
         .map(|s| s.floor)
         .max()
         .context("empty source set")?;
-    let mut anchors = vec![];
-    let mut samples = vec![];
-    let mut scratch = vec![];
+    let (mut anchors, mut samples, mut scratch) = (vec![], vec![], vec![]);
     if inputs.len() >= 2 && inputs.iter().all(|s| s.count != 0 && s.prefix.is_none()) {
-        let mut columns = Vec::with_capacity(inputs.len());
+        let mut cols = Vec::with_capacity(inputs.len());
         for s in &inputs {
-            let mut column = Vec::new();
-            Columns::unpack(&s.packed, s.count as usize, &mut scratch, |pairs| {
-                column.extend_from_slice(pairs)
+            let mut col = vec![];
+            Columns::unpack(&s.packed, s.count as usize, &mut scratch, |p| {
+                col.extend_from_slice(p)
             })?;
-            columns.push(column);
+            cols.push(col);
         }
-        if let Some(data) = crate::kernel::replicas::merge(&columns) {
-            let selected = &data[data.partition_point(|p| (p[0] as i64) < floor)..];
-            if selected.is_empty() {
+        if let Some(data) = crate::kernel::replicas::merge(&cols) {
+            let sel = &data[data.partition_point(|p| (p[0] as i64) < floor)..];
+            if sel.is_empty() {
                 return Ok(None);
             }
-            let mut body = Vec::with_capacity(8 + 16 * selected.len());
-            crate::query::pairs_body(&mut body, selected);
+            let mut body = Vec::with_capacity(8 + 16 * sel.len());
+            crate::query::pairs_body(&mut body, sel);
             return Ok(Some(Row {
                 key,
                 order,
@@ -70,33 +231,17 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
                 column_points: 0,
             }));
         }
-        // All-different votes and misaligned conflicts need every source.
-        samples.extend(columns.into_iter().flatten().map(|[ts, bits]| Point {
-            ts: ts as i64,
-            bits,
-            detail: Box::default(),
-        }));
+        samples.extend(cols.into_iter().flatten().map(pt));
         inputs.clear();
     }
-    for source in inputs {
-        if let Some(p) = source.prefix {
+    for mut s in inputs {
+        if let Some(p) = s.prefix.take() {
             anchors.push(p);
         }
-        if source.count != 0 {
-            Columns::unpack(
-                &source.packed,
-                source.count as usize,
-                &mut scratch,
-                |pairs| {
-                    samples.extend(pairs.iter().map(|&[ts, bits]| Point {
-                        ts: ts as i64,
-                        bits,
-                        detail: Box::default(),
-                    }));
-                },
-            )?;
+        if s.count != 0 {
+            unpack_into(&s, &mut scratch, &mut samples)?;
         } else {
-            samples.extend(source.points);
+            samples.extend(s.points);
         }
     }
     let (mut data, mut prior) = history(samples, anchors)?;
@@ -104,22 +249,22 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
         return Ok(None);
     }
     if data[0].as_ref().is_delta() {
-        if let Some(anchor) = prior.take() {
-            ensure!(anchor.as_ref().is_delta(), "invalid Delta prefix");
-            data.insert(0, anchor);
+        if let Some(a) = prior.take() {
+            ensure!(a.as_ref().is_delta(), "invalid Delta prefix");
+            data.insert(0, a);
         }
         crate::delta::accumulate(&mut data)?;
     }
     let first = data.partition_point(|p| p.ts < floor);
-    let selected = &data[first..];
-    if selected.is_empty() {
+    let sel = &data[first..];
+    if sel.is_empty() {
         return Ok(None);
     }
     if first != 0 && prior.as_ref().is_none_or(|v| v.ts < data[first - 1].ts) {
         prior = Some(data[first - 1].clone());
     }
     let mut body = vec![];
-    crate::query::row_body(&mut body, selected, prior.as_ref());
+    crate::query::row_body(&mut body, sel, prior.as_ref());
     Ok(Some(Row {
         order,
         key,
@@ -128,237 +273,219 @@ fn raw(mut inputs: Vec<Source>) -> Result<Option<Row>> {
     }))
 }
 
+fn finish_archives(
+    archives: BTreeMap<u32, BTreeMap<String, Vec<u8>>>,
+    bytes: usize,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<u8>>> {
+    let (mut out, mut encoded) = (Vec::with_capacity(archives.len()), 0usize);
+    for (slot, copies) in archives {
+        check()?;
+        let mut reps = Vec::with_capacity(copies.len());
+        for (node, row) in copies {
+            let mut item: serde_json::Value = serde_json::from_slice(&row)?;
+            ensure!(item.is_object(), "invalid slot statistics");
+            (item["node"], item["shard"]) = (node.into(), slot.into());
+            reps.push(item);
+        }
+        let mut logical = reps.first().context("empty statistics")?.clone();
+        (logical["replicaCount"], logical["replicas"]) = (reps.len().into(), reps.into());
+        let row = serde_json::to_vec(&logical)?;
+        encoded = encoded.saturating_add(row.len());
+        ensure!(encoded <= bytes, SelectionLimit::Memory);
+        out.push(row);
+    }
+    Ok(out)
+}
+
 pub(crate) fn combine(
     parts: Vec<ScanResult>,
     spec: &Scan,
     bytes: usize,
     series: usize,
-    ha: Option<&crate::tenant::Ha>,
+    ha: Option<&Ha>,
     check: impl Fn() -> Result<()>,
 ) -> Result<ScanResult> {
     if let Scan::Window { plan, .. } = spec
         && parts.iter().any(|p| p.fold.is_some())
     {
-        if parts.iter().any(|p| !p.proofs.is_empty()) {
-            return fold::combine_partial(plan, parts, bytes, series, check);
-        }
-        return fold::combine(parts, bytes, series, check);
+        return combine_fold(plan, parts, bytes, series, check);
     }
-    let mut result = ScanResult::default();
-    let mut inputs = BTreeMap::<Vec<u8>, Vec<Source>>::new();
-    let mut labels = BTreeMap::new();
+    let mut res = ScanResult::default();
+    let mut inputs = HashMap::<Vec<u8>, Vec<Source>>::new();
+    let mut labels = HashMap::<Vec<u8>, Row>::new();
     let mut windows = BTreeMap::<Vec<u8>, Vec<Point>>::new();
-    let mut contributions = BTreeMap::<(Vec<u8>, i64, Vec<u8>), (Order, Contribution)>::new();
-    let mut pushed = BTreeMap::new();
+    let mut contribs = BTreeMap::<(Vec<u8>, i64, Vec<u8>), (Order, Contribution)>::new();
+    let mut pushed = HashMap::<Vec<u8>, (Row, u32, Digest, usize)>::new();
     let mut costs = BTreeMap::<u32, (u64, u64)>::new();
-    let mut coverage = BTreeMap::<u32, usize>::new();
-    let mut derived = BTreeSet::new();
+    let mut cov = BTreeMap::<u32, usize>::new();
+    let (mut derived, mut derived_bytes) = (BTreeSet::new(), 0u64);
     let mut archives = BTreeMap::<u32, BTreeMap<String, Vec<u8>>>::new();
+
     for mut part in parts {
         check()?;
         for t in &part.coverage {
-            *coverage.entry(t.shard).or_default() += 1;
+            *cov.entry(t.shard).or_default() += 1;
         }
         if matches!(spec, Scan::Archive | Scan::Usage) {
             ensure!(
                 part.archives.len() == part.coverage.len(),
-                "missing slot statistics"
+                "missing slot stats"
             );
-            for (t, archive) in part.coverage.iter().zip(part.archives) {
+            for (t, a) in part.coverage.iter().zip(part.archives) {
+                let m = archives.entry(t.shard).or_default();
                 ensure!(
-                    archives
-                        .entry(t.shard)
-                        .or_default()
-                        .insert(part.storage.clone(), archive)
-                        .is_none(),
-                    "duplicate storage statistics"
+                    m.insert(part.storage.clone(), a).is_none(),
+                    "dup storage stats"
                 );
             }
         }
-        result.coverage.append(&mut part.coverage);
-        result.fallback |= part.fallback;
-        derived.extend(part.derived);
-        if matches!(spec, Scan::Window { .. }) {
-            ensure!(
-                part.rows.len() == part.proofs.len(),
-                "missing window input proof"
-            );
-            for (slot, matched, bytes) in part.window_costs {
-                let cost = costs.entry(slot).or_default();
-                cost.0 = cost.0.max(matched);
-                cost.1 = cost.1.max(bytes);
+        res.coverage.append(&mut part.coverage);
+        res.fallback |= part.fallback;
+        for d in part.derived {
+            let cost = (d.len() + 4) as u64;
+            if derived.insert(d) {
+                derived_bytes = derived_bytes.saturating_add(cost);
+                ensure!(derived_bytes <= bytes as u64, SelectionLimit::Memory);
             }
-            for (mut row, (s, digest)) in part.rows.into_iter().zip(part.proofs) {
-                // The map owns the original label bytes until the vote ends.
-                // Keep a single body even when all owners return a dense row.
+        }
+        if matches!(spec, Scan::Window { .. }) {
+            ensure!(part.rows.len() == part.proofs.len(), "missing window proof");
+            for (slot, m, b) in part.window_costs {
+                let c = costs.entry(slot).or_default();
+                *c = (c.0.max(m), c.1.max(b));
+            }
+            for (mut row, (s, dig)) in part.rows.into_iter().zip(part.proofs) {
                 match pushed.entry(std::mem::take(&mut row.key)) {
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert((row, s, digest, 1usize));
+                    HEntry::Vacant(e) => {
+                        e.insert((row, s, dig, 1));
                     }
-                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                    HEntry::Occupied(mut e) => {
                         let (prior, slot, hash, n) = e.get_mut();
-                        if s != *slot || *hash != digest {
-                            result.fallback = true;
-                        }
+                        res.fallback |= s != *slot || *hash != dig;
                         if prior.body.is_empty() {
                             prior.body = row.body;
                         } else if !row.body.is_empty() && row.body != prior.body {
-                            result.fallback = true;
+                            res.fallback = true;
                         }
-                        prior.order = prior.order.min(row.order);
-                        *n += 1;
+                        (prior.order, *n) = (prior.order.min(row.order), *n + 1);
                     }
                 }
             }
         } else {
-            for row in part.rows {
-                labels.entry(row.key.clone()).or_insert(row);
+            for mut r in part.rows {
+                labels.entry(std::mem::take(&mut r.key)).or_insert(r);
             }
         }
-        for mut src in part.sources {
-            let key = std::mem::take(&mut src.key);
-            inputs.entry(key).or_default().push(src);
+        for mut s in part.sources {
+            inputs
+                .entry(std::mem::take(&mut s.key))
+                .or_default()
+                .push(s);
         }
         for (k, v) in part.windows {
             windows.entry(k).or_default().extend(v);
         }
-        for (order, mut contribution) in part.partials {
-            let identity = (
-                contribution.key.clone(),
-                contribution.end,
-                std::mem::take(&mut contribution.source_key),
-            );
-            contribution.source = 0;
-            match contributions.entry(identity) {
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert((order, contribution));
+        for (ord, mut c) in part.partials {
+            let id = (c.key.clone(), c.end, std::mem::take(&mut c.source_key));
+            c.source = 0;
+            match contribs.entry(id) {
+                BEntry::Vacant(e) => {
+                    e.insert((ord, c));
                 }
-                std::collections::btree_map::Entry::Occupied(mut e) => {
+                BEntry::Occupied(mut e) => {
                     let (first, prior) = e.get_mut();
-                    *first = (*first).min(order);
-                    // A different summary can represent a missing subset.
-                    // It is unsafe to add it to the other replica's summary.
-                    ensure!(
-                        prior.same_window(&contribution)?,
-                        "replica rollup differs, repair required"
-                    );
+                    *first = (*first).min(ord);
+                    ensure!(prior.same_window(&c)?, "replica rollup differs");
                 }
             }
         }
     }
+
     if matches!(spec, Scan::Window { .. }) {
         for (key, (mut row, s, _, n)) in pushed {
-            // A slow or failed owner may have been the only evaluator.
-            // Re-read the pinned vector as raw data in that case.
-            if row.body.is_empty() || coverage.get(&s) != Some(&n) {
-                result.fallback = true;
-            }
+            res.fallback |= row.body.is_empty() || cov.get(&s) != Some(&n);
             row.key = key;
-            result.rows.push(row);
+            res.rows.push(row);
         }
-        if !result.fallback {
-            ensure!(coverage.keys().eq(costs.keys()), "missing window cost");
-        }
-        result.matched = costs
-            .values()
-            .map(|c| c.0)
-            .fold(0u64, u64::saturating_add)
-            .max(result.rows.len() as u64);
-        result.charge = costs.values().map(|c| c.1).fold(0u64, u64::saturating_add);
-        result.charge = result.charge.max(
-            result
-                .rows
-                .iter()
-                .map(|r| (r.body.len() + r.key.len() + 12) as u64)
-                .fold(0u64, u64::saturating_add),
+        ensure!(
+            res.fallback || cov.keys().eq(costs.keys()),
+            "missing window cost"
         );
+        res.matched = sat_sum(costs.values().map(|c| c.0)).max(res.rows.len() as u64);
+        let row_b = sat_sum(
+            res.rows
+                .iter()
+                .map(|r| (r.body.len() + r.key.len() + 12) as u64),
+        );
+        res.charge = sat_sum(costs.values().map(|c| c.1)).max(row_b);
     } else {
-        let inputs = if let Some(ha) = ha {
-            collectors::project(inputs, ha, &check)?
-        } else {
-            inputs
+        let inputs = match ha {
+            Some(ha) => project_ha(inputs, ha, &check)?,
+            None => inputs,
         };
-        result.matched = (labels.len() + inputs.len() + windows.len()) as u64;
-        result.rows = labels.into_values().collect();
-        for (i, (key, mut rows)) in inputs.into_iter().enumerate() {
-            if i % 256 == 0 {
-                check()?;
-            }
-            rows.first_mut().context("empty source set")?.key = key;
-            if let Some(row) = raw(rows)? {
-                result.rows.push(row);
-            }
+        res.matched = (labels.len() + inputs.len() + windows.len()) as u64;
+        if matches!(spec, Scan::Labels { .. }) {
+            res.matched = res.matched.saturating_add(derived.len() as u64);
         }
-        for (key, mut v) in windows {
-            // A scalar summary carries no event identities. A majority or
-            // the largest sum can still omit different acknowledged events.
+        res.rows = labels
+            .into_iter()
+            .map(|(k, mut r)| {
+                r.key = k;
+                r
+            })
+            .collect();
+        if !inputs.is_empty() {
+            check()?;
+            let prep: Vec<_> = inputs
+                .into_iter()
+                .map(|(k, mut rs)| {
+                    rs.first_mut().context("empty source set")?.key = k;
+                    Ok(rs)
+                })
+                .collect::<Result<_>>()?;
+            let rows = if prep.len() >= 64 {
+                prep.into_par_iter().map(raw).collect::<Result<Vec<_>>>()?
+            } else {
+                prep.into_iter().map(raw).collect::<Result<Vec<_>>>()?
+            };
+            res.rows.extend(rows.into_iter().flatten());
+        }
+        for (k, mut v) in windows {
             v.sort_unstable_by_key(|p| p.ts);
             v.dedup();
             ensure!(
                 v.windows(2).all(|p| p[0].ts != p[1].ts),
-                "replica rollup differs, repair required"
+                "replica rollup differs"
             );
-            result.windows.push((key, v));
+            res.windows.push((k, v));
         }
-        let unique = contributions
+        res.matched += contribs
             .keys()
-            .map(|(_, _, key)| key)
-            .collect::<BTreeSet<_>>();
-        result.matched += unique.len() as u64;
-        result.partials = contributions.into_values().collect();
-        crate::query::distributed::finish_rollups(&mut result)?;
-        // Logical counts remain one row per slot. Object ownership, cache
-        // state and local disk usage belong to each physical volume.
-        let mut encoded = 0usize;
-        for (slot, copies) in archives {
-            check()?;
-            let mut replicas = Vec::with_capacity(copies.len());
-            for (node, row) in copies {
-                let mut item: serde_json::Value = serde_json::from_slice(&row)?;
-                ensure!(item.is_object(), "invalid slot statistics");
-                item["node"] = node.into();
-                item["shard"] = slot.into();
-                replicas.push(item);
-            }
-            let mut logical = replicas.first().context("empty statistics")?.clone();
-            logical["replicaCount"] = replicas.len().into();
-            logical["replicas"] = replicas.into();
-            let row = serde_json::to_vec(&logical)?;
-            encoded = encoded.saturating_add(row.len());
-            ensure!(encoded <= bytes, SelectionLimit::Memory);
-            result.archives.push(row);
-        }
-        result.derived = derived.into_iter().collect();
-        result.charge = result
-            .rows
-            .iter()
-            .map(|r| {
-                4u64.saturating_add(r.key.len() as u64)
-                    .saturating_add(if r.column_points > 0 {
-                        8u64.saturating_add(16u64.saturating_mul(u64::from(r.column_points)))
-                    } else {
-                        r.body.len() as u64
-                    })
-            })
-            .fold(0u64, u64::saturating_add)
-            .saturating_add(
-                result
-                    .archives
-                    .iter()
-                    .map(|v| v.len() as u64)
-                    .fold(0u64, u64::saturating_add),
-            );
+            .map(|(_, _, k)| k)
+            .collect::<BTreeSet<_>>()
+            .len() as u64;
+        res.partials = contribs.into_values().collect();
+        crate::query::distributed::finish_rollups(&mut res)?;
+        res.archives = finish_archives(archives, bytes, &check)?;
+        res.derived = derived.into_iter().collect();
+        let row_b = sat_sum(res.rows.iter().map(|r| {
+            let b = if r.column_points > 0 {
+                8 + 16 * u64::from(r.column_points)
+            } else {
+                r.body.len() as u64
+            };
+            4u64.saturating_add(r.key.len() as u64).saturating_add(b)
+        }));
+        let arc_b = sat_sum(res.archives.iter().map(|v| v.len() as u64));
+        res.charge = row_b.saturating_add(arc_b).saturating_add(derived_bytes);
     }
-    ensure!(result.charge <= bytes as u64, SelectionLimit::Memory);
-    ensure!(
-        result.matched <= series as u64,
-        SelectionLimit::Series(series)
-    );
-    result
-        .rows
+    ensure!(res.charge <= bytes as u64, SelectionLimit::Memory);
+    ensure!(res.matched <= series as u64, SelectionLimit::Series(series));
+    res.rows
         .sort_unstable_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
     check()?;
-    Ok(result)
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -417,7 +544,7 @@ mod tests {
             p.rows.clear();
             p.charge = 128;
             p.matched = 1;
-            p.fold = Some(Box::new(crate::cluster::wire::Fold {
+            p.fold = Some(Box::new(Fold {
                 digest: [digest; 32],
                 rows: 1,
                 data: if compute { vec![0; 4] } else { vec![] },
@@ -497,18 +624,9 @@ mod tests {
         let mut key = Vec::new();
         crate::model::encode_key(&mut [(crate::model::NAME, "m"), ("job", "a")], &mut key).unwrap();
         let plan = serde_json::to_vec(&serde_json::json!({
-            "Matchers": [],
-            "Function": "selector",
-            "Aggregate": "count",
-            "Grouping": ["job"],
-            "Without": false,
-            "Start": 1000,
-            "End": 1000,
-            "Step": 0,
-            "Window": 300_000,
-            "MaxSamples": 50_000_000
-        }))
-        .unwrap();
+            "Matchers": [], "Function": "selector", "Aggregate": "count", "Grouping": ["job"],
+            "Without": false, "Start": 1000, "End": 1000, "Step": 0, "Window": 300_000, "MaxSamples": 50_000_000
+        })).unwrap();
         let spec = Scan::Window {
             version: WINDOW_VERSION,
             plan,
@@ -522,15 +640,13 @@ mod tests {
             window_costs: slots.iter().map(|&(s, _, m, b)| (s, m, b)).collect(),
             matched: slots.iter().map(|&(_, _, m, _)| m).sum(),
             charge: slots.iter().map(|&(_, _, _, b)| b).sum(),
-            fold: Some(Box::new(crate::cluster::wire::Fold {
+            fold: Some(Box::new(Fold {
                 digest: [0; 32],
                 rows: slots.len() as u64,
                 data,
             })),
             ..Default::default()
         };
-
-        // 4-node style disjoint eval (slot 0 on node 1, slot 1 on node 2) + cross-replica votes.
         let n1_eval = || make_part(1, &[(0, 11, 2, 128)], bridge_one(&key, 1000, 2.0));
         let n1_vote = || make_part(1, &[(1, 22, 3, 256)], Vec::new());
         let n2_eval = || make_part(2, &[(1, 22, 3, 256)], bridge_one(&key, 1000, 3.0));
@@ -548,60 +664,61 @@ mod tests {
         assert_eq!((ok.matched, ok.charge), (5, 384));
         let fold = ok.fold.unwrap();
         assert_eq!(fold.rows, 2);
-        let decoded = crate::query::decode_bridge_series(&fold.data).unwrap();
-        assert_eq!(decoded[0].floats[0].val, 5.0);
-
-        // Duplicate evaluation of slot 0 must force fallback (would double-count!).
-        let dup_eval = make_part(3, &[(0, 11, 2, 128)], bridge_one(&key, 1000, 2.0));
+        assert_eq!(
+            crate::query::decode_bridge_series(&fold.data).unwrap()[0].floats[0].val,
+            5.0
+        );
         assert!(
             combine(
-                vec![n1_eval(), dup_eval, n2_eval()],
+                vec![
+                    n1_eval(),
+                    make_part(3, &[(0, 11, 2, 128)], bridge_one(&key, 1000, 2.0)),
+                    n2_eval()
+                ],
                 &spec,
                 1 << 20,
                 100,
                 None,
-                || Ok(()),
+                || Ok(())
             )
             .unwrap()
             .fallback
         );
-
-        // Mismatched per-slot proof digest forces fallback.
-        let bad_digest = make_part(2, &[(0, 99, 2, 128)], Vec::new());
         assert!(
             combine(
-                vec![n1_eval(), n1_vote(), n2_eval(), bad_digest],
+                vec![
+                    n1_eval(),
+                    n1_vote(),
+                    n2_eval(),
+                    make_part(2, &[(0, 99, 2, 128)], Vec::new())
+                ],
                 &spec,
                 1 << 20,
                 100,
                 None,
-                || Ok(()),
+                || Ok(())
             )
             .unwrap()
             .fallback
         );
-
-        // Duplicate proof slot hiding an unverified slot forces fallback.
-        let mut forged_proofs = n1_vote();
-        forged_proofs.coverage = vec![partial_ticket(0, 1), partial_ticket(1, 1)];
-        forged_proofs.window_costs = vec![(0, 2, 128), (1, 3, 256)];
-        forged_proofs.matched = 5;
-        forged_proofs.charge = 384;
-        forged_proofs.proofs = vec![(0, [11; 32]), (0, [11; 32])];
+        let mut forged = n1_vote();
+        forged.coverage = vec![partial_ticket(0, 1), partial_ticket(1, 1)];
+        forged.window_costs = vec![(0, 2, 128), (1, 3, 256)];
+        forged.matched = 5;
+        forged.charge = 384;
+        forged.proofs = vec![(0, [11; 32]), (0, [11; 32])];
         assert!(
             combine(
-                vec![n1_eval(), n2_eval(), forged_proofs],
+                vec![n1_eval(), n2_eval(), forged],
                 &spec,
                 1 << 20,
                 100,
                 None,
-                || Ok(()),
+                || Ok(())
             )
             .unwrap()
             .fallback
         );
-
-        // Missing evaluator for slot 1 forces fallback.
         assert!(
             combine(
                 vec![n1_eval(), n1_vote(), n2_vote()],
@@ -609,13 +726,11 @@ mod tests {
                 1 << 20,
                 100,
                 None,
-                || Ok(()),
+                || Ok(())
             )
             .unwrap()
             .fallback
         );
-
-        // Global 50M intermediate sample budget exceeded across slots forces fallback.
         let huge_a = make_part(1, &[(0, 11, 4_000_000, 128)], bridge_one(&key, 1000, 2.0));
         let huge_b = make_part(2, &[(1, 22, 4_000_000, 128)], bridge_one(&key, 1000, 3.0));
         assert!(
@@ -625,28 +740,28 @@ mod tests {
                 1 << 20,
                 10_000_000,
                 None,
-                || Ok(()),
+                || Ok(())
             )
             .unwrap()
             .fallback
         );
-
-        // Cancellation from check() must return Err, not be swallowed as fallback.
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let cancelled = combine(
-            vec![n1_eval(), n1_vote(), n2_eval(), n2_vote()],
-            &spec,
-            1 << 20,
-            100,
-            None,
-            || {
-                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
-                    anyhow::bail!("cancelled");
+        assert!(
+            combine(
+                vec![n1_eval(), n1_vote(), n2_eval(), n2_vote()],
+                &spec,
+                1 << 20,
+                100,
+                None,
+                || {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
+                        anyhow::bail!("cancelled");
+                    }
+                    Ok(())
                 }
-                Ok(())
-            },
+            )
+            .is_err()
         );
-        assert!(cancelled.is_err());
     }
 
     #[test]
@@ -677,8 +792,6 @@ mod tests {
             count: 0,
             packed: Vec::new(),
         };
-        // Replica 1 and Replica 2 agree on ts=2000; replica 3 had stale floor=1500.
-        // Max floor across replicas (1500) must filter out ts=1000.
         let p1 = ScanResult {
             sources: vec![src(10, 0, &[(1000, 1.0), (2000, 2.0)])],
             ..Default::default()
@@ -694,11 +807,12 @@ mod tests {
         wire.extend_from_slice(&(merged.rows[0].key.len() as u32).to_le_bytes());
         wire.extend_from_slice(&merged.rows[0].key);
         wire.extend_from_slice(&merged.rows[0].body);
-        let series = crate::query::decode_bridge_series(&wire).unwrap();
-        let ts: Vec<i64> = series[0].floats.iter().map(|p| p.ts).collect();
+        let ts: Vec<i64> = crate::query::decode_bridge_series(&wire).unwrap()[0]
+            .floats
+            .iter()
+            .map(|p| p.ts)
+            .collect();
         assert_eq!(ts, vec![2000, 3000]);
-
-        // Divergent scalar rollup windows on the same timestamp must return error.
         let w1 = ScanResult {
             windows: vec![(
                 key.clone(),

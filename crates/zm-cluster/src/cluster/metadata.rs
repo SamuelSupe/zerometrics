@@ -1,108 +1,106 @@
-//! Metric descriptions are replicated data. Order updates per metric,
-//! independent of arrival order on different gateways. A partial batch
-//! cannot replace descriptions of metrics that it did not include.
-use super::{
-    Client,
-    config::NodeId,
-    manifest::Catalog,
-    wire::{self, Call, Id, Meta, Order, Reply},
-};
-use crate::{
-    model::Metadata,
-    tenant::{
-        TenantId,
-        auth::{Action, Grant},
-    },
-};
-use anyhow::{Result, ensure};
+//! Metric descriptions are replicated data ordered per metric across gateways.
+use super::wire::{self, Call, Id, Meta, Order, Reply};
+use super::{Client, config::NodeId, manifest::Catalog, ring::Ring};
+use crate::model::Metadata;
+use crate::tenant::TenantId;
+use crate::tenant::auth::{Action, Grant};
+use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 pub type Values = BTreeMap<String, (Order, Metadata)>;
 pub(super) fn merge(values: &mut Values, delta: Values) -> Result<bool> {
     let mut changed = false;
-    for (key, (order, value)) in delta {
-        if let Some((old, prior)) = values.get(&key) {
-            ensure!(
-                order != *old || *prior == value,
-                "metadata update identity conflict"
-            );
-            if order <= *old {
+    for (k, (ord, val)) in delta {
+        if let Some((old, prior)) = values.get(&k) {
+            ensure!(ord != *old || *prior == val, "metadata update conflict");
+            if ord <= *old {
                 continue;
             }
         }
-        values.insert(key, (order, value));
+        values.insert(k, (ord, val));
         changed = true;
     }
     Ok(changed)
 }
-pub(super) fn plain(values: &Values) -> Meta {
-    values
-        .iter()
-        .map(|(k, (_, v))| (k.clone(), v.clone()))
-        .collect()
+pub(super) fn plain(v: &Values) -> Meta {
+    v.iter().map(|(k, x)| (k.clone(), x.1.clone())).collect()
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
     Snapshot,
     Verify,
     Repair,
 }
+
 impl Client {
-    async fn put_descriptions(&self, d: &Catalog, call: Call, until: Instant) -> Result<()> {
-        let mode = self.cfg().write_mode;
-        let covered = |success: &BTreeSet<NodeId>| {
-            std::iter::once(&d.route.ring)
-                .chain(d.route.pending.as_ref().map(|t| &t.next))
-                .all(|ring| {
-                    ring.ranges
-                        .iter()
-                        .all(|r| r.votes(|id| success.contains(&id)) >= mode.acks())
-                })
+    fn fanout<'a>(
+        &'a self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        call: &'a Call,
+        dl: Instant,
+    ) -> FuturesUnordered<impl Future<Output = (NodeId, Result<Reply>)> + 'a> {
+        nodes
+            .into_iter()
+            .map(move |n| async move { (n, self.net.call(n, call, dl).await) })
+            .collect()
+    }
+    async fn get_schema(
+        &self,
+        n: NodeId,
+        tenant: TenantId,
+        dl: Instant,
+        err: &str,
+    ) -> Result<Values> {
+        let Reply::Schema(v) = self.net.call(n, &Call::Schema { tenant }, dl).await? else {
+            bail!("{err}")
         };
-        let mut pending = d.route.nodes();
-        let mut success = BTreeSet::new();
-        let now = Instant::now();
-        // Offer every active node the update. Reserve time for the samples
-        // and, if coverage was lost, one retry of uncertain deliveries only.
-        // Reuse the order and contents even if a reply was lost after fsync.
-        let first = now + until.saturating_duration_since(now) / 3;
-        let call = &call;
-        for (retry, deadline) in [(false, first), (true, until)] {
-            if pending.is_empty() || Instant::now() >= deadline {
+        Ok(*v)
+    }
+    async fn put_descriptions(&self, d: &Catalog, call: Call, until: Instant) -> Result<()> {
+        let acks = self.cfg().write_mode.acks();
+        let ok_ring = |r: &Ring, ok: &BTreeSet<NodeId>| {
+            r.ranges
+                .iter()
+                .all(|x| x.votes(|id| ok.contains(&id)) >= acks)
+        };
+        let covered = |ok: &_| {
+            ok_ring(&d.route.ring, ok)
+                && d.route
+                    .pending
+                    .as_ref()
+                    .is_none_or(|t| ok_ring(&t.next, ok))
+        };
+        let (mut pending, mut ok) = (d.route.nodes(), BTreeSet::new());
+        let first = Instant::now() + until.saturating_duration_since(Instant::now()) / 3;
+        for (retry, dl) in [(false, first), (true, until)] {
+            if pending.is_empty() || Instant::now() >= dl {
                 break;
             }
-            let mut replies: FuturesUnordered<_> = std::mem::take(&mut pending)
-                .into_iter()
-                .map(|node| async move { (node, self.net.call(node, call, deadline).await) })
-                .collect();
-            while let Some((node, result)) = replies.next().await {
-                match result {
+            let mut replies = self.fanout(std::mem::take(&mut pending), &call, dl);
+            while let Some((n, res)) = replies.next().await {
+                match res {
                     Ok(Reply::Done) => {
-                        success.insert(node);
-                        if retry && covered(&success) {
+                        ok.insert(n);
+                        if retry && covered(&ok) {
                             return Ok(());
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!(node, %error, "metadata delivery unconfirmed");
-                        pending.insert(node);
+                    Err(e) => {
+                        tracing::debug!(node = n, %e, "metadata unconfirmed");
+                        pending.insert(n);
                     }
                     Ok(_) => {}
                 }
             }
-            if covered(&success) {
+            if covered(&ok) {
                 return Ok(());
             }
         }
-        anyhow::bail!(
-            "incomplete metadata coverage ({} confirmations)",
-            success.len()
-        )
+        bail!("incomplete metadata coverage ({} confirmations)", ok.len())
     }
     pub(super) async fn metadata(
         &self,
@@ -113,83 +111,48 @@ impl Client {
         until: Instant,
     ) -> Result<Arc<Catalog>> {
         let d = self.current()?;
-        ensure!(
-            grant.fresh(super::wall_ms())
-                && d.available(grant.tenant)
-                    .is_some_and(|r| grant.permits(r, Action::Write)),
-            "write authority expired"
-        );
-        if let Some(values) = values
-            && !values.is_empty()
-        {
-            wire::check_metadata(values)?;
+        let ok = grant.fresh(super::wall_ms())
+            && d.available(grant.tenant)
+                .is_some_and(|r| grant.permits(r, Action::Write));
+        ensure!(ok, "write authority expired");
+        if let Some(vals) = values.filter(|v| !v.is_empty()) {
+            wire::check_metadata(vals)?;
             let order = Order {
                 received,
                 id,
                 ordinal: 0,
             };
-            self.put_descriptions(
-                &d,
-                Call::PutMetadata {
-                    grant,
-                    order,
-                    values: values.clone(),
-                },
-                until,
-            )
-            .await?;
+            let call = Call::PutMetadata {
+                grant,
+                order,
+                values: vals.clone(),
+            };
+            self.put_descriptions(&d, call, until).await?;
         }
         Ok(d)
     }
     pub(super) async fn read_metadata(&self, grant: Grant, until: Instant) -> Result<Meta> {
-        let d = self.current()?;
-        let mode = self.cfg().write_mode;
-        let mut values = Values::new();
-        let mut success = BTreeSet::new();
-        let mut replies: FuturesUnordered<_> = d
-            .route
-            .ring
-            .active
-            .iter()
-            .copied()
-            .map(|node| async move {
-                (
-                    node,
-                    self.net
-                        .call(node, &Call::ReadMetadata { grant }, until)
-                        .await,
-                )
-            })
-            .collect();
-        while let Some((node, result)) = replies.next().await {
-            let Ok(Reply::Schema(v)) = result else {
-                continue;
-            };
+        let (d, mode) = (self.current()?, self.cfg().write_mode);
+        let (mut values, mut ok, ring) = (Values::new(), BTreeSet::new(), &d.route.ring);
+        let call = Call::ReadMetadata { grant };
+        let mut replies = self.fanout(ring.active.iter().copied(), &call, until);
+        while let Some((n, res)) = replies.next().await {
+            let Ok(Reply::Schema(v)) = res else { continue };
             merge(&mut values, *v)?;
-            success.insert(node);
-            // Each family has its own total order. Once every possible
-            // write set intersects the observed native readers, a silent
-            // peer cannot be the only holder of any acknowledged update.
-            if success.len() >= mode.reads()
-                && d.route.ring.ranges.iter().all(|r| {
-                    r.owners.iter().filter(|id| success.contains(id)).count() >= r.reads(mode)
-                })
-            {
+            ok.insert(n);
+            let done = ok.len() >= mode.reads()
+                && ring
+                    .ranges
+                    .iter()
+                    .all(|r| r.owners.iter().filter(|id| ok.contains(id)).count() >= r.reads(mode));
+            if done {
                 return Ok(plain(&values));
             }
         }
-        anyhow::bail!("incomplete metadata coverage")
+        bail!("incomplete metadata coverage")
     }
-    /// Administrative barriers require every target, including joining
-    /// owners that are not yet members of the read ring.
-    pub(super) async fn schema(
-        &self,
-        t: TenantId,
-        purpose: Purpose,
-        until: Instant,
-    ) -> Result<Values> {
-        self.schema_except(t, purpose, until, &BTreeSet::new())
-            .await
+    pub(super) async fn schema(&self, t: TenantId, p: Purpose, until: Instant) -> Result<Values> {
+        self.schema_except(t, p, until, &BTreeSet::new()).await
     }
     pub(super) async fn schema_except(
         &self,
@@ -198,46 +161,31 @@ impl Client {
         until: Instant,
         isolated: &BTreeSet<NodeId>,
     ) -> Result<Values> {
-        let mut joined = Values::new();
-        let mut observed = BTreeMap::new();
+        let (mut joined, mut obs) = (Values::new(), BTreeMap::new());
         for n in self.current()?.route.nodes().difference(isolated).copied() {
-            let Reply::Schema(v) = self.net.call(n, &Call::Schema { tenant: t }, until).await?
-            else {
-                anyhow::bail!("metadata read failed")
-            };
-            merge(&mut joined, *v.clone())?;
-            observed.insert(n, *v);
+            let v = self.get_schema(n, t, until, "metadata read failed").await?;
+            merge(&mut joined, v.clone())?;
+            obs.insert(n, v);
         }
         if purpose == Purpose::Repair {
-            for (n, v) in observed {
-                if v != joined {
-                    ensure!(
-                        matches!(
-                            self.net
-                                .call(
-                                    n,
-                                    &Call::MergeSchema {
-                                        tenant: t,
-                                        values: joined.clone()
-                                    },
-                                    until
-                                )
-                                .await?,
-                            Reply::Done
-                        ),
-                        "metadata repair failed"
-                    );
-                    ensure!(
-                        matches!(self.net.call(n, &Call::Schema {tenant:t}, until).await?,
-                        Reply::Schema(actual) if joined.iter().all(|(name, value)| actual.get(name)
-                            .is_some_and(|after| after == value || after.0 > value.0))),
-                        "metadata recheck failed"
-                    );
-                }
+            for (n, _) in obs.into_iter().filter(|(_, v)| *v != joined) {
+                let call = Call::MergeSchema {
+                    tenant: t,
+                    values: joined.clone(),
+                };
+                let put = self.net.call(n, &call, until).await?;
+                ensure!(matches!(put, Reply::Done), "metadata repair failed");
+                let act = self
+                    .get_schema(n, t, until, "metadata recheck failed")
+                    .await?;
+                let ok = joined
+                    .iter()
+                    .all(|(k, v)| act.get(k).is_some_and(|a| a == v || a.0 > v.0));
+                ensure!(ok, "metadata recheck failed");
             }
         } else if purpose == Purpose::Verify {
             ensure!(
-                observed.values().all(|v| *v == joined),
+                obs.values().all(|v| *v == joined),
                 "replica metadata diverged"
             );
         }

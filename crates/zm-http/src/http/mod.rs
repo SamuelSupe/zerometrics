@@ -1,227 +1,183 @@
 mod access;
 mod api;
-mod backup;
-mod cluster;
 mod control;
 mod diagnostics;
 mod otlp;
 mod promql_api;
 mod queries;
-mod remote_read;
 #[cfg(test)]
 mod tests;
 mod transport;
 pub use access::{Access, Inlet};
-pub use transport::standalone;
-pub use transport::{gateway, serve_http};
+pub use transport::{gateway, serve_http, standalone};
+
+use crate::cluster::{Args, BoxFuture as BoxFut, Gateway, HttpBridge, Hub, Options, run_with_http};
+use crate::config::Config;
+use crate::ingest::remote::{self, Version};
+use crate::storage::{Database, Outcome, Stats, WriteError, now_ms};
+use crate::tenant::auth::{Action, Denied, Principal};
+use crate::tenant::{Auth, NodeResources, TenantId};
+use crate::{model, query::RangeCache};
+use anyhow::{Context, Result, ensure};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery};
+use axum::http::{HeaderMap, HeaderValue, StatusCode as SC, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension as S, Json, Router};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use std::{fmt::Display, future::Future, net::SocketAddr, sync::Arc};
+use tokio::net::TcpListener as Tcp;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant as TInstant, sleep, sleep_until, timeout, timeout_at};
+
+const OFFLOAD_DECODE_BYTES: usize = 32 * 1024;
+type Ex = queries::Execution;
+type OptAddr = Option<SocketAddr>;
+type Res<'a> = BoxFut<'a, Result<()>>;
+type Done<'a> = BoxFut<'a, ()>;
+type TrackerRef = Arc<Mutex<queries::Tracker>>;
+
+macro_rules! routes { ($r:expr; $($p:expr => $h:expr),* $(,)?) => { $r$(.route($p, $h))* }; }
+macro_rules! either {
+    ($ty:ident $e:expr; $l:pat => $le:expr; $c:pat => $ce:expr) => {
+        match $e {
+            access::$ty::Local($l) => $le,
+            access::$ty::Cluster($c) => $ce,
+        }
+    };
+}
+use {either, routes};
 
 pub struct ClusterHttp;
-
-impl crate::cluster::HttpBridge for ClusterHttp {
-    fn serve_storage<'a>(
-        &'a self,
-        web: tokio::net::TcpListener,
-        app: Router,
-        auth: &'a crate::tenant::Auth,
-    ) -> crate::cluster::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(serve_http(web, app, auth, std::future::pending()))
+impl HttpBridge for ClusterHttp {
+    fn serve_storage<'a>(&'a self, w: Tcp, a: Router, u: &'a Auth) -> Res<'a> {
+        Box::pin(serve_http(w, a, u, std::future::pending()))
     }
-
-    fn serve_gateway<'a>(
-        &'a self,
-        hub: Arc<crate::cluster::Hub>,
-        web: tokio::net::TcpListener,
-        grpc: Option<std::net::SocketAddr>,
-        shutdown: crate::cluster::BoxFuture<'a, ()>,
-    ) -> crate::cluster::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(gateway(hub, web, grpc, shutdown))
+    fn serve_gateway<'a>(&'a self, h: Arc<Hub>, w: Tcp, g: OptAddr, s: Done<'a>) -> Res<'a> {
+        Box::pin(gateway(h, w, g, s))
     }
 }
-
-pub async fn run_cluster(
-    args: crate::cluster::Args,
-    opts: crate::cluster::Options,
-    shutdown: impl std::future::Future<Output = ()> + Send,
-) -> anyhow::Result<()> {
-    crate::cluster::run_with_http(args, opts, &ClusterHttp, shutdown).await
+pub async fn run_cluster(a: Args, o: Options, s: impl Future<Output = ()> + Send) -> Result<()> {
+    run_with_http(a, o, &ClusterHttp, s).await
 }
 
-use crate::{
-    ingest::remote::{self, Version},
-    storage::{Database, Outcome, WriteError, now_ms},
-};
-use axum::{
-    Extension as State, Json, Router,
-    body::Bytes,
-    extract::DefaultBodyLimit,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
-use std::{sync::Arc, time::Instant};
-use tokio::sync::Semaphore;
-
-#[derive(Clone)]
-struct App<D = Database> {
-    db: D,
-    tracker: Arc<parking_lot::Mutex<queries::Tracker>>,
-    range_cache: Arc<crate::query::RangeCache>,
-    queries: Arc<Semaphore>,
-    started: Instant,
+#[derive(Serialize)]
+struct OkEnv<T: Serialize> {
+    status: &'static str,
+    data: T,
+}
+#[derive(Serialize)]
+struct ErrEnv<'a> {
+    status: &'static str,
+    #[serde(rename = "errorType")]
+    error_type: &'a str,
+    error: String,
+}
+fn success(data: impl Serialize) -> Response {
+    Json(OkEnv {
+        status: "success",
+        data,
+    })
+    .into_response()
+}
+fn error(code: SC, error_type: &str, msg: impl Display) -> Response {
+    let e = ErrEnv {
+        status: "error",
+        error_type,
+        error: msg.to_string(),
+    };
+    (code, Json(e)).into_response()
+}
+fn bad(msg: impl Display) -> Response {
+    error(SC::BAD_REQUEST, "bad_data", msg)
+}
+fn unavail(kind: &str, msg: impl Display) -> Response {
+    error(SC::SERVICE_UNAVAILABLE, kind, msg)
+}
+fn hdr(h: &HeaderMap, k: header::HeaderName) -> Option<&str> {
+    h.get(k)?.to_str().ok()
+}
+fn with_retry(mut r: Response) -> Response {
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
+}
+fn decode_json_slices(xs: &[Vec<u8>]) -> std::result::Result<Vec<Value>, serde_json::Error> {
+    xs.iter().map(|b| serde_json::from_slice(b)).collect()
+}
+async fn decode_body<T: Send + 'static>(
+    b: Bytes,
+    f: impl FnOnce(Bytes) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    if b.len() > OFFLOAD_DECODE_BYTES {
+        spawn_blocking(move || f(b)).await
+    } else {
+        Ok(f(b))
+    }
 }
 
 fn local_routes() -> Router {
-    Router::new()
-        .route("/metrics", get(diagnostics::metrics))
-        .route("/api/v1/write", post(write))
-        .route("/api/v1/read", post(remote_read::local))
-        .route("/v1/metrics", post(otlp::write))
-        .route(queries::CANCEL_PATH, post(queries::cancel))
-        .route("/api/v1/query", get(api::execute).post(api::execute))
-        .route("/api/v1/query_range", get(api::execute).post(api::execute))
-        .route(
-            "/api/v1/format_query",
-            get(promql_api::format_query).post(promql_api::format_query),
-        )
-        .route(
-            "/api/v1/parse_query",
-            get(promql_api::parse_query).post(promql_api::parse_query),
-        )
-        .route(
-            "/api/v1/query_exemplars",
-            get(api::exemplars).post(api::exemplars),
-        )
-        .route(
-            "/api/v1/rules",
-            get(|| async { success(serde_json::json!({"groups":[]})) }),
-        )
-        .route("/api/v1/series", get(api::series).post(api::series))
-        .route("/api/v1/labels", get(api::names).post(api::names))
-        .route(
-            "/api/v1/label/{name}/values",
-            get(api::values).post(api::values),
-        )
-        .route("/api/v1/metadata", get(api::metadata))
-        .route("/api/v1/status/buildinfo", get(diagnostics::buildinfo))
-        .route("/api/v1/status/tsdb", get(diagnostics::tsdb))
-        .route("/api/v1/status/tiers", get(diagnostics::tiers))
-        .route(
-            "/api/v1/status/archive",
-            get(|State(s): State<App>| async move { success(s.db.snapshot().archive_status()) }),
-        )
-        .route("/api/v1/status/queries", get(queries::status))
-        .route("/api/v1/status/config", get(diagnostics::config))
-        .route(
-            "/api/v1/admin/tsdb/checkpoint",
-            post(diagnostics::checkpoint),
-        )
-}
-
-fn error(code: StatusCode, kind: &str, msg: impl std::fmt::Display) -> Response {
-    (
-        code,
-        Json(serde_json::json!({"status":"error","errorType":kind,"error":msg.to_string()})),
+    let arch = |S(i): S<Inlet>| async move { success(i.db().snapshot().archive_status()) };
+    routes!(api::query_routes();
+        "/metrics" => get(diagnostics::metrics), "/api/v1/write" => post(write), "/v1/metrics" => post(otlp::write),
+        "/api/v1/status/buildinfo" => get(diagnostics::buildinfo), "/api/v1/status/tsdb" => get(diagnostics::tsdb),
+        "/api/v1/status/tiers" => get(diagnostics::tiers), "/api/v1/status/archive" => get(arch),
+        "/api/v1/status/config" => get(diagnostics::config), "/api/v1/admin/tsdb/checkpoint" => post(diagnostics::checkpoint),
     )
-        .into_response()
-}
-
-fn success(data: impl serde::Serialize) -> Response {
-    Json(serde_json::json!({"status":"success","data":data})).into_response()
 }
 fn storage_error(err: WriteError) -> Response {
     if matches!(err, WriteError::Quota) {
-        return crate::tenant::auth::Denied::Quota.into_response();
+        return Denied::Quota.into_response();
     }
-    tracing::warn!(error=%err,"storage write failed");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, "1")],
-        "storage unavailable",
-    )
-        .into_response()
+    tracing::warn!(error = %err, "storage write failed");
+    with_retry((SC::SERVICE_UNAVAILABLE, "storage unavailable").into_response())
 }
-fn written_headers(response: &mut Response, r: &Outcome) {
-    let headers = response.headers_mut();
-    headers.insert("x-prometheus-remote-write-samples-written", r.floats.into());
-    headers.insert(
-        "x-prometheus-remote-write-histograms-written",
-        r.histograms.into(),
-    );
-    headers.insert("x-prometheus-remote-write-exemplars-written", 0usize.into());
-}
-
-async fn write(State(app): State<Inlet>, headers: HeaderMap, body: Bytes) -> Response {
-    let received = now_ms();
-    let content = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let version = match remote::version(content) {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string()).into_response(),
-    };
-    let encoding = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|h| h.to_str().ok());
-    if encoding.is_some_and(|e| !e.eq_ignore_ascii_case("snappy")) {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Remote Write requires Snappy block compression",
-        )
-            .into_response();
+fn v2_headers(mut r: Response, o: &Outcome, v: Version) -> Response {
+    if v == Version::V2 {
+        let hs = r.headers_mut();
+        hs.insert("x-prometheus-remote-write-samples-written", o.floats.into());
+        let h = "x-prometheus-remote-write-histograms-written";
+        hs.insert(h, o.histograms.into());
+        hs.insert("x-prometheus-remote-write-exemplars-written", 0usize.into());
     }
-    let mut dropped = 0;
-    let result = match remote::decode_sized(&body, version, app.max_body()) {
-        Ok((batch, bytes)) => match app.ha(batch).await {
-            Ok((batch, n)) => {
-                dropped = n;
-                if n > 0 && batch.is_empty() {
-                    Ok(Outcome::default())
-                } else {
-                    crate::ingest::Destination::write_decoded(&app, batch, received, bytes).await
-                }
-            }
-            Err(e) => Err(e),
-        },
-        Err(e) => {
-            let mut response = (StatusCode::BAD_REQUEST, e.to_string()).into_response();
-            if version == Version::V2 {
-                written_headers(&mut response, &Outcome::default());
-            }
-            return response;
+    r
+}
+async fn write(S(app): S<Inlet>, h: HeaderMap, b: Bytes) -> Result<Response, Response> {
+    let (ts, mt) = (now_ms(), SC::UNSUPPORTED_MEDIA_TYPE);
+    let ct = hdr(&h, header::CONTENT_TYPE).unwrap_or("");
+    let v = remote::version(ct).map_err(|e| (mt, e.to_string()).into_response())?;
+    let ce = hdr(&h, header::CONTENT_ENCODING);
+    if ce.is_some_and(|e| !e.eq_ignore_ascii_case("snappy")) {
+        return Err((mt, "Remote Write requires Snappy block compression").into_response());
+    }
+    let max = app.max_body();
+    let job = decode_body(b, move |b| remote::decode_sized(&b, v, max)).await;
+    let dec = job.map_err(|e| storage_error(WriteError::Unavailable(e.to_string())))?;
+    let v2e = |c, e: String| v2_headers((c, e).into_response(), &Outcome::default(), v);
+    let (batch, bytes) = dec.map_err(|e| v2e(SC::BAD_REQUEST, e.to_string()))?;
+    let (out, drop) = app.write_ha(batch, ts, bytes).await.map_err(|e| match e {
+        WriteError::TooLarge | WriteError::MetadataTooLarge => {
+            v2e(SC::PAYLOAD_TOO_LARGE, e.to_string())
         }
-    };
-    let outcome = match result {
-        Ok(r) => r,
-        Err(e @ (WriteError::TooLarge | WriteError::MetadataTooLarge)) => {
-            let mut response = (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response();
-            if version == Version::V2 {
-                written_headers(&mut response, &Outcome::default());
-            }
-            return response;
-        }
-        Err(e) => return storage_error(e),
-    };
-    let mut response = if outcome.rejected > 0 {
-        (
-            StatusCode::BAD_REQUEST,
-            format!(
-                "{} samples rejected: {}",
-                outcome.rejected,
-                outcome.first_error.as_deref().unwrap_or("invalid sample")
-            ),
-        )
-            .into_response()
+        e => storage_error(e),
+    })?;
+    let mut r = if out.rejected > 0 {
+        let why = out.first_error.as_deref().unwrap_or("invalid sample");
+        let msg = format!("{} samples rejected: {why}", out.rejected);
+        (SC::BAD_REQUEST, msg).into_response()
     } else {
-        StatusCode::NO_CONTENT.into_response()
+        SC::NO_CONTENT.into_response()
     };
-    if dropped > 0 {
-        response
-            .headers_mut()
-            .insert("x-zerometrics-ha-dropped", dropped.into());
+    if drop > 0 {
+        r.headers_mut()
+            .insert("x-zerometrics-ha-dropped", drop.into());
     }
-    if version == Version::V2 {
-        written_headers(&mut response, &outcome);
-    }
-    response
+    Ok(v2_headers(r, &out, v))
 }
