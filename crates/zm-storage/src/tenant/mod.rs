@@ -1,9 +1,7 @@
-//! Tenant identity is separate from the Prometheus label space. Only the
-//! directory owns mutable authorization and policy generations.
+//! Tenant identity is separate from Prometheus labels; the directory owns auth/policy generations.
 pub mod auth;
 mod config;
 pub mod directory;
-mod ha;
 pub mod local;
 pub mod quota;
 pub mod routing;
@@ -15,7 +13,6 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantId(NonZeroU64);
-
 impl TenantId {
     pub fn get(self) -> u64 {
         self.0.get()
@@ -28,13 +25,10 @@ impl fmt::Display for TenantId {
 }
 impl FromStr for TenantId {
     type Err = &'static str;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        const INVALID: &str = "expected one canonical nonzero decimal tenant id";
-        if value.is_empty() || value.starts_with('0') || !value.bytes().all(|c| c.is_ascii_digit())
-        {
-            return Err(INVALID);
-        }
-        value.parse().map(Self).map_err(|_| INVALID)
+    fn from_str(v: &str) -> Result<Self, Self::Err> {
+        const BAD: &str = "expected one canonical nonzero decimal tenant id";
+        let ok = !v.is_empty() && !v.starts_with('0') && v.bytes().all(|c| c.is_ascii_digit());
+        ok.then(|| v.parse().ok()).flatten().map(Self).ok_or(BAD)
     }
 }
 impl Serialize for TenantId {
@@ -51,8 +45,8 @@ impl<'de> Deserialize<'de> for TenantId {
         if !d.is_human_readable() {
             return NonZeroU64::deserialize(d).map(Self);
         }
-        struct Decimal;
-        impl de::Visitor<'_> for Decimal {
+        struct V;
+        impl de::Visitor<'_> for V {
             type Value = TenantId;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("tenant id as a decimal string")
@@ -61,12 +55,10 @@ impl<'de> Deserialize<'de> for TenantId {
                 s.parse().map_err(E::custom)
             }
         }
-        d.deserialize_any(Decimal)
+        d.deserialize_any(V)
     }
 }
 
-/// Persisted alongside every dictionary and its WAL. Moving a file tree to
-/// another tenant or shard must fail before interpreting local series IDs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Identity {
     pub cluster: String,

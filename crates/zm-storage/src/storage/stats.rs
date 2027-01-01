@@ -9,10 +9,8 @@ pub struct SyncBuckets([AtomicU64; SYNC_MS.len() + 1]);
 
 impl SyncBuckets {
     pub fn observe(&self, ns: u64) {
-        let bucket = SYNC_MS.partition_point(|ms| ms * 1_000_000 < ns);
-        self.0[bucket].fetch_add(1, Relaxed);
+        self.0[SYNC_MS.partition_point(|ms| ms * 1_000_000 < ns)].fetch_add(1, Relaxed);
     }
-
     pub fn cumulative(&self) -> impl Iterator<Item = (Option<u64>, u64)> + '_ {
         let mut total = 0;
         self.0.iter().enumerate().map(move |(i, bin)| {
@@ -22,47 +20,33 @@ impl SyncBuckets {
     }
 }
 
-#[derive(Default)]
-pub struct Stats {
-    pub written: AtomicU64,
-    pub recovered: AtomicU64,
-    pub durable: AtomicU64,
-    pub defs_durable: AtomicU64,
-    pub last_write_ms: AtomicI64,
-    pub duplicates: AtomicU64,
-    pub rejected: AtomicU64,
-    pub late: AtomicU64,
-    pub wal_bytes: AtomicU64,
-    pub wal_appended: AtomicU64,
-    pub group_wait_ns: AtomicU64,
-    pub group_wait_max_ns: AtomicU64,
-    pub wal_syncs: AtomicU64,
-    pub wal_sync_ns: AtomicU64,
-    pub wal_sync_max_ns: AtomicU64,
-    wal_sync_buckets: SyncBuckets,
-    pub wal_periodic_gap_ns: AtomicU64,
-    pub wal_periodic_max_gap_ns: AtomicU64,
-    pub wal_periodic_missed: AtomicU64,
-    pub commits: AtomicU64,
-    pub commit_ns: AtomicU64,
-    pub commit_max_ns: AtomicU64,
-    pub rotation_max_ns: AtomicU64,
-    pub checkpoint: AtomicU64,
-    pub checkpoint_count: AtomicU64,
-    pub merges: AtomicU64,
-    pub queued: AtomicUsize,
-    pub queued_bytes: AtomicUsize,
-    pub busy: AtomicU64,
-    pub write_errors: AtomicU64,
-    pub queries: AtomicU64,
-    pub active_batch: AtomicUsize,
-    pub batch_queries: AtomicU64,
-    pub batch_fallbacks: AtomicU64,
-    pub query_block_hits: AtomicU64,
-    pub query_block_misses: AtomicU64,
-    pub query_errors: AtomicU64,
-    pub query_ns: AtomicU64,
-    pub startup_ms: AtomicU64,
+macro_rules! define_stats {
+    (
+        u64: [$($u64_f:ident),* $(,)?],
+        i64: [$($i64_f:ident),* $(,)?],
+        usize: [$($usz_f:ident),* $(,)?],
+    ) => {
+        #[derive(Default)]
+        pub struct Stats {
+            $(pub $u64_f: AtomicU64,)*
+            $(pub $i64_f: AtomicI64,)*
+            $(pub $usz_f: AtomicUsize,)*
+            wal_sync_buckets: SyncBuckets,
+        }
+    };
+}
+
+define_stats! {
+    u64: [
+        written, recovered, durable, defs_durable, duplicates, rejected, late, wal_bytes,
+        wal_appended, group_wait_ns, group_wait_max_ns, wal_syncs, wal_sync_ns, wal_sync_max_ns,
+        wal_periodic_gap_ns, wal_periodic_max_gap_ns, wal_periodic_missed, commits, commit_ns,
+        commit_max_ns, rotation_max_ns, checkpoint, checkpoint_count, merges, busy, write_errors,
+        queries, batch_queries, batch_fallbacks, query_block_hits, query_block_misses,
+        query_errors, query_ns, startup_ms,
+    ],
+    i64: [last_write_ms],
+    usize: [queued, queued_bytes, active_batch],
 }
 
 impl Stats {
@@ -77,66 +61,57 @@ impl Stats {
     }
 }
 
-#[derive(Serialize)]
-pub struct Overview {
-    pub series: usize,
-    pub version: u64,
-    pub written: u64,
-    pub recovered: u64,
-    pub durable: u64,
-    pub rejected: u64,
-    pub duplicates: u64,
-    pub late: u64,
-    pub queued: usize,
-    pub queued_bytes: usize,
-    pub wal_bytes: u64,
-    pub checkpoint: u64,
-    pub head_points: usize,
-    pub head_bytes: usize,
-    pub pending_checkpoints: usize,
-    pub blocks: usize,
-    pub block_bytes: u64,
-    pub block_points: u64,
-    pub merges: u64,
-    pub merge_pending_bytes: u64,
-    pub merge_oldest_ms: u64,
-    pub startup_ms: u64,
-    pub error: Option<String>,
+macro_rules! define_overview {
+    ($($f:ident : $t:ty),* $(,)?) => {
+        #[derive(Serialize)]
+        pub struct Overview { $(pub $f: $t,)* }
+    };
 }
+
+define_overview!(
+    series: usize, version: u64, written: u64, recovered: u64, durable: u64, rejected: u64,
+    duplicates: u64, late: u64, queued: usize, queued_bytes: usize, wal_bytes: u64,
+    checkpoint: u64, head_points: usize, head_bytes: usize, pending_checkpoints: usize,
+    blocks: usize, block_bytes: u64, block_points: u64, merges: u64, merge_pending_bytes: u64,
+    merge_oldest_ms: u64, startup_ms: u64, error: Option<String>,
+);
 
 impl super::Database {
     pub fn stats(&self) -> &Stats {
         &self.inner.core.stats
     }
     pub fn overview(&self) -> Overview {
-        let core = &self.inner.core;
-        let s = &core.stats;
+        let (core, s) = (&self.inner.core, &self.inner.core.stats);
         let v = core.view.read();
-        let head = v.head.read();
         let (merge_pending_bytes, merge_oldest_ms) = super::maintenance::backlog_for(core, &v);
+        macro_rules! load {
+            ($f:ident) => {
+                s.$f.load(Relaxed)
+            };
+        }
         Overview {
             merge_pending_bytes,
             merge_oldest_ms,
             series: v.series,
             version: v.version,
-            written: s.written.load(Relaxed),
-            recovered: s.recovered.load(Relaxed),
-            durable: s.durable.load(Relaxed),
-            rejected: s.rejected.load(Relaxed),
-            duplicates: s.duplicates.load(Relaxed),
-            late: s.late.load(Relaxed),
-            queued: s.queued.load(Relaxed),
-            queued_bytes: s.queued_bytes.load(Relaxed),
-            wal_bytes: s.wal_bytes.load(Relaxed),
-            checkpoint: s.checkpoint.load(Relaxed),
+            written: load!(written),
+            recovered: load!(recovered),
+            durable: load!(durable),
+            rejected: load!(rejected),
+            duplicates: load!(duplicates),
+            late: load!(late),
+            queued: load!(queued),
+            queued_bytes: load!(queued_bytes),
+            wal_bytes: load!(wal_bytes),
+            checkpoint: load!(checkpoint),
             head_points: v.limit,
-            head_bytes: head.bytes(),
+            head_bytes: v.head.read().bytes(),
             pending_checkpoints: v.frozen.len(),
             blocks: v.segments.len(),
             block_bytes: v.segments.iter().map(|p| p.part.size).sum(),
             block_points: v.segments.iter().map(|p| p.part.count).sum(),
-            merges: s.merges.load(Relaxed),
-            startup_ms: s.startup_ms.load(Relaxed),
+            merges: load!(merges),
+            startup_ms: load!(startup_ms),
             error: core.failure.lock().clone(),
         }
     }

@@ -3,6 +3,7 @@ use crate::model::{DELTA, NAME, SampleRef};
 use std::time::Duration;
 
 mod hardening;
+mod prop;
 mod runs;
 mod v07;
 

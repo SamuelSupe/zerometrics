@@ -1213,11 +1213,11 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
             .visit_pages(
                 seg,
                 &all_ids,
-                i64::MIN,
-                i64::MAX,
+                (i64::MIN, i64::MAX),
                 &mut buf,
                 &stats,
                 &|| Ok(()),
+                true,
                 |page, idx, _ks, ks_len| {
                     full_order.push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
                     Ok(())
@@ -1234,11 +1234,11 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
             .visit_pages(
                 seg,
                 &warm_ids,
-                i64::MIN,
-                i64::MAX,
+                (i64::MIN, i64::MAX),
                 &mut buf,
                 &stats,
                 &|| Ok(()),
+                true,
                 |_page, _idx, _ks, _ks_len| Ok(()),
             )
             .unwrap();
@@ -1247,11 +1247,11 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
             .visit_pages(
                 seg,
                 &scattered_ids,
-                i64::MIN,
-                i64::MAX,
+                (i64::MIN, i64::MAX),
                 &mut buf,
                 &stats,
                 &|| Ok(()),
+                true,
                 |page, idx, _ks, ks_len| {
                     mixed_order
                         .push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
@@ -1260,18 +1260,18 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
             )
             .unwrap();
 
-        // C. Strictly sequential visit_pages_seq parity on a cold cache.
+        // C. Strictly sequential visit_pages parity on a cold cache.
         let seq_blocks = segment::cache::Blocks::new(64);
         let mut seq_order = Vec::new();
         seq_blocks
-            .visit_pages_seq(
+            .visit_pages(
                 seg,
                 &all_ids,
-                i64::MIN,
-                i64::MAX,
+                (i64::MIN, i64::MAX),
                 &mut buf,
                 &stats,
                 &|| Ok(()),
+                false,
                 |page, idx, _ks, ks_len| {
                     seq_order.push(idx.offset ^ ((page.raw.len() as u64) << 16) ^ (ks_len as u64));
                     Ok(())
@@ -1333,8 +1333,7 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
         let err = cancel_blocks.visit_pages(
             &seg,
             &all_ids,
-            i64::MIN,
-            i64::MAX,
+            (i64::MIN, i64::MAX),
             &mut cancel_buf,
             &cancel_stats,
             &|| {
@@ -1343,6 +1342,7 @@ async fn io_uring_double_buffered_read_pipeline_verify_and_journal_recovery_pari
                 }
                 Ok(())
             },
+            true,
             |_page, _idx, _ks, _ks_len| Ok(()),
         );
         assert!(err.is_err());

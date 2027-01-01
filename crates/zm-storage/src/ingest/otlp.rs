@@ -1,8 +1,10 @@
-//! OTLP/HTTP and OTLP/gRPC share the same conversion and acknowledgement path.
+//! OTLP/HTTP and OTLP/gRPC conversion and acknowledgement path.
 use crate::{
     ingest::Destination,
     kernel::STALE_BITS,
-    model::{self, Batch, DELTA, HISTOGRAM, Key, Labels, Metadata, MetricKind, NAME},
+    model::{
+        self, Batch, DELTA, HISTOGRAM, Key, Labels, MAX_SERIES_BYTES, Metadata, MetricKind, NAME,
+    },
     storage::WriteError,
     wire::{self, Count, Span, ZeroCount},
 };
@@ -20,7 +22,7 @@ use opentelemetry_proto::tonic::{
     },
 };
 use prost::Message;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
 #[derive(Default)]
 pub struct Converted {
@@ -28,10 +30,9 @@ pub struct Converted {
     pub rejected: i64,
     pub error: Option<String>,
 }
-
 impl Converted {
-    fn add(&mut self, result: Result<()>) {
-        if let Err(e) = result {
+    fn add(&mut self, res: Result<()>) {
+        if let Err(e) = res {
             self.rejected += 1;
             self.error.get_or_insert_with(|| e.to_string());
         }
@@ -40,49 +41,144 @@ impl Converted {
 
 const MAX_ATTR_DEPTH: usize = 32;
 
+fn push_capped(out: &mut String, s: &str) -> Result<()> {
+    ensure!(
+        out.len().saturating_add(s.len()) <= MAX_SERIES_BYTES,
+        "OTLP attribute exceeds size limit"
+    );
+    out.push_str(s);
+    Ok(())
+}
+
+/// Stream nested `AnyValue` directly into one bounded JSON buffer (linear size, zero recursive
+/// double-escaping, strict `MAX_SERIES_BYTES` cap).
+fn write_json(v: &AnyValue, depth: usize, out: &mut String) -> Result<()> {
+    ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
+    match v.value.as_ref().context("missing OTLP attribute value")? {
+        Value::StringValue(s) => {
+            ensure!(
+                s.len() <= MAX_SERIES_BYTES,
+                "OTLP attribute exceeds size limit"
+            );
+            push_capped(out, &serde_json::to_string(s)?)
+        }
+        Value::BoolValue(b) => push_capped(out, if *b { "true" } else { "false" }),
+        Value::IntValue(n) => {
+            let _ = write!(out, "{n}");
+            ensure!(
+                out.len() <= MAX_SERIES_BYTES,
+                "OTLP attribute exceeds size limit"
+            );
+            Ok(())
+        }
+        Value::DoubleValue(d) if !d.is_finite() => push_capped(out, "null"),
+        Value::DoubleValue(d) => {
+            let _ = write!(out, "{d}");
+            ensure!(
+                out.len() <= MAX_SERIES_BYTES,
+                "OTLP attribute exceeds size limit"
+            );
+            Ok(())
+        }
+        Value::BytesValue(data) => {
+            ensure!(
+                data.len().div_ceil(3).saturating_mul(4) + 2 <= MAX_SERIES_BYTES - out.len(),
+                "OTLP attribute exceeds size limit"
+            );
+            out.push('"');
+            base64::engine::general_purpose::STANDARD.encode_string(data, out);
+            out.push('"');
+            Ok(())
+        }
+        Value::ArrayValue(a) => {
+            push_capped(out, "[")?;
+            for (i, item) in a.values.iter().enumerate() {
+                if i != 0 {
+                    push_capped(out, ",")?;
+                }
+                write_json(item, depth + 1, out)?;
+            }
+            push_capped(out, "]")
+        }
+        Value::KvlistValue(m) => {
+            ensure!(depth < MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
+            let mut sorted = BTreeMap::new();
+            for kv in &m.values {
+                ensure!(
+                    !kv.key.is_empty()
+                        && kv.key != NAME
+                        && sorted
+                            .insert(
+                                kv.key.as_str(),
+                                kv.value.as_ref().context("attribute missing value")?
+                            )
+                            .is_none(),
+                    "invalid or duplicate OTLP attribute"
+                );
+            }
+            push_capped(out, "{")?;
+            for (i, (k, val)) in sorted.into_iter().enumerate() {
+                if i != 0 {
+                    push_capped(out, ",")?;
+                }
+                ensure!(
+                    k.len() <= MAX_SERIES_BYTES,
+                    "OTLP attribute exceeds size limit"
+                );
+                push_capped(out, &serde_json::to_string(k)?)?;
+                push_capped(out, ":")?;
+                write_json(val, depth + 1, out)?;
+            }
+            push_capped(out, "}")
+        }
+        Value::StringValueStrindex(_) => bail!("unsupported dictionary reference"),
+    }
+}
+
 fn any(v: &AnyValue, depth: usize) -> Result<Cow<'_, str>> {
     ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
     Ok(
         match v.value.as_ref().context("missing OTLP attribute value")? {
             Value::StringValue(s) => Cow::Borrowed(s),
+            Value::BoolValue(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
             Value::IntValue(n) => n.to_string().into(),
-            Value::BoolValue(v) => v.to_string().into(),
-            Value::DoubleValue(v) => v.to_string().into(),
-            Value::BytesValue(data) => base64::engine::general_purpose::STANDARD
-                .encode(data)
-                .into(),
-            Value::ArrayValue(a) => serde_json::to_string(
-                &a.values
-                    .iter()
-                    .map(|item| any(item, depth + 1))
-                    .collect::<Result<Vec<_>>>()?,
-            )?
-            .into(),
-            Value::KvlistValue(m) => {
-                serde_json::to_string(&attributes(&m.values, depth + 1)?)?.into()
+            Value::DoubleValue(d) => d.to_string().into(),
+            Value::BytesValue(data) => {
+                ensure!(
+                    data.len().div_ceil(3).saturating_mul(4) <= MAX_SERIES_BYTES,
+                    "OTLP attribute exceeds size limit"
+                );
+                base64::engine::general_purpose::STANDARD
+                    .encode(data)
+                    .into()
+            }
+            Value::ArrayValue(_) | Value::KvlistValue(_) => {
+                let mut out = String::new();
+                write_json(v, depth, &mut out)?;
+                Cow::Owned(out)
             }
             Value::StringValueStrindex(_) => bail!("unsupported dictionary reference"),
         },
     )
 }
 
-fn attributes(attrs: &[KeyValue], depth: usize) -> Result<BTreeMap<&str, Cow<'_, str>>> {
-    ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
-    let mut result = BTreeMap::new();
+fn attributes(attrs: &[KeyValue]) -> Result<BTreeMap<&str, Cow<'_, str>>> {
+    let mut out = BTreeMap::new();
     for kv in attrs {
-        let v = any(kv.value.as_ref().context("attribute missing value")?, depth)?;
+        let v = any(kv.value.as_ref().context("attribute missing value")?, 0)?;
         ensure!(
-            !kv.key.is_empty() && kv.key != NAME && result.insert(kv.key.as_str(), v).is_none(),
+            !kv.key.is_empty() && kv.key != NAME && out.insert(kv.key.as_str(), v).is_none(),
             "invalid or duplicate OTLP attribute"
         );
     }
-    Ok(result)
+    Ok(out)
 }
 
 struct Stream<'a> {
     name: &'a str,
     common: &'a [(String, String)],
     empty_key: Option<Key>,
+    hist_buf: Vec<u8>,
 }
 
 impl Stream<'_> {
@@ -96,9 +192,7 @@ impl Stream<'_> {
         let mut owned = smallvec::SmallVec::<[(&str, Cow<'_, str>); 8]>::new();
         let mut labels = Labels::new();
         labels.push((NAME, name));
-        for (key, value) in self.common {
-            labels.push((key.as_str(), value.as_str()));
-        }
+        labels.extend(self.common.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         ensure!(
             attrs.len() + labels.len() <= model::MAX_LABELS,
             "too many attributes"
@@ -109,28 +203,25 @@ impl Stream<'_> {
                 any(kv.value.as_ref().context("missing OTLP attribute")?, 0)?,
             ));
         }
-        for (k, v) in &owned {
-            labels.push((*k, v.as_ref()));
-        }
+        labels.extend(owned.iter().map(|(k, v)| (*k, v.as_ref())));
         if let Some(q) = quantile {
             labels.push(("quantile", q));
         }
         b.key(&mut labels)
     }
-    #[inline]
     fn metric_key(&mut self, b: &mut Batch, attrs: &[KeyValue]) -> Result<Key> {
-        if attrs.is_empty() {
-            if let Some(key) = self.empty_key {
-                return Ok(key);
-            }
-            let key = self.key(b, &[], self.name, None)?;
-            self.empty_key = Some(key);
-            return Ok(key);
+        if !attrs.is_empty() {
+            return self.key(b, attrs, self.name, None);
         }
-        self.key(b, attrs, self.name, None)
+        if let Some(k) = self.empty_key {
+            return Ok(k);
+        }
+        let k = self.key(b, &[], self.name, None)?;
+        self.empty_key = Some(k);
+        Ok(k)
     }
-    fn number(&mut self, b: &mut Batch, p: NumberDataPoint, temporality: i32) -> Result<()> {
-        let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temporality)?;
+    fn number(&mut self, b: &mut Batch, p: NumberDataPoint, temp: i32) -> Result<()> {
+        let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temp)?;
         let v = if p.flags & 1 != 0 {
             f64::from_bits(STALE_BITS)
         } else {
@@ -142,8 +233,31 @@ impl Stream<'_> {
         let key = self.metric_key(b, &p.attributes)?;
         b.push_timed(key, ts, v, p.start_time_unix_nano, sub, flags, &[])
     }
-    fn histogram(&mut self, b: &mut Batch, p: HistogramDataPoint, temporality: i32) -> Result<()> {
-        let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temporality)?;
+    fn push_hist(
+        &mut self,
+        b: &mut Batch,
+        attrs: &[KeyValue],
+        start: u64,
+        end: u64,
+        temp: i32,
+        h: wire::Histogram,
+    ) -> Result<()> {
+        let (ts, sub, flags) = time(start, end, temp)?;
+        super::histogram::validate(&h)?;
+        let key = self.metric_key(b, attrs)?;
+        self.hist_buf.clear();
+        h.encode(&mut self.hist_buf)?;
+        b.push_timed(
+            key,
+            ts,
+            h.sum,
+            start,
+            sub,
+            flags | HISTOGRAM,
+            &self.hist_buf,
+        )
+    }
+    fn histogram(&mut self, b: &mut Batch, p: HistogramDataPoint, temp: i32) -> Result<()> {
         let stale = p.flags & 1 != 0;
         ensure!(
             stale
@@ -152,62 +266,55 @@ impl Stream<'_> {
             "explicit bucket counts mismatch"
         );
         let (spans, deltas) = dense(0, &p.bucket_counts)?;
-        let h = wire::Histogram {
-            schema: -53,
-            count: Some(Count::Int(p.count)),
-            sum: sum(p.sum, stale),
-            positive_spans: spans,
-            positive_deltas: deltas,
-            custom_values: p.explicit_bounds,
-            ..Default::default()
-        };
-        super::histogram::validate(&h)?;
-        let key = self.metric_key(b, &p.attributes)?;
-        b.push_timed(
-            key,
-            ts,
-            h.sum,
+        self.push_hist(
+            b,
+            &p.attributes,
             p.start_time_unix_nano,
-            sub,
-            flags | HISTOGRAM,
-            &h.encode_to_vec(),
+            p.time_unix_nano,
+            temp,
+            wire::Histogram {
+                schema: -53,
+                count: Some(Count::Int(p.count)),
+                sum: sum(p.sum, stale),
+                positive_spans: spans,
+                positive_deltas: deltas,
+                custom_values: p.explicit_bounds,
+                ..Default::default()
+            },
         )
     }
     fn exponential(
         &mut self,
         b: &mut Batch,
         p: ExponentialHistogramDataPoint,
-        temporality: i32,
+        temp: i32,
     ) -> Result<()> {
-        let (ts, sub, flags) = time(p.start_time_unix_nano, p.time_unix_nano, temporality)?;
         ensure!(
             (-4..=30).contains(&p.scale),
             "unsupported exponential histogram scale"
         );
-        let (pos, pd) = exp_side(p.positive, p.scale)?;
-        let (neg, nd) = exp_side(p.negative, p.scale)?;
-        let h = wire::Histogram {
-            schema: p.scale.min(8),
-            count: Some(Count::Int(p.count)),
-            zero_count: Some(ZeroCount::Int(p.zero_count)),
-            zero_threshold: p.zero_threshold,
-            sum: sum(p.sum, p.flags & 1 != 0),
-            positive_spans: pos,
-            positive_deltas: pd,
-            negative_spans: neg,
-            negative_deltas: nd,
-            ..Default::default()
-        };
-        super::histogram::validate(&h)?;
-        let key = self.metric_key(b, &p.attributes)?;
-        b.push_timed(
-            key,
-            ts,
-            h.sum,
+        let ((pos, pd), (neg, nd)) = (
+            exp_side(p.positive, p.scale)?,
+            exp_side(p.negative, p.scale)?,
+        );
+        self.push_hist(
+            b,
+            &p.attributes,
             p.start_time_unix_nano,
-            sub,
-            flags | HISTOGRAM,
-            &h.encode_to_vec(),
+            p.time_unix_nano,
+            temp,
+            wire::Histogram {
+                schema: p.scale.min(8),
+                count: Some(Count::Int(p.count)),
+                zero_count: Some(ZeroCount::Int(p.zero_count)),
+                zero_threshold: p.zero_threshold,
+                sum: sum(p.sum, p.flags & 1 != 0),
+                positive_spans: pos,
+                positive_deltas: pd,
+                negative_spans: neg,
+                negative_deltas: nd,
+                ..Default::default()
+            },
         )
     }
     fn summary(&self, b: &mut Batch, p: SummaryDataPoint) -> Result<()> {
@@ -225,11 +332,11 @@ impl Stream<'_> {
             b.len() + p.quantile_values.len() + 2 <= model::MAX_POINTS,
             "too many samples"
         );
-        let mut items = vec![];
-        for (suffix, value) in [("_count", p.count as f64), ("_sum", p.sum)] {
+        let mut items = Vec::with_capacity(p.quantile_values.len() + 2);
+        for (sfx, val) in [("_count", p.count as f64), ("_sum", p.sum)] {
             items.push((
-                self.key(b, &p.attributes, &format!("{}{suffix}", self.name), None)?,
-                value,
+                self.key(b, &p.attributes, &format!("{}{sfx}", self.name), None)?,
+                val,
             ));
         }
         for q in p.quantile_values {
@@ -262,26 +369,22 @@ fn sum(v: Option<f64>, stale: bool) -> f64 {
         v.unwrap_or(f64::NAN)
     }
 }
-
-fn time(start: u64, end: u64, temporality: i32) -> Result<(i64, u32, u8)> {
+fn time(start: u64, end: u64, temp: i32) -> Result<(i64, u32, u8)> {
     ensure!(end > 0 && start <= end, "invalid OTLP timestamp");
     ensure!(
-        temporality == 1 || temporality == 2,
+        temp == 1 || temp == 2,
         "unspecified aggregation temporality"
     );
-    if temporality == 1 {
-        ensure!(
-            start > 0 && start < end,
-            "a delta requires a non-empty time interval"
-        );
-    }
+    ensure!(
+        temp != 1 || (start > 0 && start < end),
+        "a delta requires a non-empty time interval"
+    );
     Ok((
         (end / 1_000_000) as i64,
         (end % 1_000_000) as u32,
-        if temporality == 1 { DELTA } else { 0 },
+        if temp == 1 { DELTA } else { 0 },
     ))
 }
-
 fn dense(offset: i32, counts: &[u64]) -> Result<(Vec<Span>, Vec<i64>)> {
     if counts.is_empty() {
         return Ok((vec![], vec![]));
@@ -295,7 +398,6 @@ fn dense(offset: i32, counts: &[u64]) -> Result<(Vec<Span>, Vec<i64>)> {
         deltas,
     ))
 }
-
 fn exp_side(side: Option<Buckets>, scale: i32) -> Result<(Vec<Span>, Vec<i64>)> {
     let Some(side) = side else {
         return Ok((vec![], vec![]));
@@ -327,18 +429,21 @@ fn exp_side(side: Option<Buckets>, scale: i32) -> Result<(Vec<Span>, Vec<i64>)> 
 }
 
 pub fn convert(req: Request) -> Result<Converted> {
-    let mut out = Converted::default();
+    let (mut out, mut hist_buf) = (Converted::default(), Vec::new());
+    let push_nonempty = |dst: &mut Vec<(String, String)>, k: &str, v: String| {
+        if !v.is_empty() {
+            dst.push((k.into(), v));
+        }
+    };
     for resource in req.resource_metrics {
         let mut common = Vec::new();
-        if !resource.schema_url.is_empty() {
-            common.push(("otel_resource_schema_url".into(), resource.schema_url));
-        }
+        push_nonempty(&mut common, "otel_resource_schema_url", resource.schema_url);
         if let Some(r) = resource.resource {
-            let mut attrs = attributes(&r.attributes, 0)?;
-            if let Some(service) = attrs.remove("service.name") {
+            let mut attrs = attributes(&r.attributes)?;
+            if let Some(svc) = attrs.remove("service.name") {
                 let job = match attrs.remove("service.namespace") {
-                    Some(ns) => format!("{ns}/{service}"),
-                    None => service.into_owned(),
+                    Some(ns) => format!("{ns}/{svc}"),
+                    None => svc.into_owned(),
                 };
                 common.push(("job".into(), job));
             }
@@ -354,18 +459,12 @@ pub fn convert(req: Request) -> Result<Converted> {
         let base = common.len();
         for scope in resource.scope_metrics {
             common.truncate(base);
-            if !scope.schema_url.is_empty() {
-                common.push(("otel_scope_schema_url".into(), scope.schema_url));
-            }
+            push_nonempty(&mut common, "otel_scope_schema_url", scope.schema_url);
             if let Some(s) = scope.scope {
-                if !s.name.is_empty() {
-                    common.push(("otel_scope_name".into(), s.name));
-                }
-                if !s.version.is_empty() {
-                    common.push(("otel_scope_version".into(), s.version));
-                }
+                push_nonempty(&mut common, "otel_scope_name", s.name);
+                push_nonempty(&mut common, "otel_scope_version", s.version);
                 common.extend(
-                    attributes(&s.attributes, 0)?
+                    attributes(&s.attributes)?
                         .into_iter()
                         .map(|(k, v)| (format!("otel_scope_{k}"), v.into_owned())),
                 );
@@ -383,36 +482,26 @@ pub fn convert(req: Request) -> Result<Converted> {
                     name: &metric.name,
                     common: &common,
                     empty_key: None,
+                    hist_buf: std::mem::take(&mut hist_buf),
                 };
                 let n = out.batch.len();
-                macro_rules! ingest {($method:ident,$values:expr $(,$t:expr)?)=>{
-                    let vals = $values;
-                    let reserve = vals
-                        .len()
-                        .min(model::MAX_POINTS.saturating_sub(out.batch.len()));
-                    out.batch.points.reserve(reserve);
-                    for p in vals {
-                        let result=stream.$method(&mut out.batch,p $(,$t)?);
-                        out.add(result);
-                    }
-                }}
+                macro_rules! ingest {($m:ident, $vals:expr $(,$t:expr)?) => {{
+                    let vals = $vals;
+                    out.batch.points.reserve(vals.len().min(model::MAX_POINTS.saturating_sub(out.batch.len())));
+                    for p in vals { let r = stream.$m(&mut out.batch, p $(,$t)?); out.add(r); }
+                }}}
                 match data {
-                    Data::Gauge(g) => {
-                        ingest!(number, g.data_points, 2);
-                    }
-                    Data::Sum(s) => {
-                        ingest!(number, s.data_points, s.aggregation_temporality);
-                    }
+                    Data::Gauge(g) => ingest!(number, g.data_points, 2),
+                    Data::Sum(s) => ingest!(number, s.data_points, s.aggregation_temporality),
                     Data::Histogram(h) => {
-                        ingest!(histogram, h.data_points, h.aggregation_temporality);
+                        ingest!(histogram, h.data_points, h.aggregation_temporality)
                     }
                     Data::ExponentialHistogram(h) => {
-                        ingest!(exponential, h.data_points, h.aggregation_temporality);
+                        ingest!(exponential, h.data_points, h.aggregation_temporality)
                     }
-                    Data::Summary(s) => {
-                        ingest!(summary, s.data_points);
-                    }
+                    Data::Summary(s) => ingest!(summary, s.data_points),
                 }
+                hist_buf = stream.hist_buf;
                 if out.batch.len() > n {
                     out.batch.metadata.insert(
                         metric.name,
@@ -441,7 +530,7 @@ pub async fn submit(
         mut error,
     } = convert(req).map_err(|e| ExportError::Invalid(e.to_string()))?;
     if !batch.is_empty() {
-        let result = db
+        let res = db
             .write_decoded(batch, received, decoded_bytes)
             .await
             .map_err(|e| match e {
@@ -450,10 +539,8 @@ pub async fn submit(
                 }
                 _ => ExportError::Write(e),
             })?;
-        rejected += result.rejected as i64;
-        if error.is_none() {
-            error = result.first_error;
-        }
+        rejected += res.rejected as i64;
+        error = error.or(res.first_error);
     }
     Ok(Response {
         partial_success: (rejected != 0).then(|| ExportMetricsPartialSuccess {

@@ -1,6 +1,6 @@
 use super::histogram::validate;
 use crate::{
-    model::{Batch, HISTOGRAM, Labels, MAX_LABELS, Metadata, MetricKind, NAME, SampleRef},
+    model::{Batch, HISTOGRAM, Key, Labels, MAX_LABELS, Metadata, MetricKind, NAME, SampleRef},
     wire::{self, Histogram, Sample},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +20,7 @@ pub fn version(content_type: &str) -> Result<Version> {
             .is_some_and(|s| s.eq_ignore_ascii_case("application/x-protobuf")),
         "expected application/x-protobuf"
     );
-    let mut version = Version::V1;
+    let mut ver = Version::V1;
     for param in fields {
         let Some((k, v)) = param.split_once('=') else {
             continue;
@@ -28,7 +28,7 @@ pub fn version(content_type: &str) -> Result<Version> {
         let v = v.trim().trim_matches('"');
         match k.trim() {
             "proto" => {
-                version = match v {
+                ver = match v {
                     "prometheus.WriteRequest" => Version::V1,
                     "io.prometheus.write.v2.Request" => Version::V2,
                     _ => bail!("unsupported Remote Write message"),
@@ -38,34 +38,48 @@ pub fn version(content_type: &str) -> Result<Version> {
             _ => {}
         }
     }
-    Ok(version)
+    Ok(ver)
 }
 
-pub fn decode(input: &[u8], version: Version, max: usize) -> Result<Batch> {
-    decode_sized(input, version, max).map(|(batch, _)| batch)
+pub fn decode(input: &[u8], ver: Version, max: usize) -> Result<Batch> {
+    decode_sized(input, ver, max).map(|(b, _)| b)
 }
-pub fn decode_sized(input: &[u8], version: Version, max: usize) -> Result<(Batch, usize)> {
+pub fn decode_sized(input: &[u8], ver: Version, max: usize) -> Result<(Batch, usize)> {
     ensure!(
         snap::raw::decompress_len(input)? <= max,
         "uncompressed request too large"
     );
     let bytes = snap::raw::Decoder::new().decompress_vec(input)?;
-    Ok((decode_protobuf(&bytes, version)?, bytes.len()))
+    Ok((decode_protobuf(&bytes, ver)?, bytes.len()))
 }
 
 #[inline]
-fn varint(data: &mut &[u8]) -> Option<usize> {
-    let (&first, rest) = data.split_first()?;
-    if first < 128 {
-        *data = rest;
-        Some(first as usize)
-    } else {
-        prost::encoding::decode_varint(data)
-            .ok()
-            .and_then(|v| v.try_into().ok())
+fn varint_u64(data: &mut &[u8]) -> Option<u64> {
+    let (&b0, mut s) = data.split_first()?;
+    if b0 < 128 {
+        *data = s;
+        return Some(b0 as u64);
     }
+    let (mut v, mut shift) = ((b0 & 0x7f) as u64, 7u32);
+    while shift < 64 {
+        let (&b, next) = s.split_first()?;
+        s = next;
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        v |= ((b & 0x7f) as u64) << shift;
+        if b < 128 {
+            *data = s;
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
 }
-
+#[inline]
+fn varint(data: &mut &[u8]) -> Option<usize> {
+    varint_u64(data)?.try_into().ok()
+}
 #[inline]
 fn bytes<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     let n = varint(data)?;
@@ -73,200 +87,299 @@ fn bytes<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     *data = rest;
     Some(v)
 }
-
 #[inline]
 fn tag(data: &mut &[u8], expect: u8) -> Option<()> {
-    let (&field, rest) = data.split_first()?;
-    if field != expect {
-        return None;
-    }
-    *data = rest;
-    Some(())
+    let (&f, rest) = data.split_first()?;
+    (f == expect).then(|| *data = rest)
 }
 
 #[inline]
-fn label_part<'a>(b: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
-    tag(b, key)?;
-    bytes(b)
-}
-
-// Borrow the canonical, common v1 layout directly from the Snappy buffer.
-// Any other field order, metadata, histograms or unknown fields use prost.
-fn float_v1(mut data: &[u8]) -> Option<Result<Batch>> {
-    let mut batch = Batch::with_capacity((data.len() / 120).min(32768));
-    let mut labels = smallvec::SmallVec::<[(&[u8], &[u8]); 12]>::new();
-    while !data.is_empty() {
-        tag(&mut data, 10)?;
-        let mut ts = bytes(&mut data)?;
-        labels.clear();
-        while ts.first() == Some(&10) {
-            ts = &ts[1..];
-            let mut l = bytes(&mut ts)?;
-            let k = label_part(&mut l, 10)?;
-            let v = if l.is_empty() {
-                &b""[..]
-            } else {
-                label_part(&mut l, 18)?
-            };
-            if !l.is_empty() || labels.len() == MAX_LABELS {
-                return None;
-            }
-            labels.push((k, v));
+fn decode_float_samples<const V2: bool>(
+    batch: &mut Batch,
+    key: Key,
+    mut ts: &[u8],
+) -> Option<Result<()>> {
+    if ts.is_empty() {
+        return None;
+    }
+    let start_len = batch.len();
+    while !ts.is_empty() {
+        #[cfg(zero_native)]
+        if crate::kernel::remote::group(batch, key, &mut ts)
+            || (V2 && crate::kernel::remote::group_v2_st(batch, key, &mut ts))
+        {
+            continue;
         }
-        let key = batch.wire_key(&labels)?;
-        if ts.is_empty() {
-            return None;
-        }
-        while !ts.is_empty() {
-            #[cfg(zero_native)]
-            if crate::kernel::remote::group(&mut batch, key, &mut ts) {
-                continue;
-            }
+        let mut one = || -> Option<(u64, i64, i64)> {
             tag(&mut ts, 18)?;
             let mut p = bytes(&mut ts)?;
             let bits = if p.first() == Some(&9) {
-                let word = u64::from_le_bytes(p.get(1..9)?.try_into().ok()?);
+                let w = u64::from_le_bytes(p.get(1..9)?.try_into().ok()?);
                 p = &p[9..];
-                word
+                w
             } else {
                 0
             };
-            let t = if p.is_empty() {
-                0
+            let t = if tag(&mut p, 16).is_some() {
+                varint_u64(&mut p)? as i64
             } else {
-                tag(&mut p, 16)?;
-                varint(&mut p)? as i64
+                0
             };
-            if !p.is_empty() {
-                return None;
-            }
-            if let Err(e) = batch.push(
+            let st = if V2 && tag(&mut p, 24).is_some() {
+                varint_u64(&mut p)? as i64
+            } else {
+                0
+            };
+            p.is_empty().then_some((bits, t, st))
+        };
+        let Some((bits, t, st_ms)) = one() else {
+            batch.points.truncate(start_len);
+            return None;
+        };
+        let res = if st_ms == 0 {
+            batch.push(
                 key,
                 SampleRef {
                     ts: t,
                     bits,
                     detail: &[],
                 },
-            ) {
-                return Some(Err(e));
+            )
+        } else {
+            start_nanos(st_ms)
+                .and_then(|st| batch.push_timed(key, t, f64::from_bits(bits), st, 0, 0, &[]))
+        };
+        if let Err(e) = res {
+            return Some(Err(e));
+        }
+    }
+    Some(Ok(()))
+}
+
+fn push_v1_meta(batch: &mut Batch, m: wire::MetricMetadata) -> Result<()> {
+    ensure!(!m.metric_family_name.is_empty(), "missing metric family");
+    batch.metadata.insert(
+        m.metric_family_name,
+        Metadata {
+            kind: MetricKind::from_wire(m.kind),
+            help: m.help,
+            unit: m.unit,
+        },
+    );
+    Ok(())
+}
+
+fn add_v1_series(batch: &mut Batch, ts: wire::TimeSeries) -> Result<()> {
+    ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
+    let mut l: Labels = ts
+        .labels
+        .iter()
+        .map(|x| (x.name.as_str(), x.value.as_str()))
+        .collect();
+    add_series(batch, &mut l, ts.samples, ts.histograms, Version::V1)
+}
+
+fn parse_v1_labels<'a>(
+    ts: &mut &'a [u8],
+    out: &mut smallvec::SmallVec<[(&'a [u8], &'a [u8]); 12]>,
+) -> bool {
+    out.clear();
+    while tag(ts, 10).is_some() {
+        let Some(mut l) = bytes(ts) else { return false };
+        let (Some(()), Some(k)) = (tag(&mut l, 10), bytes(&mut l)) else {
+            return false;
+        };
+        let v = if l.is_empty() {
+            &b""[..]
+        } else if let (Some(()), Some(v)) = (tag(&mut l, 18), bytes(&mut l)) {
+            v
+        } else {
+            return false;
+        };
+        if !l.is_empty() || out.len() == MAX_LABELS {
+            return false;
+        }
+        out.push((k, v));
+    }
+    true
+}
+
+fn parse_v2_labels<'a>(
+    ts: &mut &[u8],
+    syms: &[&'a [u8]],
+    out: &mut smallvec::SmallVec<[(&'a [u8], &'a [u8]); 12]>,
+) -> bool {
+    out.clear();
+    let mut push = |ki: usize, vi: usize| -> bool {
+        let (Some(&k), Some(&v)) = (syms.get(ki), syms.get(vi)) else {
+            return false;
+        };
+        if out.len() == MAX_LABELS {
+            return false;
+        }
+        out.push((k, v));
+        true
+    };
+    while let Some(&b) = ts.first() {
+        if b == 10 {
+            *ts = &ts[1..];
+            let Some(mut refs) = bytes(ts) else {
+                return false;
+            };
+            while !refs.is_empty() {
+                let (Some(ki), Some(vi)) = (varint(&mut refs), varint(&mut refs)) else {
+                    return false;
+                };
+                if !push(ki, vi) {
+                    return false;
+                }
             }
+        } else if b == 8 {
+            *ts = &ts[1..];
+            let (Some(ki), Some(()), Some(vi)) = (varint(ts), tag(ts, 8), varint(ts)) else {
+                return false;
+            };
+            if !push(ki, vi) {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+    true
+}
+
+fn decode_v1_stream(mut data: &[u8]) -> Option<Result<Batch>> {
+    let (mut batch, mut labels) = (
+        Batch::with_capacity((data.len() / 120).min(32768)),
+        smallvec::SmallVec::new(),
+    );
+    while !data.is_empty() {
+        match *data.first()? {
+            10 => {
+                data = &data[1..];
+                let raw_ts = bytes(&mut data)?;
+                let mut ts = raw_ts;
+                if parse_v1_labels(&mut ts, &mut labels)
+                    && let Some(key) = batch.wire_key(&labels)
+                    && let Some(res) = decode_float_samples::<false>(&mut batch, key, ts)
+                {
+                    if let Err(e) = res {
+                        return Some(Err(e));
+                    }
+                    continue;
+                }
+                let res = wire::TimeSeries::decode(raw_ts)
+                    .map_err(Into::into)
+                    .and_then(|d| add_v1_series(&mut batch, d));
+                if let Err(e) = res {
+                    return Some(Err(e));
+                }
+            }
+            26 => {
+                data = &data[1..];
+                let res = wire::MetricMetadata::decode(bytes(&mut data)?)
+                    .map_err(Into::into)
+                    .and_then(|m| push_v1_meta(&mut batch, m));
+                if let Err(e) = res {
+                    return Some(Err(e));
+                }
+            }
+            _ => return None,
         }
     }
     Some(Ok(batch))
 }
 
-// Borrow the canonical, common v2 layout directly from the Snappy buffer.
-// Reuses `zm_rw_samples` for non-ST samples and `zm_rw_v2_samples` for ST-bearing samples.
-// Any histograms, metadata, exemplars, out-of-order labels, or unknown fields fall back to prost.
-fn float_v2(mut data: &[u8]) -> Option<Result<Batch>> {
-    let mut symbols: Vec<&[u8]> = Vec::new();
-    while data.first() == Some(&34) {
-        data = &data[1..];
+fn decode_v2_stream(mut data: &[u8]) -> Option<Result<Batch>> {
+    let mut syms: Vec<&[u8]> = Vec::new();
+    while tag(&mut data, 34).is_some() {
         let s = bytes(&mut data)?;
         if !crate::kernel::ascii(s) && std::str::from_utf8(s).is_err() {
             return None;
         }
-        symbols.push(s);
+        syms.push(s);
     }
-    if symbols.first().is_none_or(|s| !s.is_empty()) {
+    if syms.first().is_none_or(|s| !s.is_empty()) {
         return None;
     }
-    let mut batch = Batch::with_capacity((data.len() / 64).min(32768));
-    let mut labels = smallvec::SmallVec::<[(&[u8], &[u8]); 12]>::new();
+    let (mut batch, mut labels) = (
+        Batch::with_capacity((data.len() / 64).min(32768)),
+        smallvec::SmallVec::new(),
+    );
     while !data.is_empty() {
         tag(&mut data, 42)?;
-        let mut ts = bytes(&mut data)?;
-        labels.clear();
-        while let Some(&first) = ts.first() {
-            if first == 10 {
-                ts = &ts[1..];
-                let mut refs = bytes(&mut ts)?;
-                while !refs.is_empty() {
-                    let k = *symbols.get(varint(&mut refs)?)?;
-                    let v = *symbols.get(varint(&mut refs)?)?;
-                    if labels.len() == MAX_LABELS {
-                        return None;
-                    }
-                    labels.push((k, v));
-                }
-            } else if first == 8 {
-                ts = &ts[1..];
-                let k = *symbols.get(varint(&mut ts)?)?;
-                tag(&mut ts, 8)?;
-                let v = *symbols.get(varint(&mut ts)?)?;
-                if labels.len() == MAX_LABELS {
-                    return None;
-                }
-                labels.push((k, v));
-            } else {
-                break;
-            }
-        }
-        let key = batch.wire_key(&labels)?;
-        if ts.is_empty() {
-            return None;
-        }
-        while !ts.is_empty() {
-            #[cfg(zero_native)]
-            if crate::kernel::remote::group(&mut batch, key, &mut ts)
-                || crate::kernel::remote::group_v2_st(&mut batch, key, &mut ts)
-            {
-                continue;
-            }
-            tag(&mut ts, 18)?;
-            let mut p = bytes(&mut ts)?;
-            let bits = if p.first() == Some(&9) {
-                let word = u64::from_le_bytes(p.get(1..9)?.try_into().ok()?);
-                p = &p[9..];
-                word
-            } else {
-                0
-            };
-            let t = if p.first() == Some(&16) {
-                p = &p[1..];
-                varint(&mut p)? as i64
-            } else {
-                0
-            };
-            let st_ms = if p.first() == Some(&24) {
-                p = &p[1..];
-                varint(&mut p)? as i64
-            } else {
-                0
-            };
-            if !p.is_empty() {
+        let raw_ts = bytes(&mut data)?;
+        let mut ts = raw_ts;
+        if parse_v2_labels(&mut ts, &syms, &mut labels)
+            && let Some(key) = batch.wire_key(&labels)
+            && let Some(res) = decode_float_samples::<true>(&mut batch, key, ts)
+        {
+            if res.is_err() {
                 return None;
             }
-            let push_res = if st_ms == 0 {
-                batch.push(
-                    key,
-                    SampleRef {
-                        ts: t,
-                        bits,
-                        detail: &[],
-                    },
-                )
-            } else {
-                match start_nanos(st_ms) {
-                    Ok(start_ns) => {
-                        batch.push_timed(key, t, f64::from_bits(bits), start_ns, 0, 0, &[])
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            if let Err(e) = push_res {
-                return Some(Err(e));
-            }
+            continue;
+        }
+        if wire::TimeSeriesV2::decode(raw_ts)
+            .map_err(Into::into)
+            .and_then(|d| add_v2_series(&mut batch, &syms, d))
+            .is_err()
+        {
+            return None;
         }
     }
     Some(Ok(batch))
 }
 
-pub fn decode_protobuf(data: &[u8], version: Version) -> Result<Batch> {
-    match version {
+fn add_v2_series(batch: &mut Batch, symbols: &[&[u8]], ts: wire::TimeSeriesV2) -> Result<()> {
+    ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
+    ensure!(
+        ts.labels_refs.len().is_multiple_of(2) && ts.labels_refs.len() <= 2 * MAX_LABELS,
+        "invalid v2 label refs"
+    );
+    ensure!(
+        ts.samples.is_empty() != ts.histograms.is_empty(),
+        "v2 series requires either samples or histograms"
+    );
+    let get = |i: u32| -> Result<&str> {
+        Ok(std::str::from_utf8(
+            symbols.get(i as usize).context("unknown v2 symbol")?,
+        )?)
+    };
+    let mut labels = Labels::new();
+    for &[name, value] in ts.labels_refs.as_chunks::<2>().0 {
+        labels.push((get(name)?, get(value)?));
+    }
+    if let Some(meta) = ts.metadata {
+        let name = labels
+            .iter()
+            .find_map(|(k, v)| (*k == NAME).then_some(*v))
+            .context("missing metric name")?;
+        batch
+            .metadata
+            .entry(name.to_owned())
+            .or_insert_with(|| Metadata {
+                kind: MetricKind::from_wire(meta.kind),
+                help: String::new(),
+                unit: String::new(),
+            });
+        if let Some(m) = batch.metadata.get_mut(name)
+            && m.help.is_empty()
+            && m.unit.is_empty()
+        {
+            (m.help, m.unit) = (get(meta.help_ref)?.into(), get(meta.unit_ref)?.into());
+        }
+    }
+    add_series(batch, &mut labels, ts.samples, ts.histograms, Version::V2)
+}
+
+pub fn decode_protobuf(data: &[u8], ver: Version) -> Result<Batch> {
+    match ver {
         Version::V1 => {
-            if let Some(batch) = float_v1(data) {
-                return batch;
+            if !data.is_empty()
+                && let Some(b) = decode_v1_stream(data)
+            {
+                return b;
             }
             let req = wire::WriteRequest::decode(data)?;
             ensure!(
@@ -274,76 +387,27 @@ pub fn decode_protobuf(data: &[u8], version: Version) -> Result<Batch> {
                 "no Remote Write v1 fields"
             );
             let mut batch = Batch::with_capacity(req.timeseries.len());
-            for meta in req.metadata {
-                ensure!(!meta.metric_family_name.is_empty(), "missing metric family");
-                batch.metadata.insert(
-                    meta.metric_family_name,
-                    Metadata {
-                        kind: MetricKind::from_wire(meta.kind),
-                        help: meta.help,
-                        unit: meta.unit,
-                    },
-                );
+            for m in req.metadata {
+                push_v1_meta(&mut batch, m)?;
             }
             for ts in req.timeseries {
-                ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
-                let mut labels: Labels = ts
-                    .labels
-                    .iter()
-                    .map(|l| (l.name.as_str(), l.value.as_str()))
-                    .collect();
-                add_series(&mut batch, &mut labels, ts.samples, ts.histograms, version)?;
+                add_v1_series(&mut batch, ts)?;
             }
             Ok(batch)
         }
         Version::V2 => {
-            if let Some(batch) = float_v2(data) {
-                return batch;
+            if let Some(b) = decode_v2_stream(data) {
+                return b;
             }
             let req = wire::WriteRequestV2::decode(data)?;
             ensure!(
                 req.symbols.first().is_some_and(|s| s.is_empty()),
                 "v2 symbol zero must be the empty string"
             );
-            let get = |i: u32| {
-                req.symbols
-                    .get(i as usize)
-                    .map(String::as_str)
-                    .context("unknown v2 symbol")
-            };
+            let syms: Vec<_> = req.symbols.iter().map(String::as_bytes).collect();
             let mut batch = Batch::with_capacity(req.timeseries.len());
             for ts in req.timeseries {
-                ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
-                ensure!(
-                    ts.labels_refs.len().is_multiple_of(2)
-                        && ts.labels_refs.len() <= 2 * MAX_LABELS,
-                    "invalid v2 label refs"
-                );
-                ensure!(
-                    ts.samples.is_empty() != ts.histograms.is_empty(),
-                    "v2 series requires either samples or histograms"
-                );
-                let mut labels = Labels::new();
-                for &[name, value] in ts.labels_refs.as_chunks::<2>().0 {
-                    labels.push((get(name)?, get(value)?));
-                }
-                if let Some(meta) = ts.metadata {
-                    let name = labels
-                        .iter()
-                        .find_map(|(k, v)| (*k == NAME).then_some(*v))
-                        .context("missing metric name")?;
-                    if !batch.metadata.contains_key(name) {
-                        batch.metadata.insert(
-                            name.to_owned(),
-                            Metadata {
-                                kind: MetricKind::from_wire(meta.kind),
-                                help: get(meta.help_ref)?.into(),
-                                unit: get(meta.unit_ref)?.into(),
-                            },
-                        );
-                    }
-                }
-                add_series(&mut batch, &mut labels, ts.samples, ts.histograms, version)?;
+                add_v2_series(&mut batch, &syms, ts)?;
             }
             Ok(batch)
         }
@@ -355,37 +419,35 @@ fn add_series(
     labels: &mut Labels<'_>,
     samples: Vec<Sample>,
     histograms: Vec<Histogram>,
-    version: Version,
+    ver: Version,
 ) -> Result<()> {
     let key = batch.key(labels)?;
-    for sample in samples {
-        let start = if version == Version::V2 {
-            start_nanos(sample.start_timestamp)?
+    for s in samples {
+        let start = if ver == Version::V2 {
+            start_nanos(s.start_timestamp)?
         } else {
             0
         };
-        batch.push_timed(key, sample.timestamp, sample.value, start, 0, 0, &[])?;
+        batch.push_timed(key, s.timestamp, s.value, start, 0, 0, &[])?;
     }
-    for mut hist in histograms {
+    let mut enc = Vec::new();
+    for mut h in histograms {
         ensure!(
-            version == Version::V2 || hist.schema != -53,
+            ver == Version::V2 || h.schema != -53,
             "custom-bucket histograms require Remote Write v2"
         );
-        validate(&hist)?;
-        let ts = std::mem::take(&mut hist.timestamp);
-        let start = start_nanos(std::mem::take(&mut hist.start_timestamp))?;
-        batch.push_timed(
-            key,
-            ts,
-            hist.sum,
-            start,
-            0,
-            HISTOGRAM,
-            &hist.encode_to_vec(),
-        )?;
+        validate(&h)?;
+        let (ts, start) = (
+            std::mem::take(&mut h.timestamp),
+            start_nanos(std::mem::take(&mut h.start_timestamp))?,
+        );
+        enc.clear();
+        h.encode(&mut enc)?;
+        batch.push_timed(key, ts, h.sum, start, 0, HISTOGRAM, &enc)?;
     }
     Ok(())
 }
+
 fn start_nanos(ms: i64) -> Result<u64> {
     u64::try_from(ms)?
         .checked_mul(1_000_000)
@@ -395,6 +457,12 @@ fn start_nanos(ms: i64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn float_v1(data: &[u8]) -> Option<Result<Batch>> {
+        decode_v1_stream(data)
+    }
+    fn float_v2(data: &[u8]) -> Option<Result<Batch>> {
+        decode_v2_stream(data)
+    }
     #[test]
     fn borrowed_v1_labels_preserve_utf8_order_and_reject_invalid_boundaries() {
         use wire::*;
@@ -414,7 +482,7 @@ mod tests {
                 },
             ];
             if reversed {
-                labels.reverse()
+                labels.reverse();
             }
             WriteRequest {
                 timeseries: vec![TimeSeries {
@@ -491,8 +559,6 @@ mod tests {
                     }],
                     ..Default::default()
                 };
-                // prost omits both signs of zero when encoding doubles.
-                // Put an explicit -0 on the wire without changing the shape.
                 let mut body = req.encode_to_vec();
                 for i in 0..body.len().saturating_sub(8) {
                     if body[i..i + 9] == [9, 1, 0, 0, 0, 0, 0, 0, 128] {
@@ -601,5 +667,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rejects_overflowing_10_byte_varints_identically_to_prost() {
+        // 10th byte > 1 overflows u64 in protobuf varint encoding (must reject just like prost).
+        let mut bad_varint = [0x80u8; 10];
+        bad_varint[9] = 0x02;
+        let mut sample = vec![9];
+        sample.extend_from_slice(&1.5f64.to_le_bytes());
+        sample.push(16);
+        sample.extend_from_slice(&bad_varint);
+        let mut lbl = vec![10, 8];
+        lbl.extend_from_slice(b"__name__");
+        lbl.extend_from_slice(&[18, 1, b'm']);
+        let mut ts = vec![10, lbl.len() as u8];
+        ts.extend_from_slice(&lbl);
+        ts.push(18);
+        ts.push(sample.len() as u8);
+        ts.extend_from_slice(&sample);
+        let mut req_v1 = vec![10, ts.len() as u8];
+        req_v1.extend_from_slice(&ts);
+        assert!(wire::WriteRequest::decode(req_v1.as_slice()).is_err());
+        assert!(decode_protobuf(&req_v1, Version::V1).is_err());
+
+        // Same overflowing varint in v2 sample timestamp.
+        let mut ts_v2 = vec![10, 2, 1, 2, 18, sample.len() as u8];
+        ts_v2.extend_from_slice(&sample);
+        let mut req_v2 = vec![34, 0, 34, 8];
+        req_v2.extend_from_slice(b"__name__");
+        req_v2.extend_from_slice(&[34, 1, b'm', 42, ts_v2.len() as u8]);
+        req_v2.extend_from_slice(&ts_v2);
+        assert!(wire::WriteRequestV2::decode(req_v2.as_slice()).is_err());
+        assert!(decode_protobuf(&req_v2, Version::V2).is_err());
+    }
+
+    #[test]
+    fn v2_interleaved_symbols_after_timeseries_fall_back_cleanly() {
+        use wire::*;
+        // Valid protobuf v2 wire message with symbols (tag 34) interleaved after timeseries (tag 42).
+        let ts = TimeSeriesV2 {
+            labels_refs: vec![1, 2],
+            samples: vec![Sample {
+                timestamp: 1_700_000_000_000,
+                value: 42.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut body = Vec::new();
+        // Symbol 0 ("") before timeseries, then timeseries referencing symbols 1 & 2, then symbols 1 & 2!
+        body.extend_from_slice(&[34, 0]);
+        body.push(42);
+        body.push(ts.len() as u8);
+        body.extend_from_slice(&ts);
+        for s in [NAME.as_bytes(), b"interleaved_v2"] {
+            body.push(34);
+            body.push(s.len() as u8);
+            body.extend_from_slice(s);
+        }
+        assert!(float_v2(&body).is_none());
+        let batch = decode_protobuf(&body, Version::V2).unwrap();
+        assert_eq!(batch.len(), 1);
+        let sr = batch.sample(&batch.points[0]);
+        assert_eq!((sr.ts, sr.bits), (1_700_000_000_000, 42.25f64.to_bits()));
+        assert_eq!(
+            crate::model::label(batch.key_bytes(batch.points[0].key), NAME),
+            "interleaved_v2"
+        );
     }
 }

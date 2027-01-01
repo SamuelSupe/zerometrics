@@ -1,31 +1,36 @@
-//! PromQL and rollups use the same 16-byte pairs for plain floats. A side
-//! record promotes only its own series, even in a mixed selection.
+//! PromQL and rollups share 16-byte pairs for plain floats; side records promote only their series.
 use super::{
     Snapshot, codec,
+    codec::miniblock::{MiniCursor, MiniPageView},
     head::Head,
-    segment::{Buffers, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD, for_each_matching_col, row},
+    segment::{
+        Buffers, HitKsIter, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD, PageRef, cache::CachedPage,
+        for_each_matching_col, row,
+    },
 };
 use crate::model::{Point, SampleRef, SeriesId};
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub use crate::model::SelectionLimit;
+
+const PAR_SELECT_MIN: usize = 4_096;
+const PAR_SELECT_CHUNK: usize = 2_048;
+const PAR_SELECT_WAVE: usize = PAR_SELECT_CHUNK * 8;
 
 pub enum Selected {
     Plain(Vec<[u64; 2]>),
     Detailed(Vec<Point>),
 }
-
 impl Selected {
     pub fn histogram(&self) -> bool {
-        match self {
-            Self::Plain(_) => false,
-            Self::Detailed(v) => v.first().is_some_and(|p| p.as_ref().histogram().is_some()),
-        }
+        matches!(self, Self::Detailed(v) if v.first().is_some_and(|p| p.as_ref().histogram().is_some()))
     }
-
     pub(super) fn detailed(&mut self) -> &mut Vec<Point> {
-        if let Self::Plain(values) = self {
+        if let Self::Plain(vals) = self {
             *self = Self::Detailed(
-                values
-                    .iter()
+                vals.iter()
                     .map(|&[t, bits]| Point {
                         ts: t as i64,
                         bits,
@@ -34,46 +39,43 @@ impl Selected {
                     .collect(),
             );
         }
-        let Self::Detailed(points) = self else {
-            unreachable!()
-        };
-        points
-    }
-
-    fn miniblock_column(
-        &mut self,
-        view: &codec::miniblock::MiniPageView<'_>,
-        col_idx: usize,
-        lo: i64,
-        hi: i64,
-        left: &mut usize,
-    ) -> Result<()> {
         match self {
-            Self::Plain(v) => {
-                let n = v.len();
-                view.decode_series(col_idx, lo, hi, v, false)?;
-                charge(left, 16 * (v.len() - n))
-            }
-            Self::Detailed(v) => {
-                let n = v.len();
-                view.decode_series(col_idx, lo, hi, v, false)?;
-                charge(left, 16 * (v.len() - n))
-            }
+            Self::Detailed(v) => v,
+            _ => unreachable!(),
         }
     }
-
-    fn column(&mut self, data: &[u8], lo: i64, hi: i64, left: &mut usize) -> Result<()> {
+    fn decode_mini(
+        &mut self,
+        view: MiniPageView<'_>,
+        cur: &mut MiniCursor,
+        col: usize,
+        (lo, hi): (i64, i64),
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let before = self.len();
+        match self {
+            Self::Plain(v) => view.decode_series_cursor(col, Some(cur), lo, hi, v, false)?,
+            Self::Detailed(v) => view.decode_series_cursor(col, Some(cur), lo, hi, v, false)?,
+        }
+        charge(16 * (self.len() - before))
+    }
+    fn decode_std(
+        &mut self,
+        data: &[u8],
+        (lo, hi): (i64, i64),
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         if let Self::Plain(v) = self
             && codec::plain(data)
         {
             let n = v.len();
             codec::decode_selected(data, lo, hi, v, false)?;
-            return charge(left, 16 * (v.len() - n));
+            return charge(16 * (v.len() - n));
         }
         let v = self.detailed();
         let n = v.len();
         codec::decode(data, lo, hi, v)?;
-        charge(left, v[n..].iter().map(|p| 16 + p.detail.len()).sum())
+        charge(v[n..].iter().map(|p| 16 + p.detail.len()).sum())
     }
     fn add(&mut self, p: SampleRef<'_>) {
         if let Self::Plain(v) = self
@@ -86,16 +88,9 @@ impl Selected {
     }
     fn order(&mut self) {
         match self {
-            Self::Plain(v) => {
-                if !crate::kernel::ordered(v) {
-                    v.sort_unstable_by_key(|p| p[0] as i64)
-                }
-            }
-            Self::Detailed(v) => {
-                if !v.is_sorted_by_key(|p| p.ts) {
-                    v.sort_unstable_by_key(|p| p.ts)
-                }
-            }
+            Self::Plain(v) if !crate::kernel::ordered(v) => v.sort_unstable_by_key(|p| p[0] as i64),
+            Self::Detailed(v) if !v.is_sorted_by_key(|p| p.ts) => v.sort_unstable_by_key(|p| p.ts),
+            _ => {}
         }
     }
     fn len(&self) -> usize {
@@ -106,11 +101,87 @@ impl Selected {
     }
 }
 
-pub use crate::model::SelectionLimit;
-fn charge(left: &mut usize, n: usize) -> Result<()> {
-    ensure!(n <= *left, SelectionLimit::Memory);
-    *left -= n;
+#[inline]
+fn charge_atomic(left: &AtomicUsize, n: usize) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    left.try_update(Relaxed, Relaxed, |rem| rem.checked_sub(n))
+        .map_err(|_| anyhow::Error::new(SelectionLimit::Memory))?;
     Ok(())
+}
+
+fn decode_cached_page(
+    page: &CachedPage,
+    ids: &[SeriesId],
+    ks: HitKsIter<'_>,
+    ks_len: usize,
+    range: (i64, i64),
+    mut on_col: impl FnMut(usize, &mut dyn FnMut(&mut Selected) -> Result<()>) -> Result<()>,
+    charge: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let pref = PageRef::from_cached(page);
+    match page.kind {
+        PAGE_KIND_STANDARD => for_each_matching_col(pref, ids, ks, ks_len, |k, col| {
+            let slice = row(&page.raw, page.series_count, col)?;
+            on_col(k, &mut |dst| dst.decode_std(slice, range, charge))
+        }),
+        PAGE_KIND_MINIBLOCK => {
+            let (view, mut cur) = (
+                page.mini_view().expect("validated MiniHeader"),
+                MiniCursor::default(),
+            );
+            for_each_matching_col(pref, ids, ks, ks_len, |k, col| {
+                on_col(k, &mut |dst| {
+                    dst.decode_mini(view, &mut cur, col, range, charge)
+                })
+            })
+        }
+        k => anyhow::bail!("unknown page kind {k}"),
+    }
+}
+
+/// Accumulate a Delta series using its pre-`lo` `prefix` and optional expired `boundary` anchor,
+/// preserving `ts` ordering for `delta::accumulate` without leaking expired anchors into `selected`.
+pub(super) fn accumulate_delta_series(
+    prefix: &mut Vec<Point>,
+    boundary: Option<Point>,
+    selected: &mut Vec<Point>,
+) -> Result<Option<Point>> {
+    if let Some(b) = boundary {
+        prefix.push(b);
+    }
+    if !prefix.is_sorted_by_key(|p| p.ts) {
+        prefix.sort_unstable_by_key(|p| p.ts);
+    }
+    if prefix
+        .last()
+        .is_none_or(|p| selected.first().is_none_or(|s| p.ts <= s.ts))
+    {
+        let n = prefix.len();
+        prefix.append(selected);
+        crate::delta::accumulate(prefix)?;
+        *selected = prefix.split_off(n);
+        return Ok(prefix.pop());
+    }
+    let mut tagged: Vec<_> = prefix
+        .drain(..)
+        .map(|p| (p, false))
+        .chain(selected.drain(..).map(|p| (p, true)))
+        .collect();
+    tagged.sort_by_key(|(p, sel)| (p.ts, *sel));
+    let (mut pts, flags): (Vec<_>, Vec<_>) = tagged.into_iter().unzip();
+    crate::delta::accumulate(&mut pts)?;
+    let (mut prev, mut seen_sel) = (None, false);
+    for (p, sel) in pts.into_iter().zip(flags) {
+        if sel {
+            seen_sel = true;
+            selected.push(p);
+        } else if !seen_sel {
+            prev = Some(p);
+        }
+    }
+    Ok(prev)
 }
 
 impl Snapshot {
@@ -127,15 +198,12 @@ impl Snapshot {
         if self.config().quotas.query_max_samples.is_some() {
             self.cold.samples(
                 &self.config().quotas,
-                rows.iter().map(|row| row.len() as u64).sum(),
+                rows.iter().map(|r| r.len() as u64).sum(),
             )?;
         }
         Ok(rows)
     }
 
-    /// Keep the original Delta intervals until every readable replica has
-    /// contributed its prefix. An empty interval can still supply a missing
-    /// predecessor to another replica.
     pub fn replica_rows(
         &self,
         ids: &[SeriesId],
@@ -150,12 +218,11 @@ impl Snapshot {
             .cluster_ha
             .as_ref()
             .map_or(floor, |h| h.start(floor));
-        let mut result = self.replica_rows_from(ids, from, hi, budget, check)?;
-        for row in &mut result {
-            row.2 = floor;
-        }
-        Ok(result)
+        let mut res = self.replica_rows_from(ids, from, hi, budget, check)?;
+        res.iter_mut().for_each(|r| r.2 = floor);
+        Ok(res)
     }
+
     pub(super) fn replica_rows_from(
         &self,
         ids: &[SeriesId],
@@ -166,11 +233,9 @@ impl Snapshot {
     ) -> Result<Vec<(Selected, Option<Point>, i64)>> {
         let mut left = budget;
         let mut rows = self.select_rows(ids, floor, hi, &mut left, &check)?;
-        let mut before = vec![None; ids.len()];
-        let mut deltas = vec![];
-        let mut prior = vec![];
+        let (mut before, mut deltas, mut prior) = (vec![None; ids.len()], Vec::new(), Vec::new());
         for (i, (&id, row)) in ids.iter().zip(&rows).enumerate() {
-            if matches!(row,Selected::Detailed(v) if v.first().is_some_and(|p|p.as_ref().is_delta()))
+            if matches!(row, Selected::Detailed(v) if v.first().is_some_and(|p| p.as_ref().is_delta()))
             {
                 deltas.push((i, id));
             } else if row.histogram() || row.len() == 0 {
@@ -178,9 +243,9 @@ impl Snapshot {
             }
         }
         if !prior.is_empty() {
-            let keys = prior.iter().map(|&(_, id)| id).collect::<Vec<_>>();
-            for ((i, id), previous) in prior.into_iter().zip(self.previous(&keys, floor)?) {
-                if let Some(p) = previous {
+            let keys: Vec<_> = prior.iter().map(|&(_, id)| id).collect();
+            for ((i, id), prev) in prior.into_iter().zip(self.previous(&keys, floor)?) {
+                if let Some(p) = prev {
                     if p.as_ref().is_delta() {
                         deltas.push((i, id));
                     } else if p.ts >= self.retained(i64::MIN) && p.as_ref().histogram().is_some() {
@@ -191,79 +256,81 @@ impl Snapshot {
         }
         if !deltas.is_empty() {
             deltas.sort_unstable_by_key(|&(_, id)| id);
-            let keys = deltas.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+            let keys: Vec<_> = deltas.iter().map(|&(_, id)| id).collect();
             if let Some(end) = floor.checked_sub(1) {
-                let prefix = self.select_rows(&keys, i64::MIN, end.min(hi), &mut left, &check)?;
-                for (&(idx, _), mut previous) in deltas.iter().zip(prefix) {
-                    let history = previous.detailed();
-                    history.append(rows[idx].detailed());
-                    rows[idx] = previous;
-                }
-            }
-            if let Some(anchor) = &self.state.boundary {
-                let mut bbuf = Buffers::default();
-                self.core.blocks.visit_pages(
-                    anchor,
+                for (&(idx, _), mut prev) in deltas.iter().zip(self.select_rows(
                     &keys,
                     i64::MIN,
-                    hi,
-                    &mut bbuf,
-                    &self.core.stats,
+                    end.min(hi),
+                    &mut left,
                     &check,
-                    |page, _idx, ks, ks_len| match page.kind {
-                        PAGE_KIND_STANDARD => for_each_matching_col(
-                            page.kind,
-                            &page.raw,
-                            page.series_count,
-                            &keys,
-                            ks,
-                            ks_len,
-                            |k, col_idx| {
-                                let mut r = Selected::Detailed(vec![]);
-                                r.column(
-                                    row(&page.raw, page.series_count, col_idx)?,
-                                    i64::MIN,
-                                    hi,
-                                    &mut left,
-                                )?;
-                                ensure!(r.len() <= 1, "multiple Delta anchors");
-                                before[deltas[k].0] = r.detailed().pop();
-                                Ok(())
-                            },
-                        ),
-                        PAGE_KIND_MINIBLOCK => {
-                            let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
-                            for_each_matching_col(
-                                page.kind,
-                                &page.raw,
-                                page.series_count,
-                                &keys,
-                                ks,
-                                ks_len,
-                                |k, col_idx| {
-                                    let mut r = Selected::Detailed(vec![]);
-                                    r.miniblock_column(&view, col_idx, i64::MIN, hi, &mut left)?;
-                                    ensure!(r.len() <= 1, "multiple Delta anchors");
-                                    before[deltas[k].0] = r.detailed().pop();
-                                    Ok(())
-                                },
-                            )
-                        }
-                        k => anyhow::bail!("unknown page kind {k}"),
-                    },
-                )?;
+                )?) {
+                    prev.detailed().append(rows[idx].detailed());
+                    rows[idx] = prev;
+                }
+            }
+            for (&(idx, _), anc) in deltas
+                .iter()
+                .zip(self.load_boundary_anchors(&keys, hi, &mut left, &check)?)
+            {
+                if anc.is_some() {
+                    before[idx] = anc;
+                }
             }
         }
         Ok(rows
             .into_iter()
             .zip(before)
-            .map(|(row, prior)| (row, prior, floor))
+            .map(|(r, p)| (r, p, floor))
             .collect())
     }
 
-    /// Windows may read older sealed values that have expired from the raw
-    /// query API. Their counter baselines must use the same cumulative prefix
-    /// as the first returned Delta, including corrections to earlier intervals.
+    fn load_boundary_anchors(
+        &self,
+        keys: &[SeriesId],
+        hi: i64,
+        left: &mut usize,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Vec<Option<Point>>> {
+        let mut anchors = vec![None; keys.len()];
+        let Some(boundary) = &self.state.boundary else {
+            return Ok(anchors);
+        };
+        let mut bbuf = Buffers::default();
+        self.core.blocks.visit_pages(
+            boundary,
+            keys,
+            (i64::MIN, hi),
+            &mut bbuf,
+            &self.core.stats,
+            check,
+            true,
+            |page, _, ks, ks_len| {
+                let mut charge = |n: usize| {
+                    ensure!(n <= *left, SelectionLimit::Memory);
+                    *left -= n;
+                    Ok(())
+                };
+                decode_cached_page(
+                    page,
+                    keys,
+                    ks,
+                    ks_len,
+                    (i64::MIN, hi),
+                    |k, dec| {
+                        let mut r = Selected::Detailed(Vec::new());
+                        dec(&mut r)?;
+                        ensure!(r.len() <= 1, "multiple Delta anchors");
+                        anchors[k] = r.detailed().pop();
+                        Ok(())
+                    },
+                    &mut charge,
+                )
+            },
+        )?;
+        Ok(anchors)
+    }
+
     pub(super) fn accumulated_rows(
         &self,
         ids: &[SeriesId],
@@ -276,100 +343,98 @@ impl Snapshot {
         let (lo, hi) = range.into_inner();
         let mut left = budget;
         let mut rows = self.select_rows(ids, lo, hi, &mut left, &check)?;
-        let deltas: Vec<_> = ids
-            .iter()
-            .zip(&rows)
-            .enumerate()
-            .filter_map(|(i, (&id, row))| {
-                if let Selected::Detailed(v) = row
-                    && v.first().is_some_and(|p| p.as_ref().is_delta())
-                {
-                    Some((i, id))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if deltas.is_empty() {
-            return Ok(rows);
-        }
-        // A late delta may change every later value. Include the retained
-        // cumulative anchor and the prefix, but avoid reading the range twice.
+        let deltas: Vec<_> = ids.iter().zip(&rows).enumerate().filter_map(|(i, (&id, r))| {
+            matches!(r, Selected::Detailed(v) if v.first().is_some_and(|p| p.as_ref().is_delta())).then_some((i, id))
+        }).collect();
         for chunk in deltas.chunks(prefix_batch) {
             let keys: Vec<_> = chunk.iter().map(|&(_, id)| id).collect();
             let mut scratch = budget;
-            let mut prefix = if let Some(before) = lo.checked_sub(1) {
-                self.select_rows(&keys, i64::MIN, before, &mut scratch, &check)?
-            } else {
-                (0..keys.len())
+            let prefix = match lo.checked_sub(1) {
+                Some(before) => self.select_rows(&keys, i64::MIN, before, &mut scratch, &check)?,
+                None => (0..keys.len())
                     .map(|_| Selected::Plain(Vec::new()))
-                    .collect()
+                    .collect(),
             };
-            if let Some(boundary) = &self.state.boundary {
-                let mut bbuf = Buffers::default();
-                self.core.blocks.visit_pages(
-                    boundary,
-                    &keys,
-                    i64::MIN,
-                    hi,
-                    &mut bbuf,
-                    &self.core.stats,
-                    &check,
-                    |page, _idx, ks, ks_len| match page.kind {
-                        PAGE_KIND_STANDARD => for_each_matching_col(
-                            page.kind,
-                            &page.raw,
-                            page.series_count,
-                            &keys,
-                            ks,
-                            ks_len,
-                            |k, col_idx| {
-                                prefix[k].column(
-                                    row(&page.raw, page.series_count, col_idx)?,
-                                    i64::MIN,
-                                    hi,
-                                    &mut scratch,
-                                )?;
-                                prefix[k].order();
-                                Ok(())
-                            },
-                        ),
-                        PAGE_KIND_MINIBLOCK => {
-                            let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
-                            for_each_matching_col(
-                                page.kind,
-                                &page.raw,
-                                page.series_count,
-                                &keys,
-                                ks,
-                                ks_len,
-                                |k, col_idx| {
-                                    prefix[k].miniblock_column(
-                                        &view,
-                                        col_idx,
-                                        i64::MIN,
-                                        hi,
-                                        &mut scratch,
-                                    )?;
-                                    prefix[k].order();
-                                    Ok(())
-                                },
-                            )
-                        }
-                        k => anyhow::bail!("unknown page kind {k}"),
-                    },
-                )?;
-            }
-            for (&(idx, _), mut history) in chunk.iter().zip(prefix) {
-                let previous = history.detailed();
-                let n = previous.len();
-                let selected = rows[idx].detailed();
-                previous.append(selected);
-                crate::delta::accumulate(previous)?;
-                *selected = previous.split_off(n);
-                on_delta(idx, previous.pop());
+            let anchors = self.load_boundary_anchors(&keys, hi, &mut scratch, &check)?;
+            for ((&(idx, _), mut hist), anc) in chunk.iter().zip(prefix).zip(anchors) {
+                on_delta(
+                    idx,
+                    accumulate_delta_series(hist.detailed(), anc, rows[idx].detailed())?,
+                );
             }
         }
+        Ok(rows)
+    }
+
+    fn select_rows_slice(
+        &self,
+        ids: &[SeriesId],
+        lo: i64,
+        hi: i64,
+        left: &AtomicUsize,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Vec<Selected>> {
+        let (mut rows, mut buf) = (
+            (0..ids.len())
+                .map(|_| Selected::Plain(Vec::new()))
+                .collect::<Vec<_>>(),
+            Buffers::for_snapshot(self),
+        );
+        for seg in &self.state.segments {
+            if seg.part.max < lo || seg.part.min > hi {
+                continue;
+            }
+            check()?;
+            self.core.blocks.visit_pages(
+                seg,
+                ids,
+                (lo, hi),
+                &mut buf,
+                &self.core.stats,
+                check,
+                true,
+                |page, _, ks, ks_len| {
+                    let mut charge = |n: usize| charge_atomic(left, n);
+                    decode_cached_page(
+                        page,
+                        ids,
+                        ks,
+                        ks_len,
+                        (lo, hi),
+                        |k, dec| dec(&mut rows[k]),
+                        &mut charge,
+                    )
+                },
+            )?;
+        }
+        let mut scan = |head: &Head, bound: usize| -> Result<()> {
+            for (i, (&id, row)) in ids.iter().zip(&mut rows).enumerate() {
+                if i.is_multiple_of(64) {
+                    check()?;
+                }
+                let (start, mut exhausted) = (row.len(), false);
+                head.visit(id, bound, lo, hi, |p, _| {
+                    if charge_atomic(left, 16 + p.detail.len()).is_err() {
+                        exhausted = true;
+                        return false;
+                    }
+                    row.add(p);
+                    true
+                });
+                ensure!(!exhausted, SelectionLimit::Memory);
+                match row {
+                    Selected::Plain(v) => v[start..].reverse(),
+                    Selected::Detailed(v) => v[start..].reverse(),
+                }
+            }
+            Ok(())
+        };
+        for (_, head) in &self.state.frozen {
+            let h = head.read();
+            scan(&h, h.len())?;
+        }
+        scan(&self.state.head.read(), self.state.limit)?;
+        rows.iter_mut().for_each(Selected::order);
         Ok(rows)
     }
 
@@ -385,94 +450,29 @@ impl Snapshot {
             ids.windows(2).all(|p| p[0] < p[1]),
             "storage requires sorted, unique series"
         );
-        let mut rows: Vec<_> = (0..ids.len())
-            .map(|_| Selected::Plain(Vec::new()))
-            .collect();
         if lo > hi || ids.is_empty() {
-            return Ok(rows);
+            return Ok((0..ids.len())
+                .map(|_| Selected::Plain(Vec::new()))
+                .collect());
         }
-        let mut buf = Buffers::for_snapshot(self);
-        // Segment-Major scan routed through the unified Blocks page cache with
-        // coalesced cold pread, posix_fadvise prefetch, and on-demand single-series decode.
-        for seg in &self.state.segments {
-            if seg.part.max < lo || seg.part.min > hi {
-                continue;
-            }
-            check()?;
-            self.core.blocks.visit_pages(
-                seg,
-                ids,
-                lo,
-                hi,
-                &mut buf,
-                &self.core.stats,
-                check,
-                |page, _idx, ks, ks_len| match page.kind {
-                    PAGE_KIND_STANDARD => for_each_matching_col(
-                        page.kind,
-                        &page.raw,
-                        page.series_count,
-                        ids,
-                        ks,
-                        ks_len,
-                        |k, col_idx| {
-                            rows[k].column(
-                                row(&page.raw, page.series_count, col_idx)?,
-                                lo,
-                                hi,
-                                left,
-                            )
-                        },
-                    ),
-                    PAGE_KIND_MINIBLOCK => {
-                        let view = codec::miniblock::MiniPageView::parse(&page.raw)?;
-                        for_each_matching_col(
-                            page.kind,
-                            &page.raw,
-                            page.series_count,
-                            ids,
-                            ks,
-                            ks_len,
-                            |k, col_idx| rows[k].miniblock_column(&view, col_idx, lo, hi, left),
-                        )
-                    }
-                    k => anyhow::bail!("unknown page kind {k}"),
-                },
-            )?;
-        }
-        let mut scan = |head: &Head, bound: usize| -> Result<()> {
-            for (i, (&id, row)) in ids.iter().zip(&mut rows).enumerate() {
-                if i % 64 == 0 {
-                    check()?;
-                }
-                let start = row.len();
-                let mut exhausted = false;
-                head.visit(id, bound, lo, hi, |p, _| {
-                    let n = 16 + p.detail.len();
-                    if n > *left {
-                        exhausted = true;
-                        return false;
-                    }
-                    *left -= n;
-                    row.add(p);
-                    true
-                });
-                ensure!(!exhausted, SelectionLimit::Memory);
-                match row {
-                    Selected::Plain(v) => v[start..].reverse(),
-                    Selected::Detailed(v) => v[start..].reverse(),
+        let budget = AtomicUsize::new(*left);
+        let out = if ids.len() >= PAR_SELECT_MIN {
+            let mut rows = Vec::with_capacity(ids.len());
+            for wave in ids.chunks(PAR_SELECT_WAVE) {
+                check()?;
+                for part in wave
+                    .par_chunks(PAR_SELECT_CHUNK)
+                    .map(|c| self.select_rows_slice(c, lo, hi, &budget, &|| Ok(())))
+                    .collect::<Result<Vec<_>>>()?
+                {
+                    rows.extend(part);
                 }
             }
-            Ok(())
+            Ok(rows)
+        } else {
+            self.select_rows_slice(ids, lo, hi, &budget, check)
         };
-        for (_, head) in &self.state.frozen {
-            let head = head.read();
-            scan(&head, head.len())?;
-        }
-        scan(&self.state.head.read(), self.state.limit)?;
-        for row in &mut rows {
-            row.order()
-        }
-        Ok(rows)
+        *left = budget.load(Relaxed);
+        out
     }
 }

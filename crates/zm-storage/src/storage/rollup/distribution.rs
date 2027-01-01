@@ -1,61 +1,79 @@
-//! Convert sparse integer deltas and floating counts to the same bucket space.
-//! A histogram window stores a distribution, never an average of quantiles.
-use crate::{
-    kernel::{Bucket, bucket_bits_advance},
-    model::{DETAIL_HEADER, HISTOGRAM, Point},
-    wire::{Count, Histogram, Span, ZeroCount},
-};
+//! Sparse integer/float histogram bucket algebra, schema downscaling, and zero-threshold widening.
+use super::def_structs;
+use crate::kernel::{Bucket, bucket_bits_advance};
+use crate::model::{DETAIL_HEADER, HISTOGRAM, Point};
+use crate::wire::{Count, Histogram, Span, ZeroCount};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
+
 type Side = Vec<Bucket>;
+fn bkt(index: i64, count: f64) -> Bucket {
+    Bucket { index, count }
+}
+fn span(offset: i32, length: u32) -> Span {
+    Span { offset, length }
+}
+
+fn exp_bound(idx: i64, s: i32) -> f64 {
+    let n = 1i64 << s.unsigned_abs();
+    let (e, b) = if s <= 0 {
+        (idx.saturating_mul(n), 1.)
+    } else {
+        (
+            idx.div_euclid(n),
+            2f64.powf(idx.rem_euclid(n) as f64 / n as f64),
+        )
+    };
+    match e {
+        1024.. => f64::INFINITY,
+        ..=-1075 => 0.,
+        e => b * 2f64.powi((e / 2) as i32) * 2f64.powi(e as i32 - (e / 2) as i32),
+    }
+}
 
 fn unpack(spans: &[Span], deltas: &[i64], counts: &[f64]) -> Result<Side> {
     let mut out = Side::with_capacity(deltas.len().max(counts.len()));
-    let mut pos = 0i64;
-    let mut level = 0i64;
-    let mut i = 0;
-    for (j, span) in spans.iter().enumerate() {
-        ensure!(j == 0 || span.offset >= 0, "overlapping histogram spans");
-        pos += i64::from(span.offset);
-        for _ in 0..span.length {
+    let (mut pos, mut lvl, mut i) = (0i64, 0i64, 0);
+    for (j, s) in spans.iter().enumerate() {
+        ensure!(j == 0 || s.offset >= 0, "overlapping histogram spans");
+        pos = pos
+            .checked_add(i64::from(s.offset))
+            .context("bucket index overflow")?;
+        for _ in 0..s.length {
             let v = if counts.is_empty() {
-                level = level
-                    .checked_add(*deltas.get(i).context("missing histogram bucket")?)
-                    .context("histogram overflow")?;
-                level as f64
+                let d = *deltas.get(i).context("missing histogram bucket")?;
+                lvl = lvl.checked_add(d).context("histogram overflow")?;
+                lvl as f64
             } else {
                 *counts.get(i).context("missing histogram bucket")?
             };
             ensure!(v >= 0., "invalid histogram bucket count");
             if v != 0. {
-                out.push(Bucket {
-                    index: i32::try_from(pos)? as i64,
-                    count: v,
-                });
+                out.push(bkt(i32::try_from(pos)? as i64, v));
             }
-            i += 1;
-            pos += 1;
+            (i, pos) = (i + 1, pos + 1);
         }
     }
     Ok(out)
 }
+
 fn pack(side: &Side) -> Result<(Vec<Span>, Vec<f64>)> {
-    let mut spans: Vec<Span> = vec![];
-    let mut counts = Vec::with_capacity(side.len());
-    let mut next = 0i64;
-    for &Bucket { index: i, count } in side {
-        if count == 0. {
-            continue;
-        }
-        if let Some(last) = spans.last_mut()
+    let (mut spans, mut counts, mut next) =
+        (Vec::<Span>::new(), Vec::with_capacity(side.len()), 0i64);
+    for &Bucket { index: i, count } in side.iter().filter(|b| b.count != 0.) {
+        if let Some(l) = spans.last_mut()
             && i == next
+            && l.length < u32::MAX
         {
-            last.length += 1;
+            l.length += 1;
         } else {
-            spans.push(Span {
-                offset: i32::try_from(i - next)?,
-                length: 1,
-            });
+            let mut gap = i.checked_sub(next).context("bucket gap overflow")?;
+            let lim = i64::from(i32::MAX);
+            while gap > lim {
+                spans.push(span(i32::MAX, 0));
+                gap -= lim;
+            }
+            spans.push(span(i32::try_from(gap)?, 1));
         }
         counts.push(count);
         next = i + 1;
@@ -67,135 +85,181 @@ fn lower(old: &Side, new: &Side) -> bool {
     if bucket_bits_advance(old, new) {
         return false;
     }
-    // New positive buckets are allowed. A missing old bucket has count zero.
-    let mut next = 0;
-    for a in old {
-        while next < new.len() && new[next].index < a.index {
-            next += 1;
+    let mut n = 0;
+    old.iter().any(|a| {
+        while n < new.len() && new[n].index < a.index {
+            n += 1;
         }
-        let count = new
-            .get(next)
+        new.get(n)
             .filter(|b| b.index == a.index)
-            .map_or(0., |b| b.count);
-        if count < a.count {
-            return true;
-        }
-    }
-    false
+            .map_or(0., |b| b.count)
+            < a.count
+    })
 }
 
-fn add_side(to: &mut Side, from: &Side, factor: f64) {
+fn add_side(to: &mut Side, from: &Side, f: f64) {
     if from.is_empty() {
         return;
     }
     if to.len() == from.len() && to.iter().zip(from).all(|(a, b)| a.index == b.index) {
         for (a, b) in to.iter_mut().zip(from) {
-            a.count += factor * b.count;
+            a.count += f * b.count;
         }
         return;
     }
-    let mut merged = Vec::with_capacity(to.len().max(from.len()));
+    let mut m = Vec::with_capacity(to.len().max(from.len()));
     let mut old = to.iter().copied().peekable();
     for &b in from {
         while old.peek().is_some_and(|a| a.index < b.index) {
-            merged.push(old.next().unwrap());
+            m.push(old.next().unwrap());
         }
-        let before = old.next_if(|a| a.index == b.index).map_or(0., |a| a.count);
-        merged.push(Bucket {
-            index: b.index,
-            count: before + factor * b.count,
-        });
+        let base = old.next_if(|a| a.index == b.index).map_or(0., |a| a.count);
+        m.push(bkt(b.index, base + f * b.count));
     }
-    merged.extend(old);
-    *to = merged;
+    m.extend(old);
+    *to = m;
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct Distribution {
-    schema: i32,
-    threshold: f64,
-    bounds: Vec<f64>,
-    pub count: f64,
-    pub sum: f64,
-    zero: f64,
-    positive: Side,
-    negative: Side,
-    pub hint: i32,
+def_structs! {
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub(super) struct Distribution {
+        schema: i32, threshold: f64, bounds: Vec<f64>, pub count: f64, pub sum: f64,
+        zero: f64, positive: Side, negative: Side, pub hint: i32,
+    }
 }
+
 impl Distribution {
     pub fn decode(data: &[u8]) -> Result<Self> {
         let h = Histogram::decode(data)?;
+        let count = h.count.map_or(0., |c| match c {
+            Count::Int(v) => v as f64,
+            Count::Float(v) => v,
+        });
+        let zero = h.zero_count.map_or(0., |c| match c {
+            ZeroCount::Int(v) => v as f64,
+            ZeroCount::Float(v) => v,
+        });
         Ok(Self {
             schema: h.schema,
             threshold: h.zero_threshold,
             bounds: h.custom_values,
-            count: match h.count {
-                None => 0.,
-                Some(Count::Int(v)) => v as f64,
-                Some(Count::Float(v)) => v,
-            },
+            count,
             sum: h.sum,
-            zero: match h.zero_count {
-                None => 0.,
-                Some(ZeroCount::Int(v)) => v as f64,
-                Some(ZeroCount::Float(v)) => v,
-            },
+            zero,
             positive: unpack(&h.positive_spans, &h.positive_deltas, &h.positive_counts)?,
             negative: unpack(&h.negative_spans, &h.negative_deltas, &h.negative_counts)?,
             hint: h.reset_hint,
         })
     }
-    fn compatible(&self, other: &Self) -> bool {
-        self.schema == other.schema
-            && self.threshold == other.threshold
-            && self.bounds == other.bounds
+    fn is_exp(&self) -> bool {
+        (-4..=8).contains(&self.schema) && self.bounds.is_empty()
+    }
+    fn compat(&self, o: &Self) -> bool {
+        self.schema == o.schema && self.threshold == o.threshold && self.bounds == o.bounds
+    }
+    fn align_to(&mut self, schema: i32, zt: f64) -> bool {
+        if schema < self.schema {
+            let sh = (self.schema - schema) as u32;
+            for side in [&mut self.positive, &mut self.negative] {
+                let mut m = Side::with_capacity(side.len());
+                for b in side.iter().copied().filter(|b| b.count != 0.) {
+                    let index = ((b.index - 1) >> sh) + 1;
+                    match m.last_mut() {
+                        Some(l) if l.index == index => l.count += b.count,
+                        _ => m.push(bkt(index, b.count)),
+                    }
+                }
+                *side = m;
+            }
+            self.schema = schema;
+        }
+        let mut split = false;
+        if zt > self.threshold {
+            let (s, old) = (self.schema, self.threshold);
+            for side in [&mut self.positive, &mut self.negative] {
+                side.retain(|b| {
+                    let (hi, lo) = (exp_bound(b.index, s), exp_bound(b.index - 1, s).max(old));
+                    split |= b.count != 0. && lo < zt && zt < hi;
+                    let drop = hi <= zt;
+                    if drop {
+                        self.zero += b.count;
+                    }
+                    !drop
+                });
+            }
+            self.threshold = zt;
+        }
+        split
     }
     pub fn has_reset(&self, prev: &Self) -> bool {
-        self.hint == 1
-            || !self.compatible(prev)
-            || self.count < prev.count
-            || self.zero < prev.zero
-            || lower(&prev.positive, &self.positive)
-            || lower(&prev.negative, &self.negative)
-    }
-    pub fn combine(&mut self, other: &Self, factor: f64) -> Result<()> {
-        ensure!(
-            self.compatible(other),
-            "cannot combine different histogram schemas, explicit bounds or zero thresholds"
-        );
-        self.count += factor * other.count;
-        self.sum += factor * other.sum;
-        self.zero += factor * other.zero;
-        for (to, from) in [
-            (&mut self.positive, &other.positive),
-            (&mut self.negative, &other.negative),
-        ] {
-            add_side(to, from, factor);
+        if self.hint == 1 || self.count < prev.count {
+            return true;
         }
+        let mut tmp;
+        let p = if self.compat(prev) {
+            prev
+        } else if self.is_exp()
+            && prev.is_exp()
+            && self.schema <= prev.schema
+            && self.threshold >= prev.threshold
+        {
+            tmp = prev.clone();
+            if tmp.align_to(self.schema, self.threshold) {
+                return true;
+            }
+            &tmp
+        } else {
+            return true;
+        };
+        self.zero < p.zero
+            || lower(&p.positive, &self.positive)
+            || lower(&p.negative, &self.negative)
+    }
+    pub fn combine(&mut self, o: &Self, f: f64) -> Result<()> {
+        let mut tmp;
+        let rhs = if self.compat(o) {
+            o
+        } else {
+            ensure!(
+                self.is_exp() && o.is_exp(),
+                "incompatible histogram schemas"
+            );
+            let (s, z) = (self.schema.min(o.schema), self.threshold.max(o.threshold));
+            self.align_to(s, z);
+            if o.schema == s && o.threshold == z {
+                o
+            } else {
+                tmp = o.clone();
+                tmp.align_to(s, z);
+                &tmp
+            }
+        };
+        self.count += f * rhs.count;
+        self.sum += f * rhs.sum;
+        self.zero += f * rhs.zero;
+        add_side(&mut self.positive, &rhs.positive, f);
+        add_side(&mut self.negative, &rhs.negative, f);
         Ok(())
     }
     pub fn clear(&mut self) {
-        self.count = 0.;
-        self.sum = 0.;
-        self.zero = 0.;
+        (self.count, self.sum, self.zero) = (0., 0., 0.);
         self.positive.clear();
         self.negative.clear();
     }
     pub fn point(&self, ts: i64) -> Result<Point> {
-        let (positive_spans, positive_counts) = pack(&self.positive)?;
-        let (negative_spans, negative_counts) = pack(&self.negative)?;
+        let ((ps, pc), (ns, nc)) = (pack(&self.positive)?, pack(&self.negative)?);
         let h = Histogram {
             schema: self.schema,
             zero_threshold: self.threshold,
+            sum: self.sum,
+            reset_hint: 3,
             custom_values: self.bounds.clone(),
             count: Some(Count::Float(self.count)),
             zero_count: Some(ZeroCount::Float(self.zero)),
-            sum: self.sum,
-            reset_hint: 3,
-            positive_spans,
-            positive_counts,
-            negative_spans,
-            negative_counts,
+            positive_spans: ps,
+            positive_counts: pc,
+            negative_spans: ns,
+            negative_counts: nc,
             ..Default::default()
         };
         let mut detail = vec![0; DETAIL_HEADER];
@@ -262,5 +326,192 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prop_bug17_wide_bucket_gap_pack_roundtrip() {
+        use zm_core::prop::{check, shrink_i64, shrink_vec};
+        check(
+            "bug17_wide_bucket_gap_pack",
+            128,
+            |r| {
+                let mut xs = vec![
+                    (
+                        r.range_i64(i32::MIN as i64, -1_100_000_000),
+                        r.range_u64(1, 50),
+                    ),
+                    (
+                        r.range_i64(1_100_000_000, i32::MAX as i64),
+                        r.range_u64(1, 50),
+                    ),
+                ];
+                for _ in 0..r.next_usize(6) {
+                    xs.push((
+                        r.range_i64(i32::MIN as i64, i32::MAX as i64),
+                        r.range_u64(1, 50),
+                    ));
+                }
+                xs.sort_unstable_by_key(|&(i, _)| i);
+                xs.dedup_by_key(|x| x.0);
+                xs
+            },
+            |xs| {
+                shrink_vec(xs, |&(i, c)| {
+                    shrink_i64(i)
+                        .into_iter()
+                        .map(|ni| (ni.clamp(i32::MIN as i64, i32::MAX as i64), c))
+                        .collect()
+                })
+                .into_iter()
+                .map(|mut v| {
+                    v.sort_unstable_by_key(|&(i, _)| i);
+                    v.dedup_by_key(|x| x.0);
+                    v
+                })
+                .collect()
+            },
+            |xs| -> Result<()> {
+                let side: Side = xs
+                    .iter()
+                    .map(|&(index, c)| Bucket {
+                        index,
+                        count: c as f64,
+                    })
+                    .collect();
+                let (spans, counts) = pack(&side)?;
+                ensure!(
+                    spans.iter().skip(1).all(|s| s.offset >= 0),
+                    "negative non-initial span offset"
+                );
+                ensure!(
+                    unpack(&spans, &[], &counts)? == side,
+                    "pack/unpack mismatch"
+                );
+                let d = Distribution {
+                    schema: 3,
+                    threshold: 0.,
+                    bounds: vec![],
+                    count: side.iter().map(|b| b.count).sum(),
+                    sum: 1.,
+                    zero: 0.,
+                    positive: side.clone(),
+                    negative: side,
+                    hint: 2,
+                };
+                let pt = d.point(1000)?;
+                let dec = Distribution::decode(pt.as_ref().histogram().context("hist")?)?;
+                ensure!(
+                    dec.positive == d.positive && dec.negative == d.negative,
+                    "point roundtrip mismatch"
+                );
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_bug18_histogram_schema_downscale_and_zero_widen() {
+        use zm_core::prop::{check, shrink_vec};
+        let mk = |schema: i32, zt: f64, zero: f64, pos: Vec<(i64, f64)>| {
+            let mut b: BTreeMap<i64, f64> = BTreeMap::new();
+            for (i, c) in pos {
+                *b.entry(i).or_default() += c;
+            }
+            let positive: Side = b
+                .into_iter()
+                .filter(|&(_, c)| c != 0.)
+                .map(|(index, count)| Bucket { index, count })
+                .collect();
+            let count = zero + positive.iter().map(|x| x.count).sum::<f64>();
+            Distribution {
+                schema,
+                threshold: zt,
+                bounds: vec![],
+                count,
+                sum: count * 2.0,
+                zero,
+                positive,
+                negative: vec![],
+                hint: 2,
+            }
+        };
+        check(
+            "bug18_schema_downscale_zero_widen",
+            128,
+            |r| {
+                let s1 = r.range_i64(1, 8) as i32;
+                let s2 = r.range_i64(-2, s1 as i64 - 1) as i32;
+                let base_zt = exp_bound(r.range_i64(-4, 0), s2);
+                let widen_k = r.range_i64(1, 4);
+                let wide_zt = exp_bound(widen_k, s2);
+                let init: Vec<(i64, u64)> = (0..r.range_u64(1, 8))
+                    .map(|_| (r.range_i64(-8, 16), r.range_u64(1, 20)))
+                    .collect();
+                let extra: Vec<(i64, u64)> = (0..r.range_u64(1, 8))
+                    .map(|_| (r.range_i64(widen_k + 1, widen_k + 8), r.range_u64(1, 20)))
+                    .collect();
+                (s1, s2, base_zt, wide_zt, init, extra)
+            },
+            |&(s1, s2, z1, z2, ref init, ref extra)| {
+                shrink_vec(init, |_| vec![])
+                    .into_iter()
+                    .map(|ni| (s1, s2, z1, z2, ni, extra.clone()))
+                    .collect()
+            },
+            |&(s1, s2, z1, z2, ref init, ref extra)| -> Result<()> {
+                // Start with fine schema s1 and threshold z1, all buckets > z1.
+                let mut prev = mk(
+                    s1,
+                    z1,
+                    2.0,
+                    init.iter().map(|&(i, c)| (i, c as f64)).collect(),
+                );
+                prev.align_to(s1, z1);
+                // Produce a valid monotone successor at coarser schema s2 and wider boundary-aligned threshold z2.
+                let mut cur = prev.clone();
+                cur.align_to(s2, z2);
+                let add_dist = mk(
+                    s2,
+                    z2,
+                    3.0,
+                    extra.iter().map(|&(i, c)| (i, c as f64)).collect(),
+                );
+                cur.combine(&add_dist, 1.0)?;
+                ensure!(
+                    !cur.has_reset(&prev),
+                    "monotone downscale+widen falsely treated as reset"
+                );
+                let mut delta = cur.clone();
+                delta.combine(&prev, -1.0)?;
+                ensure!(
+                    delta.positive.iter().all(|b| b.count >= 0.0),
+                    "negative delta bucket"
+                );
+                let bsum: f64 = delta.positive.iter().map(|b| b.count).sum();
+                ensure!(
+                    (delta.zero + bsum - delta.count).abs() < 1e-6,
+                    "count conservation violated"
+                );
+                ensure!(
+                    (delta.count - add_dist.count).abs() < 1e-6,
+                    "delta count mismatch"
+                );
+                // Now verify splitting a populated bucket DOES trigger has_reset.
+                if let Some(b) = prev.positive.first() {
+                    let lo = exp_bound(b.index - 1, prev.schema).max(prev.threshold);
+                    let hi = exp_bound(b.index, prev.schema);
+                    let mid = (lo + hi) * 0.5;
+                    if lo < mid && mid < hi {
+                        let mut split = prev.clone();
+                        split.threshold = mid;
+                        ensure!(
+                            split.has_reset(&prev),
+                            "bucket-splitting threshold must signal reset"
+                        );
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }

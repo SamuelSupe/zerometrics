@@ -27,10 +27,8 @@ mod tests;
 pub mod trials;
 mod writer;
 
-pub use rollup::Contribution;
-pub use rollup::TierStatus;
-pub use stats::SyncBuckets;
-pub use stats::{Overview, Stats};
+pub use rollup::{Contribution, TierStatus};
+pub use stats::{Overview, Stats, SyncBuckets};
 pub use view::Snapshot;
 pub use writer::Outcome;
 
@@ -49,7 +47,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool,
+            AtomicBool, AtomicI64, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -59,15 +57,10 @@ use std::{
 use tokio::sync::oneshot;
 use writer::{Command, Write, Writer};
 
-// Only linked by the dedicated crash-test binary. A real SIGKILL skips
-// destructors and leaves any in-flight file operations exactly as they were.
 #[cfg(feature = "fault-injection")]
 pub fn crash_at(stage: &str) {
     if std::env::var("ZM_TEST_KILL_AT").as_deref() == Ok(stage) {
-        // SAFETY: send a built-in, uncatchable signal to the current process.
-        unsafe {
-            libc::raise(libc::SIGKILL);
-        }
+        unsafe { libc::raise(libc::SIGKILL) };
     }
 }
 
@@ -78,17 +71,17 @@ struct Core {
     blocks: Arc<segment::cache::Blocks>,
     catalog: RwLock<Catalog>,
     manifest: Mutex<Manifest>,
-    // Serialize the final window fence with write validation and publication.
     ordered: Mutex<()>,
-    sealed_before: std::sync::atomic::AtomicI64,
+    sealed_before: AtomicI64,
     view: RwLock<view::Published>,
     stats: Stats,
+    defs_sync_state: Mutex<(u64, u64)>,
     space: space::Space,
     failure: Mutex<Option<String>>,
     stopping: AtomicBool,
     exporting: AtomicBool,
-    compact_l0_epoch: std::sync::atomic::AtomicU64,
-    compact_l0_done: std::sync::atomic::AtomicU64,
+    compact_l0_epoch: AtomicU64,
+    compact_l0_done: AtomicU64,
     tiers: rollup::Manager,
     _lock: Option<File>,
 }
@@ -103,12 +96,10 @@ impl Core {
         blocks: Option<Arc<segment::cache::Blocks>>,
         (parts, boundary): (Vec<Arc<segment::Segment>>, Option<Arc<segment::Segment>>),
     ) -> Result<Arc<Self>> {
-        let count = manifest.count;
-        let series = catalog.len();
+        let (count, series) = (manifest.count, catalog.len());
         let (tiers, rollups) = rollup::Manager::open(&config, &mut manifest, !replicated)?;
         let metadata = Arc::new(catalog.metadata.clone());
-
-        let core = Arc::new(Core {
+        Ok(Arc::new(Core {
             replicated,
             window_id: segment::cache::next_id(),
             blocks: blocks.unwrap_or_else(|| {
@@ -134,20 +125,34 @@ impl Core {
             tiers,
             config,
             ordered: Mutex::new(()),
-            sealed_before: std::sync::atomic::AtomicI64::new(manifest.book.sealed_before),
+            sealed_before: AtomicI64::new(manifest.book.sealed_before),
             manifest: Mutex::new(manifest),
             stats: Stats::default(),
+            defs_sync_state: Mutex::new((0, 0)),
             space: Default::default(),
             failure: Mutex::new(None),
             stopping: AtomicBool::new(false),
             exporting: AtomicBool::new(false),
-            compact_l0_epoch: std::sync::atomic::AtomicU64::new(0),
-            compact_l0_done: std::sync::atomic::AtomicU64::new(0),
+            compact_l0_epoch: AtomicU64::new(0),
+            compact_l0_done: AtomicU64::new(0),
             _lock: lock,
-        });
-        Ok(core)
+        }))
     }
-
+    fn record_defs_durable(&self, epoch: u64, through: u64) {
+        let mut g = self.defs_sync_state.lock();
+        if epoch == g.0 && through > g.1 {
+            g.1 = through;
+            self.stats.defs_durable.store(through, Release);
+        }
+    }
+    fn reset_defs_durable(&self, epoch: u64, len: u64) {
+        *self.defs_sync_state.lock() = (epoch, len);
+        self.stats.defs_durable.store(len, Release);
+    }
+    fn is_defs_durable(&self, epoch: u64, target: u64) -> bool {
+        let g = self.defs_sync_state.lock();
+        g.0 == epoch && g.1 >= target
+    }
     fn fail(&self, error: anyhow::Error) {
         self.stats.write_errors.fetch_add(1, Relaxed);
         self.failure
@@ -171,7 +176,6 @@ struct Service {
     workers: Mutex<Vec<JoinHandle<()>>>,
     pooled: Option<pool::Worker>,
 }
-
 impl Drop for Service {
     fn drop(&mut self) {
         {
@@ -241,8 +245,6 @@ impl Database {
             "a cluster volume cannot be opened as a standalone database"
         );
         let replicated = blocks.as_ref().is_some_and(|(_, v)| *v);
-        // The node lock spans all replica incarnations. Only a standalone
-        // directory is itself an authoritative crash recovery source.
         let lock = if replicated {
             None
         } else {
@@ -251,8 +253,7 @@ impl Database {
                 .truncate(false)
                 .write(true)
                 .open(dir.join("LOCK"))?;
-            let private = blocks.is_some() && config.identity.is_some();
-            if !private {
+            if !(blocks.is_some() && config.identity.is_some()) {
                 fs2::FileExt::try_lock_exclusive(&file).context("data directory already in use")?;
             }
             Some(file)
@@ -271,14 +272,14 @@ impl Database {
             manifest.identity == config.identity,
             "storage tenant or dictionary mismatch"
         );
-        let through = manifest.through;
-        let wals = checkpoint::wals(dir, through)?;
-        let expected_series = config.expected_series.max(manifest.series);
-        let fresh_dict = through == 0 && wals.is_empty();
-        let verify_full = config.verify_segments == crate::config::VerifySegments::Full;
-        // Overlap independent segment mounting + CRC verification with dictionary recovery.
+        let (through, wals) = (manifest.through, checkpoint::wals(dir, manifest.through)?);
+        let (expected_series, fresh_dict, verify_full) = (
+            config.expected_series.max(manifest.series),
+            through == 0 && wals.is_empty(),
+            config.verify_segments == crate::config::VerifySegments::Full,
+        );
         let (dict_res, seg_res) = rayon::join(
-            || {
+            || -> Result<_> {
                 let (catalog, defs) = dictionary::open(
                     dir,
                     expected_series,
@@ -287,9 +288,9 @@ impl Database {
                     config.identity.as_ref(),
                 )?;
                 let last = manifest.load_latest(dir, catalog.len())?;
-                Ok::<_, anyhow::Error>((catalog, defs, last))
+                Ok((catalog, defs, last))
             },
-            || {
+            || -> Result<_> {
                 let parts = manifest.mount(&config)?;
                 let boundary = manifest
                     .boundary
@@ -297,28 +298,21 @@ impl Database {
                     .map(|p| segment::Segment::open(dir, p).map(Arc::new))
                     .transpose()?;
                 if verify_full {
-                    let all_parts: Vec<&Arc<segment::Segment>> =
-                        parts.iter().chain(&boundary).collect();
-                    if all_parts.len() >= 2 {
+                    let all: Vec<_> = parts.iter().chain(&boundary).collect();
+                    if all.len() >= 2 {
                         use rayon::prelude::*;
-                        all_parts
-                            .into_par_iter()
-                            .try_for_each_init(Vec::new, |buf, part| part.verify(buf))?;
-                    } else {
-                        let mut buf = Vec::new();
-                        for part in all_parts {
-                            part.verify(&mut buf)?;
-                        }
+                        all.into_par_iter()
+                            .try_for_each_init(Vec::new, |buf, p| p.verify(buf))?;
+                    } else if let Some(p) = all.first() {
+                        p.verify(&mut Vec::new())?;
                     }
                 }
-                Ok::<_, anyhow::Error>((parts, boundary))
+                Ok((parts, boundary))
             },
         );
-        let (catalog, defs, mut latest_summary) = dict_res?;
-        let (parts, boundary) = seg_res?;
-        let series = catalog.len();
+        let ((catalog, defs, mut latest_summary), (parts, boundary)) = (dict_res?, seg_res?);
+        let (series, mut count) = (catalog.len(), manifest.count);
         let mut last = PagedLast::from_summary(&latest_summary, series);
-        let mut count = manifest.count;
         let core = Core::from_manifest(
             config,
             catalog,
@@ -328,22 +322,21 @@ impl Database {
             blocks.map(|(b, _)| b),
             (parts, boundary),
         )?;
-        core.stats.defs_durable.store(defs.length, Release);
+        core.reset_defs_durable(0, defs.length);
         {
             let manifest = core.manifest.lock();
-            let dir = &core.config.data_dir;
             if fresh {
-                // Reopening after a policy update needs the initial layout.
-                // A clustered working copy is rebuilt from its local checkpoint and WAL.
-                fs::write(dir.join(checkpoint::MANIFEST), manifest.encoded()?)?;
+                fs::write(
+                    core.config.data_dir.join(checkpoint::MANIFEST),
+                    manifest.encoded()?,
+                )?;
             } else {
-                checkpoint::cleanup(dir, &manifest, !replicated)?;
+                checkpoint::cleanup(&core.config.data_dir, &manifest, !replicated)?;
             }
         }
         let dir = &core.config.data_dir;
         core.stats.checkpoint.store(through, Relaxed);
-        let mut log = None;
-        let active = wals.last().copied().unwrap_or(through + 1);
+        let (mut log, active) = (None, wals.last().copied().unwrap_or(through + 1));
         for &n in &wals {
             let mut restored = Head::for_series(series);
             let journal = Journal::recover_bound(
@@ -364,13 +357,13 @@ impl Database {
             )?;
             count += restored.len() as u64;
             if n == active {
-                // Recovered bytes from a previously asynchronous process can
-                // still be in the OS page cache after SIGKILL.
                 journal.sync()?;
                 let mut state = core.view.write();
-                state.limit = restored.len();
-                state.head_min = restored.min;
-                state.head = Arc::new(RwLock::new(restored));
+                (state.limit, state.head_min, state.head) = (
+                    restored.len(),
+                    restored.min,
+                    Arc::new(RwLock::new(restored)),
+                );
                 log = Some(journal);
             } else {
                 maintenance::checkpoint_one(
@@ -409,6 +402,7 @@ impl Database {
             latest_summary,
         })
     }
+
     pub fn open(config: Config) -> Result<Self> {
         let start = Instant::now();
         let Loaded {
@@ -419,25 +413,24 @@ impl Database {
             last,
             latest_summary,
         } = Self::load(config, None)?;
-        let count = core.stats.recovered.load(Relaxed);
-        let series = last.len();
-        let (tx, rx) = bounded(1024);
-        let (seal_tx, seal_rx) = bounded(1);
-        let (merge_tx, merge_rx) = bounded(1);
+        let (count, series) = (core.stats.recovered.load(Relaxed), last.len());
+        let ((tx, rx), (seal_tx, seal_rx), (merge_tx, merge_rx)) =
+            (bounded(1024), bounded(1), bounded(1));
         let _ = merge_tx.try_send(());
         let mut workers = vec![];
-        let periodic = if core.config.wal == crate::config::WalMode::Async {
-            let (tx, rx) = bounded(1);
-            let core = core.clone();
-            workers.push(
-                thread::Builder::new()
-                    .name("zm-fsync".into())
-                    .spawn(move || writer::flushes(core, rx))?,
-            );
-            Some(tx)
-        } else {
-            None
+        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| -> Result<JoinHandle<()>> {
+            Ok(thread::Builder::new().name(name.into()).spawn(f)?)
         };
+        let periodic = (core.config.wal == crate::config::WalMode::Async)
+            .then(|| -> Result<_> {
+                let ((ftx, frx), c) = (bounded(1), core.clone());
+                workers.push(spawn(
+                    "zm-fsync",
+                    Box::new(move || writer::flushes(c, frx)),
+                )?);
+                Ok(writer::NotifySender::new(ftx))
+            })
+            .transpose()?;
         let writer = Writer::new(
             core.clone(),
             wal,
@@ -446,24 +439,31 @@ impl Database {
             last,
             writer::NotifySender::new(seal_tx),
             Some(writer::MergeWake::Channel(merge_tx.clone())),
-            periodic.map(writer::NotifySender::new),
+            periodic,
         );
-        let merge_worker = thread::Builder::new().name("zm-merge".into()).spawn({
-            let core = core.clone();
-            move || maintenance::compactions(core, merge_rx)
-        })?;
-        let seal_worker = thread::Builder::new().name("zm-checkpoint".into()).spawn({
-            let core = core.clone();
-            move || maintenance::checkpoints(core, seal_rx, merge_tx, latest_summary)
-        })?;
-        let writer_worker = thread::Builder::new().name("zm-writer".into()).spawn({
-            let core = core.clone();
-            move || {
-                if let Err(e) = writer.run(rx) {
-                    core.fail(e)
-                }
-            }
-        })?;
+        let (c1, c2, c3) = (core.clone(), core.clone(), core.clone());
+        workers.extend([
+            spawn(
+                "zm-writer",
+                Box::new(move || {
+                    if let Err(e) = writer.run(rx) {
+                        c1.fail(e);
+                    }
+                }),
+            )?,
+            spawn(
+                "zm-checkpoint",
+                Box::new(move || maintenance::checkpoints(c2, seal_rx, merge_tx, latest_summary)),
+            )?,
+            spawn(
+                "zm-merge",
+                Box::new(move || maintenance::compactions(c3, merge_rx)),
+            )?,
+        ]);
+        if core.tiers.enabled() || !core.config.raw_retention.is_zero() {
+            let c = core.clone();
+            workers.push(spawn("zm-rollup", Box::new(move || rollup::run(c)))?);
+        }
         core.stats
             .startup_ms
             .store(start.elapsed().as_millis() as u64, Relaxed);
@@ -474,15 +474,6 @@ impl Database {
             elapsed_ms = start.elapsed().as_millis(),
             "storage ready"
         );
-        workers.extend([writer_worker, seal_worker, merge_worker]);
-        if core.tiers.enabled() || !core.config.raw_retention.is_zero() {
-            let core = core.clone();
-            workers.push(
-                thread::Builder::new()
-                    .name("zm-rollup".into())
-                    .spawn(move || rollup::run(core))?,
-            );
-        }
         Ok(Self {
             request_budget: None,
             inner: Arc::new(Service {
@@ -502,12 +493,9 @@ impl Database {
         self
     }
     pub fn snapshot(&self) -> Snapshot {
-        let view = self.inner.core.snapshot();
+        let mut view = self.inner.core.snapshot();
         if let Some(cold) = self.request_budget.as_ref() {
-            return Snapshot {
-                cold: cold.clone(),
-                ..view
-            };
+            view.cold = cold.clone();
         }
         view
     }
@@ -523,16 +511,15 @@ impl Database {
     pub fn catalog<T>(&self, f: impl FnOnce(&Catalog) -> T) -> T {
         f(&self.inner.core.catalog.read())
     }
-
     pub async fn write(&self, batch: Batch) -> Result<Outcome, WriteError> {
         self.write_at(batch, now_ms()).await
     }
+
     pub async fn write_at(&self, mut batch: Batch, received: i64) -> Result<Outcome, WriteError> {
         if !self.ready() {
             return Err(WriteError::Unavailable("not ready".into()));
         }
-        let cost = batch.byte_size();
-        let cfg = self.config();
+        let (cost, cfg) = (batch.byte_size(), self.config());
         self.inner
             .core
             .space
@@ -541,8 +528,7 @@ impl Database {
         if cost > writer::GROUP_BYTES && batch.journal_bound() > journal::MAX_FRAME {
             return Err(WriteError::TooLarge);
         }
-        let stats = self.stats();
-        let bound = self.config().max_ingest_mib * 1024 * 1024;
+        let (stats, bound) = (self.stats(), cfg.max_ingest_mib * 1024 * 1024);
         if stats
             .queued_bytes
             .try_update(Relaxed, Relaxed, |n| {
@@ -558,25 +544,24 @@ impl Database {
         }
         let (reply, wait) = oneshot::channel();
         stats.queued.fetch_add(1, Relaxed);
-        match self.inner.tx.try_send(Command::Write(Box::new(Write {
+        if let Err(err) = self.inner.tx.try_send(Command::Write(Box::new(Write {
             batch,
             cost,
             received,
             reply,
             outcome: Outcome::default(),
         }))) {
-            Ok(()) => {}
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                stats.queued_bytes.fetch_sub(cost, Relaxed);
-                stats.queued.fetch_sub(1, Relaxed);
-                stats.busy.fetch_add(1, Relaxed);
-                return Err(WriteError::Busy);
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                stats.queued_bytes.fetch_sub(cost, Relaxed);
-                stats.queued.fetch_sub(1, Relaxed);
-                return Err(WriteError::Unavailable("writer stopped".into()));
-            }
+            stats.queued_bytes.fetch_sub(cost, Relaxed);
+            stats.queued.fetch_sub(1, Relaxed);
+            return Err(match err {
+                crossbeam_channel::TrySendError::Full(_) => {
+                    stats.busy.fetch_add(1, Relaxed);
+                    WriteError::Busy
+                }
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    WriteError::Unavailable("writer stopped".into())
+                }
+            });
         }
         if let Some(p) = &self.inner.pooled {
             p.wake();

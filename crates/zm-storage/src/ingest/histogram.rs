@@ -4,6 +4,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
+const MAX_BUCKETS: usize = 1_000_000;
+const MAX_ZERO_SPANS: usize = 16;
+
 fn side(
     spans: &[Span],
     deltas: &[i64],
@@ -11,13 +14,20 @@ fn side(
     floating: bool,
     custom: Option<usize>,
 ) -> Result<u128> {
-    let mut pos = 0i64;
-    let mut n = 0usize;
+    ensure!(spans.len() <= MAX_BUCKETS, "too many histogram spans");
+    let (mut pos, mut n, mut zero_spans) = (0i64, 0usize, 0usize);
     for (i, span) in spans.iter().enumerate() {
         ensure!(
             (i == 0 && custom.is_none()) || span.offset >= 0,
             "negative span gap"
         );
+        if span.length == 0 {
+            zero_spans += 1;
+            ensure!(
+                zero_spans <= MAX_ZERO_SPANS,
+                "too many empty histogram spans"
+            );
+        }
         pos += span.offset as i64 + span.length as i64;
         ensure!(
             pos <= i32::MAX as i64 && pos >= i32::MIN as i64,
@@ -28,12 +38,14 @@ fn side(
         }
         n = n
             .checked_add(span.length as usize)
-            .filter(|&total| total <= 1_000_000)
+            .filter(|&total| total <= MAX_BUCKETS)
             .context("too many histogram buckets")?;
     }
     if floating {
         ensure!(
-            n == counts.len() && deltas.is_empty() && counts.iter().all(|v| *v >= 0.),
+            n == counts.len()
+                && deltas.is_empty()
+                && counts.iter().all(|v| v.is_finite() && *v >= 0.),
             "invalid floating-point bucket counts"
         );
         return Ok(0);
@@ -42,11 +54,10 @@ fn side(
         counts.is_empty() && deltas.len() == n,
         "bucket length mismatch"
     );
-    let mut previous = 0i64;
-    let mut total = 0u128;
-    for delta in deltas {
+    let (mut previous, mut total) = (0i64, 0u128);
+    for &delta in deltas {
         previous = previous
-            .checked_add(*delta)
+            .checked_add(delta)
             .context("bucket count overflow")?;
         ensure!(previous >= 0, "negative bucket count");
         total += previous as u128;
@@ -72,7 +83,7 @@ pub fn validate(h: &Histogram) -> Result<()> {
         }
         Some(ZeroCount::Float(n)) => {
             ensure!(
-                float && n >= 0. && (h.schema != -53 || n == 0.),
+                float && n.is_finite() && n >= 0. && (h.schema != -53 || n == 0.),
                 "zero count mismatch"
             );
             0
@@ -110,16 +121,19 @@ pub fn validate(h: &Histogram) -> Result<()> {
         custom,
     )? + zero as u128;
     if h.sum.to_bits() != STALE_BITS {
+        let bucketless_custom =
+            h.schema == -53 && h.positive_spans.is_empty() && h.custom_values.is_empty();
         match h.count.unwrap_or(Count::Int(0)) {
             Count::Int(n) => ensure!(
-                if h.sum.is_nan() {
-                    sum <= n as u128
-                } else {
-                    sum == n as u128
-                },
+                bucketless_custom
+                    || if h.sum.is_nan() {
+                        sum <= n as u128
+                    } else {
+                        sum == n as u128
+                    },
                 "bucket counts do not match total"
             ),
-            Count::Float(n) => ensure!(n >= 0., "invalid floating-point count"),
+            Count::Float(n) => ensure!(n.is_finite() && n >= 0., "invalid floating-point count"),
         }
     }
     Ok(())
@@ -160,7 +174,6 @@ mod tests {
             };
             assert!(validate(&h).is_err(), "zero_threshold={bad_zt:?}");
         }
-        // Oversized span length rejected immediately.
         let huge = Histogram {
             schema: 0,
             positive_spans: vec![Span {
@@ -170,7 +183,6 @@ mod tests {
             ..Default::default()
         };
         assert!(validate(&huge).is_err());
-        // Integer delta overflow rejected cleanly.
         let overflow = Histogram {
             schema: 0,
             count: Some(Count::Int(1)),

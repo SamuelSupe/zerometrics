@@ -1,33 +1,29 @@
-//! Immutable, checksummed v0.7 column segments (`ZMSEG007`) with:
-//! - Metric & low-cardinality label clustering (`segment/cluster.rs`),
-//! - Byte-driven 128 KiB pages (Standard + MiniBlock short-series encoding),
-//! - Parallel page compression (LZ4 hot L0, Zstd L1+),
-//! - Exact page-level SeriesId planning, coalesced `pread`, and `posix_fadvise` prefetch.
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    os::unix::fs::FileExt,
-    path::Path,
-    sync::Arc,
-};
-
-use anyhow::{Context, Result, ensure};
-use parking_lot::RwLock;
-use rayon::prelude::*;
-use roaring::RoaringBitmap;
-use serde::{Deserialize, Serialize};
-
+//! Immutable, checksummed v0.7 column segments (`ZMSEG007`): Standard + MiniBlock pages,
+//! clustering, parallel Rayon seal/merge, coalesced `io_uring`/POSIX reads, unified page cache.
 use super::{
     codec::{
         self,
-        miniblock::{MiniPageBuilder, MiniPageView},
+        miniblock::{MiniCursor, MiniHeader, MiniPageBuilder, MiniPageView},
     },
-    head::{Head, Last, LatestSummary},
+    head::{Head, Last, LatestSummary, last_from_sample},
     journal::{atomic_file, le_u32, le_u64, read_tail},
 };
 use crate::{
     catalog::Catalog,
     model::{Point, SampleRef, SeriesId},
+};
+use anyhow::{Context, Result, ensure};
+use parking_lot::RwLock;
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    fs::File,
+    io::{BufWriter, Write},
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::Arc,
 };
 
 pub(super) mod cache;
@@ -39,18 +35,15 @@ pub(super) const PAGE_SERIES: usize = 8192;
 const MAX_PAGE: usize = 256 * 1024 * 1024;
 const COLUMN_POINTS: usize = 8192;
 const COLUMN_DETAILS: usize = 2 * 1024 * 1024;
-
 pub(super) const PAGE_KIND_STANDARD: u8 = 0;
 pub(super) const PAGE_KIND_MINIBLOCK: u8 = 1;
-
 const IDX_FLAG_ZSTD: u8 = 1;
 const IDX_FLAG_CLUSTERED: u8 = 2;
 const IDX_FLAG_INDEX_LZ4: u8 = 4;
-
 const ZSTD_LEVEL: i32 = 3;
 const COMPRESS_BATCH: usize = 16;
-const MERGE_CHUNK: usize = 4096;
-
+const MERGE_CHUNK: usize = 2048;
+const PAR_WAVE_CHUNKS: usize = 16;
 pub(super) const COALESCE_GAP: u64 = 64 * 1024;
 pub(super) const COALESCE_MAX: u64 = 4 * 1024 * 1024;
 pub(super) const URING_SPAN_MAX: u64 = 2 * 1024 * 1024;
@@ -58,22 +51,46 @@ pub(super) const URING_WAVE_MAX_SPANS: usize = 16;
 pub(super) const URING_WAVE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const FADVISE_LOOKAHEAD_BYTES: u64 = 12 * 1024 * 1024;
 
-std::thread_local! {
-    static ZSTD_DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-        const { std::cell::RefCell::new(None) };
+thread_local! {
+    static ZSTD_DCTX: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_CCTX: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
 }
 
-fn zstd_decompress_into(packed: &[u8], raw_out: &mut [u8]) -> Result<usize> {
-    ZSTD_DCTX.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let dctx = match slot.as_mut() {
+fn with_zstd_dctx<R>(
+    f: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> Result<R>,
+) -> Result<R> {
+    ZSTD_DCTX.with(|c| {
+        let mut s = c.borrow_mut();
+        let d = match s.as_mut() {
             Some(d) => d,
-            None => slot
-                .insert(zstd::bulk::Decompressor::new().context("zstd decompressor init failed")?),
+            None => s.insert(zstd::bulk::Decompressor::new().context("zstd decompressor init")?),
         };
-        dctx.decompress_to_buffer(packed, raw_out)
-            .context("zstd page decompression failed")
+        f(d)
     })
+}
+
+fn compress_raw(raw: &[u8], zstd: bool) -> Result<Vec<u8>> {
+    if !zstd {
+        return Ok(lz4_flex::block::compress(raw));
+    }
+    ZSTD_CCTX.with(|c| {
+        let mut s = c.borrow_mut();
+        let c = match s.as_mut() {
+            Some(c) => c,
+            None => {
+                s.insert(zstd::bulk::Compressor::new(ZSTD_LEVEL).context("zstd compressor init")?)
+            }
+        };
+        c.compress(raw).context("zstd page compression failed")
+    })
+}
+
+#[inline]
+pub(super) fn ensure_buf_len(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    &mut buf[..len]
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -102,25 +119,21 @@ pub(super) struct Index {
 
 struct ClusterIndex {
     page_of_rank: Box<[u16]>,
-    // Sorted by series_id: (series_id, start_page, page_count) for multi-page or >= 65535 page idx.
     multi_pages: Box<[(u32, u32, u32)]>,
 }
-
 impl ClusterIndex {
     #[inline]
     fn page_range(&self, id: SeriesId, rank: usize) -> std::ops::Range<usize> {
         let slot = self.page_of_rank[rank];
         if slot != u16::MAX {
-            let p = slot as usize;
-            p..p + 1
-        } else {
-            let idx = self
-                .multi_pages
-                .binary_search_by_key(&id, |&(sid, _, _)| sid)
-                .expect("multi_pages entry validated on open");
-            let (_, start, count) = self.multi_pages[idx];
-            start as usize..(start + count) as usize
+            return slot as usize..slot as usize + 1;
         }
+        let i = self
+            .multi_pages
+            .binary_search_by_key(&id, |&(s, _, _)| s)
+            .expect("validated multi_pages");
+        let (_, s, c) = self.multi_pages[i];
+        s as usize..(s + c) as usize
     }
 }
 
@@ -130,9 +143,7 @@ enum Source {
 }
 
 pub struct Segment {
-    // Process-local identity. Paths and page offsets may be reused after compaction.
     pub(super) cache_id: u64,
-    // Stable only across verified relocation of the same immutable data.
     pub(super) input_id: u64,
     pub part: Part,
     pub created_ms: i64,
@@ -143,17 +154,53 @@ pub struct Segment {
     zstd: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PageRef<'a> {
+    pub(super) kind: u8,
+    pub(super) raw: &'a [u8],
+    pub(super) count: usize,
+    pub(super) mini: Option<MiniHeader>,
+}
+impl<'a> PageRef<'a> {
+    #[inline]
+    pub(super) fn from_raw(kind: u8, raw: &'a [u8], count: usize) -> Self {
+        Self {
+            kind,
+            raw,
+            count,
+            mini: None,
+        }
+    }
+    #[inline]
+    pub(super) fn from_cached(p: &'a cache::CachedPage) -> Self {
+        Self {
+            kind: p.kind,
+            raw: &p.raw,
+            count: p.series_count,
+            mini: p.mini,
+        }
+    }
+    fn mini_view(&self) -> Result<Option<MiniPageView<'a>>> {
+        (self.kind == PAGE_KIND_MINIBLOCK)
+            .then(|| {
+                self.mini.map_or_else(
+                    || MiniPageView::parse(self.raw),
+                    |h| Ok(MiniPageView::from_header(self.raw, h)),
+                )
+            })
+            .transpose()
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum HitKs {
     Range(std::ops::Range<usize>),
     Slice(std::ops::Range<usize>),
 }
-
 pub(super) struct PageHit {
     pub(super) page_idx: usize,
     pub(super) ks: HitKs,
 }
-
 #[derive(Default)]
 pub(super) struct PagePlanBuf {
     pub(super) pages: Vec<PageHit>,
@@ -161,7 +208,6 @@ pub(super) struct PagePlanBuf {
     hits_scratch: Vec<(u32, usize)>,
     counts_scratch: Vec<u32>,
 }
-
 impl PagePlanBuf {
     #[inline]
     pub(super) fn iter_ks(&self, hit: &PageHit) -> HitKsIter<'_> {
@@ -170,21 +216,17 @@ impl PagePlanBuf {
             HitKs::Slice(r) => HitKsIter::Slice(self.ks[r.clone()].iter()),
         }
     }
-
     #[inline]
     pub(super) fn ks_len(&self, hit: &PageHit) -> usize {
         match &hit.ks {
-            HitKs::Range(r) => r.len(),
-            HitKs::Slice(r) => r.len(),
+            HitKs::Range(r) | HitKs::Slice(r) => r.len(),
         }
     }
 }
-
 pub(super) enum HitKsIter<'a> {
     Range(std::ops::Range<usize>),
     Slice(std::slice::Iter<'a, usize>),
 }
-
 impl Iterator for HitKsIter<'_> {
     type Item = usize;
     #[inline]
@@ -214,7 +256,6 @@ pub struct Buffers {
     pub(super) words: Vec<u64>,
     pub(super) pairs: Vec<[u64; 2]>,
 }
-
 impl Buffers {
     pub(super) fn for_snapshot(snapshot: &super::Snapshot) -> Self {
         Self {
@@ -224,12 +265,66 @@ impl Buffers {
     }
 }
 
+/// Double-buffered `io_uring` wave pipeline overlapping wave K+1 reads with wave K processing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_uring_waves<W>(
+    file: &File,
+    slabs: (&mut Vec<u8>, &mut Vec<u8>),
+    mut cur: W,
+    mut plans_of: impl FnMut(&W) -> &[zm_core::io_uring::OwnedReadPlan],
+    mut next_fn: impl FnMut(&W) -> Option<W>,
+    mut after_submit: impl FnMut(&W),
+    check: &impl Fn() -> Result<()>,
+    mut on_wave: impl FnMut(&W, &zm_core::io_uring::CompletedReads) -> Result<()>,
+) -> Result<W> {
+    let (mut a, mut b) = (std::mem::take(slabs.0), std::mem::take(slabs.1));
+    let res = (|| -> Result<W> {
+        let mut done =
+            zm_core::io_uring::submit_reads(file, plans_of(&cur), std::mem::take(&mut a))?
+                .finish()?;
+        loop {
+            let next = next_fn(&cur);
+            let flight = match next {
+                Some(ref nw) => {
+                    let f = zm_core::io_uring::submit_reads(
+                        file,
+                        plans_of(nw),
+                        std::mem::take(&mut b),
+                    )?;
+                    after_submit(nw);
+                    Some(f)
+                }
+                None => None,
+            };
+            on_wave(&cur, &done)?;
+            let recycled = done.into_slab();
+            let Some(flight) = flight else {
+                a = recycled;
+                return Ok(cur);
+            };
+            if let Err(err) = check() {
+                (b, a) = (flight.take_slab(), recycled);
+                return Err(err);
+            }
+            done = flight.finish()?;
+            b = recycled;
+            cur = next.unwrap();
+        }
+    })();
+    if a.capacity() > slabs.0.capacity() {
+        *slabs.0 = a;
+    }
+    if b.capacity() > slabs.1.capacity() {
+        *slabs.1 = b;
+    }
+    res
+}
+
 impl Segment {
     #[inline]
     pub(super) fn local(&self) -> bool {
         matches!(self.file, Source::Local(_))
     }
-
     #[inline]
     pub(super) fn local_file(&self) -> Option<&File> {
         match &self.file {
@@ -237,12 +332,10 @@ impl Segment {
             Source::Object(_) => None,
         }
     }
-
     #[inline]
     pub(super) fn is_zstd(&self) -> bool {
         self.zstd
     }
-
     #[cfg(test)]
     #[inline]
     pub(super) fn is_clustered(&self) -> bool {
@@ -256,19 +349,21 @@ impl Segment {
         let Source::Local(file) = &self.file else {
             anyhow::bail!("expected local raw segment")
         };
-        let mut pages = Vec::with_capacity(self.pages.len());
-        let mut sha = super::object::raw::start_hash(&header)?;
-        let mut data = vec![];
-        let mut offset = 0;
+        let (mut pages, mut sha, mut data, mut offset) = (
+            Vec::with_capacity(self.pages.len()),
+            super::object::raw::start_hash(&header)?,
+            vec![],
+            0,
+        );
         for page in &self.pages {
-            data.resize(page.packed as usize, 0);
-            file.read_exact_at(&mut data, page.offset)?;
+            let slice = ensure_buf_len(&mut data, page.packed as usize);
+            file.read_exact_at(slice, page.offset)?;
             ensure!(
-                crc32fast::hash(&data) == page.crc,
+                crc32fast::hash(slice) == page.crc,
                 "damaged raw page before upload"
             );
-            sha.update(&data);
-            pages.push(crate::codec::sha256(&data));
+            sha.update(slice);
+            pages.push(crate::codec::sha256(slice));
             offset = page.offset + page.packed as u64;
         }
         let mut index = vec![0; (self.part.size - offset) as usize];
@@ -286,27 +381,28 @@ impl Segment {
 
     pub(super) fn remote(part: Part, src: super::object::raw::Source) -> Result<Self> {
         src.validate(&part)?;
-        let offset = src.part.object.offset;
-        let created = src.part.object.header.last;
+        let (offset, created, n) = (
+            src.part.object.offset,
+            src.part.object.header.last,
+            src.part.hashes.len(),
+        );
         let bytes = &src.part.index;
         ensure!(bytes.len() >= 20, "short archived raw index");
         let pos = bytes.len() - 20;
         let foot = &bytes[pos..];
-        let magic = &foot[12..];
         ensure!(
-            magic == FOOTER_V7
+            &foot[12..] == FOOTER_V7
                 && le_u64(foot) == pos as u64
                 && le_u32(&foot[8..]) == crc32fast::hash(&bytes[..pos]),
             "invalid archived raw index"
         );
-        let n = src.part.hashes.len();
-        let index = src.part.clone();
+        let idx = src.part.clone();
         let seg = Self::indexed(
             part,
             Source::Object(Box::new(src)),
             created,
             offset,
-            &index.index[..pos],
+            &idx.index[..pos],
         )?;
         ensure!(n == seg.pages.len(), "invalid raw page coverage");
         Ok(seg)
@@ -321,8 +417,7 @@ impl Segment {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or_else(super::now_ms);
+            .map_or_else(super::now_ms, |d| d.as_millis() as i64);
         ensure!(
             size == part.size && size >= 20,
             "unexpected length of {}",
@@ -339,9 +434,7 @@ impl Segment {
             len_u64 > 0 && len_u64 <= MAX_PAGE as u64 && len_u64 + 20 <= size,
             "invalid index length"
         );
-        let len = len_u64 as usize;
-        let mut buf = vec![0; len];
-        let index_start = size - 20 - len_u64;
+        let (mut buf, index_start) = (vec![0; len_u64 as usize], size - 20 - len_u64);
         file.read_exact_at(&mut buf, index_start)?;
         ensure!(
             crc32fast::hash(&buf) == le_u32(&foot[8..]),
@@ -364,8 +457,7 @@ impl Segment {
             flags & !(IDX_FLAG_ZSTD | IDX_FLAG_CLUSTERED | IDX_FLAG_INDEX_LZ4) == 0,
             "invalid index flags"
         );
-        let zstd = flags & IDX_FLAG_ZSTD != 0;
-        let clustered = flags & IDX_FLAG_CLUSTERED != 0;
+        let (zstd, clustered) = (flags & IDX_FLAG_ZSTD != 0, flags & IDX_FLAG_CLUSTERED != 0);
         let unpacked;
         let mut reader: &[u8] = if flags & IDX_FLAG_INDEX_LZ4 != 0 {
             ensure!(raw_index.len() >= 5, "truncated compressed index");
@@ -378,55 +470,41 @@ impl Segment {
         } else {
             &raw_index[1..]
         };
-
         let pages: Vec<Index> = bincode::deserialize_from(&mut reader)?;
         let present = RoaringBitmap::deserialize_from(&mut reader)?;
         let cluster = if clustered {
             let page_of_rank: Vec<u16> = bincode::deserialize_from(&mut reader)?;
             let multi_pages: Vec<(u32, u32, u32)> = bincode::deserialize_from(&mut reader)?;
             ensure!(
-                page_of_rank.len() as u64 == present.len(),
-                "clustered page_of_rank length mismatch"
+                page_of_rank.len() as u64 == present.len()
+                    && multi_pages.windows(2).all(|w| w[0].0 < w[1].0),
+                "invalid cluster index"
             );
-            ensure!(
-                multi_pages.windows(2).all(|w| w[0].0 < w[1].0),
-                "unsorted multi_pages index"
-            );
-            for &(sid, start, count) in &multi_pages {
-                ensure!(
-                    present.contains(sid)
-                        && count >= 1
-                        && (start as usize)
-                            .checked_add(count as usize)
-                            .is_some_and(|e| e <= pages.len()),
-                    "invalid multi_pages entry"
-                );
-            }
-            for &slot in &page_of_rank {
-                ensure!(
-                    slot == u16::MAX || (slot as usize) < pages.len(),
-                    "page_of_rank out of bounds"
-                );
-            }
-            if !multi_pages.is_empty() || page_of_rank.contains(&u16::MAX) {
-                // Verify every u16::MAX sentinel resolves to an entry in multi_pages.
-                let mut sentinels = 0usize;
-                for (rank, id) in present.iter().enumerate() {
-                    if page_of_rank[rank] == u16::MAX {
-                        sentinels += 1;
-                        ensure!(
-                            multi_pages
-                                .binary_search_by_key(&id, |&(sid, _, _)| sid)
-                                .is_ok(),
-                            "missing multi_pages entry for sentinel"
-                        );
-                    }
+            let mut sentinels = 0usize;
+            for (rank, id) in present.iter().enumerate() {
+                let slot = page_of_rank[rank];
+                if slot == u16::MAX {
+                    sentinels += 1;
+                    let i = multi_pages
+                        .binary_search_by_key(&id, |&(s, _, _)| s)
+                        .ok()
+                        .context("missing multi_pages entry")?;
+                    let (_, s, c) = multi_pages[i];
+                    ensure!(
+                        c >= 1
+                            && (s as usize)
+                                .checked_add(c as usize)
+                                .is_some_and(|e| e <= pages.len()),
+                        "invalid multi_pages entry"
+                    );
+                } else {
+                    ensure!((slot as usize) < pages.len(), "page_of_rank out of bounds");
                 }
-                ensure!(
-                    sentinels == multi_pages.len(),
-                    "extraneous multi_pages entry"
-                );
             }
+            ensure!(
+                sentinels == multi_pages.len(),
+                "extraneous multi_pages entry"
+            );
             Some(ClusterIndex {
                 page_of_rank: page_of_rank.into_boxed_slice(),
                 multi_pages: multi_pages.into_boxed_slice(),
@@ -435,9 +513,7 @@ impl Segment {
             None
         };
         ensure!(reader.is_empty(), "trailing index bytes");
-
-        let mut next = 0u64;
-        let mut prev = None;
+        let (mut next, mut prev) = (0u64, None);
         for idx in &pages {
             ensure!(
                 idx.offset == next
@@ -471,13 +547,11 @@ impl Segment {
     pub(super) fn present_ids_cached(&self) -> Option<&RoaringBitmap> {
         Some(&self.present)
     }
-
     #[inline]
     pub(super) fn present_ids(&self) -> Result<&RoaringBitmap> {
         Ok(&self.present)
     }
 
-    /// Exact set of series IDs stored in this segment that appear in pages overlapping `[lo, hi]`.
     pub(super) fn overlapping_present_ids(&self, lo: i64, hi: i64) -> Result<RoaringBitmap> {
         if self.part.max < lo || self.part.min > hi {
             return Ok(RoaringBitmap::new());
@@ -485,97 +559,75 @@ impl Segment {
         if self.part.min >= lo && self.part.max <= hi {
             return Ok(self.present.clone());
         }
+        let mut out = RoaringBitmap::new();
         if let Some(cl) = &self.cluster {
-            let mut active_page = vec![false; self.pages.len()];
-            let mut any = false;
-            for (p, idx) in self.pages.iter().enumerate() {
-                if idx.lo <= hi && idx.hi >= lo {
-                    active_page[p] = true;
-                    any = true;
-                }
+            let active: Vec<_> = self
+                .pages
+                .iter()
+                .map(|i| i.lo <= hi && i.hi >= lo)
+                .collect();
+            if active.iter().all(|&v| v) {
+                return Ok(self.present.clone());
             }
-            if !any {
-                return Ok(RoaringBitmap::new());
+            if !active.iter().any(|&v| v) {
+                return Ok(out);
             }
-            let mut out = RoaringBitmap::new();
-            for (rank, id) in self.present.iter().enumerate() {
-                let range = cl.page_range(id, rank);
-                if active_page[range].iter().any(|&v| v) {
-                    let _ = out.try_push(id);
-                }
-            }
-            return Ok(out);
+            return Ok(RoaringBitmap::from_sorted_iter(
+                self.present.iter().enumerate().filter_map(|(rank, id)| {
+                    active[cl.page_range(id, rank)]
+                        .iter()
+                        .any(|&v| v)
+                        .then_some(id)
+                }),
+            )
+            .expect("sorted present ids"));
         }
-        let mut ranges = RoaringBitmap::new();
         for idx in &self.pages {
             if idx.lo <= hi && idx.hi >= lo {
-                ranges.insert_range(idx.first..=idx.last);
+                out.insert_range(idx.first..=idx.last);
             }
         }
-        if ranges.is_empty() {
-            return Ok(ranges);
+        if !out.is_empty() {
+            out &= &self.present;
         }
-        ranges &= &self.present;
-        Ok(ranges)
+        Ok(out)
     }
 
-    /// Fast check whether `id` can appear in any page overlapping `[lo, hi]`.
     #[inline]
     pub(super) fn has_overlapping_page(&self, id: u32, lo: i64, hi: i64) -> bool {
         if self.part.max < lo || self.part.min > hi || !self.present.contains(id) {
             return false;
         }
         if let Some(cl) = &self.cluster {
-            let rank = (self.present.rank(id) - 1) as usize;
-            let range = cl.page_range(id, rank);
-            return self.pages[range]
+            return self.pages[cl.page_range(id, (self.present.rank(id) - 1) as usize)]
                 .iter()
-                .any(|idx| idx.lo <= hi && idx.hi >= lo);
+                .any(|i| i.lo <= hi && i.hi >= lo);
         }
-        let start = self.pages.partition_point(|idx| idx.last < id);
-        self.pages[start..]
+        let s = self.pages.partition_point(|i| i.last < id);
+        self.pages[s..]
             .iter()
-            .take_while(|idx| idx.first <= id)
-            .any(|idx| idx.lo <= hi && idx.hi >= lo)
+            .take_while(|i| i.first <= id)
+            .any(|i| i.lo <= hi && i.hi >= lo)
     }
 
-    /// Conservative check whether any series in `ids` appears in a page overlapping `[lo, hi]`.
     pub(super) fn intersects(&self, ids: std::ops::Range<u32>, lo: i64, hi: i64) -> bool {
         if self.part.max < lo || self.part.min > hi || ids.is_empty() {
             return false;
         }
-        if let Some(cl) = &self.cluster {
-            let end_incl = ids.end - 1;
-            let range_count = self.present.range_cardinality(ids.start..=end_incl);
-            if range_count == 0 {
-                return false;
-            }
-            if self.part.min >= lo && self.part.max <= hi {
-                return true;
-            }
-            for id in ids {
-                if self.present.contains(id) {
-                    let rank = (self.present.rank(id) - 1) as usize;
-                    let range = cl.page_range(id, rank);
-                    if self.pages[range]
-                        .iter()
-                        .any(|idx| idx.lo <= hi && idx.hi >= lo)
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
+        if self.cluster.is_some() {
+            return self.present.range_cardinality(ids.start..=ids.end - 1) > 0
+                && ((self.part.min >= lo && self.part.max <= hi)
+                    || ids
+                        .into_iter()
+                        .any(|id| self.has_overlapping_page(id, lo, hi)));
         }
-        let start = self.pages.partition_point(|idx| idx.last < ids.start);
-        self.pages[start..]
+        let s = self.pages.partition_point(|i| i.last < ids.start);
+        self.pages[s..]
             .iter()
-            .take_while(|idx| idx.first < ids.end)
-            .any(|idx| idx.lo <= hi && idx.hi >= lo)
+            .take_while(|i| i.first < ids.end)
+            .any(|i| i.lo <= hi && i.hi >= lo)
     }
 
-    /// Plan all pages overlapping `[lo, hi]` that match sorted unique `ids`,
-    /// returning hits strictly ordered by `page_idx` (= physical file offset).
     pub(super) fn plan_pages(&self, ids: &[u32], lo: i64, hi: i64, plan: &mut PagePlanBuf) {
         plan.pages.clear();
         plan.ks.clear();
@@ -584,85 +636,76 @@ impl Segment {
         }
         if let Some(cl) = &self.cluster {
             plan.hits_scratch.clear();
-            let max_id = self.present.max().unwrap_or(0);
-            let num_containers = (max_id / 65_536 + 1) as u64;
-            if (ids.len() as u64).saturating_mul(num_containers + 8) < self.present.len() * 2 {
-                // Selective path: O(|ids| * containers) via bitmap rank.
-                for (k, &id) in ids.iter().enumerate() {
-                    if !self.present.contains(id) {
-                        continue;
+            let push = |hits: &mut Vec<(u32, usize)>, id: u32, rank: usize, k: usize| {
+                for p in cl.page_range(id, rank) {
+                    if self.pages[p].lo <= hi && self.pages[p].hi >= lo {
+                        hits.push((p as u32, k));
                     }
-                    let rank = (self.present.rank(id) - 1) as usize;
-                    for p in cl.page_range(id, rank) {
-                        let idx = &self.pages[p];
-                        if idx.lo <= hi && idx.hi >= lo {
-                            plan.hits_scratch.push((p as u32, k));
-                        }
+                }
+            };
+            let containers = (self.present.max().unwrap_or(0) / 65_536 + 1) as u64;
+            if (ids.len() as u64).saturating_mul(containers + 8) < self.present.len() * 2 {
+                for (k, &id) in ids.iter().enumerate() {
+                    if self.present.contains(id) {
+                        push(
+                            &mut plan.hits_scratch,
+                            id,
+                            (self.present.rank(id) - 1) as usize,
+                            k,
+                        );
                     }
                 }
             } else {
-                // Wide path: single linear merge over `present.iter()` and `ids`.
                 let mut k = 0usize;
-                let ids_len = ids.len();
                 for (rank, pid) in self.present.iter().enumerate() {
-                    while k < ids_len && ids[k] < pid {
+                    while k < ids.len() && ids[k] < pid {
                         k += 1;
                     }
-                    if k == ids_len {
+                    if k == ids.len() {
                         break;
                     }
                     if ids[k] == pid {
-                        for p in cl.page_range(pid, rank) {
-                            let idx = &self.pages[p];
-                            if idx.lo <= hi && idx.hi >= lo {
-                                plan.hits_scratch.push((p as u32, k));
-                            }
-                        }
+                        push(&mut plan.hits_scratch, pid, rank, k);
                         k += 1;
                     }
                 }
             }
-
             if plan.hits_scratch.is_empty() {
                 return;
             }
             if plan.hits_scratch.len() < 256 || plan.hits_scratch.len() * 4 < self.pages.len() {
                 plan.hits_scratch.sort_unstable();
-                let mut start = 0usize;
-                while start < plan.hits_scratch.len() {
-                    let p = plan.hits_scratch[start].0;
-                    let ks_start = plan.ks.len();
-                    let mut end = start;
-                    while end < plan.hits_scratch.len() && plan.hits_scratch[end].0 == p {
-                        plan.ks.push(plan.hits_scratch[end].1);
-                        end += 1;
+                let mut s = 0usize;
+                while s < plan.hits_scratch.len() {
+                    let (p, ks_s) = (plan.hits_scratch[s].0, plan.ks.len());
+                    while s < plan.hits_scratch.len() && plan.hits_scratch[s].0 == p {
+                        plan.ks.push(plan.hits_scratch[s].1);
+                        s += 1;
                     }
                     plan.pages.push(PageHit {
                         page_idx: p as usize,
-                        ks: HitKs::Slice(ks_start..plan.ks.len()),
+                        ks: HitKs::Slice(ks_s..plan.ks.len()),
                     });
-                    start = end;
                 }
             } else {
-                // Counting-sort grouping by `page_idx`: O(hits + pages), preserves ascending `k`.
                 plan.counts_scratch.clear();
                 plan.counts_scratch.resize(self.pages.len(), 0);
                 for &(p, _) in &plan.hits_scratch {
                     plan.counts_scratch[p as usize] += 1;
                 }
-                let mut running = 0usize;
+                let mut run = 0usize;
                 for (p, slot) in plan.counts_scratch.iter_mut().enumerate() {
                     let c = *slot as usize;
-                    *slot = running as u32;
+                    *slot = run as u32;
                     if c > 0 {
                         plan.pages.push(PageHit {
                             page_idx: p,
-                            ks: HitKs::Slice(running..running + c),
+                            ks: HitKs::Slice(run..run + c),
                         });
-                        running += c;
+                        run += c;
                     }
                 }
-                plan.ks.resize(running, 0);
+                plan.ks.resize(run, 0);
                 for &(p, k) in &plan.hits_scratch {
                     let dst = &mut plan.counts_scratch[p as usize];
                     plan.ks[*dst as usize] = k;
@@ -671,30 +714,25 @@ impl Segment {
             }
             return;
         }
-
-        // Unclustered segment: pages are monotonically ordered by SeriesId.
         if self.part.late && !ids.iter().any(|id| self.present.contains(*id)) {
             return;
         }
-        let mut pos = 0;
-        let mut j = 0;
+        let (mut pos, mut j) = (0usize, 0usize);
         while pos < ids.len() {
-            let id = ids[pos];
-            j += self.pages[j..].partition_point(|idx| idx.last < id);
+            j += self.pages[j..].partition_point(|idx| idx.last < ids[pos]);
             if j == self.pages.len() {
                 break;
             }
-            let page_idx = j;
-            let idx = &self.pages[page_idx];
+            let (page_idx, idx) = (j, &self.pages[j]);
             j += 1;
-            pos += ids[pos..].partition_point(|id| *id < idx.first);
+            pos += ids[pos..].partition_point(|&id| id < idx.first);
             if pos == ids.len() {
                 break;
             }
             if ids[pos] > idx.last {
                 continue;
             }
-            let end = pos + ids[pos..].partition_point(|id| *id <= idx.last);
+            let end = pos + ids[pos..].partition_point(|&id| id <= idx.last);
             if idx.lo <= hi && idx.hi >= lo {
                 plan.pages.push(PageHit {
                     page_idx,
@@ -715,13 +753,11 @@ impl Segment {
 
     #[inline]
     pub(super) fn read_local_range(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        let Source::Local(file) = &self.file else {
-            anyhow::bail!("read_local_range called on non-local segment");
+        let Source::Local(f) = &self.file else {
+            anyhow::bail!("read_local_range on remote segment")
         };
-        file.read_exact_at(dst, offset)?;
-        Ok(())
+        Ok(f.read_exact_at(dst, offset)?)
     }
-
     pub(super) fn read_remote_packed(
         &self,
         page_idx: usize,
@@ -730,114 +766,108 @@ impl Segment {
         packed: &mut Vec<u8>,
     ) -> Result<()> {
         let Source::Object(src) = &self.file else {
-            anyhow::bail!("read_remote_packed called on local segment");
+            anyhow::bail!("read_remote_packed on local segment")
         };
-        packed.resize(idx.packed as usize, 0);
-        src.page(page_idx, idx.offset, idx.raw as u64, budget, packed)?;
+        src.page(
+            page_idx,
+            idx.offset,
+            idx.raw as u64,
+            budget,
+            ensure_buf_len(packed, idx.packed as usize),
+        )?;
         Ok(())
     }
 
-    /// Verify page CRC32, decompress into `raw_out`, and validate page directory header.
-    /// Returns the number of series in the page.
-    pub(super) fn decompress_page(
+    pub(super) fn decompress_into(
         &self,
         idx: &Index,
         packed: &[u8],
-        raw_out: &mut Vec<u8>,
-    ) -> Result<usize> {
+        raw_out: &mut [u8],
+    ) -> Result<()> {
         ensure!(
             crc32fast::hash(packed) == idx.crc,
             "corrupt page in {} at {}",
             self.part.file,
             idx.offset
         );
-        raw_out.resize(idx.raw as usize, 0);
         let n = if self.zstd {
-            zstd_decompress_into(packed, raw_out)?
+            with_zstd_dctx(|d| {
+                d.decompress_to_buffer(packed, raw_out)
+                    .context("zstd page decompression failed")
+            })?
         } else {
             lz4_flex::block::decompress_into(packed, raw_out)?
         };
-        ensure!(n == raw_out.len(), "page decompression mismatch");
-        validate_raw_page(raw_out, idx.kind)
+        ensure!(n == idx.raw as usize, "page decompression mismatch");
+        Ok(())
+    }
+    pub(super) fn decompress_owned(&self, idx: &Index, packed: &[u8]) -> Result<Box<[u8]>> {
+        let mut raw = vec![0; idx.raw as usize];
+        self.decompress_into(idx, packed, &mut raw)?;
+        Ok(raw.into_boxed_slice())
+    }
+    fn decompress_page(&self, idx: &Index, packed: &[u8], raw_out: &mut Vec<u8>) -> Result<usize> {
+        let dst = ensure_buf_len(raw_out, idx.raw as usize);
+        self.decompress_into(idx, packed, dst)?;
+        validate_raw_page(&raw_out[..idx.raw as usize], idx.kind)
     }
 
-    fn read_page(&self, page_idx: usize, idx: &Index, buf: &mut Buffers) -> Result<usize> {
-        buf.packed.resize(idx.packed as usize, 0);
-        match &self.file {
-            Source::Local(f) => f.read_exact_at(&mut buf.packed, idx.offset)?,
-            Source::Object(src) => {
-                src.page(
-                    page_idx,
-                    idx.offset,
-                    idx.raw as u64,
-                    buf.budget.as_deref(),
-                    &mut buf.packed,
-                )?;
+    fn coalesce_plan_span(
+        &self,
+        plan: &PagePlanBuf,
+        start: usize,
+        max_span: u64,
+    ) -> (usize, u64, u64) {
+        let first = &self.pages[plan.pages[start].page_idx];
+        let (s, mut e, mut j) = (first.offset, first.offset + first.packed as u64, start + 1);
+        while j < plan.pages.len() {
+            let next = &self.pages[plan.pages[j].page_idx];
+            let ne = next.offset + next.packed as u64;
+            if next.offset.saturating_sub(e) <= COALESCE_GAP && ne - s <= max_span {
+                (e, j) = (ne, j + 1);
+            } else {
+                break;
             }
         }
-        self.decompress_page(idx, &buf.packed, &mut buf.raw)
+        (j, s, e)
     }
 
-    /// Plan a wave of coalesced byte spans for `walk_coalesced` starting at `start`.
     fn plan_walk_wave(
         &self,
         plan: &PagePlanBuf,
         start: usize,
         max_bytes: u64,
-        spans: &mut Vec<(usize, usize, u64)>,
-        read_plans: &mut Vec<zm_core::io_uring::OwnedReadPlan>,
-    ) -> usize {
-        spans.clear();
-        read_plans.clear();
-        let total = plan.pages.len();
-        let mut i = start;
-        let mut wave_bytes = 0u64;
-        while i < total && spans.len() < URING_WAVE_MAX_SPANS {
-            let first_idx = &self.pages[plan.pages[i].page_idx];
-            let span_start = first_idx.offset;
-            let first_len = first_idx.packed as u64;
-            if !spans.is_empty() && wave_bytes + first_len > max_bytes {
+    ) -> (
+        usize,
+        Vec<(usize, usize, u64)>,
+        Vec<zm_core::io_uring::OwnedReadPlan>,
+    ) {
+        let (mut i, mut bytes, mut spans, mut reads) = (start, 0u64, Vec::new(), Vec::new());
+        while i < plan.pages.len() && spans.len() < URING_WAVE_MAX_SPANS {
+            let p_len = self.pages[plan.pages[i].page_idx].packed as u64;
+            let cap = max_bytes.saturating_sub(bytes).min(URING_SPAN_MAX);
+            if !spans.is_empty() && p_len > cap {
                 break;
             }
-            let mut span_end = span_start + first_len;
-            let mut j = i + 1;
-            while j < total {
-                let next_idx = &self.pages[plan.pages[j].page_idx];
-                let gap = next_idx.offset.saturating_sub(span_end);
-                let new_end = next_idx.offset + next_idx.packed as u64;
-                let new_span_len = new_end - span_start;
-                if gap <= COALESCE_GAP
-                    && new_span_len <= URING_SPAN_MAX
-                    && wave_bytes + new_span_len <= max_bytes
-                {
-                    span_end = new_end;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            let span_len = span_end - span_start;
-            spans.push((i, j, span_start));
-            read_plans.push(zm_core::io_uring::OwnedReadPlan {
-                offset: span_start,
-                len: span_len as usize,
+            let (j, s, e) = self.coalesce_plan_span(plan, i, cap.max(p_len));
+            spans.push((i, j, s));
+            reads.push(zm_core::io_uring::OwnedReadPlan {
+                offset: s,
+                len: (e - s) as usize,
             });
-            wave_bytes += span_len;
+            bytes += e - s;
             i = j;
         }
-        i
+        (i, spans, reads)
     }
 
-    /// Visit all planned pages using double-buffered `io_uring` pipelined waves on Linux
-    /// (overlapping disk I/O of wave K+1 with decompression + `visit` of wave K) or
-    /// coalesced `pread` + batched `fadvise` prefetch on POSIX.
     pub(super) fn walk_coalesced(
         &self,
         ids: &[u32],
         lo: i64,
         hi: i64,
         buf: &mut Buffers,
-        mut visit: impl FnMut(&Index, &[u8], usize, HitKsIter<'_>, usize) -> Result<()>,
+        mut visit: impl FnMut(&Index, PageRef<'_>, HitKsIter<'_>, usize) -> Result<()>,
     ) -> Result<()> {
         let mut plan = std::mem::take(&mut buf.plan);
         self.plan_pages(ids, lo, hi, &mut plan);
@@ -846,139 +876,83 @@ impl Segment {
             if total == 0 {
                 return Ok(());
             }
+            let raw_buf = &mut buf.raw;
+            let mut visit_span = |slice: &[u8], base: u64, hits: &[PageHit]| -> Result<()> {
+                for hit in hits {
+                    let idx = &self.pages[hit.page_idx];
+                    let off = (idx.offset - base) as usize;
+                    let count =
+                        self.decompress_page(idx, &slice[off..off + idx.packed as usize], raw_buf)?;
+                    visit(
+                        idx,
+                        PageRef::from_raw(idx.kind, &raw_buf[..idx.raw as usize], count),
+                        plan.iter_ks(hit),
+                        plan.ks_len(hit),
+                    )?;
+                }
+                Ok(())
+            };
             let Some(file) = self.local_file() else {
                 for hit in &plan.pages {
                     let idx = &self.pages[hit.page_idx];
-                    let count = self.read_page(hit.page_idx, idx, buf)?;
-                    visit(idx, &buf.raw, count, plan.iter_ks(hit), plan.ks_len(hit))?;
+                    self.read_remote_packed(
+                        hit.page_idx,
+                        idx,
+                        buf.budget.as_deref(),
+                        &mut buf.packed,
+                    )?;
+                    let count =
+                        self.decompress_page(idx, &buf.packed[..idx.packed as usize], raw_buf)?;
+                    visit(
+                        idx,
+                        PageRef::from_raw(idx.kind, &raw_buf[..idx.raw as usize], count),
+                        plan.iter_ks(hit),
+                        plan.ks_len(hit),
+                    )?;
                 }
                 return Ok(());
             };
-
             if zm_core::io_uring::is_active() {
-                let mut cur_spans = Vec::new();
-                let mut cur_plans = Vec::new();
-                let mut cur_end =
-                    self.plan_walk_wave(&plan, 0, URING_SPAN_MAX, &mut cur_spans, &mut cur_plans);
-                if cur_plans.len() >= 2 || cur_end < total {
-                    let mut next_spans = Vec::new();
-                    let mut next_plans = Vec::new();
-                    let mut prefetched_through = 0usize;
-                    let mut slab_a = std::mem::take(&mut buf.io_buf);
-                    let mut slab_b = std::mem::take(&mut buf.io_buf_next);
-                    let walk_res = (|| -> Result<()> {
-                        let mut completed = zm_core::io_uring::submit_reads(
-                            file,
-                            &cur_plans,
-                            std::mem::take(&mut slab_a),
-                        )?
-                        .finish()?;
-                        loop {
-                            let next_end = if cur_end < total {
-                                self.plan_walk_wave(
-                                    &plan,
-                                    cur_end,
-                                    URING_WAVE_MAX_BYTES,
-                                    &mut next_spans,
-                                    &mut next_plans,
-                                )
-                            } else {
-                                next_spans.clear();
-                                next_plans.clear();
-                                cur_end
-                            };
-                            let next_flight = if !next_plans.is_empty() {
-                                let flight = zm_core::io_uring::submit_reads(
-                                    file,
-                                    &next_plans,
-                                    std::mem::take(&mut slab_b),
-                                )?;
-                                // Skip redundant fadvise for spans already submitted into `next_flight`.
-                                if next_end < total && next_end >= prefetched_through {
-                                    prefetched_through = self.prefetch_plan(
-                                        &plan,
-                                        next_end,
-                                        FADVISE_LOOKAHEAD_BYTES,
-                                    );
-                                }
-                                Some(flight)
-                            } else {
-                                None
-                            };
-
-                            for (span_idx, &(start_i, end_i, span_start)) in
-                                cur_spans.iter().enumerate()
-                            {
-                                let slice = completed.slice(span_idx);
-                                for hit in &plan.pages[start_i..end_i] {
-                                    let idx = &self.pages[hit.page_idx];
-                                    let off = (idx.offset - span_start) as usize;
-                                    let packed = &slice[off..off + idx.packed as usize];
-                                    let count = self.decompress_page(idx, packed, &mut buf.raw)?;
-                                    visit(
-                                        idx,
-                                        &buf.raw,
-                                        count,
-                                        plan.iter_ks(hit),
-                                        plan.ks_len(hit),
-                                    )?;
-                                }
+                let wave0 = self.plan_walk_wave(&plan, 0, URING_SPAN_MAX);
+                if wave0.2.len() >= 2 || wave0.0 < total {
+                    let mut prefetched = 0usize;
+                    let _ = run_uring_waves(
+                        file,
+                        (&mut buf.io_buf, &mut buf.io_buf_next),
+                        wave0,
+                        |w| &w.2,
+                        |w| {
+                            (w.0 < total)
+                                .then(|| self.plan_walk_wave(&plan, w.0, URING_WAVE_MAX_BYTES))
+                        },
+                        |nw| {
+                            if nw.0 < total && nw.0 >= prefetched {
+                                prefetched =
+                                    self.prefetch_plan(&plan, nw.0, FADVISE_LOOKAHEAD_BYTES);
                             }
-
-                            let recycled = completed.into_slab();
-                            let Some(flight) = next_flight else {
-                                slab_a = recycled;
-                                return Ok(());
-                            };
-                            completed = flight.finish()?;
-                            slab_b = recycled;
-                            std::mem::swap(&mut cur_spans, &mut next_spans);
-                            std::mem::swap(&mut cur_plans, &mut next_plans);
-                            cur_end = next_end;
-                        }
-                    })();
-                    if slab_a.capacity() > buf.io_buf.capacity() {
-                        buf.io_buf = slab_a;
-                    }
-                    if slab_b.capacity() > buf.io_buf_next.capacity() {
-                        buf.io_buf_next = slab_b;
-                    }
-                    return walk_res;
+                        },
+                        &|| Ok(()),
+                        |w, c| {
+                            w.1.iter().enumerate().try_for_each(|(si, &(s, e, base))| {
+                                visit_span(c.slice(si), base, &plan.pages[s..e])
+                            })
+                        },
+                    )?;
+                    return Ok(());
                 }
             }
-
-            // Single-span fast path or POSIX fallback with coalesced pread + batched fadvise.
-            let mut prefetched_through = self.prefetch_plan(&plan, 0, FADVISE_LOOKAHEAD_BYTES);
-            let mut i = 0usize;
+            let (mut prefetched, mut i) = (
+                self.prefetch_plan(&plan, 0, FADVISE_LOOKAHEAD_BYTES),
+                0usize,
+            );
             while i < total {
-                let first_idx = &self.pages[plan.pages[i].page_idx];
-                let span_start = first_idx.offset;
-                let mut span_end = span_start + first_idx.packed as u64;
-                let mut j = i + 1;
-                while j < total {
-                    let next_idx = &self.pages[plan.pages[j].page_idx];
-                    let gap = next_idx.offset.saturating_sub(span_end);
-                    let new_end = next_idx.offset + next_idx.packed as u64;
-                    if gap <= COALESCE_GAP && new_end - span_start <= COALESCE_MAX {
-                        span_end = new_end;
-                        j += 1;
-                    } else {
-                        break;
-                    }
+                let (j, s, e) = self.coalesce_plan_span(&plan, i, COALESCE_MAX);
+                if j < total && j >= prefetched {
+                    prefetched = self.prefetch_plan(&plan, j, COALESCE_MAX);
                 }
-                if j < total && j >= prefetched_through {
-                    prefetched_through = self.prefetch_plan(&plan, j, COALESCE_MAX);
-                }
-                let span_len = (span_end - span_start) as usize;
-                buf.io_buf.resize(span_len, 0);
-                self.read_local_range(span_start, &mut buf.io_buf[..span_len])?;
-                for hit in &plan.pages[i..j] {
-                    let idx = &self.pages[hit.page_idx];
-                    let off = (idx.offset - span_start) as usize;
-                    let packed = &buf.io_buf[off..off + idx.packed as usize];
-                    let count = self.decompress_page(idx, packed, &mut buf.raw)?;
-                    visit(idx, &buf.raw, count, plan.iter_ks(hit), plan.ks_len(hit))?;
-                }
+                let dst = ensure_buf_len(&mut buf.io_buf, (e - s) as usize);
+                self.read_local_range(s, dst)?;
+                visit_span(dst, s, &plan.pages[i..j])?;
                 i = j;
             }
             Ok(())
@@ -987,37 +961,16 @@ impl Segment {
         result
     }
 
-    /// Issue batched advisory `POSIX_FADV_WILLNEED` hints for coalesced spans starting at `start`
-    /// up to `max_bytes`, returning the ending plan index advised through.
     pub(super) fn prefetch_plan(&self, plan: &PagePlanBuf, start: usize, max_bytes: u64) -> usize {
         let Some(file) = self.local_file() else {
             return start;
         };
-        if start >= plan.pages.len() {
-            return start;
-        }
-        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
-        let mut advised = 0u64;
-        let mut i = start;
+        let (mut ranges, mut advised, mut i) =
+            (smallvec::SmallVec::<[(u64, u64); 16]>::new(), 0u64, start);
         while i < plan.pages.len() && advised < max_bytes {
-            let first = &self.pages[plan.pages[i].page_idx];
-            let span_start = first.offset;
-            let mut span_end = span_start + first.packed as u64;
-            let mut j = i + 1;
-            while j < plan.pages.len() {
-                let next = &self.pages[plan.pages[j].page_idx];
-                let gap = next.offset.saturating_sub(span_end);
-                let new_end = next.offset + next.packed as u64;
-                if gap <= COALESCE_GAP && new_end - span_start <= COALESCE_MAX {
-                    span_end = new_end;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            let len = span_end - span_start;
-            ranges.push((span_start, len));
-            advised += len;
+            let (j, s, e) = self.coalesce_plan_span(plan, i, COALESCE_MAX);
+            ranges.push((s, e - s));
+            advised += e - s;
             i = j;
         }
         if !ranges.is_empty() {
@@ -1026,7 +979,6 @@ impl Segment {
         i
     }
 
-    /// Mark `hits[k] = true` for every sorted ID `ids[k]` that has at least one sample in `[lo, hi]`.
     pub(super) fn mark_present(
         &self,
         ids: &[u32],
@@ -1038,166 +990,100 @@ impl Segment {
         if self.part.max < lo || self.part.min > hi || ids.is_empty() {
             return Ok(());
         }
-        self.walk_coalesced(ids, lo, hi, buf, |idx, raw, count, ks, ks_len| {
-            mark_present_raw_page(idx, raw, count, ids, ks, ks_len, (lo, hi), hits)
+        self.walk_coalesced(ids, lo, hi, buf, |idx, page, ks, ks_len| {
+            mark_present_raw_page(idx, page, ids, ks, ks_len, (lo, hi), hits)
         })
     }
 
-    /// Check sealed bytes on recovery. Uses double-buffered `io_uring` pipelined reads
-    /// overlapped with Rayon CRC32 verification on Linux, or parallel positional preads
-    /// across 4 MiB page groups on POSIX while bounding peak memory.
     pub(super) fn verify(&self, buf: &mut Vec<u8>) -> Result<()> {
-        let file = match &self.file {
-            Source::Local(file) => file,
-            Source::Object(_) => return Ok(()),
+        let Some(file) = self.local_file() else {
+            return Ok(());
         };
-        let uring_active = zm_core::io_uring::is_active();
-        let chunk_max = if uring_active {
-            URING_SPAN_MAX
-        } else {
-            COALESCE_MAX
-        };
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut begin = 0;
-        while begin < self.pages.len() {
-            let offset = self.pages[begin].offset;
-            let mut end = begin + 1;
-            while end < self.pages.len()
-                && self.pages[end].offset - offset + (self.pages[end].packed as u64) <= chunk_max
+        let uring = zm_core::io_uring::is_active();
+        let (chunk_max, mut spans, mut b) = (
+            if uring { URING_SPAN_MAX } else { COALESCE_MAX },
+            Vec::new(),
+            0usize,
+        );
+        while b < self.pages.len() {
+            let (off, mut e) = (self.pages[b].offset, b + 1);
+            while e < self.pages.len()
+                && self.pages[e].offset - off + self.pages[e].packed as u64 <= chunk_max
             {
-                end += 1;
+                e += 1;
             }
-            ranges.push((begin, end));
-            begin = end;
+            let len = (self.pages[e - 1].offset - off + self.pages[e - 1].packed as u64) as usize;
+            spans.push((b, e, zm_core::io_uring::OwnedReadPlan { offset: off, len }));
+            b = e;
         }
-
-        if uring_active && ranges.len() >= 2 {
-            let build_wave =
-                |start: usize, max_bytes: u64| -> (usize, Vec<zm_core::io_uring::OwnedReadPlan>) {
-                    let mut plans = Vec::new();
-                    let mut bytes = 0u64;
-                    let mut idx = start;
-                    while idx < ranges.len() && plans.len() < URING_WAVE_MAX_SPANS {
-                        let (b, e) = ranges[idx];
-                        let off = self.pages[b].offset;
-                        let last = &self.pages[e - 1];
-                        let len = last.offset - off + last.packed as u64;
-                        if !plans.is_empty() && bytes + len > max_bytes {
-                            break;
-                        }
-                        plans.push(zm_core::io_uring::OwnedReadPlan {
-                            offset: off,
-                            len: len as usize,
-                        });
-                        bytes += len;
-                        idx += 1;
-                    }
-                    (idx, plans)
-                };
-
-            let mut slab_a = std::mem::take(buf);
-            let mut slab_b = Vec::new();
-            let mut w_start = 0usize;
-            let (mut w_end, plans0) = build_wave(0, URING_SPAN_MAX);
-            let verify_res = (|| -> Result<()> {
-                let mut completed =
-                    zm_core::io_uring::submit_reads(file, &plans0, std::mem::take(&mut slab_a))?
-                        .finish()?;
-                let mut jobs: Vec<(usize, usize)> = Vec::new();
-                loop {
-                    let (next_end, next_plans) = if w_end < ranges.len() {
-                        build_wave(w_end, URING_WAVE_MAX_BYTES)
-                    } else {
-                        (w_end, Vec::new())
-                    };
-                    let next_flight = if !next_plans.is_empty() {
-                        Some(zm_core::io_uring::submit_reads(
-                            file,
-                            &next_plans,
-                            std::mem::take(&mut slab_b),
-                        )?)
-                    } else {
-                        None
-                    };
-
-                    let wave_ranges = &ranges[w_start..w_end];
-                    jobs.clear();
-                    for (chunk_idx, &(b, e)) in wave_ranges.iter().enumerate() {
-                        for page_idx in b..e {
-                            jobs.push((chunk_idx, page_idx));
-                        }
-                    }
-                    let check_page = |&(chunk_idx, page_idx): &(usize, usize)| -> Result<()> {
-                        let (b, _) = wave_ranges[chunk_idx];
-                        let base_off = self.pages[b].offset;
-                        let page = &self.pages[page_idx];
-                        let pos = (page.offset - base_off) as usize;
-                        let packed = &completed.slice(chunk_idx)[pos..pos + page.packed as usize];
-                        ensure!(
-                            crc32fast::hash(packed) == page.crc,
-                            "corrupt page in {} at {}",
-                            self.part.file,
-                            page.offset
-                        );
-                        Ok(())
-                    };
-                    if jobs.len() >= 4 {
-                        jobs.par_iter().try_for_each(check_page)?;
-                    } else {
-                        for job in &jobs {
-                            check_page(job)?;
-                        }
-                    }
-
-                    let recycled = completed.into_slab();
-                    let Some(flight) = next_flight else {
-                        slab_a = recycled;
-                        return Ok(());
-                    };
-                    completed = flight.finish()?;
-                    slab_b = recycled;
-                    w_start = w_end;
-                    w_end = next_end;
-                }
-            })();
-            *buf = if slab_a.capacity() >= slab_b.capacity() {
-                slab_a
-            } else {
-                slab_b
-            };
-            return verify_res;
-        }
-
-        let check_chunk = |(b, e): (usize, usize), scratch: &mut Vec<u8>| -> Result<()> {
-            let offset = self.pages[b].offset;
-            let last = &self.pages[e - 1];
-            let len = (last.offset - offset + last.packed as u64) as usize;
-            scratch.resize(len, 0);
-            file.read_exact_at(scratch, offset)?;
-            for page in &self.pages[b..e] {
-                let pos = (page.offset - offset) as usize;
+        let check_span = |b: usize, e: usize, slice: &[u8], base: u64| -> Result<()> {
+            self.pages[b..e].iter().try_for_each(|p| {
+                let pos = (p.offset - base) as usize;
                 ensure!(
-                    crc32fast::hash(&scratch[pos..pos + page.packed as usize]) == page.crc,
+                    crc32fast::hash(&slice[pos..pos + p.packed as usize]) == p.crc,
                     "corrupt page in {} at {}",
                     self.part.file,
-                    page.offset
+                    p.offset
                 );
-            }
-            Ok(())
+                Ok(())
+            })
         };
-        if ranges.len() >= 4 {
-            ranges
-                .into_par_iter()
-                .try_for_each_init(Vec::new, |scratch, r| check_chunk(r, scratch))
-        } else {
-            for r in ranges {
-                check_chunk(r, buf)?;
+        if uring && spans.len() >= 2 {
+            let build = |s: usize, max_b: u64| {
+                let (mut plans, mut bytes, mut i) = (Vec::new(), 0u64, s);
+                while i < spans.len()
+                    && plans.len() < URING_WAVE_MAX_SPANS
+                    && (plans.is_empty() || bytes + spans[i].2.len as u64 <= max_b)
+                {
+                    plans.push(spans[i].2);
+                    bytes += spans[i].2.len as u64;
+                    i += 1;
+                }
+                (s, i, plans)
+            };
+            let mut slab_b = Vec::new();
+            let _ = run_uring_waves(
+                file,
+                (buf, &mut slab_b),
+                build(0, URING_SPAN_MAX),
+                |w| &w.2,
+                |w| (w.1 < spans.len()).then(|| build(w.1, URING_WAVE_MAX_BYTES)),
+                |_| {},
+                &|| Ok(()),
+                |w, c| {
+                    let ws = &spans[w.0..w.1];
+                    let f = |(ci, &(b, e, p)): (
+                        usize,
+                        &(usize, usize, zm_core::io_uring::OwnedReadPlan),
+                    )| check_span(b, e, c.slice(ci), p.offset);
+                    if ws.len() >= 4 {
+                        ws.par_iter().enumerate().try_for_each(f)
+                    } else {
+                        ws.iter().enumerate().try_for_each(f)
+                    }
+                },
+            )?;
+            if slab_b.capacity() > buf.capacity() {
+                *buf = slab_b;
             }
-            Ok(())
+            return Ok(());
+        }
+        let check_one = |(b, e, p): (usize, usize, zm_core::io_uring::OwnedReadPlan),
+                         scratch: &mut Vec<u8>|
+         -> Result<()> {
+            let dst = ensure_buf_len(scratch, p.len);
+            file.read_exact_at(dst, p.offset)?;
+            check_span(b, e, dst, p.offset)
+        };
+        if spans.len() >= 4 {
+            spans
+                .into_par_iter()
+                .try_for_each_init(Vec::new, |s, sp| check_one(sp, s))
+        } else {
+            spans.into_iter().try_for_each(|sp| check_one(sp, buf))
         }
     }
 
-    /// IDs are sorted and unique. Decode each touched page just once using coalesced I/O.
     pub fn collect(
         &self,
         ids: &[u32],
@@ -1208,7 +1094,6 @@ impl Segment {
     ) -> Result<()> {
         self.select(ids, lo, hi, rows, buf, false)
     }
-
     pub(super) fn select(
         &self,
         ids: &[u32],
@@ -1218,10 +1103,8 @@ impl Segment {
         buf: &mut Buffers,
         last_only: bool,
     ) -> Result<()> {
-        self.walk_coalesced(ids, lo, hi, buf, |idx, raw, count, ks, ks_len| {
-            decode_raw_page_points(
-                idx.kind, raw, count, ids, ks, ks_len, lo, hi, rows, last_only,
-            )
+        self.walk_coalesced(ids, lo, hi, buf, |_, page, ks, ks_len| {
+            decode_raw_page_points(page, ids, ks, ks_len, (lo, hi), rows, last_only)
         })
     }
 }
@@ -1237,10 +1120,7 @@ pub(super) fn validate_raw_page(raw: &[u8], kind: u8) -> Result<usize> {
             );
             Ok(count)
         }
-        PAGE_KIND_MINIBLOCK => {
-            let view = MiniPageView::parse(raw)?;
-            Ok(view.series_count())
-        }
+        PAGE_KIND_MINIBLOCK => Ok(MiniHeader::parse(raw)?.n_series),
         _ => anyhow::bail!("unknown page kind {kind}"),
     }
 }
@@ -1260,29 +1140,8 @@ pub(super) fn row(data: &[u8], n: usize, i: usize) -> Result<&[u8]> {
     Ok(&data[a..b])
 }
 
-#[inline]
-fn find_standard_id(raw: &[u8], count: usize, target: u32) -> Option<usize> {
-    let mut lo = 0usize;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let mid_id = codec::read_id(raw, mid);
-        if mid_id < target {
-            lo = mid + 1;
-        } else if mid_id > target {
-            hi = mid;
-        } else {
-            return Some(mid);
-        }
-    }
-    None
-}
-
-/// Visit matching `(k, col_idx)` pairs in a raw Standard or MiniBlock page without decoding untouched series.
 pub(super) fn for_each_matching_col(
-    kind: u8,
-    raw: &[u8],
-    count: usize,
+    page: PageRef<'_>,
     ids: &[u32],
     ks: HitKsIter<'_>,
     ks_len: usize,
@@ -1291,215 +1150,146 @@ pub(super) fn for_each_matching_col(
     if ks_len == 0 {
         return Ok(());
     }
-    let use_binary = ks_len * 8 < count;
-    match kind {
-        PAGE_KIND_STANDARD => {
-            if use_binary {
-                for k in ks {
-                    if let Some(col_idx) = find_standard_id(raw, count, ids[k]) {
-                        visit(k, col_idx)?;
-                    }
-                }
-            } else {
-                let mut i = 0usize;
-                for k in ks {
-                    let target = ids[k];
-                    while i < count && codec::read_id(raw, i) < target {
-                        i += 1;
-                    }
-                    if i == count {
+    let view = page.mini_view()?;
+    let id_at = |i: usize| match view {
+        Some(v) => v.id(i),
+        None => codec::read_id(page.raw, i),
+    };
+    if ks_len * 8 < page.count {
+        for k in ks {
+            let (target, mut lo, mut hi) = (ids[k], 0usize, page.count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match id_at(mid).cmp(&target) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        visit(k, mid)?;
                         break;
-                    }
-                    if codec::read_id(raw, i) == target {
-                        visit(k, i)?;
-                        i += 1;
                     }
                 }
             }
         }
-        PAGE_KIND_MINIBLOCK => {
-            let view = MiniPageView::parse(raw)?;
-            if use_binary {
-                for k in ks {
-                    if let Some(col_idx) = view.find_id(ids[k]) {
-                        visit(k, col_idx)?;
-                    }
-                }
-            } else {
-                let mut i = 0usize;
-                for k in ks {
-                    let target = ids[k];
-                    while i < count && view.id(i) < target {
-                        i += 1;
-                    }
-                    if i == count {
-                        break;
-                    }
-                    if view.id(i) == target {
-                        visit(k, i)?;
-                        i += 1;
-                    }
-                }
+    } else {
+        let mut i = 0usize;
+        for k in ks {
+            let target = ids[k];
+            while i < page.count && id_at(i) < target {
+                i += 1;
+            }
+            if i == page.count {
+                break;
+            }
+            if id_at(i) == target {
+                visit(k, i)?;
+                i += 1;
             }
         }
-        _ => anyhow::bail!("unknown page kind {kind}"),
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn mark_present_raw_page(
     idx: &Index,
-    raw: &[u8],
-    count: usize,
+    page: PageRef<'_>,
     ids: &[u32],
     ks: HitKsIter<'_>,
     ks_len: usize,
     (lo, hi): (i64, i64),
     hits: &mut [bool],
 ) -> Result<()> {
-    let fully_contained = idx.lo >= lo && idx.hi <= hi;
-    match idx.kind {
-        PAGE_KIND_STANDARD => {
-            for_each_matching_col(idx.kind, raw, count, ids, ks, ks_len, |k, i| {
-                if !hits[k]
-                    && (fully_contained || codec::has_point_in(row(raw, count, i)?, lo, hi)?)
-                {
-                    hits[k] = true;
-                }
-                Ok(())
-            })
+    let (full, view) = (idx.lo >= lo && idx.hi <= hi, page.mini_view()?);
+    for_each_matching_col(page, ids, ks, ks_len, |k, i| {
+        if !hits[k] {
+            hits[k] = full
+                || match view {
+                    Some(v) => v.has_point_in(i, lo, hi)?,
+                    None => codec::has_point_in(row(page.raw, page.count, i)?, lo, hi)?,
+                };
         }
-        PAGE_KIND_MINIBLOCK => {
-            let view = MiniPageView::parse(raw)?;
-            for_each_matching_col(idx.kind, raw, count, ids, ks, ks_len, |k, i| {
-                if !hits[k] && (fully_contained || view.has_point_in(i, lo, hi)?) {
-                    hits[k] = true;
-                }
-                Ok(())
-            })
-        }
-        k => anyhow::bail!("unknown page kind {k}"),
-    }
+        Ok(())
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_raw_page_points(
-    kind: u8,
-    raw: &[u8],
-    count: usize,
+    page: PageRef<'_>,
     ids: &[u32],
     ks: HitKsIter<'_>,
     ks_len: usize,
-    lo: i64,
-    hi: i64,
+    (lo, hi): (i64, i64),
     rows: &mut [Vec<Point>],
     last_only: bool,
 ) -> Result<()> {
-    match kind {
-        PAGE_KIND_STANDARD => for_each_matching_col(kind, raw, count, ids, ks, ks_len, |k, i| {
-            codec::decode_selected(row(raw, count, i)?, lo, hi, &mut rows[k], last_only)
-        }),
-        PAGE_KIND_MINIBLOCK => {
-            let view = MiniPageView::parse(raw)?;
-            for_each_matching_col(kind, raw, count, ids, ks, ks_len, |k, i| {
-                view.decode_series(i, lo, hi, &mut rows[k], last_only)
-            })
-        }
-        k => anyhow::bail!("unknown page kind {k}"),
+    let (view, mut cur) = (page.mini_view()?, MiniCursor::default());
+    for_each_matching_col(page, ids, ks, ks_len, |k, i| match view {
+        Some(v) => v.decode_series_cursor(i, Some(&mut cur), lo, hi, &mut rows[k], last_only),
+        None => codec::decode_selected(
+            row(page.raw, page.count, i)?,
+            lo,
+            hi,
+            &mut rows[k],
+            last_only,
+        ),
+    })
+}
+
+struct PageBuf {
+    idx: Index,
+    raw: Vec<u8>,
+    packed: Vec<u8>,
+}
+impl PageBuf {
+    fn compress(mut self, zstd: bool) -> Result<Self> {
+        self.idx.raw = self.raw.len() as u32;
+        self.packed = compress_raw(&self.raw, zstd)?;
+        ensure!(self.packed.len() <= MAX_PAGE, "compressed page too large");
+        (self.idx.packed, self.idx.crc) = (self.packed.len() as u32, crc32fast::hash(&self.packed));
+        Ok(self)
     }
 }
 
-struct PendingPage {
-    first: u32,
-    last: u32,
-    lo: i64,
-    hi: i64,
-    kind: u8,
-    raw: Vec<u8>,
-}
-
-struct CompressedPage {
-    first: u32,
-    last: u32,
-    lo: i64,
-    hi: i64,
-    kind: u8,
-    raw_len: u32,
-    packed: Vec<u8>,
-    crc: u32,
-    raw: Vec<u8>,
-}
-
-pub(super) struct Builder<'a> {
-    file: BufWriter<&'a mut File>,
-    pacer: super::checkpoint::Pacer,
-    idx: Vec<Index>,
-    // Standard page accumulator: (id, start_off, end_off) into `columns`.
+struct PageAcc {
     std_dir: Vec<(u32, u32, u32)>,
     columns: Vec<u8>,
-    std_lo: i64,
-    std_hi: i64,
-    // MiniBlock short-series page accumulator.
+    std_bounds: (i64, i64),
     mini: MiniPageBuilder,
-    mini_ids_scratch: Vec<SeriesId>,
+    mini_ids: Vec<SeriesId>,
     words: Vec<u64>,
-    // Parallel compression pipeline.
-    pending: Vec<PendingPage>,
+    pending: Vec<PageBuf>,
     raw_pool: Vec<Vec<u8>>,
-    offset: u64,
     count: u64,
-    late: bool,
     zstd: bool,
     clustered: bool,
-    ids: RoaringBitmap,
+    ids: Vec<SeriesId>,
     series_pages: Vec<(SeriesId, u32)>,
+    emitted_pages: u32,
 }
-
-impl<'a> Builder<'a> {
-    fn new(f: &'a mut File, late: bool, rate: usize, zstd: bool, clustered: bool) -> Self {
-        let pacer = super::checkpoint::Pacer::new(rate);
+impl PageAcc {
+    fn new(zstd: bool, clustered: bool) -> Self {
         Self {
-            file: BufWriter::with_capacity(pacer.chunk_size().min(1024 * 1024), f),
-            pacer,
-            idx: vec![],
             std_dir: vec![],
             columns: vec![],
-            std_lo: i64::MAX,
-            std_hi: i64::MIN,
+            std_bounds: (i64::MAX, i64::MIN),
             mini: MiniPageBuilder::new(),
-            mini_ids_scratch: vec![],
+            mini_ids: vec![],
             words: vec![],
             pending: vec![],
             raw_pool: vec![],
-            offset: 0,
             count: 0,
-            late,
             zstd,
             clustered,
-            ids: RoaringBitmap::new(),
+            ids: vec![],
             series_pages: vec![],
+            emitted_pages: 0,
         }
     }
-
-    #[inline]
-    fn next_page_idx(&self) -> u32 {
-        (self.idx.len() + self.pending.len()) as u32
-    }
-
-    fn take_raw_buf(&mut self) -> Vec<u8> {
-        self.raw_pool.pop().unwrap_or_default()
-    }
-
-    pub(super) fn add(&mut self, id: u32, points: &[SampleRef<'_>]) -> Result<()> {
+    fn add(&mut self, id: u32, points: &[SampleRef<'_>]) -> Result<()> {
         if points.is_empty() {
             return Ok(());
         }
         if !self.clustered {
-            self.ids.try_push(id)?;
+            self.ids.push(id);
         }
-
-        // Route short plain float series (<= 16 points, u32 ts span) into MiniBlock pages.
         if codec::miniblock::eligible(points) {
             if !self.clustered && !self.std_dir.is_empty() {
                 self.flush_std()?;
@@ -1514,16 +1304,12 @@ impl<'a> Builder<'a> {
             }
             return Ok(());
         }
-
-        // Standard columnar path (long series, detailed/histogram series, or >49-day span).
         if !self.clustered && !self.mini.is_empty() {
             self.flush_mini()?;
         }
-        let mut tail = points;
-        let mut split = false;
+        let (mut tail, mut split) = (points, false);
         while !tail.is_empty() {
-            let mut n = tail.len().min(COLUMN_POINTS);
-            let mut plain = false;
+            let (mut n, mut plain) = (tail.len().min(COLUMN_POINTS), false);
             if n >= 16 {
                 let mut bytes = 0;
                 for (i, p) in tail[..n].iter().enumerate() {
@@ -1549,53 +1335,67 @@ impl<'a> Builder<'a> {
             if !encoded {
                 codec::encode(piece, &mut self.columns, &mut self.words)?;
             }
-            let end = self.columns.len() as u32;
-            self.std_dir.push((id, start, end));
-            self.std_lo = self.std_lo.min(piece[0].ts);
-            self.std_hi = self.std_hi.max(piece[n - 1].ts);
+            self.std_dir.push((id, start, self.columns.len() as u32));
+            self.std_bounds = (
+                self.std_bounds.0.min(piece[0].ts),
+                self.std_bounds.1.max(piece[n - 1].ts),
+            );
             self.count += n as u64;
-            if !rest.is_empty() {
-                split = true;
-            }
-            if !rest.is_empty()
-                || split
-                || self.std_dir.len() == PAGE_SERIES
-                || self.columns.len() >= PAGE_TARGET
-            {
+            split |= !rest.is_empty();
+            if split || self.std_dir.len() == PAGE_SERIES || self.columns.len() >= PAGE_TARGET {
                 self.flush_std()?;
             }
             tail = rest;
         }
         Ok(())
     }
-
+    fn emit_page(&mut self, (first, last, lo, hi): (u32, u32, i64, i64), kind: u8, raw: Vec<u8>) {
+        self.emitted_pages += 1;
+        self.pending.push(PageBuf {
+            idx: Index {
+                first,
+                last,
+                lo,
+                hi,
+                offset: 0,
+                packed: 0,
+                raw: 0,
+                crc: 0,
+                kind,
+            },
+            raw,
+            packed: Vec::new(),
+        });
+    }
+    fn compress_all(&mut self) -> Result<()> {
+        self.flush_std()?;
+        self.flush_mini()?;
+        let zstd = self.zstd;
+        self.pending = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|p| {
+                let mut c = p.compress(zstd)?;
+                c.raw = Vec::new();
+                Ok(c)
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
     fn flush_mini(&mut self) -> Result<()> {
         if self.mini.is_empty() {
             return Ok(());
         }
-        let mut raw = self.take_raw_buf();
-        let (first, last, lo, hi) = self.mini.finish(&mut raw, &mut self.mini_ids_scratch)?;
+        let mut raw = self.raw_pool.pop().unwrap_or_default();
+        let meta = self.mini.finish(&mut raw, &mut self.mini_ids)?;
         ensure!(raw.len() <= MAX_PAGE, "miniblock page exceeds max size");
-        let page_idx = self.next_page_idx();
         if self.clustered {
-            for &id in &self.mini_ids_scratch {
-                self.series_pages.push((id, page_idx));
-            }
+            let p = self.emitted_pages;
+            self.series_pages
+                .extend(self.mini_ids.iter().map(|&id| (id, p)));
         }
-        self.pending.push(PendingPage {
-            first,
-            last,
-            lo,
-            hi,
-            kind: PAGE_KIND_MINIBLOCK,
-            raw,
-        });
-        if self.pending.len() >= COMPRESS_BATCH || self.pacer.chunk_size() != usize::MAX {
-            self.drain_pending()?;
-        }
+        self.emit_page(meta, PAGE_KIND_MINIBLOCK, raw);
         Ok(())
     }
-
     fn flush_std(&mut self) -> Result<()> {
         if self.std_dir.is_empty() {
             return Ok(());
@@ -1603,9 +1403,8 @@ impl<'a> Builder<'a> {
         if !self.std_dir.is_sorted_by_key(|&(id, _, _)| id) {
             self.std_dir.sort_unstable_by_key(|&(id, _, _)| id);
         }
-        let n = self.std_dir.len() as u32;
-        let page_idx = self.next_page_idx();
-        let mut raw = self.take_raw_buf();
+        let (n, p) = (self.std_dir.len() as u32, self.emitted_pages);
+        let mut raw = self.raw_pool.pop().unwrap_or_default();
         raw.clear();
         raw.reserve(4 + 8 * self.std_dir.len() + self.columns.len());
         raw.extend_from_slice(&n.to_le_bytes());
@@ -1615,131 +1414,130 @@ impl<'a> Builder<'a> {
             raw.extend_from_slice(&cur_off.to_le_bytes());
             cur_off += end - start;
             if self.clustered {
-                self.series_pages.push((id, page_idx));
+                self.series_pages.push((id, p));
             }
         }
         for &(_, start, end) in &self.std_dir {
             raw.extend_from_slice(&self.columns[start as usize..end as usize]);
         }
         ensure!(raw.len() <= MAX_PAGE, "one series exceeds page size");
-        let first = self.std_dir[0].0;
-        let last = self.std_dir.last().unwrap().0;
-        let lo = self.std_lo;
-        let hi = self.std_hi;
-        self.std_lo = i64::MAX;
-        self.std_hi = i64::MIN;
+        let meta = (
+            self.std_dir[0].0,
+            self.std_dir.last().unwrap().0,
+            self.std_bounds.0,
+            self.std_bounds.1,
+        );
+        self.std_bounds = (i64::MAX, i64::MIN);
         self.std_dir.clear();
         self.columns.clear();
+        self.emit_page(meta, PAGE_KIND_STANDARD, raw);
+        Ok(())
+    }
+}
 
-        self.pending.push(PendingPage {
-            first,
-            last,
-            lo,
-            hi,
-            kind: PAGE_KIND_STANDARD,
-            raw,
-        });
-        if self.pending.len() >= COMPRESS_BATCH || self.pacer.chunk_size() != usize::MAX {
+pub(super) struct Builder<'a> {
+    file: BufWriter<&'a mut File>,
+    pacer: super::checkpoint::Pacer,
+    idx: Vec<Index>,
+    acc: PageAcc,
+    offset: u64,
+    count: u64,
+    late: bool,
+    ids: RoaringBitmap,
+    series_pages: Vec<(SeriesId, u32)>,
+}
+impl<'a> Builder<'a> {
+    fn new(f: &'a mut File, late: bool, rate: usize, zstd: bool, clustered: bool) -> Self {
+        let pacer = super::checkpoint::Pacer::new(rate);
+        Self {
+            file: BufWriter::with_capacity(pacer.chunk_size().min(1 << 20), f),
+            pacer,
+            idx: vec![],
+            acc: PageAcc::new(zstd, clustered),
+            offset: 0,
+            count: 0,
+            late,
+            ids: RoaringBitmap::new(),
+            series_pages: vec![],
+        }
+    }
+    pub(super) fn add(&mut self, id: u32, points: &[SampleRef<'_>]) -> Result<()> {
+        self.acc.add(id, points)?;
+        if self.acc.pending.len() >= COMPRESS_BATCH || self.pacer.chunk_size() != usize::MAX {
             self.drain_pending()?;
         }
         Ok(())
     }
-
+    fn write_compressed(&mut self, page: &PageBuf) -> Result<()> {
+        for chunk in page.packed.chunks(self.pacer.chunk_size()) {
+            self.file.write_all(chunk)?;
+            self.pacer.account(self.file.get_ref(), chunk.len())?;
+        }
+        let mut idx = page.idx.clone();
+        idx.offset = self.offset;
+        self.offset += idx.packed as u64;
+        self.idx.push(idx);
+        Ok(())
+    }
     fn drain_pending(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.acc.pending.is_empty() {
             return Ok(());
         }
-        let zstd = self.zstd;
-        let compress_with = |compressor: &mut Option<zstd::bulk::Compressor<'static>>,
-                             page: PendingPage|
-         -> Result<CompressedPage> {
-            let raw_len = page.raw.len();
-            let packed = if zstd {
-                let comp = match compressor {
-                    Some(c) => c,
-                    None => compressor.insert(
-                        zstd::bulk::Compressor::new(ZSTD_LEVEL)
-                            .context("zstd compressor init failed")?,
-                    ),
-                };
-                comp.compress(&page.raw)
-                    .context("zstd page compression failed")?
-            } else {
-                lz4_flex::block::compress(&page.raw)
-            };
-            ensure!(packed.len() <= MAX_PAGE, "compressed page too large");
-            let crc = crc32fast::hash(&packed);
-            Ok(CompressedPage {
-                first: page.first,
-                last: page.last,
-                lo: page.lo,
-                hi: page.hi,
-                kind: page.kind,
-                raw_len: raw_len as u32,
-                packed,
-                crc,
-                raw: page.raw,
-            })
+        let (zstd, pending) = (self.acc.zstd, std::mem::take(&mut self.acc.pending));
+        let pages: Vec<_> = if pending.len() >= 2 && self.pacer.chunk_size() == usize::MAX {
+            pending
+                .into_par_iter()
+                .map(|p| p.compress(zstd))
+                .collect::<Result<_>>()?
+        } else {
+            pending
+                .into_iter()
+                .map(|p| p.compress(zstd))
+                .collect::<Result<_>>()?
         };
-
-        let pending = std::mem::take(&mut self.pending);
-        let compressed: Vec<CompressedPage> =
-            if pending.len() >= 2 && self.pacer.chunk_size() == usize::MAX {
-                pending
-                    .into_par_iter()
-                    .map_init(|| None, compress_with)
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                let mut compressor = None;
-                pending
-                    .into_iter()
-                    .map(|page| compress_with(&mut compressor, page))
-                    .collect::<Result<Vec<_>>>()?
-            };
-
-        for mut page in compressed {
-            let bytes = &page.packed;
-            for chunk in bytes.chunks(self.pacer.chunk_size()) {
-                self.file.write_all(chunk)?;
-                self.pacer.account(self.file.get_ref(), chunk.len())?;
-            }
-            self.idx.push(Index {
-                first: page.first,
-                last: page.last,
-                lo: page.lo,
-                hi: page.hi,
-                offset: self.offset,
-                raw: page.raw_len,
-                packed: bytes.len() as u32,
-                crc: page.crc,
-                kind: page.kind,
-            });
-            self.offset += bytes.len() as u64;
-            if self.raw_pool.len() < COMPRESS_BATCH {
+        for mut page in pages {
+            self.write_compressed(&page)?;
+            if self.acc.raw_pool.len() < COMPRESS_BATCH {
                 page.raw.clear();
-                self.raw_pool.push(page.raw);
+                self.acc.raw_pool.push(page.raw);
             }
         }
         Ok(())
     }
-
-    fn finish(mut self, file: String, level: u8) -> Result<Part> {
-        self.flush_std()?;
-        self.flush_mini()?;
-        self.drain_pending()?;
-
-        // If a clustered segment happened to produce monotonically ordered non-overlapping
-        // pages (e.g. a single page), omit the cluster lookup table for zero overhead.
-        let mut really_clustered = self.clustered;
-        if really_clustered && self.idx.windows(2).all(|w| w[0].last <= w[1].first) {
-            really_clustered = false;
+    fn absorb_chunk(&mut self, chunk: PageAcc) -> Result<()> {
+        let base = self.idx.len() as u32;
+        for page in &chunk.pending {
+            self.write_compressed(page)?;
         }
-
+        self.count += chunk.count;
+        if chunk.clustered {
+            self.series_pages
+                .extend(chunk.series_pages.into_iter().map(|(id, p)| (id, base + p)));
+        } else {
+            for id in chunk.ids {
+                self.ids.try_push(id)?;
+            }
+        }
+        Ok(())
+    }
+    fn finish(mut self, file: String, level: u8) -> Result<Part> {
+        self.acc.flush_std()?;
+        self.acc.flush_mini()?;
+        self.drain_pending()?;
+        self.count += self.acc.count;
+        if self.acc.clustered {
+            self.series_pages.extend(self.acc.series_pages);
+        } else {
+            for id in self.acc.ids {
+                self.ids.try_push(id)?;
+            }
+        }
+        let clustered = self.acc.clustered;
+        let really_clustered = clustered && !self.idx.windows(2).all(|w| w[0].last <= w[1].first);
         let mut payload = bincode::serialize(&self.idx)?;
-        if self.clustered {
+        let (mut page_of_rank, mut multi_pages) = (Vec::new(), Vec::new());
+        if clustered {
             self.series_pages.sort_unstable();
-            let mut page_of_rank: Vec<u16> = Vec::new();
-            let mut multi_pages: Vec<(u32, u32, u32)> = Vec::new();
             let mut i = 0usize;
             while i < self.series_pages.len() {
                 let id = self.series_pages[i].0;
@@ -1749,8 +1547,7 @@ impl<'a> Builder<'a> {
                 }
                 self.ids.try_push(id)?;
                 if really_clustered {
-                    let count = (j - i) as u32;
-                    let first_page = self.series_pages[i].1;
+                    let (count, first_page) = ((j - i) as u32, self.series_pages[i].1);
                     if count == 1 && first_page < u16::MAX as u32 {
                         page_of_rank.push(first_page as u16);
                     } else {
@@ -1758,7 +1555,7 @@ impl<'a> Builder<'a> {
                             self.series_pages[i..j]
                                 .windows(2)
                                 .all(|w| w[0].1 + 1 == w[1].1),
-                            "non-consecutive multi-page series in clustered segment"
+                            "non-consecutive multi-page series"
                         );
                         page_of_rank.push(u16::MAX);
                         multi_pages.push((id, first_page, count));
@@ -1766,47 +1563,24 @@ impl<'a> Builder<'a> {
                 }
                 i = j;
             }
-            self.ids.optimize();
-            self.ids.serialize_into(&mut payload)?;
-            if really_clustered {
-                bincode::serialize_into(&mut payload, &page_of_rank)?;
-                bincode::serialize_into(&mut payload, &multi_pages)?;
-            }
-        } else {
-            self.ids.optimize();
-            self.ids.serialize_into(&mut payload)?;
         }
-
-        let mut flags = 0u8;
-        if self.zstd {
-            flags |= IDX_FLAG_ZSTD;
-        }
+        self.ids.optimize();
+        self.ids.serialize_into(&mut payload)?;
         if really_clustered {
-            flags |= IDX_FLAG_CLUSTERED;
+            bincode::serialize_into(&mut payload, &page_of_rank)?;
+            bincode::serialize_into(&mut payload, &multi_pages)?;
         }
-        let index_bytes = if payload.len() >= 256 {
-            let compressed = lz4_flex::block::compress(&payload);
-            if compressed.len() + 5 < payload.len() + 1 {
+        let mut flags = (u8::from(self.acc.zstd) * IDX_FLAG_ZSTD)
+            | (u8::from(really_clustered) * IDX_FLAG_CLUSTERED);
+        let index_bytes = match (payload.len() >= 256).then(|| lz4_flex::block::compress(&payload))
+        {
+            Some(c) if c.len() + 5 < payload.len() + 1 => {
                 flags |= IDX_FLAG_INDEX_LZ4;
-                let mut out = Vec::with_capacity(5 + compressed.len());
-                out.push(flags);
-                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                out.extend_from_slice(&compressed);
-                out
-            } else {
-                let mut out = Vec::with_capacity(1 + payload.len());
-                out.push(flags);
-                out.extend_from_slice(&payload);
-                out
+                [&[flags][..], &(payload.len() as u32).to_le_bytes(), &c].concat()
             }
-        } else {
-            let mut out = Vec::with_capacity(1 + payload.len());
-            out.push(flags);
-            out.extend_from_slice(&payload);
-            out
+            _ => [&[flags][..], &payload].concat(),
         };
         ensure!(index_bytes.len() <= MAX_PAGE, "segment index too large");
-
         self.file.write_all(&index_bytes)?;
         self.file
             .write_all(&(index_bytes.len() as u64).to_le_bytes())?;
@@ -1826,23 +1600,19 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Preserve long regular runs on either side of a gap in the existing
-/// multi-page format. Short jittery runs stay in one sequential column.
 fn column_cut(points: &[SampleRef<'_>]) -> usize {
     const MIN: usize = 256;
     if points.len() <= MIN {
         return points.len();
     }
-    let mut start = 0;
-    let mut step = points[1].ts.wrapping_sub(points[0].ts);
+    let (mut start, mut step) = (0, points[1].ts.wrapping_sub(points[0].ts));
     for i in 2..points.len() {
         let next = points[i].ts.wrapping_sub(points[i - 1].ts);
         if next != step {
             if i - start >= MIN {
                 return if start == 0 { i } else { start };
             }
-            start = i - 1;
-            step = next;
+            (start, step) = (i - 1, next);
         }
     }
     if start > 0 && points.len() - start >= MIN {
@@ -1860,7 +1630,6 @@ pub(super) fn generate(
 ) -> Result<Part> {
     generate_with_order(dir, file, level, false, emit)
 }
-
 pub(super) fn generate_with_order(
     dir: &Path,
     file: String,
@@ -1870,16 +1639,14 @@ pub(super) fn generate_with_order(
 ) -> Result<Part> {
     let mut part = None;
     atomic_file(dir, &file, |f| {
-        let mut builder = Builder::new(f, late, 0, level >= 1, false);
-        emit(&mut builder)?;
-        part = Some(builder.finish(file.clone(), level)?);
+        let mut b = Builder::new(f, late, 0, level >= 1, false);
+        emit(&mut b)?;
+        part = Some(b.finish(file.clone(), level)?);
         Ok(())
     })?;
     part.context("missing generated segment part")
 }
 
-/// A batch of immutable window files has one publication point in the
-/// manifest. Incomplete outputs are unreferenced and startup can reclaim them.
 pub(super) fn generate_windows(
     dir: &Path,
     names: &[String],
@@ -1899,12 +1666,12 @@ pub(super) fn generate_windows(
         let parts = builders
             .into_iter()
             .zip(names)
-            .map(|(b, name)| b.finish(name.clone(), 0))
+            .map(|(b, n)| b.finish(n.clone(), 0))
             .collect::<Result<Vec<_>>>()?;
-        let to_sync: Vec<&File> = files
+        let to_sync: Vec<_> = files
             .iter()
             .zip(&parts)
-            .filter_map(|(file, part)| (part.count > 0).then_some(file))
+            .filter_map(|(f, p)| (p.count > 0).then_some(f))
             .collect();
         zm_core::io_uring::fsync_batch(&to_sync)?;
         super::journal::sync_dir(dir)?;
@@ -1916,6 +1683,67 @@ pub(super) fn generate_windows(
         }
     }
     result
+}
+
+struct BuildCfg<'a> {
+    dir: &'a Path,
+    file: String,
+    level: u8,
+    late: bool,
+    catalog: Option<&'a RwLock<Catalog>>,
+    rate: usize,
+    zstd: bool,
+}
+
+fn build_segment_chunked<R: Send>(
+    cfg: BuildCfg<'_>,
+    mut ids: Vec<SeriesId>,
+    build_chunk: impl Fn(&[SeriesId], &mut PageAcc) -> Result<R> + Sync,
+    mut on_chunk: impl FnMut(R),
+) -> Result<Arc<Segment>> {
+    let clustered = cfg.catalog.is_some() && ids.len() >= 2;
+    if let Some(cat) = cfg.catalog
+        && clustered
+    {
+        cluster::sort_by_cluster_locked(cat, &mut ids);
+    }
+    let mut part = None;
+    atomic_file(cfg.dir, &cfg.file, |f| {
+        let mut builder = Builder::new(f, cfg.late, cfg.rate, cfg.zstd, clustered);
+        if cfg.rate == 0 && ids.len() >= MERGE_CHUNK * 2 {
+            let chunks: Vec<_> = ids.chunks(MERGE_CHUNK).collect();
+            for wave in chunks.chunks(PAR_WAVE_CHUNKS) {
+                let built: Vec<_> = wave
+                    .par_iter()
+                    .map(|chunk| -> Result<_> {
+                        let mut acc = PageAcc::new(cfg.zstd, clustered);
+                        let extra = build_chunk(chunk, &mut acc)?;
+                        acc.compress_all()?;
+                        Ok((acc, extra))
+                    })
+                    .collect::<Result<_>>()?;
+                for (acc, extra) in built {
+                    on_chunk(extra);
+                    builder.absorb_chunk(acc)?;
+                }
+            }
+        } else {
+            for chunk in ids.chunks(MERGE_CHUNK) {
+                on_chunk(build_chunk(chunk, &mut builder.acc)?);
+                if builder.acc.pending.len() >= COMPRESS_BATCH
+                    || builder.pacer.chunk_size() != usize::MAX
+                {
+                    builder.drain_pending()?;
+                }
+            }
+        }
+        part = Some(builder.finish(cfg.file.clone(), cfg.level)?);
+        Ok(())
+    })?;
+    Ok(Arc::new(Segment::open(
+        cfg.dir,
+        part.context("missing segment part")?,
+    )?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1931,212 +1759,44 @@ pub fn seal(
 ) -> Result<Arc<Segment>> {
     let mut active = Vec::new();
     head.active_series(&mut active);
-    let clustered = if let Some(cat_lock) = catalog
-        && active.len() >= 2
-    {
-        cluster::sort_by_cluster_locked(cat_lock, &mut active);
-        true
-    } else {
-        false
-    };
-
-    let mut part = None;
-    atomic_file(dir, &file, |f| {
-        let mut builder = Builder::new(f, late, rate, zstd, clustered);
-        let mut series = Vec::new();
-        for &id in &active {
-            series.clear();
-            head.visit(id, head.len(), i64::MIN, i64::MAX, |p, is_late| {
-                if late == is_late {
-                    series.push(p)
-                }
-                true
-            });
-            if series.is_empty() {
-                continue;
-            }
-            if late {
-                series.sort_unstable_by_key(|p| p.ts)
-            } else {
-                latest.record(id, Last::from_sample(series[0]));
-                series.reverse()
-            }
-            builder.add(id, &series)?;
-        }
-        part = Some(builder.finish(file.clone(), 0)?);
-        Ok(())
-    })?;
-    Ok(Arc::new(Segment::open(
-        dir,
-        part.context("missing sealed segment part")?,
-    )?))
-}
-
-enum CursorInner {
-    Sequential {
-        page: usize,
-        kind: u8,
-        n: usize,
-        pos: usize,
-    },
-    Clustered {
-        iter: roaring::bitmap::IntoIter,
-        batch_ids: Vec<SeriesId>,
-        batch_rows: Vec<Vec<Point>>,
-        pos: usize,
-    },
-}
-
-pub(super) struct Cursor<'a> {
-    segment: &'a Segment,
-    buf: Buffers,
-    inner: CursorInner,
-}
-
-impl<'a> Cursor<'a> {
-    pub(super) fn new(segment: &'a Segment) -> Result<Self> {
-        if segment.cluster.is_none() {
-            let mut this = Self {
-                segment,
-                buf: Buffers::default(),
-                inner: CursorInner::Sequential {
-                    page: 0,
-                    kind: PAGE_KIND_STANDARD,
-                    n: 0,
-                    pos: 0,
-                },
-            };
-            this.next_page()?;
-            Ok(this)
-        } else {
-            let mut this = Self {
-                segment,
-                buf: Buffers::default(),
-                inner: CursorInner::Clustered {
-                    iter: segment.present.clone().into_iter(),
-                    batch_ids: Vec::with_capacity(256),
-                    batch_rows: Vec::with_capacity(256),
-                    pos: 0,
-                },
-            };
-            this.refill_batch()?;
-            Ok(this)
-        }
-    }
-
-    fn next_page(&mut self) -> Result<()> {
-        let CursorInner::Sequential { page, kind, n, pos } = &mut self.inner else {
-            unreachable!()
-        };
-        if let Some(idx) = self.segment.pages.get(*page) {
-            let page_idx = *page;
-            *page += 1;
-            *kind = idx.kind;
-            *n = self.segment.read_page(page_idx, idx, &mut self.buf)?;
-        } else {
-            *n = 0;
-        }
-        *pos = 0;
-        Ok(())
-    }
-
-    fn refill_batch(&mut self) -> Result<()> {
-        let CursorInner::Clustered {
-            iter,
-            batch_ids,
-            batch_rows,
-            pos,
-        } = &mut self.inner
-        else {
-            unreachable!()
-        };
-        batch_ids.clear();
-        for id in iter.by_ref().take(256) {
-            batch_ids.push(id);
-        }
-        *pos = 0;
-        if batch_ids.is_empty() {
-            batch_rows.clear();
-            return Ok(());
-        }
-        batch_rows.resize_with(batch_ids.len(), Vec::new);
-        batch_rows.truncate(batch_ids.len());
-        for row in batch_rows.iter_mut() {
-            row.clear();
-        }
-        self.segment
-            .collect(batch_ids, i64::MIN, i64::MAX, batch_rows, &mut self.buf)?;
-        Ok(())
-    }
-
-    pub(super) fn id(&self) -> Option<SeriesId> {
-        match &self.inner {
-            CursorInner::Sequential { kind, n, pos, .. } => {
-                if *pos >= *n {
-                    return None;
-                }
-                match *kind {
-                    PAGE_KIND_STANDARD => Some(codec::read_id(&self.buf.raw, *pos)),
-                    PAGE_KIND_MINIBLOCK => {
-                        MiniPageView::parse(&self.buf.raw).ok().map(|v| v.id(*pos))
+    build_segment_chunked(
+        BuildCfg {
+            dir,
+            file,
+            level: 0,
+            late,
+            catalog,
+            rate,
+            zstd,
+        },
+        active,
+        |chunk, acc| {
+            let (mut rec, mut series) = (Vec::new(), Vec::new());
+            for &id in chunk {
+                series.clear();
+                head.visit(id, head.len(), i64::MIN, i64::MAX, |p, is_late| {
+                    if late == is_late {
+                        series.push(p);
                     }
-                    _ => None,
+                    true
+                });
+                if series.is_empty() {
+                    continue;
                 }
-            }
-            CursorInner::Clustered { batch_ids, pos, .. } => batch_ids.get(*pos).copied(),
-        }
-    }
-
-    pub(super) fn take(&mut self, out: &mut Vec<Point>) -> Result<()> {
-        let id = self.id().context("cursor exhausted")?;
-        match &mut self.inner {
-            CursorInner::Sequential { .. } => {
-                while self.id() == Some(id) {
-                    let (kind, n, pos) = match self.inner {
-                        CursorInner::Sequential { kind, n, pos, .. } => (kind, n, pos),
-                        _ => unreachable!(),
-                    };
-                    match kind {
-                        PAGE_KIND_STANDARD => {
-                            let data = row(&self.buf.raw, n, pos)?;
-                            codec::decode(data, i64::MIN, i64::MAX, out)?;
-                        }
-                        PAGE_KIND_MINIBLOCK => {
-                            let view = MiniPageView::parse(&self.buf.raw)?;
-                            view.decode_series(pos, i64::MIN, i64::MAX, out, false)?;
-                        }
-                        _ => anyhow::bail!("unknown page kind {kind}"),
-                    }
-                    let exhausted = match &mut self.inner {
-                        CursorInner::Sequential { pos, n, .. } => {
-                            *pos += 1;
-                            *pos == *n
-                        }
-                        _ => unreachable!(),
-                    };
-                    if exhausted {
-                        self.next_page()?;
-                    }
+                if late {
+                    series.sort_unstable_by_key(|p| p.ts);
+                } else {
+                    rec.push((id, last_from_sample(series[0])));
+                    series.reverse();
                 }
+                acc.add(id, &series)?;
             }
-            CursorInner::Clustered {
-                batch_ids,
-                batch_rows,
-                pos,
-                ..
-            } => {
-                out.append(&mut batch_rows[*pos]);
-                *pos += 1;
-                if *pos == batch_ids.len() {
-                    self.refill_batch()?;
-                }
-            }
-        }
-        Ok(())
-    }
+            Ok(rec)
+        },
+        |rec: Vec<(SeriesId, Last)>| rec.into_iter().for_each(|(id, l)| latest.record(id, l)),
+    )
 }
 
-/// Merge input segments in cluster-ordered chunks with bounded memory and coalesced I/O.
 #[allow(clippy::too_many_arguments)]
 pub fn merge(
     dir: &Path,
@@ -2152,59 +1812,35 @@ pub fn merge(
     for seg in inputs {
         union |= seg.present_ids()?;
     }
-    let mut ordered_ids: Vec<SeriesId> = union.into_iter().collect();
-    let clustered = if let Some(cat_lock) = catalog
-        && ordered_ids.len() >= 2
-    {
-        cluster::sort_by_cluster_locked(cat_lock, &mut ordered_ids);
-        true
-    } else {
-        false
-    };
-
-    let mut part = None;
-    atomic_file(dir, &file, |f| {
-        let late = inputs.iter().all(|p| p.part.late);
-        let mut builder = Builder::new(f, late, rate, zstd, clustered);
-        let mut buf = Buffers::default();
-        let mut sorted_pairs: Vec<(SeriesId, usize)> = Vec::with_capacity(MERGE_CHUNK);
-        let mut sorted_ids: Vec<SeriesId> = Vec::with_capacity(MERGE_CHUNK);
-        let mut pos_to_sorted: Vec<usize> = Vec::with_capacity(MERGE_CHUNK);
-        let mut chunk_rows: Vec<Vec<Point>> = Vec::with_capacity(MERGE_CHUNK);
-
-        for chunk in ordered_ids.chunks(MERGE_CHUNK) {
-            let k = chunk.len();
-            sorted_pairs.clear();
-            for (pos, &id) in chunk.iter().enumerate() {
-                sorted_pairs.push((id, pos));
+    let ids: Vec<_> = union.into_iter().collect();
+    build_segment_chunked(
+        BuildCfg {
+            dir,
+            file,
+            level,
+            late: inputs.iter().all(|p| p.part.late),
+            catalog,
+            rate,
+            zstd,
+        },
+        ids,
+        |chunk, acc| {
+            let (mut buf, k) = (Buffers::default(), chunk.len());
+            let mut pairs: Vec<_> = chunk.iter().enumerate().map(|(p, &id)| (id, p)).collect();
+            if !pairs.is_sorted_by_key(|&(id, _)| id) {
+                pairs.sort_unstable_by_key(|&(id, _)| id);
             }
-            if !sorted_pairs.is_sorted_by_key(|&(id, _)| id) {
-                sorted_pairs.sort_unstable_by_key(|&(id, _)| id);
-            }
-            sorted_ids.clear();
-            pos_to_sorted.resize(k, 0);
-            for (sorted_idx, &(id, orig_pos)) in sorted_pairs.iter().enumerate() {
+            let (mut sorted_ids, mut pos_to_sorted) = (Vec::with_capacity(k), vec![0usize; k]);
+            for (si, &(id, orig)) in pairs.iter().enumerate() {
                 sorted_ids.push(id);
-                pos_to_sorted[orig_pos] = sorted_idx;
+                pos_to_sorted[orig] = si;
             }
-            chunk_rows.resize_with(k, Vec::new);
-            chunk_rows.truncate(k);
-            for row in &mut chunk_rows {
-                row.clear();
-            }
-
+            let mut rows = vec![Vec::new(); k];
             for seg in inputs {
-                seg.collect(
-                    &sorted_ids,
-                    retain_from,
-                    i64::MAX,
-                    &mut chunk_rows,
-                    &mut buf,
-                )?;
+                seg.collect(&sorted_ids, retain_from, i64::MAX, &mut rows, &mut buf)?;
             }
-
-            for (orig_pos, &id) in chunk.iter().enumerate() {
-                let row = &mut chunk_rows[pos_to_sorted[orig_pos]];
+            for (orig, &id) in chunk.iter().enumerate() {
+                let row = &mut rows[pos_to_sorted[orig]];
                 if row.is_empty() {
                     continue;
                 }
@@ -2213,19 +1849,68 @@ pub fn merge(
                 }
                 let first = row.partition_point(|p| p.ts < retain_from);
                 if first < row.len() {
-                    let mut refs = smallvec::SmallVec::<[SampleRef<'_>; 64]>::new();
-                    refs.extend(row[first..].iter().map(Point::as_ref));
-                    builder.add(id, &refs)?;
+                    let refs: smallvec::SmallVec<[SampleRef<'_>; 64]> =
+                        row[first..].iter().map(Point::as_ref).collect();
+                    acc.add(id, &refs)?;
                 }
             }
+            Ok(())
+        },
+        |()| {},
+    )
+}
+
+pub(super) struct Cursor<'a> {
+    segment: &'a Segment,
+    buf: Buffers,
+    iter: roaring::bitmap::IntoIter,
+    batch_ids: Vec<SeriesId>,
+    batch_rows: Vec<Vec<Point>>,
+    pos: usize,
+}
+impl<'a> Cursor<'a> {
+    pub(super) fn new(segment: &'a Segment) -> Result<Self> {
+        let mut this = Self {
+            segment,
+            buf: Buffers::default(),
+            iter: segment.present.clone().into_iter(),
+            batch_ids: Vec::with_capacity(256),
+            batch_rows: Vec::with_capacity(256),
+            pos: 0,
+        };
+        this.refill()?;
+        Ok(this)
+    }
+    fn refill(&mut self) -> Result<()> {
+        self.batch_ids.clear();
+        self.batch_ids.extend(self.iter.by_ref().take(256));
+        self.pos = 0;
+        self.batch_rows.resize_with(self.batch_ids.len(), Vec::new);
+        self.batch_rows.truncate(self.batch_ids.len());
+        self.batch_rows.iter_mut().for_each(Vec::clear);
+        if !self.batch_ids.is_empty() {
+            self.segment.collect(
+                &self.batch_ids,
+                i64::MIN,
+                i64::MAX,
+                &mut self.batch_rows,
+                &mut self.buf,
+            )?;
         }
-        part = Some(builder.finish(file.clone(), level)?);
         Ok(())
-    })?;
-    Ok(Arc::new(Segment::open(
-        dir,
-        part.context("missing sealed segment part")?,
-    )?))
+    }
+    pub(super) fn id(&self) -> Option<SeriesId> {
+        self.batch_ids.get(self.pos).copied()
+    }
+    pub(super) fn take(&mut self, out: &mut Vec<Point>) -> Result<()> {
+        ensure!(self.pos < self.batch_ids.len(), "cursor exhausted");
+        out.append(&mut self.batch_rows[self.pos]);
+        self.pos += 1;
+        if self.pos == self.batch_ids.len() {
+            self.refill()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2281,8 +1966,7 @@ mod tests {
         let n = 2 * COLUMN_POINTS as i64 + 3;
         let mut parts = vec![];
         for k in 0..2 {
-            let name = format!("hot-{k}.zms");
-            let part = generate(dir.path(), name, 0, |out| {
+            let part = generate(dir.path(), format!("hot-{k}.zms"), 0, |out| {
                 let points: Vec<_> = (0..n)
                     .map(|i| SampleRef::float(2 * i + k, -(i as f64)))
                     .collect();
@@ -2315,12 +1999,14 @@ mod tests {
             let expected: Vec<_> = (lo..=hi.min(2 * n - 1))
                 .map(|i| (i, (-((i / 2) as f64)).to_bits()))
                 .collect();
-            let actual: Vec<_> = rows[1].iter().map(|p| (p.ts, p.bits)).collect();
-            assert_eq!(actual, expected);
+            assert_eq!(
+                rows[1].iter().map(|p| (p.ts, p.bits)).collect::<Vec<_>>(),
+                expected
+            );
             assert!(rows[2].is_empty());
             for (idx, ts) in [(0, [0, 1]), (3, [2 * n - 2, 2 * n - 1])] {
-                let expected: Vec<_> = ts.into_iter().filter(|t| (lo..=hi).contains(t)).collect();
-                assert_eq!(rows[idx].iter().map(|p| p.ts).collect::<Vec<_>>(), expected);
+                let exp: Vec<_> = ts.into_iter().filter(|t| (lo..=hi).contains(t)).collect();
+                assert_eq!(rows[idx].iter().map(|p| p.ts).collect::<Vec<_>>(), exp);
             }
             let mut last = vec![vec![]];
             reopened
@@ -2349,28 +2035,20 @@ mod tests {
         };
         let hot = generate(dir.path(), "hot-l0.zms".into(), 0, emit).unwrap();
         let cold = generate(dir.path(), "cold-l1.zms".into(), 1, emit).unwrap();
-        assert!(
-            cold.size < hot.size,
-            "expected Zstd L1 ({}) < LZ4 L0 ({})",
-            cold.size,
-            hot.size
-        );
+        assert!(cold.size < hot.size);
         let seg_hot = Segment::open(dir.path(), hot).unwrap();
         let seg_cold = Segment::open(dir.path(), cold).unwrap();
         assert!(!seg_hot.zstd && seg_cold.zstd);
-        let mut vbuf = Vec::new();
-        seg_cold.verify(&mut vbuf).unwrap();
-        let mut buf = Buffers::default();
-        let ids: Vec<u32> = (0..256).step_by(7).collect();
-        let mut rows_hot = vec![vec![]; ids.len()];
-        let mut rows_cold = vec![vec![]; ids.len()];
+        seg_cold.verify(&mut Vec::new()).unwrap();
+        let (mut buf, ids) = (Buffers::default(), (0..256).step_by(7).collect::<Vec<_>>());
+        let (mut rh, mut rc) = (vec![vec![]; ids.len()], vec![vec![]; ids.len()]);
         seg_hot
-            .collect(&ids, i64::MIN, i64::MAX, &mut rows_hot, &mut buf)
+            .collect(&ids, i64::MIN, i64::MAX, &mut rh, &mut buf)
             .unwrap();
         seg_cold
-            .collect(&ids, i64::MIN, i64::MAX, &mut rows_cold, &mut buf)
+            .collect(&ids, i64::MIN, i64::MAX, &mut rc, &mut buf)
             .unwrap();
-        assert_eq!(rows_hot, rows_cold);
+        assert_eq!(rh, rc);
         assert_eq!(
             seg_hot.present_ids().unwrap(),
             seg_cold.present_ids().unwrap()
@@ -2380,19 +2058,20 @@ mod tests {
     #[test]
     fn clustered_segment_localizes_metrics_and_supports_cursor_merge_and_miniblock() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cat = Catalog::with_capacity(4096);
-        let mut head = Head::for_series(4096);
-        let mut key = Vec::new();
-        let mut metric_b_ids = Vec::new();
+        let (mut cat, mut head, mut key, mut metric_b_ids) = (
+            Catalog::with_capacity(4096),
+            Head::for_series(4096),
+            Vec::new(),
+            Vec::new(),
+        );
         let base_ts = 1_700_000_000_000i64;
-
-        // Interleave 4 metrics across 2000 series: metrics 0..3 with 60 points (Standard)
-        // and metric 3 with 4 points (MiniBlock short-series).
         for i in 0..2000u32 {
-            let m = i % 4;
-            let metric = format!("metric_{m}_total");
-            let svc = format!("svc-{}", (i / 4) % 5);
-            let pod = format!("pod-{i:05}");
+            let (m, metric, svc, pod) = (
+                i % 4,
+                format!("metric_{}_total", i % 4),
+                format!("svc-{}", (i / 4) % 5),
+                format!("pod-{i:05}"),
+            );
             key.clear();
             encode_key(
                 &mut [(NAME, &metric), ("pod", &pod), ("service", &svc)],
@@ -2403,8 +2082,7 @@ mod tests {
             if m == 1 {
                 metric_b_ids.push(id);
             }
-            let n_pts = if m == 3 { 4 } else { 80 };
-            for k in 0..n_pts {
+            for k in 0..if m == 3 { 4 } else { 80 } {
                 head.append(
                     id,
                     SampleRef::float(base_ts + k * 15_000, (id as f64) + (k as f64) * 0.5),
@@ -2426,42 +2104,27 @@ mod tests {
         )
         .unwrap();
         assert!(seg.is_clustered());
-        assert!(
-            seg.pages.iter().any(|p| p.kind == PAGE_KIND_MINIBLOCK),
-            "short series should use MiniBlock pages"
-        );
-        assert!(
-            seg.pages.iter().any(|p| p.kind == PAGE_KIND_STANDARD),
-            "long series should use Standard pages"
-        );
-
-        // Querying ONLY metric_1 (25% of series) should touch far fewer pages than the full segment!
+        assert!(seg.pages.iter().any(|p| p.kind == PAGE_KIND_MINIBLOCK));
+        assert!(seg.pages.iter().any(|p| p.kind == PAGE_KIND_STANDARD));
         let mut plan = PagePlanBuf::default();
         seg.plan_pages(&metric_b_ids, base_ts, base_ts + 2_000_000, &mut plan);
-        assert!(
-            plan.pages.len() <= (seg.pages.len() / 2).max(2),
-            "metric_1 touched {} / {} pages (expected clustered localization)",
-            plan.pages.len(),
-            seg.pages.len()
-        );
-
-        // Exact data verification via collect and via Cursor (used by retention).
-        let mut buf = Buffers::default();
-        let mut rows = vec![vec![]; metric_b_ids.len()];
+        assert!(plan.pages.len() <= (seg.pages.len() / 2).max(2));
+        let (mut buf, mut rows) = (Buffers::default(), vec![vec![]; metric_b_ids.len()]);
         seg.collect(&metric_b_ids, i64::MIN, i64::MAX, &mut rows, &mut buf)
             .unwrap();
         for (&id, row) in metric_b_ids.iter().zip(&rows) {
             assert_eq!(row.len(), 80);
             for (k, p) in row.iter().enumerate() {
-                assert_eq!(p.ts, base_ts + (k as i64) * 15_000);
-                assert_eq!(p.value(), (id as f64) + (k as f64) * 0.5);
+                assert_eq!(
+                    (p.ts, p.value()),
+                    (
+                        base_ts + (k as i64) * 15_000,
+                        (id as f64) + (k as f64) * 0.5
+                    )
+                );
             }
         }
-
-        // Verify Cursor yields strictly ascending SeriesId order across clustered segment.
-        let mut cursor = Cursor::new(&seg).unwrap();
-        let mut seen = 0u32;
-        let mut pts = Vec::new();
+        let (mut cursor, mut seen, mut pts) = (Cursor::new(&seg).unwrap(), 0u32, Vec::new());
         while let Some(id) = cursor.id() {
             assert_eq!(id, seen);
             pts.clear();
@@ -2470,8 +2133,6 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 2000);
-
-        // Merge with clustering and verify roundtrip.
         let merged = merge(
             dir.path(),
             "clustered-merged.zms".into(),
@@ -2488,8 +2149,7 @@ mod tests {
             .collect(&metric_b_ids, i64::MIN, i64::MAX, &mut rows2, &mut buf)
             .unwrap();
         for row in &rows2 {
-            assert_eq!(row.len(), 78);
-            assert_eq!(row[0].ts, base_ts + 30_000);
+            assert_eq!((row.len(), row[0].ts), (78, base_ts + 30_000));
         }
     }
 
@@ -2499,28 +2159,18 @@ mod tests {
         let pts = [SampleRef::float(100, 1.5), SampleRef::float(200, 2.5)];
         let part = generate(dir.path(), "valid.zms".into(), 0, |b| b.add(0, &pts)).unwrap();
         let original = std::fs::read(dir.path().join("valid.zms")).unwrap();
-
         for short in [0usize, 1, 19, 20, original.len() - 1] {
             let mut p = part.clone();
             p.size = short as u64;
             std::fs::write(dir.path().join("valid.zms"), &original[..short]).unwrap();
             assert!(Segment::open(dir.path(), p).is_err(), "short={short}");
         }
-
-        for (label, pos) in [
-            ("magic", original.len() - 1),
-            ("index_crc", original.len() - 10),
-            ("index_len", original.len() - 19),
-        ] {
+        for pos in [original.len() - 1, original.len() - 10, original.len() - 19] {
             let mut bad = original.clone();
             bad[pos] ^= 0x55;
             std::fs::write(dir.path().join("valid.zms"), &bad).unwrap();
-            assert!(
-                Segment::open(dir.path(), part.clone()).is_err(),
-                "label={label}"
-            );
+            assert!(Segment::open(dir.path(), part.clone()).is_err());
         }
-
         let mut bad_page = original.clone();
         bad_page[0] ^= 0x01;
         std::fs::write(dir.path().join("valid.zms"), &bad_page).unwrap();

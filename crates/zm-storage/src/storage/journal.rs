@@ -1,5 +1,5 @@
 //! Framing shared by the append-only series dictionary and the rotating WAL.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, IoSlice, Read, Seek, SeekFrom, Write},
@@ -13,9 +13,6 @@ const RECOVER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const SERIES: [u8; 4] = *b"ZMS3";
 pub const WAL: [u8; 4] = *b"ZMW3";
 
-/// Returns `true` when fault-injection hooks targeting individual journal write/sync
-/// boundaries are armed, so fused multi-op `io_uring` chains fall back to the
-/// step-by-step path and every crash point fires at its exact original boundary.
 #[inline]
 pub(super) fn fault_injection_active() -> bool {
     #[cfg(feature = "fault-injection")]
@@ -35,8 +32,7 @@ pub(super) fn fault_injection_active() -> bool {
 struct PipelinedChunkReader<'a> {
     file: &'a File,
     size: u64,
-    next_offset: u64,
-    chunk_bytes: usize,
+    next: u64,
     cur: Vec<u8>,
     pos: usize,
     in_flight: Option<zm_core::io_uring::PipelinedRead<'a>>,
@@ -44,73 +40,54 @@ struct PipelinedChunkReader<'a> {
 }
 
 impl<'a> PipelinedChunkReader<'a> {
-    fn new(file: &'a File, size: u64, chunk_bytes: usize) -> std::io::Result<Self> {
-        let mut reader = Self {
+    fn new(file: &'a File, size: u64) -> std::io::Result<Self> {
+        let mut r = Self {
             file,
             size,
-            next_offset: 0,
-            chunk_bytes,
+            next: 0,
             cur: Vec::new(),
             pos: 0,
             in_flight: None,
             spare: Vec::new(),
         };
         if size > 0 {
-            let first_len = size.min(chunk_bytes as u64) as usize;
-            let plan = [zm_core::io_uring::OwnedReadPlan {
-                offset: 0,
-                len: first_len,
-            }];
-            let completed = zm_core::io_uring::submit_reads(file, &plan, Vec::new())?.finish()?;
-            reader.cur = completed.into_slab();
-            reader.next_offset = first_len as u64;
-            reader.submit_next()?;
+            r.submit_next()?;
+            r.cur = r.in_flight.take().unwrap().finish()?.into_slab();
+            r.submit_next()?;
         }
-        Ok(reader)
+        Ok(r)
     }
-
     fn submit_next(&mut self) -> std::io::Result<()> {
-        if self.next_offset >= self.size {
-            return Ok(());
-        }
-        let rem = (self.size - self.next_offset).min(self.chunk_bytes as u64) as usize;
-        let plan = [zm_core::io_uring::OwnedReadPlan {
-            offset: self.next_offset,
-            len: rem,
-        }];
-        let slab = std::mem::take(&mut self.spare);
-        self.in_flight = Some(zm_core::io_uring::submit_reads(self.file, &plan, slab)?);
-        self.next_offset += rem as u64;
-        Ok(())
-    }
-
-    fn refill(&mut self) -> std::io::Result<()> {
-        let prev = std::mem::take(&mut self.cur);
-        self.pos = 0;
-        if let Some(flight) = self.in_flight.take() {
-            let completed = flight.finish()?;
-            self.cur = completed.into_slab();
-            self.spare = prev;
-            self.submit_next()?;
-        } else {
-            self.spare = prev;
+        if self.next < self.size {
+            let len = (self.size - self.next).min(RECOVER_CHUNK_BYTES as u64) as usize;
+            let plan = [zm_core::io_uring::OwnedReadPlan {
+                offset: self.next,
+                len,
+            }];
+            self.in_flight = Some(zm_core::io_uring::submit_reads(
+                self.file,
+                &plan,
+                std::mem::take(&mut self.spare),
+            )?);
+            self.next += len as u64;
         }
         Ok(())
     }
-
     fn read_exact(&mut self, mut dst: &mut [u8]) -> std::io::Result<()> {
         while !dst.is_empty() {
             if self.pos == self.cur.len() {
-                self.refill()?;
-                if self.cur.is_empty() {
+                self.spare = std::mem::take(&mut self.cur);
+                self.pos = 0;
+                let Some(flight) = self.in_flight.take() else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "unexpected EOF reading journal",
                     ));
-                }
+                };
+                self.cur = flight.finish()?.into_slab();
+                self.submit_next()?;
             }
-            let avail = self.cur.len() - self.pos;
-            let take = avail.min(dst.len());
+            let take = (self.cur.len() - self.pos).min(dst.len());
             dst[..take].copy_from_slice(&self.cur[self.pos..self.pos + take]);
             self.pos += take;
             dst = &mut dst[take..];
@@ -123,20 +100,14 @@ enum JournalReader<'a> {
     Buffered(BufReader<&'a File>),
     Pipelined(PipelinedChunkReader<'a>),
 }
-
 impl<'a> JournalReader<'a> {
     fn open(file: &'a File, size: u64) -> std::io::Result<Self> {
         if zm_core::io_uring::is_active() && size >= RECOVER_PIPELINE_MIN {
-            Ok(Self::Pipelined(PipelinedChunkReader::new(
-                file,
-                size,
-                RECOVER_CHUNK_BYTES,
-            )?))
+            Ok(Self::Pipelined(PipelinedChunkReader::new(file, size)?))
         } else {
-            Ok(Self::Buffered(BufReader::with_capacity(1024 * 1024, file)))
+            Ok(Self::Buffered(BufReader::with_capacity(1 << 20, file)))
         }
     }
-
     #[inline]
     fn read_exact(&mut self, dst: &mut [u8]) -> std::io::Result<()> {
         match self {
@@ -153,14 +124,14 @@ pub struct RawFrame {
 }
 
 fn domain(identity: Option<&crate::tenant::Identity>) -> Vec<u8> {
-    identity
-        .map(|id| {
-            let mut bytes = id.tenant.get().to_le_bytes().to_vec();
-            bytes.extend_from_slice(&id.shard.to_le_bytes());
-            bytes.extend_from_slice(&id.dictionary.to_le_bytes());
-            bytes
-        })
-        .unwrap_or_default()
+    identity.map_or_else(Vec::new, |id| {
+        [
+            &id.tenant.get().to_le_bytes()[..],
+            &id.shard.to_le_bytes(),
+            &id.dictionary.to_le_bytes(),
+        ]
+        .concat()
+    })
 }
 fn checksum(header: &[u8]) -> u32 {
     let mut crc = crc32fast::Hasher::new();
@@ -191,6 +162,42 @@ pub fn atomic_file(
     sync_dir(dir)
 }
 
+fn is_torn_active_header(
+    r: &mut JournalReader<'_>,
+    header: &[u8],
+    magic: [u8; 4],
+    domain: &[u8],
+    mut rem: u64,
+) -> Result<bool> {
+    if header[..4] == magic
+        && header[HEADER..] != *domain
+        && checksum(header) == le_u32(&header[16..])
+    {
+        return Ok(false);
+    }
+    let prefix_ok = header.iter().all(|&b| b == 0)
+        || (header.last() == Some(&0)
+            && (header[..4] == magic
+                || header
+                    .iter()
+                    .take_while(|&&b| b != 0)
+                    .enumerate()
+                    .all(|(i, &b)| i < 4 && b == magic[i])));
+    if !prefix_ok {
+        return Ok(false);
+    }
+    let mut chunk = [0u8; 8192];
+    while rem > 0 {
+        let take = (rem as usize).min(chunk.len());
+        r.read_exact(&mut chunk[..take])?;
+        if !chunk[..take].iter().all(|&b| b == 0) {
+            return Ok(false);
+        }
+        rem -= take as u64;
+    }
+    Ok(true)
+}
+
 pub struct Journal {
     file: File,
     magic: [u8; 4],
@@ -200,10 +207,6 @@ pub struct Journal {
 }
 
 impl Journal {
-    #[cfg(test)]
-    pub fn new(dir: &Path, name: &str, magic: [u8; 4]) -> Result<Self> {
-        Self::new_bound(dir, name, magic, None)
-    }
     pub fn new_bound(
         dir: &Path,
         name: &str,
@@ -212,8 +215,6 @@ impl Journal {
     ) -> Result<Self> {
         Self::create(dir, name, magic, identity, true)
     }
-    // A replica's working tree is discarded before log replay. Its dictionary
-    // is copied into a separately fsynced image before the log can be pruned.
     pub(super) fn create(
         dir: &Path,
         name: &str,
@@ -237,18 +238,6 @@ impl Journal {
             domain: domain(identity),
         })
     }
-
-    /// An incomplete final append may be discarded only in the active journal.
-    /// Checksums distinguish corrupted lengths and bodies from short writes.
-    #[cfg(test)]
-    pub fn recover(
-        path: &Path,
-        magic: [u8; 4],
-        active: bool,
-        apply: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<Self> {
-        Self::recover_bound(path, magic, None, active, apply)
-    }
     pub fn recover_bound(
         path: &Path,
         magic: [u8; 4],
@@ -256,67 +245,14 @@ impl Journal {
         active: bool,
         mut apply: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Self> {
-        let domain = domain(identity);
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("open journal {}", path.display()))?;
-        let size = file.metadata()?.len();
-        let mut r = JournalReader::open(&file, size)?;
-        let mut length = 0u64;
-        let mut frames = 0;
-        let mut header = vec![0u8; HEADER + domain.len()];
-        let mut data = Vec::new();
-        while size - length >= header.len() as u64 {
-            r.read_exact(&mut header)?;
+        Self::recover_inner(path, magic, identity, active, |length, crc, data| {
             ensure!(
-                header[..4] == magic
-                    && header[HEADER..] == domain
-                    && checksum(&header) == le_u32(&header[16..]),
-                "journal header corrupt at {length}"
-            );
-            let n = le_u32(&header[4..]) as usize;
-            ensure!(
-                n <= MAX_FRAME && le_u32(&header[8..]) == frames as u32,
-                "invalid journal length or sequence at {length}"
-            );
-            if size - length < (n + header.len()) as u64 {
-                break;
-            }
-            data.resize(n, 0);
-            r.read_exact(&mut data)?;
-            ensure!(
-                crc32fast::hash(&data) == le_u32(&header[12..]),
+                crc32fast::hash(&data) == crc,
                 "journal checksum mismatch at {length}"
             );
-            apply(&data).with_context(|| format!("invalid frame at {length}"))?;
-            frames += 1;
-            length += (header.len() + n) as u64;
-        }
-        drop(r);
-        if length != size {
-            ensure!(active, "truncated sealed journal at {length}");
-            tracing::warn!(
-                ?path,
-                removed_bytes = size - length,
-                "discarding incomplete journal tail"
-            );
-            file.set_len(length)?;
-            file.sync_all()?;
-        }
-        Ok(Self {
-            file,
-            magic,
-            length,
-            frames,
-            domain,
+            apply(&data).with_context(|| format!("invalid frame at {length}"))
         })
     }
-
-    /// Read framed journal payloads in bounded batches so callers can verify CRCs,
-    /// decompress, and parse independent frames in parallel while preserving exact
-    /// sequential framing, error reporting, and active-tail truncation semantics.
     pub fn recover_bound_batched(
         path: &Path,
         magic: [u8; 4],
@@ -325,6 +261,28 @@ impl Journal {
         batch_bytes: usize,
         mut apply_batch: impl FnMut(Vec<RawFrame>) -> Result<()>,
     ) -> Result<Self> {
+        let (mut batch, mut queued) = (Vec::new(), 0usize);
+        let j = Self::recover_inner(path, magic, identity, active, |offset, crc, data| {
+            queued += data.len();
+            batch.push(RawFrame { offset, crc, data });
+            if queued >= batch_bytes || batch.len() >= 64 {
+                apply_batch(std::mem::take(&mut batch))?;
+                queued = 0;
+            }
+            Ok(())
+        })?;
+        if !batch.is_empty() {
+            apply_batch(batch)?;
+        }
+        Ok(j)
+    }
+    fn recover_inner(
+        path: &Path,
+        magic: [u8; 4],
+        identity: Option<&crate::tenant::Identity>,
+        active: bool,
+        mut on_frame: impl FnMut(u64, u32, Vec<u8>) -> Result<()>,
+    ) -> Result<Self> {
         let domain = domain(identity);
         let file = OpenOptions::new()
             .read(true)
@@ -333,45 +291,54 @@ impl Journal {
             .with_context(|| format!("open journal {}", path.display()))?;
         let size = file.metadata()?.len();
         let mut r = JournalReader::open(&file, size)?;
-        let mut length = 0u64;
-        let mut frames = 0;
+        let (mut length, mut frames, mut pos, mut tail) =
+            (0u64, 0u64, 0u64, None::<(u64, u64, u32, Vec<u8>)>);
         let mut header = vec![0u8; HEADER + domain.len()];
-        let mut batch: Vec<RawFrame> = Vec::new();
-        let mut queued_bytes = 0usize;
-        while size - length >= header.len() as u64 {
+        while size - pos >= header.len() as u64 {
             r.read_exact(&mut header)?;
-            ensure!(
-                header[..4] == magic
-                    && header[HEADER..] == domain
-                    && checksum(&header) == le_u32(&header[16..]),
-                "journal header corrupt at {length}"
-            );
+            if !(header[..4] == magic
+                && header[HEADER..] == domain
+                && checksum(&header) == le_u32(&header[16..]))
+            {
+                if active
+                    && is_torn_active_header(
+                        &mut r,
+                        &header,
+                        magic,
+                        &domain,
+                        size - pos - header.len() as u64,
+                    )?
+                {
+                    break;
+                }
+                bail!("journal header corrupt at {pos}");
+            }
             let n = le_u32(&header[4..]) as usize;
+            let expected_seq = frames + u64::from(tail.is_some());
             ensure!(
-                n <= MAX_FRAME && le_u32(&header[8..]) == frames as u32,
-                "invalid journal length or sequence at {length}"
+                n <= MAX_FRAME && le_u32(&header[8..]) == expected_seq as u32,
+                "invalid journal length or sequence at {pos}"
             );
-            if size - length < (n + header.len()) as u64 {
+            if let Some((off, end, crc, data)) = tail.take() {
+                on_frame(off, crc, data)?;
+                (length, frames) = (end, frames + 1);
+            }
+            let frame_len = (header.len() + n) as u64;
+            if size - pos < frame_len {
                 break;
             }
-            let crc = le_u32(&header[12..]);
             let mut data = vec![0u8; n];
             r.read_exact(&mut data)?;
-            batch.push(RawFrame {
-                offset: length,
-                crc,
-                data,
-            });
-            queued_bytes += n;
-            frames += 1;
-            length += (header.len() + n) as u64;
-            if queued_bytes >= batch_bytes || batch.len() >= 64 {
-                apply_batch(std::mem::take(&mut batch))?;
-                queued_bytes = 0;
-            }
+            tail = Some((pos, pos + frame_len, le_u32(&header[12..]), data));
+            pos += frame_len;
         }
-        if !batch.is_empty() {
-            apply_batch(batch)?;
+        if let Some((off, end, crc, data)) = tail {
+            if crc32fast::hash(&data) == crc {
+                on_frame(off, crc, data)?;
+                (length, frames) = (end, frames + 1);
+            } else if !active {
+                bail!("journal checksum mismatch at {off}");
+            }
         }
         drop(r);
         if length != size {
@@ -392,24 +359,26 @@ impl Journal {
             domain,
         })
     }
-
     fn encode_header<'a>(&self, data: &[u8], buf: &'a mut [u8; HEADER + 20]) -> Result<&'a [u8]> {
         ensure!(data.len() <= MAX_FRAME, "frame is too large");
         ensure!(
             self.frames <= u32::MAX as u64,
             "journal frame sequence overflow"
         );
-        let header = &mut buf[..HEADER + self.domain.len()];
-        header[HEADER..].copy_from_slice(&self.domain);
-        header[..4].copy_from_slice(&self.magic);
-        header[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        header[8..12].copy_from_slice(&(self.frames as u32).to_le_bytes());
-        header[12..16].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
-        let crc = checksum(header);
-        header[16..20].copy_from_slice(&crc.to_le_bytes());
-        Ok(header)
+        let h = &mut buf[..HEADER + self.domain.len()];
+        h[HEADER..].copy_from_slice(&self.domain);
+        h[..4].copy_from_slice(&self.magic);
+        h[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        h[8..12].copy_from_slice(&(self.frames as u32).to_le_bytes());
+        h[12..16].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
+        let crc = checksum(h);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        Ok(h)
     }
-
+    fn commit_frame(&mut self, hlen: usize, dlen: usize) {
+        self.length += (dlen + hlen) as u64;
+        self.frames += 1;
+    }
     pub fn append(&mut self, data: &[u8]) -> Result<()> {
         let mut buf = [0u8; HEADER + 20];
         let header = self.encode_header(data, &mut buf)?;
@@ -417,19 +386,15 @@ impl Journal {
         if self.magic == WAL && std::env::var("ZM_TEST_KILL_AT").as_deref() == Ok("wal_header") {
             self.file.write_all(header)?;
             super::crash_at("wal_header");
-            anyhow::bail!("failed to inject WAL interruption");
+            bail!("failed to inject WAL interruption");
         }
         if let Err(err) = write_frame(&mut self.file, header, data) {
             let _ = self.file.set_len(self.length);
             return Err(err.into());
         }
-        self.length += (data.len() + header.len()) as u64;
-        self.frames += 1;
+        self.commit_frame(header.len(), data.len());
         Ok(())
     }
-
-    /// Appends a single framed record and durably `fdatasync`s it in one `io_uring_enter`
-    /// (`IORING_OP_WRITEV` + `IOSQE_IO_LINK` -> `IORING_OP_FSYNC(DATASYNC)`).
     pub fn append_and_sync(&mut self, data: &[u8]) -> Result<()> {
         #[cfg(feature = "fault-injection")]
         if fault_injection_active() {
@@ -442,13 +407,9 @@ impl Journal {
             let _ = self.file.set_len(self.length);
             return Err(err.into());
         }
-        self.length += (data.len() + header.len()) as u64;
-        self.frames += 1;
+        self.commit_frame(header.len(), data.len());
         Ok(())
     }
-
-    /// Strictly ordered 4-op durable commit: appends and `fdatasync`s `defs` strictly before
-    /// appending and `fdatasync`ing `wal` in one `IOSQE_IO_LINK` `io_uring_enter` syscall.
     pub fn append_pair_synced(
         defs: &mut Journal,
         defs_data: &[u8],
@@ -462,37 +423,31 @@ impl Journal {
             wal.append(wal_data)?;
             return wal.sync();
         }
-        let mut defs_buf = [0u8; HEADER + 20];
-        let defs_header = defs.encode_header(defs_data, &mut defs_buf)?;
-        let mut wal_buf = [0u8; HEADER + 20];
-        let wal_header = wal.encode_header(wal_data, &mut wal_buf)?;
+        let (mut db, mut wb) = ([0u8; HEADER + 20], [0u8; HEADER + 20]);
+        let (dh, wh) = (
+            defs.encode_header(defs_data, &mut db)?,
+            wal.encode_header(wal_data, &mut wb)?,
+        );
         if let Err(err) = zm_core::io_uring::write_defs_then_wal_synced(
-            &defs.file,
-            defs_header,
-            defs_data,
-            &wal.file,
-            wal_header,
-            wal_data,
+            &defs.file, dh, defs_data, &wal.file, wh, wal_data,
         ) {
             rollback_pair(defs, wal);
             return Err(err.into());
         }
-        defs.length += (defs_data.len() + defs_header.len()) as u64;
-        defs.frames += 1;
-        wal.length += (wal_data.len() + wal_header.len()) as u64;
-        wal.frames += 1;
+        defs.commit_frame(dh.len(), defs_data.len());
+        wal.commit_frame(wh.len(), wal_data.len());
         Ok(())
     }
-
-    /// Durably `fdatasync`s `self` strictly before `other` in one linked `io_uring_enter`.
     pub(super) fn sync_pair_with(&self, other: &Journal) -> Result<()> {
         #[cfg(feature = "fault-injection")]
         if fault_injection_active() {
             self.sync()?;
             return other.sync();
         }
-        zm_core::io_uring::fdatasync_ordered_pair(&self.file, &other.file)?;
-        Ok(())
+        Ok(zm_core::io_uring::fdatasync_ordered_pair(
+            &self.file,
+            &other.file,
+        )?)
     }
     pub(super) fn create_temp(
         path: &Path,
@@ -513,7 +468,6 @@ impl Journal {
             domain: domain(identity),
         })
     }
-
     pub(super) fn open_existing(
         path: &Path,
         magic: [u8; 4],
@@ -530,19 +484,15 @@ impl Journal {
             domain: domain(identity),
         })
     }
-
     pub(super) fn sync_all(&self) -> Result<()> {
-        self.file.sync_all()?;
-        Ok(())
+        Ok(self.file.sync_all()?)
     }
-
     pub fn sync(&self) -> Result<()> {
         #[cfg(feature = "fault-injection")]
         if self.magic == SERIES && std::env::var_os("ZM_TEST_FAIL_SERIES_SYNC").is_some() {
             return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
         }
-        self.file.sync_data()?;
-        Ok(())
+        Ok(self.file.sync_data()?)
     }
     pub fn sync_handle(&self) -> Result<File> {
         Ok(self.file.try_clone()?)
@@ -550,15 +500,7 @@ impl Journal {
 }
 
 fn rollback_pair(defs: &Journal, wal: &Journal) {
-    // Always roll back `wal` first. Only roll back `defs` when `wal` never grew
-    // beyond `wal.length`; if `wal` already received bytes (e.g. `FSYNC(wal)` failed
-    // after `defs` was durably synced), keeping `defs` intact guarantees `wal` can
-    // never reference truncated series definitions even across a power cut.
-    let wal_grew = wal
-        .file
-        .metadata()
-        .map(|m| m.len() != wal.length)
-        .unwrap_or(true);
+    let wal_grew = wal.file.metadata().map_or(true, |m| m.len() != wal.length);
     let _ = wal.file.set_len(wal.length);
     if !wal_grew {
         let _ = defs.file.set_len(defs.length);
@@ -587,12 +529,26 @@ pub fn le_u32(b: &[u8]) -> u32 {
 pub fn le_u64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
-
 pub fn read_tail(f: &mut File, n: usize) -> Result<Vec<u8>> {
     f.seek(SeekFrom::End(-(n as i64)))?;
     let mut b = vec![0; n];
     f.read_exact(&mut b)?;
     Ok(b)
+}
+
+#[cfg(test)]
+impl Journal {
+    pub fn new(dir: &Path, name: &str, magic: [u8; 4]) -> Result<Self> {
+        Self::new_bound(dir, name, magic, None)
+    }
+    pub fn recover(
+        path: &Path,
+        magic: [u8; 4],
+        active: bool,
+        apply: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
+        Self::recover_bound(path, magic, None, active, apply)
+    }
 }
 
 #[cfg(test)]
@@ -676,17 +632,14 @@ mod tests {
         j.file.set_len(j.length - 3).unwrap();
         drop(j);
 
-        // Wrong domain must be rejected.
         assert!(
             Journal::recover_bound_batched(&path, SERIES, Some(&wrong_id), true, 16, |_| Ok(()))
                 .is_err()
         );
-        // Sealed recovery must reject torn tail.
         assert!(
             Journal::recover_bound_batched(&path, SERIES, Some(&id), false, 16, |_| Ok(()))
                 .is_err()
         );
-        // Active recovery truncates torn tail and allows clean subsequent appends.
         let mut seen = Vec::new();
         let mut j = Journal::recover_bound_batched(&path, SERIES, Some(&id), true, 4, |batch| {
             for frame in batch {
@@ -720,7 +673,6 @@ mod tests {
     fn append_pair_synced_rollback_never_truncates_synced_defs_when_wal_grew() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. If `defs` fails (read-only fd), IOSQE_IO_LINK cancels `wal` untouched.
         let mut defs_ok = Journal::new(dir.path(), "defs1.log", SERIES).unwrap();
         defs_ok.append(b"d0").unwrap();
         defs_ok.sync().unwrap();
@@ -738,7 +690,6 @@ mod tests {
         assert_eq!(wal1.file.metadata().unwrap().len(), 0);
         assert_eq!(wal1.length, 0);
 
-        // 2. If `defs` succeeds and `wal` fails without growing (read-only fd), `defs` rolls back.
         let mut defs2 = Journal::new(dir.path(), "defs2.log", SERIES).unwrap();
         defs2.append(b"d0").unwrap();
         defs2.sync().unwrap();
@@ -756,15 +707,11 @@ mod tests {
         assert_eq!(defs2.file.metadata().unwrap().len(), defs2_safe);
         assert_eq!(defs2.length, defs2_safe);
 
-        // 3. If `defs` was synced and `wal` ALREADY grew past `wal.length` (e.g. FSYNC(wal) EIO),
-        //    `rollback_pair` truncates `wal` first and leaves `defs` intact so `wal` can never
-        //    reference truncated definitions.
         let mut defs3 = Journal::new(dir.path(), "defs3.log", SERIES).unwrap();
         let wal3 = Journal::new(dir.path(), "wal3.log", WAL).unwrap();
         defs3.append(b"d0").unwrap();
         defs3.sync().unwrap();
         let defs3_base = defs3.length;
-        // Simulate writes that landed on disk before `FSYNC(wal)` returned EIO (lengths not yet bumped).
         let mut defs3_writer = defs3.file.try_clone().unwrap();
         defs3_writer.write_all(b"synced-defs-frame").unwrap();
         defs3_writer.sync_data().unwrap();

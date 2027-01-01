@@ -1,5 +1,4 @@
-//! Bench-only access to private storage layouts. No counters or benchmark
-//! fixture constructors are linked into the production server.
+//! Bench-only access to private storage layouts (`#[cfg(all(feature = "bench", target_arch = "aarch64"))]`).
 use crate::{
     catalog::Catalog,
     kernel::{
@@ -12,10 +11,8 @@ use crate::{
 use std::hint::black_box;
 
 pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
-    let mut catalog = Catalog::default();
-    let mut batch = Batch::default();
-    let mut points = Vec::new();
-    let mut values = Vec::new();
+    let (mut catalog, mut batch, mut points, mut values) =
+        (Catalog::default(), Batch::default(), Vec::new(), Vec::new());
     for i in 0..4096 {
         let key = batch
             .key(&mut [(NAME, "load"), ("id", &i.to_string())])
@@ -42,8 +39,7 @@ pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
             ));
             black_box(&scratch);
         });
-        let mut head = Head::for_series(n);
-        let mut updated = vec![Last::default(); n];
+        let (mut head, mut updated) = (Head::for_series(n), vec![Last::default(); n]);
         measure("head_run", n, &mut || {
             if head.len() + n > 65536 {
                 head = Head::for_series(n);
@@ -67,14 +63,9 @@ pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
             black_box((mask, &scratch));
         });
     }
-    let counters = (0..4096)
-        .map(|i| ((i % 197) as f64).to_bits())
-        .collect::<Vec<_>>();
-    let row = (0..4096)
-        .map(|i| (i as f64 + 0.5).cos() * 1e10)
-        .collect::<Vec<_>>();
-    let mut slots = vec![steps::Slot::default(); 4096];
-    let mut events = Vec::with_capacity(4096);
+    let counters: Vec<_> = (0..4096).map(|i| ((i % 197) as f64).to_bits()).collect();
+    let row: Vec<_> = (0..4096).map(|i| (i as f64 + 0.5).cos() * 1e10).collect();
+    let (mut slots, mut events) = (vec![steps::Slot::default(); 4096], Vec::with_capacity(4096));
     for n in [8, 16, 32, 64, 121, 150, 256, 512, 1950, 4096] {
         for changes in [false, true] {
             measure(
@@ -101,19 +92,17 @@ pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
         let input: Vec<_> = (0..4096)
             .map(|i| {
                 let sign = if i % 3 == 2 { -1. } else { 1. };
-                let f = match width {
+                match width {
                     1 => 65536. + 16. * (i % 193) as f64,
                     2 => sign * (65536. + 4096. * (i % 16) as f64),
                     3 => f64::from_bits(values[i]),
                     _ => sign * f64::from_bits(values[i]),
-                };
-                f.to_bits()
+                }
+                .to_bits()
             })
             .collect();
-        let base = input[0];
-        let mut bytes = Vec::new();
+        let (base, mut bytes, mut output) = (input[0], Vec::new(), Vec::new());
         pack(&mut bytes, &input[1..], base, offset, width);
-        let mut output = Vec::new();
         for step in [8, 15, 32, 75] {
             let n = 1950 / step * step;
             let col = Packed {
@@ -125,31 +114,34 @@ pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
                 data: &bytes[..(n - 1) * width],
             };
             for sum in [false, true] {
-                let kind = if sum { "sum" } else { "max" };
-                measure(&format!("bins_{kind}_{width}"), step, &mut || {
-                    let c = black_box(col);
-                    if enabled() {
-                        c.bins(
-                            0..n,
-                            step,
-                            if sum { Stat::Sum } else { Stat::Max },
-                            &mut output,
-                        );
-                    } else {
-                        scratch.clear();
-                        scratch.push(c.base);
-                        c.append_values(&mut scratch);
-                        output.clear();
-                        for group in scratch.chunks_exact(step) {
-                            output.push(if sum {
-                                sum_exact(group)
-                            } else {
-                                extreme::<true>(group)
-                            });
+                measure(
+                    &format!("bins_{}_{width}", if sum { "sum" } else { "max" }),
+                    step,
+                    &mut || {
+                        let c = black_box(col);
+                        if enabled() {
+                            c.bins(
+                                0..n,
+                                step,
+                                if sum { Stat::Sum } else { Stat::Max },
+                                &mut output,
+                            );
+                        } else {
+                            scratch.clear();
+                            scratch.push(c.base);
+                            c.append_values(&mut scratch);
+                            output.clear();
+                            for g in scratch.chunks_exact(step) {
+                                output.push(if sum {
+                                    sum_exact(g)
+                                } else {
+                                    extreme::<true>(g)
+                                });
+                            }
                         }
-                    }
-                    black_box(&output);
-                });
+                        black_box(&output);
+                    },
+                );
             }
         }
         for n in [32, 64, 128, 150, 512, 1950, 4096] {
@@ -187,24 +179,27 @@ pub fn run(mut measure: impl FnMut(&str, usize, &mut dyn FnMut())) {
                 });
             }
             for sum in [false, true] {
-                let kind = if sum { "sum" } else { "max" };
-                measure(&format!("packed_{kind}_{width}"), n, &mut || {
-                    let c = black_box(col);
-                    let value = if enabled() {
-                        let r = c.reduce(0..n);
-                        if sum { r.sum } else { r.max }
-                    } else {
-                        scratch.clear();
-                        scratch.push(c.base);
-                        c.append_values(&mut scratch);
-                        if sum {
-                            sum_exact(&scratch)
+                measure(
+                    &format!("packed_{}_{width}", if sum { "sum" } else { "max" }),
+                    n,
+                    &mut || {
+                        let c = black_box(col);
+                        let value = if enabled() {
+                            let r = c.reduce(0..n);
+                            if sum { r.sum } else { r.max }
                         } else {
-                            extreme::<true>(&scratch)
-                        }
-                    };
-                    black_box(value);
-                });
+                            scratch.clear();
+                            scratch.push(c.base);
+                            c.append_values(&mut scratch);
+                            if sum {
+                                sum_exact(&scratch)
+                            } else {
+                                extreme::<true>(&scratch)
+                            }
+                        };
+                        black_box(value);
+                    },
+                );
             }
         }
     }

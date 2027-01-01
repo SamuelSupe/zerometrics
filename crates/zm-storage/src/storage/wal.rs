@@ -1,5 +1,4 @@
 //! Packed WAL runs and the original single-point and raw-run formats.
-//! All three can occur in the same checksummed frame.
 pub mod packed;
 
 use super::{
@@ -12,8 +11,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
-// MASK is the first number outside the ID space. Combining it with the
-// late bit reserves a second tag without reinterpreting any valid row.
 const PACKED: u32 = MASK | LATE;
 pub(super) const MAX_RUN: usize = 4096;
 
@@ -30,7 +27,6 @@ impl Encoder {
         self.values.clear();
         self.out.clear();
     }
-
     #[inline]
     pub fn push(&mut self, id: SeriesId, p: SampleRef<'_>, late: bool) {
         debug_assert!(id < MASK);
@@ -44,43 +40,36 @@ impl Encoder {
             self.flush();
         }
         if self.values.is_empty() {
-            self.first = id;
-            self.ts = p.ts;
+            (self.first, self.ts) = (id, p.ts);
         }
         self.values.push(p.bits);
     }
-
     pub fn frame(&mut self) -> &[u8] {
         self.flush();
         &self.out
     }
-
     pub fn push_run(&mut self, id: SeriesId, ts: i64, words: &[u64], mask: u64) {
         debug_assert!((16..=MAX_RUN).contains(&words.len()));
         self.flush();
         emit_run(&mut self.out, id, ts, words, mask);
     }
-
     fn flush(&mut self) {
         let n = self.values.len();
         if n == 0 {
             return;
         }
-        let base = self.values[0];
         if n == 1 {
             encode(
                 &mut self.out,
                 self.first,
                 SampleRef {
                     ts: self.ts,
-                    bits: base,
+                    bits: self.values[0],
                     detail: &[],
                 },
                 false,
             );
         } else {
-            // Short runs stay in the legacy layout. For longer runs drop
-            // only byte positions known identical to the first raw value.
             let mask = if n >= 16 {
                 kernel::variation(&self.values)
             } else {
@@ -93,16 +82,15 @@ impl Encoder {
 }
 
 fn emit_run(out: &mut Vec<u8>, first: SeriesId, ts: i64, values: &[u64], mask: u64) {
-    let n = values.len();
     let window = packed::Window::from_mask(mask);
     let tag = if window.is_some() { PACKED } else { MASK };
-    out.reserve(20 + n * 8);
+    out.reserve(20 + values.len() * 8);
     out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&first.to_le_bytes());
-    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
     out.extend_from_slice(&ts.to_le_bytes());
-    if let Some(window) = window {
-        window.append(out, values);
+    if let Some(w) = window {
+        w.append(out, values);
     } else {
         for word in values {
             out.extend_from_slice(&word.to_le_bytes());
@@ -110,8 +98,6 @@ fn emit_run(out: &mut Vec<u8>, first: SeriesId, ts: i64, values: &[u64], mask: u
     }
 }
 
-/// WAL record layout: tagged id, milliseconds, float bits, optional detail bytes.
-/// The high bits keep the common floating-point path at 20 bytes.
 #[inline]
 fn encode(out: &mut Vec<u8>, id: SeriesId, p: SampleRef<'_>, late: bool) {
     let tag = id | if late { LATE } else { 0 } | if p.detail.is_empty() { 0 } else { EXTRA };
@@ -133,9 +119,11 @@ pub fn decode<'a>(
         ensure!(data.len() >= 20, "truncated WAL record");
         let tag = le_u32(data);
         if tag == MASK || tag == PACKED {
-            let first = le_u32(&data[4..]);
-            let n = le_u32(&data[8..]);
-            let ts = le_u64(&data[12..]) as i64;
+            let (first, n, ts) = (
+                le_u32(&data[4..]),
+                le_u32(&data[8..]),
+                le_u64(&data[12..]) as i64,
+            );
             ensure!(
                 n >= 2 && first.checked_add(n).is_some_and(|end| end <= MASK),
                 "invalid WAL series run"
@@ -155,37 +143,38 @@ pub fn decode<'a>(
                         false,
                     )?;
                 }
-                continue;
-            }
-            ensure!(n as usize <= data.len() / 8, "truncated WAL values");
-            for id in first..first + n {
-                let bits = le_u64(data);
-                data = &data[8..];
-                visit(
-                    id,
-                    SampleRef {
-                        ts,
-                        bits,
-                        detail: &[],
-                    },
-                    false,
-                )?;
+            } else {
+                ensure!(n as usize <= data.len() / 8, "truncated WAL values");
+                for id in first..first + n {
+                    let bits = le_u64(data);
+                    data = &data[8..];
+                    visit(
+                        id,
+                        SampleRef {
+                            ts,
+                            bits,
+                            detail: &[],
+                        },
+                        false,
+                    )?;
+                }
             }
             continue;
         }
         ensure!(tag & MASK != MASK, "reserved WAL tag");
-        let ts = le_u64(&data[4..]) as i64;
-        let bits = le_u64(&data[12..]);
+        let (ts, bits) = (le_u64(&data[4..]) as i64, le_u64(&data[12..]));
         data = &data[20..];
-        let mut detail: &[u8] = &[];
-        if tag & EXTRA != 0 {
+        let detail = if tag & EXTRA != 0 {
             ensure!(data.len() >= 4, "short detail record");
             let n = le_u32(data) as usize;
             ensure!(n > 0 && n <= data.len() - 4, "truncated detail");
-            detail = &data[4..n + 4];
-            check_detail(detail)?;
+            let d = &data[4..n + 4];
+            check_detail(d)?;
             data = &data[4 + n..];
-        }
+            d
+        } else {
+            &[]
+        };
         visit(tag & MASK, SampleRef { ts, bits, detail }, tag & LATE != 0)?;
     }
     Ok(())
@@ -301,23 +290,30 @@ mod tests {
                 },
                 false,
             ),
-            (5, SampleRef::float(10, 71.), false),
-            (7, SampleRef::float(10, 72.), false),
-            (8, SampleRef::float(11, 81.), false),
-            (9, SampleRef::float(11, 82.), false),
+            (5, SampleRef::float(10, 1.), false),
+            (6, SampleRef::float(10, 2.), false),
+            (8, SampleRef::float(10, 3.), false),
+            (9, SampleRef::float(11, 4.), false),
         ];
         let mut encoder = Encoder::default();
-        for (id, p, late) in points {
+        for &(id, p, late) in &points {
             encoder.push(id, p, late);
         }
-        let data = encoder.frame();
-        let mut restored = vec![];
-        decode(data, |id, p, late| {
-            restored.push((id, p, late));
+        let frame = encoder.frame();
+        assert_eq!(le_u32(frame), MASK);
+        let mut decoded = Vec::new();
+        let mut head = Head::for_series(10);
+        decode(frame, |id, p, late| {
+            decoded.push((id, p.to_owned(), late));
+            head.append(id, p, late);
             Ok(())
         })
         .unwrap();
-        assert_eq!(restored, points);
+        assert_eq!(decoded.len(), points.len());
+        for ((got_id, got, got_late), &(id, p, late)) in decoded.iter().zip(&points) {
+            assert_eq!((*got_id, got.as_ref(), *got_late), (id, p, late));
+        }
+        assert_eq!(head.len(), points.len());
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::{
     Core, Snapshot,
     checkpoint::wal_name,
     dictionary,
-    head::{Head, Last, PagedLast, is_unresolved},
+    head::{Head, Last, PagedLast, is_empty_last, is_unresolved, last_from_sample},
     journal::{Journal, WAL},
     maintenance::Seal,
     segment::Buffers,
@@ -12,9 +12,9 @@ use crate::{
     config::WalMode,
     model::{Batch, HISTOGRAM, Point, SampleRef, SeriesId},
 };
-use anyhow::{Result, ensure};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use anyhow::{Result, bail, ensure};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use std::{
     sync::{
         Arc,
@@ -29,15 +29,12 @@ pub struct Outcome {
     pub inserted: usize,
     pub duplicate: usize,
     pub rejected: usize,
-    // The gateway must never combine two equal counts that refer to
-    // different rejected samples. The common, fully accepted case is zero.
     pub rejection_order: u128,
     pub floats: usize,
     pub histograms: usize,
     pub late: usize,
     pub first_error: Option<String>,
 }
-
 impl Outcome {
     fn reject(&mut self, position: usize, reason: &str) {
         self.rejection_order = self
@@ -45,14 +42,10 @@ impl Outcome {
             .wrapping_mul(0x100000001b3)
             .wrapping_add(position as u128 + 1);
         self.rejected += 1;
-        if self.first_error.is_none() {
-            self.first_error = Some(reason.into());
-        }
+        self.first_error.get_or_insert_with(|| reason.into());
     }
 }
 
-// The standalone queue owns its data and response channel. The volume worker applies
-// synchronously and can borrow the decoded batch without a reply channel.
 pub(super) struct Write<B = Batch, R = oneshot::Sender<Result<Outcome, String>>> {
     pub batch: B,
     pub cost: usize,
@@ -61,8 +54,6 @@ pub(super) struct Write<B = Batch, R = oneshot::Sender<Result<Outcome, String>>>
     pub outcome: Outcome,
 }
 
-// Eight times the resident size covers both frame formats, including JSON
-// escaping of label metadata. Larger individual writes run alone.
 pub(super) const GROUP_BYTES: usize = super::journal::MAX_FRAME / 8;
 
 pub(super) enum Command {
@@ -73,6 +64,7 @@ pub(super) enum Command {
 
 pub(super) struct Flush {
     defs: Option<std::fs::File>,
+    defs_epoch: u64,
     defs_through: u64,
     file: std::fs::File,
     through: u64,
@@ -82,7 +74,6 @@ pub(super) enum MergeWake {
     Channel(Sender<()>),
     Notify(Arc<tokio::sync::Notify>),
 }
-
 impl MergeWake {
     pub(super) fn wake(&self) {
         match self {
@@ -98,7 +89,6 @@ pub(super) struct NotifySender<T> {
     tx: Option<Sender<T>>,
     notify: Option<Arc<tokio::sync::Notify>>,
 }
-
 impl<T> NotifySender<T> {
     pub(super) fn new(tx: Sender<T>) -> Self {
         Self {
@@ -116,36 +106,33 @@ impl<T> NotifySender<T> {
         self.tx.as_ref().is_none_or(Sender::is_full)
     }
     pub(super) fn send(&self, value: T) -> Result<(), crossbeam_channel::SendError<T>> {
-        match &self.tx {
-            Some(tx) => {
-                tx.send(value)?;
-                if let Some(n) = &self.notify {
-                    n.notify_one();
-                }
-                Ok(())
-            }
-            None => Err(crossbeam_channel::SendError(value)),
-        }
+        let Some(tx) = &self.tx else {
+            return Err(crossbeam_channel::SendError(value));
+        };
+        tx.send(value)?;
+        self.notify.iter().for_each(|n| n.notify_one());
+        Ok(())
+    }
+    pub(super) fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        let Some(tx) = &self.tx else {
+            return Err(TrySendError::Disconnected(value));
+        };
+        tx.try_send(value)?;
+        self.notify.iter().for_each(|n| n.notify_one());
+        Ok(())
     }
 }
-
 impl<T> Drop for NotifySender<T> {
     fn drop(&mut self) {
-        // Disconnect before waking so pooled receivers observe Disconnected
-        // instead of racing back to notified().await.
         self.tx.take();
-        if let Some(n) = &self.notify {
-            n.notify_one();
-        }
+        self.notify.iter().for_each(|n| n.notify_one());
     }
 }
 
 fn record_sync(core: &Core, through: u64, start: Instant) {
-    let stats = &core.stats;
-    let ns = start.elapsed().as_nanos() as u64;
-    stats.observe_wal_sync(ns);
-    // A periodic sync on the previous fd can finish after a rotation barrier.
-    stats.durable.fetch_max(through, Release);
+    core.stats
+        .observe_wal_sync(start.elapsed().as_nanos() as u64);
+    core.stats.durable.fetch_max(through, Release);
 }
 
 pub(super) fn flush_one(core: &Core, task: Flush, previous: &mut Instant) -> Result<()> {
@@ -153,9 +140,7 @@ pub(super) fn flush_one(core: &Core, task: Flush, previous: &mut Instant) -> Res
     if let Some(defs) = &task.defs {
         zm_core::io_uring::fdatasync_ordered_pair(defs, &task.file)
             .map_err(|e| anyhow::Error::new(e).context("periodic dictionary/WAL sync failed"))?;
-        core.stats
-            .defs_durable
-            .fetch_max(task.defs_through, Release);
+        core.record_defs_durable(task.defs_epoch, task.defs_through);
     } else {
         task.file
             .sync_data()
@@ -183,7 +168,9 @@ pub(super) struct Writer {
     core: Arc<Core>,
     wal: Journal,
     defs: Journal,
-    defs_synced: u64,
+    defs_epoch: u64,
+    defs_enqueued: u64,
+    defs_synced_local: u64,
     defs_compacted_series: usize,
     number: u64,
     last: PagedLast,
@@ -214,73 +201,87 @@ impl Writer {
         merge_wake: Option<MergeWake>,
         periodic: Option<NotifySender<Flush>>,
     ) -> Self {
-        let submitted = core.stats.recovered.load(Relaxed);
-        let defs_synced = defs.length;
+        let (submitted, defs_len, now) = (
+            core.stats.recovered.load(Relaxed),
+            defs.length,
+            Instant::now(),
+        );
         Self {
             core,
             wal,
             defs,
-            defs_synced,
+            defs_epoch: 0,
+            defs_enqueued: defs_len,
+            defs_synced_local: defs_len,
             defs_compacted_series: 0,
             number,
             last,
             records: wal::Encoder::default(),
             run: Vec::new(),
-            definitions: vec![],
+            definitions: Vec::new(),
             indexed: false,
             submitted,
             synced: submitted,
-            last_sync: Instant::now(),
-            rotated: Instant::now(),
+            last_sync: now,
+            rotated: now,
             seals,
             merge_wake,
             periodic,
             scratch: Buffers::default(),
-            overlap: vec![],
+            overlap: Vec::new(),
         }
     }
 
+    #[inline]
+    fn mark_defs_synced(&mut self) {
+        let len = self.defs.length;
+        self.core.record_defs_durable(self.defs_epoch, len);
+        (self.defs_synced_local, self.defs_enqueued) = (len, len);
+    }
+
+    #[inline]
+    fn defs_are_durable(&mut self) -> bool {
+        if self.defs_synced_local >= self.defs.length {
+            return true;
+        }
+        if self.core.is_defs_durable(self.defs_epoch, self.defs.length) {
+            self.defs_synced_local = self.defs.length;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn sync(&mut self) -> Result<()> {
-        let need_defs = self.defs_synced < self.defs.length;
-        let need_wal = self.core.stats.durable.load(Relaxed) < self.submitted;
+        let (need_defs, need_wal) = (
+            !self.defs_are_durable(),
+            self.core.stats.durable.load(Acquire) < self.submitted,
+        );
         if need_defs && need_wal && !super::journal::fault_injection_active() {
             let start = Instant::now();
             self.defs.sync_pair_with(&self.wal)?;
-            self.core
-                .stats
-                .defs_durable
-                .fetch_max(self.defs.length, Release);
-            self.defs_synced = self.defs.length;
+            self.mark_defs_synced();
             record_sync(&self.core, self.submitted, start);
-            self.synced = self.submitted;
-            self.last_sync = Instant::now();
+            (self.synced, self.last_sync) = (self.submitted, Instant::now());
             return Ok(());
         }
         if need_defs {
             self.defs.sync()?;
-            self.core
-                .stats
-                .defs_durable
-                .fetch_max(self.defs.length, Release);
-            self.defs_synced = self.defs.length;
+            self.mark_defs_synced();
         }
-        if !need_wal {
-            return Ok(());
+        if need_wal {
+            let start = Instant::now();
+            self.wal.sync()?;
+            record_sync(&self.core, self.submitted, start);
+            (self.synced, self.last_sync) = (self.submitted, Instant::now());
         }
-        let start = Instant::now();
-        self.wal.sync()?;
-        record_sync(&self.core, self.submitted, start);
-        self.synced = self.submitted;
-        self.last_sync = Instant::now();
         Ok(())
     }
 
     fn maybe_compact_series_log(&mut self) -> Result<()> {
-        const MIN_COMPACT_BYTES: u64 = 128 * 1024;
         let series = self.last.len();
         if self.core.replicated
             || self.core.exporting.load(Acquire)
-            || self.defs.length < MIN_COMPACT_BYTES
+            || self.defs.length < 128 * 1024
             || self.defs_compacted_series >= series
         {
             return Ok(());
@@ -294,9 +295,13 @@ impl Writer {
         )?;
         let after = compacted.length;
         self.defs = compacted;
-        self.defs_synced = after;
-        self.defs_compacted_series = series;
-        self.core.stats.defs_durable.store(after, Release);
+        self.defs_epoch = self.defs_epoch.wrapping_add(1);
+        (
+            self.defs_synced_local,
+            self.defs_enqueued,
+            self.defs_compacted_series,
+        ) = (after, after, series);
+        self.core.reset_defs_durable(self.defs_epoch, after);
         tracing::info!(
             series,
             before_bytes = before,
@@ -315,9 +320,7 @@ impl Writer {
         if self.core.view.read().limit == 0 {
             if explicit {
                 self.core.compact_l0_epoch.fetch_add(1, Release);
-                if let Some(wake) = &self.merge_wake {
-                    wake.wake();
-                }
+                self.merge_wake.iter().for_each(MergeWake::wake);
             }
             return Ok(self.number - 1);
         }
@@ -334,14 +337,11 @@ impl Writer {
                 &mut state.head,
                 Arc::new(RwLock::new(Head::for_series(self.last.len()))),
             );
-            state.limit = 0;
-            state.head_min = i64::MAX;
+            (state.limit, state.head_min) = (0, i64::MAX);
             state.frozen.push((n, old.clone()));
             old
         };
-        self.number += 1;
-        self.wal = log;
-        self.rotated = Instant::now();
+        (self.number, self.wal, self.rotated) = (n + 1, log, Instant::now());
         self.core.stats.wal_bytes.store(0, Relaxed);
         self.last.evict_cold_pages();
         self.seals
@@ -361,37 +361,41 @@ impl Writer {
     }
 
     fn maintenance(&mut self) -> Result<()> {
-        if self.core.stopping.load(Relaxed) {
+        if self.core.stopping.load(Acquire) {
             return Ok(());
         }
         if let Some(tx) = &self.periodic
-            && (self.synced < self.submitted || self.defs_synced < self.defs.length)
+            && (self.synced < self.submitted || self.defs_enqueued < self.defs.length)
             && self.last_sync.elapsed() >= self.core.config.flush_interval
         {
-            if tx.is_full() {
-                self.core.stats.wal_periodic_missed.fetch_add(1, Relaxed);
-            }
             let defs_target = self.defs.length;
-            let defs = (self.defs_synced < defs_target)
+            let defs = (self.defs_enqueued < defs_target)
                 .then(|| self.defs.sync_handle())
                 .transpose()?;
-            tx.send(Flush {
+            let task = Flush {
                 defs,
+                defs_epoch: self.defs_epoch,
                 defs_through: defs_target,
                 file: self.wal.sync_handle()?,
                 through: self.submitted,
-            })
-            .map_err(|_| anyhow::anyhow!("WAL sync worker stopped"))?;
-            self.defs_synced = defs_target;
-            self.synced = self.submitted;
-            self.last_sync = Instant::now();
+            };
+            match tx.try_send(task) {
+                Ok(()) => {
+                    (self.defs_enqueued, self.synced, self.last_sync) =
+                        (defs_target, self.submitted, Instant::now())
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.core.stats.wal_periodic_missed.fetch_add(1, Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => bail!("WAL sync worker stopped"),
+            }
         }
-        let rotate = {
-            let view = self.core.view.read();
-            view.limit >= self.core.config.checkpoint_points
-                || (view.limit > 0
+        let rotate = !self.seals.is_full() && {
+            let v = self.core.view.read();
+            v.limit >= self.core.config.checkpoint_points
+                || (v.limit > 0
                     && (self.rotated.elapsed() >= self.core.config.checkpoint_interval
-                        || self.wal.length >= 1024 * 1024 * 1024))
+                        || self.wal.length >= 1 << 30))
         };
         if rotate {
             self.rotate(false)?;
@@ -407,19 +411,39 @@ impl Writer {
         rate: Option<u64>,
         births: &mut Option<(i64, u64)>,
     ) -> usize {
-        let mut limit = maximum;
-        if let (Some(rate), Some(bucket)) = (rate, births.as_mut()) {
-            let second = received.div_euclid(1000);
-            if second > bucket.0 {
-                *bucket = (second, 0);
-            }
-            let shard = core.config.identity.as_ref().map_or(0, |i| i.shard);
-            let shards = core.config.shards.max(1);
-            let rotating = (shard.wrapping_add(bucket.0.rem_euclid(shards as i64) as u32)) % shards;
-            let share = crate::tenant::share(rate, rotating, shards);
-            limit = limit.min(before.saturating_add(share.saturating_sub(bucket.1) as usize));
+        let (Some(rate), Some(bucket)) = (rate, births.as_mut()) else {
+            return maximum;
+        };
+        let second = received.div_euclid(1000);
+        if second > bucket.0 {
+            *bucket = (second, 0);
         }
-        limit
+        let (shard, shards) = (
+            core.config.identity.as_ref().map_or(0, |i| i.shard),
+            core.config.shards.max(1),
+        );
+        let share = crate::tenant::share(
+            rate,
+            (shard.wrapping_add(bucket.0.rem_euclid(shards as i64) as u32)) % shards,
+            shards,
+        );
+        maximum.min(before.saturating_add(share.saturating_sub(bucket.1) as usize))
+    }
+
+    fn resolve_last(
+        &mut self,
+        snapshot: &Snapshot,
+        head: &Head,
+        id: SeriesId,
+        p: SampleRef<'_>,
+    ) -> Result<Last> {
+        self.last.resolve(id, p.ts, p.is_delta(), |sid| {
+            Ok::<_, anyhow::Error>(
+                snapshot
+                    .latest_for_write(head, sid, &mut self.scratch, &mut self.overlap)?
+                    .map_or_else(Last::default, |pt| last_from_sample(pt.as_ref())),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -433,49 +457,41 @@ impl Writer {
         cutoff: i64,
         limit: usize,
     ) -> Result<Option<&'static str>> {
-        let mut needed = cat.len();
-        let mut seen_new = smallvec::SmallVec::<[(u64, &[u8], SampleRef<'_>); 8]>::new();
-        let mut seen_existing = smallvec::SmallVec::<[(SeriesId, SampleRef<'_>); 8]>::new();
+        let (mut needed, mut seen_new, mut seen_ex) = (
+            cat.len(),
+            smallvec::SmallVec::<[(u64, &[u8], SampleRef<'_>); 8]>::new(),
+            smallvec::SmallVec::<[(SeriesId, SampleRef<'_>); 8]>::new(),
+        );
         for member in &batch.points[range] {
             let point = batch.sample(member);
             if point.ts < cutoff {
                 return Ok(Some("sample is outside the backfill window"));
             }
             let key_bytes = batch.key_bytes(member.key);
-            let id = member
+            if let Some(id) = member
                 .key
                 .resolved()
-                .or_else(|| cat.find(member.key.hash, key_bytes));
-            if let Some(id) = id {
-                if seen_existing
-                    .iter()
-                    .any(|&(sid, prev)| sid == id && prev.ts == point.ts && prev != point)
-                {
-                    return Ok(Some("conflicting timestamp"));
+                .or_else(|| cat.find(member.key.hash, key_bytes))
+            {
+                if let Some(msg) = check_intra_batch(
+                    seen_ex
+                        .iter()
+                        .filter_map(|&(sid, prev)| (sid == id).then_some(prev)),
+                    point,
+                ) {
+                    return Ok(Some(msg));
                 }
-                seen_existing.push((id, point));
-                let last = self.last.resolve(id, point.ts, point.is_delta(), |sid| {
-                    Ok::<_, anyhow::Error>(
-                        snapshot
-                            .latest_for_write(head, sid, &mut self.scratch, &mut self.overlap)?
-                            .map(|pt| Last::from_sample(pt.as_ref()))
-                            .unwrap_or_default(),
-                    )
-                })?;
-                if last.ts != i64::MIN && point.is_delta() != last.is_delta() {
-                    return Ok(Some("series temporality changed"));
-                }
-                if point.ts <= last.ts
-                    && let Check::Reject(msg) = check_older(
-                        snapshot,
-                        head,
-                        id,
-                        point,
-                        &last,
-                        &mut self.scratch,
-                        &mut self.overlap,
-                    )?
-                {
+                seen_ex.push((id, point));
+                let last = self.resolve_last(snapshot, head, id, point)?;
+                if let Check::Reject(msg) = check_against_last(
+                    snapshot,
+                    head,
+                    id,
+                    point,
+                    &last,
+                    &mut self.scratch,
+                    &mut self.overlap,
+                )? {
                     return Ok(Some(msg));
                 }
             } else {
@@ -483,21 +499,90 @@ impl Writer {
                 for &(h, bytes, prev) in &seen_new {
                     if h == member.key.hash && bytes == key_bytes {
                         key_seen = true;
-                        if prev.ts == point.ts && prev != point {
-                            return Ok(Some("conflicting timestamp"));
+                        if let Some(msg) = check_intra_batch(std::iter::once(prev), point) {
+                            return Ok(Some(msg));
                         }
                     }
                 }
-                if !key_seen {
-                    needed += 1;
-                }
+                needed += usize::from(!key_seen);
                 seen_new.push((member.key.hash, key_bytes, point));
             }
         }
-        if needed > limit {
-            return Ok(Some("active series limit reached"));
+        Ok((needed > limit).then_some("active series limit reached"))
+    }
+
+    fn preregister_batch<const REPLICATED: bool>(
+        &mut self,
+        cat: &mut RwLockUpgradableReadGuard<'_, crate::catalog::Catalog>,
+        batch: &Batch,
+        cutoff: i64,
+        limit: usize,
+        created: &mut Vec<usize>,
+    ) -> Result<Vec<Option<SeriesId>>> {
+        let (mut uniq, mut pt_slot, mut last_ptr) = (
+            Vec::<(usize, u64, &[u8])>::new(),
+            Vec::with_capacity(batch.points.len()),
+            None,
+        );
+        for (i, item) in batch.points.iter().enumerate() {
+            if item.key.resolved().is_some() || item.ts < cutoff {
+                pt_slot.push(u32::MAX);
+                continue;
+            }
+            let key = batch.key_bytes(item.key);
+            if last_ptr != Some(key.as_ptr()) {
+                last_ptr = Some(key.as_ptr());
+                uniq.push((i, item.key.hash, key));
+            }
+            pt_slot.push((uniq.len() - 1) as u32);
         }
-        Ok(None)
+        if uniq.is_empty() {
+            return Ok(Vec::new());
+        }
+        let queries: Vec<_> = uniq.iter().map(|&(_, h, k)| (h, k)).collect();
+        let mut resolved = cat.find_batch(&queries);
+        let (avail, mut missing, mut idx, mut mmap) = (
+            limit.saturating_sub(cat.len()),
+            Vec::<(usize, u64, &[u8])>::new(),
+            hashbrown::HashTable::<usize>::new(),
+            vec![None; uniq.len()],
+        );
+        for (u, (&(pt_i, h, k), slot)) in uniq.iter().zip(&resolved).enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(&m) = idx.find(h, |&m| missing[m].1 == h && missing[m].2 == k) {
+                mmap[u] = Some(m);
+            } else if missing.len() < avail {
+                let m = missing.len();
+                missing.push((pt_i, h, k));
+                idx.insert_unique(h, m, |&m| missing[m].1);
+                mmap[u] = Some(m);
+            }
+        }
+        if !missing.is_empty() {
+            let to_insert: Vec<_> = missing.iter().map(|&(_, h, k)| (h, k)).collect();
+            let inserted =
+                RwLockUpgradableReadGuard::with_upgraded(cat, |w| w.insert_batch(&to_insert))?;
+            for (&(pt_i, _, k), &sid) in missing.iter().zip(&inserted) {
+                if sid as usize >= self.last.len() {
+                    if REPLICATED {
+                        created.push(pt_i);
+                    }
+                    dictionary::define(&mut self.definitions, k);
+                    self.last.push();
+                }
+            }
+            for (u, m) in mmap.into_iter().enumerate() {
+                if let Some(m) = m {
+                    resolved[u] = Some(inserted[m]);
+                }
+            }
+        }
+        Ok(pt_slot
+            .into_iter()
+            .map(|u| (u != u32::MAX).then(|| resolved[u as usize]).flatten())
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,27 +596,26 @@ impl Writer {
         first_insert: &mut i64,
         result: &mut Outcome,
     ) -> (usize, bool) {
-        let max_len = (batch.len() - i).min(wal::MAX_RUN);
-        let Some((latest, page_fresh)) = self.last.run_slice_mut(id, max_len, ts) else {
+        let Some((latest, page_fresh)) =
+            self.last
+                .run_slice_mut(id, (batch.len() - i).min(wal::MAX_RUN), ts)
+        else {
             return (1, false);
         };
         let input = &batch.points[i..i + latest.len()];
+        let all_fresh = |s: &[Last]| {
+            s.iter()
+                .all(|l| is_unresolved(*l) || (l.ts < ts && l.sub_ns == 0 && l.flags == 0))
+        };
         let mut mask = 0;
         let fresh = if REPLICATED {
-            let ok = crate::kernel::write::replica_gather(input, id, ts, latest, &mut self.run);
-            ok || (page_fresh
-                && self.run.len() >= 16
-                && latest[..self.run.len()]
-                    .iter()
-                    .all(|l| is_unresolved(*l) || (l.ts < ts && l.sub_ns == 0 && l.flags == 0)))
+            crate::kernel::write::replica_gather(input, id, ts, latest, &mut self.run)
+                || (page_fresh && self.run.len() >= 16 && all_fresh(&latest[..self.run.len()]))
         } else {
             mask = crate::kernel::write::gather(input, id, ts, &mut self.run);
             self.run.len() >= 16
                 && (crate::kernel::write::fresh(&latest[..self.run.len()], ts)
-                    || (page_fresh
-                        && latest[..self.run.len()].iter().all(|l| {
-                            is_unresolved(*l) || (l.ts < ts && l.sub_ns == 0 && l.flags == 0)
-                        })))
+                    || (page_fresh && all_fresh(&latest[..self.run.len()])))
         };
         let n = self.run.len();
         if n >= 16 && fresh {
@@ -547,50 +631,74 @@ impl Writer {
         (n, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn publish_commit<const REPLICATED: bool>(
-        core: &Core,
-        first_insert: i64,
-        limit: usize,
-        min: i64,
-        series: usize,
-        has_definitions: bool,
-        metadata: Option<Arc<std::collections::BTreeMap<String, crate::model::Metadata>>>,
-        cuts: &[(String, i64)],
-    ) {
-        let mut published = core.view.write();
-        published.version += 1;
-        if REPLICATED {
-            let version = published.version;
-            let first = if !has_definitions {
-                first_insert
-            } else {
-                i64::MIN
-            };
-            Arc::make_mut(&mut published.prefixes).change(first, version);
-        }
-        // Leave the newest five seconds uncached. Across concurrently
-        // submitted batches, neighbouring timestamps can arrive in either
-        // order without invalidating the whole historical prefix.
-        let before = first_insert.saturating_sub(5_000);
-        if first_insert < published.unchanged_before || has_definitions {
-            published.range_epoch = published.version;
-            published.unchanged_before = before;
-        } else {
-            published.unchanged_before = published.unchanged_before.max(before);
-        }
-        published.limit = limit;
-        published.head_min = min;
-        if let Some(metadata) = metadata {
-            super::rollup::Manager::publish_type_changes(&mut published.rollups, cuts);
-            published.metadata = metadata;
-        }
-        published.series = series;
+    fn persist_wal_sync(&mut self, inserted: u64, wal_before: u64, start: Instant) {
+        self.core
+            .stats
+            .wal_appended
+            .fetch_add(self.wal.length - wal_before, Relaxed);
+        self.submitted += inserted;
+        record_sync(&self.core, self.submitted, start);
+        (self.synced, self.last_sync) = (self.submitted, Instant::now());
     }
 
-    // Replicated state is derived exclusively from committed commands. The
-    // local dictionary and sealed pages are checkpoint material, never an
-    // independent commit log or a second acknowledgement path.
+    fn persist_commit<const REPLICATED: bool>(&mut self, core: &Core, inserted: u64) -> Result<()> {
+        let (new_points, has_defs) = (inserted != 0, !self.definitions.is_empty());
+        let sync_mode = !REPLICATED && core.config.wal == WalMode::Sync;
+        let fused = sync_mode && !super::journal::fault_injection_active();
+        if has_defs {
+            if fused && let Some(df) = dictionary::encode_single_frame(&self.definitions, true)? {
+                if new_points {
+                    let (before, start) = (self.wal.length, Instant::now());
+                    Journal::append_pair_synced(
+                        &mut self.defs,
+                        &df,
+                        &mut self.wal,
+                        self.records.frame(),
+                    )?;
+                    self.mark_defs_synced();
+                    self.persist_wal_sync(inserted, before, start);
+                    return Ok(());
+                }
+                self.defs.append_and_sync(&df)?;
+                self.mark_defs_synced();
+                return Ok(());
+            }
+            dictionary::append(
+                &mut self.defs,
+                &self.definitions,
+                !REPLICATED || self.indexed,
+            )?;
+            #[cfg(feature = "fault-injection")]
+            super::crash_at("dictionary_before_sync");
+            if sync_mode {
+                self.defs.sync()?;
+                self.mark_defs_synced();
+            }
+        }
+        if REPLICATED {
+            self.submitted += inserted;
+        } else if new_points {
+            let (before, start) = (self.wal.length, Instant::now());
+            if fused && self.defs_are_durable() {
+                self.wal.append_and_sync(self.records.frame())?;
+                self.persist_wal_sync(inserted, before, start);
+            } else {
+                self.wal.append(self.records.frame())?;
+                self.core
+                    .stats
+                    .wal_appended
+                    .fetch_add(self.wal.length - before, Relaxed);
+                self.submitted += inserted;
+                if sync_mode {
+                    self.sync()?;
+                }
+                #[cfg(feature = "fault-injection")]
+                super::crash_at("wal_before_publish");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn commit<const REPLICATED: bool>(
         &mut self,
         writes: &mut [Write<impl std::borrow::Borrow<Batch>, impl Sized>],
@@ -601,8 +709,7 @@ impl Writer {
         let _order = (!core.config.tiers.is_empty()).then(|| core.ordered.lock());
         let rate = core.config.quotas.new_series_per_second;
         let mut births = rate.map(|_| core.manifest.lock().births);
-        let mut cat = core.catalog.upgradable_read();
-        let mut head = snapshot.state.head.write();
+        let (mut cat, mut head) = (core.catalog.upgradable_read(), snapshot.state.head.write());
         let window = core.config.backfill_window.as_millis() as i64;
         let maximum = core
             .config
@@ -611,38 +718,35 @@ impl Writer {
             .min(core.config.max_series);
         self.definitions.clear();
         self.records.clear();
-        let mut inserted = 0;
-        let mut first_insert = i64::MAX;
-        let mut metadata_changed = false;
-        let mut type_changes = Vec::new();
+        let (mut inserted, mut first_insert, mut metadata_changed, mut type_changes) =
+            (0u64, i64::MAX, false, Vec::new());
         for request in writes.iter_mut() {
-            let before = cat.len();
+            let (before, batch) = (cat.len(), request.batch.borrow());
             let limit =
                 Self::series_limit(core, before, maximum, request.received, rate, &mut births);
-            let batch = request.batch.borrow();
             let cutoff = request
                 .received
                 .saturating_sub(window)
                 .max(snapshot.state.retained_from)
                 .max(core.sealed_before.load(Relaxed));
+            let pre = if batch.summaries.is_empty() {
+                self.preregister_batch::<REPLICATED>(&mut cat, batch, cutoff, limit, created)?
+            } else {
+                Vec::new()
+            };
             let result = &mut request.outcome;
-            let mut cached = None;
-            let mut summaries = batch.summaries.iter().peekable();
-            let mut skip = 0;
-            let mut points = batch.points.iter().enumerate();
-            // Summary groups are atomic. Keep every member on their original
-            // validation path. A failed run is visited only once more, pointwise.
+            let (mut cached, mut summaries, mut skip) =
+                (None, batch.summaries.iter().peekable(), 0usize);
             let mut next_run = if batch.summaries.is_empty() && batch.len() >= 16 {
                 0
             } else {
                 batch.len()
             };
+            let mut points = batch.points.iter().enumerate();
             while let Some((i, item)) = points.next() {
                 if i < skip {
                     continue;
                 }
-                // Count and sum plus every quantile either all commit, or the
-                // receiver reports exactly one rejected OTLP data point.
                 if let Some(range) = summaries.next_if(|r| r.start == i)
                     && let Some(msg) = self.validate_summary(
                         &snapshot,
@@ -686,6 +790,8 @@ impl Writer {
                         }
                     }
                     id
+                } else if let Some(&Some(id)) = pre.get(i) {
+                    id
                 } else {
                     let key = batch.key_bytes(item.key);
                     let id = if let Some((prior, id)) = cached
@@ -701,7 +807,7 @@ impl Writer {
                         }
                         let mut write = RwLockUpgradableReadGuard::upgrade(cat);
                         let id = write.insert(item.key.hash, key)?;
-                        cat = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(write);
+                        cat = RwLockWriteGuard::downgrade_to_upgradable(write);
                         if REPLICATED {
                             created.push(i);
                         }
@@ -712,64 +818,34 @@ impl Writer {
                     cached = Some((key.as_ptr(), id));
                     id
                 };
-                let last = self.last.resolve(id, p.ts, p.is_delta(), |sid| {
-                    Ok::<_, anyhow::Error>(
-                        snapshot
-                            .latest_for_write(&head, sid, &mut self.scratch, &mut self.overlap)?
-                            .map(|pt| Last::from_sample(pt.as_ref()))
-                            .unwrap_or_default(),
-                    )
-                })?;
-                let late = p.ts < last.ts;
-                if last.ts != i64::MIN && p.is_delta() != last.is_delta() {
-                    result.reject(i, "series temporality changed");
-                    continue;
-                }
-                if p.is_delta()
-                    && last.is_delta()
-                    && (p.flags() ^ last.flags as u8) & HISTOGRAM != 0
-                {
-                    result.reject(i, "delta stream changed sample type");
-                    continue;
-                }
-                let duplicate = if p.ts <= last.ts {
-                    let check = check_older(
-                        &snapshot,
-                        &head,
-                        id,
-                        p,
-                        &last,
-                        &mut self.scratch,
-                        &mut self.overlap,
-                    )?;
-                    match check {
-                        Check::Reject(reason) => {
-                            result.reject(i, reason);
-                            continue;
-                        }
-                        Check::Duplicate => true,
-                        Check::Accept => false,
-                    }
-                } else {
-                    if p.is_delta() && (p.start_ns() as i128) < last.end_ns() {
-                        result.reject(i, "overlapping delta interval");
+                let last = self.resolve_last(&snapshot, &head, id, p)?;
+                let late = !is_empty_last(last) && p.ts < last.ts;
+                match check_against_last(
+                    &snapshot,
+                    &head,
+                    id,
+                    p,
+                    &last,
+                    &mut self.scratch,
+                    &mut self.overlap,
+                )? {
+                    Check::Reject(reason) => {
+                        result.reject(i, reason);
                         continue;
                     }
-                    false
-                };
-                if duplicate {
-                    result.duplicate += 1;
-                } else {
-                    first_insert = first_insert.min(p.ts);
-                    if !REPLICATED {
-                        self.records.push(id, p, late);
+                    Check::Duplicate => result.duplicate += 1,
+                    Check::Accept => {
+                        first_insert = first_insert.min(p.ts);
+                        if !REPLICATED {
+                            self.records.push(id, p, late);
+                        }
+                        head.append(id, p, late);
+                        if !late {
+                            self.last.set(id, last_from_sample(p));
+                        }
+                        result.inserted += 1;
+                        result.late += usize::from(late);
                     }
-                    head.append(id, p, late);
-                    if !late {
-                        self.last.set(id, Last::from_sample(p));
-                    }
-                    result.inserted += 1;
-                    result.late += usize::from(late);
                 }
                 if p.histogram().is_some() {
                     result.histograms += 1;
@@ -790,148 +866,54 @@ impl Writer {
                     }
                     metadata_changed = true;
                     dictionary::metadata(&mut self.definitions, name, meta)?;
-                    let mut write = RwLockUpgradableReadGuard::upgrade(cat);
-                    write.metadata.insert(name.clone(), meta.clone());
-                    cat = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(write);
+                    RwLockUpgradableReadGuard::with_upgraded(&mut cat, |w| {
+                        w.metadata.insert(name.clone(), meta.clone());
+                    });
                 }
             }
         }
-        let limit = head.len();
-        let min = head.min;
-        let series = cat.len();
+        let (limit, min, series) = (head.len(), head.min, cat.len());
         let metadata = metadata_changed.then(|| Arc::new(cat.metadata.clone()));
-        drop(head);
-        drop(cat);
+        drop((head, cat));
         if let Some(bucket) = births
             && series > snapshot.state.series
         {
-            let mut manifest = core.manifest.lock();
-            manifest.births = bucket;
-            // A standalone ack may not outlive its allocation. Replicas
-            // reconstruct the counter from the snapshot and log suffix.
+            let mut m = core.manifest.lock();
+            m.births = bucket;
             if !REPLICATED {
-                manifest.publish(&core.config.data_dir)?;
+                m.publish(&core.config.data_dir)?;
             }
         }
-        // Keep the worker from taking a snapshot of the old type after
-        // invalidation and publishing it over the new type.
         let mut manifest = (!type_changes.is_empty()).then(|| core.manifest.lock());
-        let cuts = if let Some(m) = manifest.as_mut() {
-            core.tiers
-                .prepare_type_changes(&core.config, m, &type_changes)?
-        } else {
-            Vec::new()
-        };
-        let new_points = inserted != 0;
-        let fused_sync = !REPLICATED
-            && core.config.wal == WalMode::Sync
-            && !super::journal::fault_injection_active();
-        if fused_sync
-            && self.definitions.is_empty()
-            && new_points
-            && self.defs_synced == self.defs.length
-        {
-            // 99% steady-state sync commit: single linked WRITEV(wal) -> FSYNC_DATASYNC(wal).
-            let frame = self.records.frame();
-            let before = self.wal.length;
-            let start = Instant::now();
-            self.wal.append_and_sync(frame)?;
-            self.core
-                .stats
-                .wal_appended
-                .fetch_add(self.wal.length - before, Relaxed);
-            self.submitted += inserted;
-            record_sync(&self.core, self.submitted, start);
-            self.synced = self.submitted;
-            self.last_sync = Instant::now();
-        } else if fused_sync
-            && !self.definitions.is_empty()
-            && let Some(defs_frame) = dictionary::encode_single_frame(&self.definitions, true)?
-        {
-            if new_points {
-                // Single 4-op IOSQE_IO_LINK chain:
-                // WRITEV(defs) -> FSYNC_DATASYNC(defs) -> WRITEV(wal) -> FSYNC_DATASYNC(wal).
-                let wal_frame = self.records.frame();
-                let wal_before = self.wal.length;
-                let start = Instant::now();
-                Journal::append_pair_synced(&mut self.defs, &defs_frame, &mut self.wal, wal_frame)?;
-                core.stats.defs_durable.fetch_max(self.defs.length, Release);
-                self.defs_synced = self.defs.length;
-                self.core
-                    .stats
-                    .wal_appended
-                    .fetch_add(self.wal.length - wal_before, Relaxed);
-                self.submitted += inserted;
-                record_sync(&self.core, self.submitted, start);
-                self.synced = self.submitted;
-                self.last_sync = Instant::now();
-            } else {
-                self.defs.append_and_sync(&defs_frame)?;
-                core.stats.defs_durable.fetch_max(self.defs.length, Release);
-                self.defs_synced = self.defs.length;
-            }
-        } else {
-            if !self.definitions.is_empty() {
-                // WAL rows are references. Write definitions to series.log strictly before
-                // WAL append. In wal: sync mode, fdatasync per batch; in wal: async mode,
-                // group-commit fdatasync(series.log) strictly before each periodic/rotation WAL flush.
-                dictionary::append(
-                    &mut self.defs,
-                    &self.definitions,
-                    !REPLICATED || self.indexed,
-                )?;
-                #[cfg(feature = "fault-injection")]
-                super::crash_at("dictionary_before_sync");
-                if !REPLICATED && core.config.wal == WalMode::Sync {
-                    self.defs.sync()?;
-                    core.stats.defs_durable.fetch_max(self.defs.length, Release);
-                    self.defs_synced = self.defs.length;
-                }
-            }
+        let cuts = manifest
+            .as_mut()
+            .map(|m| {
+                core.tiers
+                    .prepare_type_changes(&core.config, m, &type_changes)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        self.persist_commit::<REPLICATED>(core, inserted)?;
+        let (new_points, has_defs) = (inserted != 0, !self.definitions.is_empty());
+        if new_points || has_defs {
+            let mut pub_v = core.view.write();
+            pub_v.version += 1;
             if REPLICATED {
-                // Application advances the visible count. Only the volume's
-                // WAL owner knows which prefix has reached durable storage.
-                self.submitted += inserted;
-            } else if new_points {
-                let frame = self.records.frame();
-                let before = self.wal.length;
-                if fused_sync && self.defs_synced == self.defs.length {
-                    let start = Instant::now();
-                    self.wal.append_and_sync(frame)?;
-                    self.core
-                        .stats
-                        .wal_appended
-                        .fetch_add(self.wal.length - before, Relaxed);
-                    self.submitted += inserted;
-                    record_sync(&self.core, self.submitted, start);
-                    self.synced = self.submitted;
-                    self.last_sync = Instant::now();
-                } else {
-                    self.wal.append(frame)?;
-                    self.core
-                        .stats
-                        .wal_appended
-                        .fetch_add(self.wal.length - before, Relaxed);
-                    self.submitted += inserted;
-                    if core.config.wal == WalMode::Sync {
-                        self.sync()?;
-                    }
-                    #[cfg(feature = "fault-injection")]
-                    super::crash_at("wal_before_publish");
-                }
+                let v = pub_v.version;
+                Arc::make_mut(&mut pub_v.prefixes)
+                    .change(if has_defs { i64::MIN } else { first_insert }, v);
             }
-        }
-        if new_points || !self.definitions.is_empty() {
-            Self::publish_commit::<REPLICATED>(
-                core,
-                first_insert,
-                limit,
-                min,
-                series,
-                !self.definitions.is_empty(),
-                metadata,
-                &cuts,
-            );
+            let before = first_insert.saturating_sub(5_000);
+            if first_insert < pub_v.unchanged_before || has_defs {
+                (pub_v.range_epoch, pub_v.unchanged_before) = (pub_v.version, before);
+            } else {
+                pub_v.unchanged_before = pub_v.unchanged_before.max(before);
+            }
+            (pub_v.limit, pub_v.head_min, pub_v.series) = (limit, min, series);
+            if let Some(meta) = metadata {
+                super::rollup::Manager::publish_type_changes(&mut pub_v.rollups, &cuts);
+                pub_v.metadata = meta;
+            }
         }
         drop(manifest);
         let stats = &core.stats;
@@ -951,12 +933,11 @@ impl Writer {
     }
 
     pub fn run(mut self, rx: Receiver<Command>) -> Result<()> {
-        let mut pending = None;
-        let mut group = Vec::new();
+        let (mut pending, mut group) = (None, Vec::new());
         loop {
             ensure!(self.core.failure.lock().is_none(), "storage worker failed");
             self.maintenance()?;
-            let wait = if self.submitted > self.synced || self.defs_synced < self.defs.length {
+            let wait = if self.submitted > self.synced || self.defs_enqueued < self.defs.length {
                 self.core
                     .config
                     .flush_interval
@@ -966,9 +947,9 @@ impl Writer {
                 Duration::from_millis(250)
             };
             let cmd = match pending.take() {
-                Some(cmd) => cmd,
+                Some(c) => c,
                 None => match rx.recv_timeout(wait) {
-                    Ok(cmd) => cmd,
+                    Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 },
@@ -987,17 +968,17 @@ impl Writer {
     ) -> Result<bool> {
         ensure!(self.core.failure.lock().is_none(), "storage worker failed");
         if self.periodic.is_none()
-            && !self.core.stopping.load(Relaxed)
-            && (self.submitted > self.synced || self.defs_synced < self.defs.length)
+            && !self.core.stopping.load(Acquire)
+            && (self.submitted > self.synced || !self.defs_are_durable())
             && self.last_sync.elapsed() >= self.core.config.flush_interval
         {
             self.sync()?;
         }
         self.maintenance()?;
-        if let Some(cmd) = pending.take().or_else(|| rx.try_recv().ok()) {
-            return self.dispatch(cmd, rx, pending, &mut Vec::new());
+        match pending.take().or_else(|| rx.try_recv().ok()) {
+            Some(cmd) => self.dispatch(cmd, rx, pending, &mut Vec::new()),
+            None => Ok(false),
         }
-        Ok(false)
     }
 
     fn dispatch(
@@ -1014,20 +995,20 @@ impl Writer {
                     let _ = reply.send(Ok(n));
                 }
                 Err(e) => {
-                    let message = format!("{e:#}");
+                    let msg = format!("{e:#}");
                     self.core.fail(e);
-                    let _ = reply.send(Err(message));
+                    let _ = reply.send(Err(msg));
                     return Ok(false);
                 }
             },
             Command::Write(w) => {
-                let mut n = w.batch.len();
-                let mut bytes = w.cost;
+                let (mut n, mut bytes, gathering, until) = (
+                    w.batch.len(),
+                    w.cost,
+                    Instant::now(),
+                    self.last_sync + Duration::from_millis(4),
+                );
                 group.push(*w);
-                // Coalesce arrivals only during sustained sync writes. A lone
-                // request after an idle period never waits for a neighbour.
-                let gathering = Instant::now();
-                let until = self.last_sync + Duration::from_millis(4);
                 while n < 131_072 && bytes < GROUP_BYTES && group.len() < 64 {
                     let next = if self.core.config.wal == WalMode::Sync
                         && n < 16_384
@@ -1055,21 +1036,18 @@ impl Writer {
                 self.core.stats.group_wait_ns.fetch_add(waited, Relaxed);
                 self.core.stats.group_wait_max_ns.fetch_max(waited, Relaxed);
                 let result = self.commit::<false>(group, &mut Vec::new());
-                let stats = &self.core.stats;
-                let ns = start.elapsed().as_nanos() as u64;
+                let (stats, ns) = (&self.core.stats, start.elapsed().as_nanos() as u64);
                 stats.commits.fetch_add(1, Relaxed);
                 stats.commit_ns.fetch_add(ns, Relaxed);
                 stats.commit_max_ns.fetch_max(ns, Relaxed);
                 stats.queued.fetch_sub(group.len(), Relaxed);
                 stats.queued_bytes.fetch_sub(bytes, Relaxed);
-                // The client can check readiness as soon as the first
-                // error arrives, before the writer thread has exited.
                 if let Err(e) = result {
-                    let message = format!("{e:#}");
+                    let msg = format!("{e:#}");
                     self.core.fail(e);
-                    for w in group.drain(..) {
-                        let _ = w.reply.send(Err(message.clone()));
-                    }
+                    group.drain(..).for_each(|w| {
+                        let _ = w.reply.send(Err(msg.clone()));
+                    });
                     return Ok(false);
                 }
                 for w in group.drain(..) {
@@ -1088,7 +1066,40 @@ enum Check {
     Duplicate,
     Reject(&'static str),
 }
-fn check_older(
+
+fn check_sample_pair(prev: SampleRef<'_>, p: SampleRef<'_>) -> Check {
+    if prev.is_delta() != p.is_delta() {
+        return Check::Reject("series temporality changed");
+    }
+    if p.is_delta() && (p.flags() ^ prev.flags()) & HISTOGRAM != 0 {
+        return Check::Reject("delta stream changed sample type");
+    }
+    if prev == p {
+        return Check::Duplicate;
+    }
+    if prev.ts == p.ts {
+        return Check::Reject("conflicting timestamp");
+    }
+    if p.is_delta() && prev.end_ns() > p.start_ns() as i128 && p.end_ns() > prev.start_ns() as i128
+    {
+        return Check::Reject("overlapping delta interval");
+    }
+    Check::Accept
+}
+
+fn check_intra_batch<'a>(
+    priors: impl Iterator<Item = SampleRef<'a>>,
+    point: SampleRef<'a>,
+) -> Option<&'static str> {
+    priors
+        .filter_map(|prev| match check_sample_pair(prev, point) {
+            Check::Reject(msg) => Some(msg),
+            _ => None,
+        })
+        .next()
+}
+
+fn check_against_last(
     snapshot: &Snapshot,
     head: &Head,
     id: SeriesId,
@@ -1097,6 +1108,22 @@ fn check_older(
     buf: &mut Buffers,
     rows: &mut Vec<Point>,
 ) -> Result<Check> {
+    if is_empty_last(*last) {
+        return Ok(Check::Accept);
+    }
+    if p.is_delta() != last.is_delta() {
+        return Ok(Check::Reject("series temporality changed"));
+    }
+    if p.is_delta() && last.is_delta() && (p.flags() ^ last.flags as u8) & HISTOGRAM != 0 {
+        return Ok(Check::Reject("delta stream changed sample type"));
+    }
+    if p.ts > last.ts {
+        return Ok(if p.is_delta() && (p.start_ns() as i128) < last.end_ns() {
+            Check::Reject("overlapping delta interval")
+        } else {
+            Check::Accept
+        });
+    }
     let (lo, hi) = if p.is_delta() {
         ((p.start_ns() / 1_000_000) as i64, last.ts)
     } else {
@@ -1118,8 +1145,6 @@ fn check_older(
     for seg in &snapshot.state.segments {
         seg.collect(&[id], lo, hi, std::slice::from_mut(rows), buf)?;
     }
-    // A late interval may bridge the raw retention boundary. The archived
-    // prefix still owns its end instant, even when no raw row remains.
     if p.is_delta()
         && lo < snapshot.state.retained_from
         && let Some(prefix) = &snapshot.state.boundary
@@ -1127,15 +1152,9 @@ fn check_older(
         prefix.collect(&[id], lo, hi, std::slice::from_mut(rows), buf)?;
     }
     for v in rows {
-        let q = v.as_ref();
-        if q == p {
-            return Ok(Check::Duplicate);
-        }
-        if q.ts == p.ts {
-            return Ok(Check::Reject("conflicting timestamp"));
-        }
-        if p.is_delta() && q.end_ns() > p.start_ns() as i128 && p.end_ns() > q.start_ns() as i128 {
-            return Ok(Check::Reject("overlapping delta interval"));
+        match check_sample_pair(v.as_ref(), p) {
+            Check::Accept => {}
+            other => return Ok(other),
         }
     }
     Ok(Check::Accept)

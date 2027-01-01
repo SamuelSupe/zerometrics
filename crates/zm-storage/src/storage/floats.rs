@@ -1,15 +1,15 @@
-//! A bounded view over plain float columns for the PromQL batch evaluator.
-//! Always re-read mutable history at the snapshot's publication boundary.
+//! Bounded view over plain float columns for the PromQL batch evaluator.
 use super::{Database, Snapshot, Stats, head::Head, segment::Buffers};
 use crate::{catalog::Catalog, kernel};
 use anyhow::{Context, Result, ensure};
-#[derive(Debug, thiserror::Error)]
-#[error("sample requires the upstream iterator")]
-pub struct Unsupported;
 use std::{
     ops::Range,
     sync::{Arc, OnceLock},
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error("sample requires the upstream iterator")]
+pub struct Unsupported;
 
 #[cfg(test)]
 mod tests;
@@ -18,14 +18,12 @@ enum Values {
     Words(Box<[u64]>),
     Packed(Changes),
 }
-
 struct Changes {
     base: u64,
     offset: u8,
     width: u8,
     data: Box<[u8]>,
 }
-
 impl Changes {
     #[inline]
     fn packed(&self) -> kernel::Packed<'_> {
@@ -38,18 +36,27 @@ impl Changes {
             data: &self.data,
         }
     }
-
-    fn deltas(&self, range: &Range<usize>, first: i64, stride: i64) -> kernel::Packed<'_> {
-        // The base is the first sample. Changes begin at sample one.
-        let width = self.width as usize;
-        let from = range.start.saturating_sub(1);
+    fn deltas(&self, r: &Range<usize>, first: i64, stride: i64) -> kernel::Packed<'_> {
+        let (w, empty, from) = (
+            self.width as usize,
+            r.is_empty() || r.end <= 1,
+            r.start.saturating_sub(1),
+        );
         kernel::Packed {
-            first: first.wrapping_add(if range.start == 0 { stride } else { 0 }) as u64,
+            first: if empty {
+                first
+            } else {
+                first.wrapping_add(if r.start == 0 { stride } else { 0 })
+            } as u64,
             step: stride as u64,
             base: self.base,
-            width,
+            width: w,
             offset: self.offset as usize,
-            data: &self.data[from * width..(range.end - 1) * width],
+            data: if empty {
+                &[]
+            } else {
+                &self.data[from * w..(r.end - 1) * w]
+            },
         }
     }
 }
@@ -64,12 +71,10 @@ pub struct Column {
     vector_extrema: bool,
     exact_sum: OnceLock<bool>,
 }
-
 impl Column {
     pub(super) fn new(pairs: &[[u64; 2]]) -> Option<Self> {
-        let first = pairs.first()?[0] as i64;
-        let (stride, mut values) = kernel::query::gather(pairs)?;
-        let mut col = Self::from_values(first, stride, &mut values, None)?;
+        let (first, (stride, mut vals)) = (pairs.first()?[0] as i64, kernel::query::gather(pairs)?);
+        let mut col = Self::from_values(first, stride, &mut vals, None)?;
         if stride == 0 {
             col.times = pairs.iter().map(|v| v[0] as i64).collect();
         }
@@ -82,30 +87,38 @@ impl Column {
         encoded: Option<kernel::Packed<'_>>,
     ) -> Option<Self> {
         let exact_sum = OnceLock::new();
-        let (flags, len) = if let Some(c) = encoded {
-            let len = c.data.len() / c.width + 1;
-            let flags = if let Some((flags, exact)) = c.classify() {
-                exact_sum.set(exact).unwrap();
-                flags
-            } else {
-                values.clear();
-                values.reserve(len);
-                values.push(c.base);
-                c.append_values(values);
-                kernel::float_flags(values)?
-            };
-            (flags, len)
-        } else {
-            (kernel::float_flags(values)?, values.len())
-        };
-        let values = match encoded {
-            Some(c) => Values::Packed(Changes {
-                base: c.base,
-                offset: c.offset as u8,
-                width: c.width as u8,
-                data: c.data.into(),
-            }),
-            _ => Values::Words(std::mem::take(values).into_boxed_slice()),
+        let (flags, len, values) = match encoded {
+            Some(c) => {
+                let len = c.data.len() / c.width + 1;
+                let f = match c.classify() {
+                    Some((f, exact)) => {
+                        exact_sum.set(exact).unwrap();
+                        f
+                    }
+                    None => {
+                        values.clear();
+                        values.reserve(len);
+                        values.push(c.base);
+                        c.append_values(values);
+                        kernel::float_flags(values)?
+                    }
+                };
+                (
+                    f,
+                    len,
+                    Values::Packed(Changes {
+                        base: c.base,
+                        offset: c.offset as u8,
+                        width: c.width as u8,
+                        data: c.data.into(),
+                    }),
+                )
+            }
+            None => (
+                kernel::float_flags(values)?,
+                values.len(),
+                Values::Words(std::mem::take(values).into_boxed_slice()),
+            ),
         };
         Some(Self {
             first,
@@ -123,7 +136,7 @@ impl Column {
             + 32
             + 8 * self.times.len()
             + match &self.values {
-                Values::Words(words) => 8 * words.len(),
+                Values::Words(w) => 8 * w.len(),
                 Values::Packed(c) => c.data.len(),
             }
     }
@@ -137,23 +150,25 @@ impl Column {
     }
     fn cut(&self, t: i64) -> usize {
         if t < self.first {
-            return 0;
+            0
+        } else if self.stride == 0 {
+            self.times.partition_point(|&v| v <= t)
+        } else {
+            ((t.saturating_sub(self.first) / self.stride) as usize + 1).min(self.len)
         }
-        if self.stride == 0 {
-            return self.times.partition_point(|&v| v <= t);
-        }
-        ((t.saturating_sub(self.first) / self.stride) as usize + 1).min(self.len)
     }
-    fn slice<'a>(&'a self, range: Range<usize>, scratch: &'a mut Vec<u64>) -> &'a [u64] {
+    fn slice<'a>(&'a self, r: Range<usize>, scratch: &'a mut Vec<u64>) -> &'a [u64] {
         match &self.values {
-            Values::Words(words) => &words[range],
+            Values::Words(w) => &w[r],
             Values::Packed(c) => {
                 scratch.clear();
-                if range.start == 0 {
-                    scratch.push(c.base);
+                if !r.is_empty() {
+                    if r.start == 0 {
+                        scratch.push(c.base);
+                    }
+                    c.deltas(&r, self.time(r.start), self.stride)
+                        .append_values(scratch);
                 }
-                c.deltas(&range, self.time(range.start), self.stride)
-                    .append_values(scratch);
                 scratch
             }
         }
@@ -164,7 +179,6 @@ pub struct Span {
     column: Arc<Column>,
     bounds: Range<usize>,
 }
-
 impl Span {
     #[inline]
     pub fn time(&self, i: usize) -> i64 {
@@ -179,26 +193,25 @@ impl Span {
     pub fn vector_extrema(&self) -> bool {
         self.column.vector_extrema
     }
-    pub fn exact_sum(&self, scratch: &mut Vec<u64>) -> bool {
-        let col = &self.column;
-        *col.exact_sum.get_or_init(|| {
-            col.vector_extrema && kernel::query::exact_integers(col.slice(0..col.len, scratch))
-        })
-    }
     pub fn len(&self) -> usize {
         self.bounds.len()
     }
     pub fn is_empty(&self) -> bool {
         self.bounds.is_empty()
     }
-    pub fn bits<'a>(&'a self, scratch: &'a mut Vec<u64>) -> &'a [u64] {
-        self.column.slice(self.bounds.clone(), scratch)
+    pub fn exact_sum(&self, s: &mut Vec<u64>) -> bool {
+        let c = &self.column;
+        *c.exact_sum
+            .get_or_init(|| c.vector_extrema && kernel::query::exact_integers(c.slice(0..c.len, s)))
+    }
+    pub fn bits<'a>(&'a self, s: &'a mut Vec<u64>) -> &'a [u64] {
+        self.column.slice(self.bounds.clone(), s)
     }
     #[inline]
     pub fn word(&self, i: usize) -> u64 {
         let i = i + self.bounds.start;
         match &self.column.values {
-            Values::Words(words) => words[i],
+            Values::Words(w) => w[i],
             Values::Packed(c) => c.packed().word(i),
         }
     }
@@ -206,24 +219,25 @@ impl Span {
         let Values::Packed(c) = &self.column.values else {
             return None;
         };
-        if !self.vector_extrema() || !kernel::packed::enabled() {
-            return None;
-        }
-        Some((c.packed(), self.bounds.start))
+        (self.vector_extrema() && kernel::packed::enabled())
+            .then(|| (c.packed(), self.bounds.start))
     }
-    pub fn append_to(&self, points: &mut Vec<[u64; 2]>) {
+    pub fn append_to(&self, pts: &mut Vec<[u64; 2]>) {
+        if self.bounds.is_empty() {
+            return;
+        }
         match &self.column.values {
-            Values::Words(words) => points.extend(
+            Values::Words(w) => pts.extend(
                 self.bounds
                     .clone()
-                    .map(|i| [self.column.time(i) as u64, words[i]]),
+                    .map(|i| [self.column.time(i) as u64, w[i]]),
             ),
             Values::Packed(c) => {
                 let first = self.time(0);
                 if self.bounds.start == 0 {
-                    points.push([first as u64, c.base]);
+                    pts.push([first as u64, c.base]);
                 }
-                c.deltas(&self.bounds, first, self.stride()).append(points);
+                c.deltas(&self.bounds, first, self.stride()).append(pts);
             }
         }
     }
@@ -234,36 +248,27 @@ pub struct Row {
     base: Option<Span>,
     rest: Vec<[u64; 2]>,
 }
-
-// Hash and evaluate exactly the same ordered input. Only the evaluator
-// needs to gather a merged column. A sealed span is already validated.
 pub struct WindowInput<'a> {
     pairs: &'a [[u64; 2]],
     sealed: Option<Span>,
 }
-
 impl WindowInput<'_> {
     pub fn pairs(&self) -> &[[u64; 2]] {
         self.pairs
     }
-
     pub fn into_span(self) -> Result<Span> {
-        if let Some(span) = self.sealed {
-            return Ok(span);
+        match self.sealed {
+            Some(s) => Ok(s),
+            None => Ok(Span {
+                column: Arc::new(Column::new(self.pairs).context(Unsupported)?),
+                bounds: 0..self.pairs.len(),
+            }),
         }
-        Ok(Span {
-            column: Arc::new(Column::new(self.pairs).context(Unsupported)?),
-            bounds: 0..self.pairs.len(),
-        })
     }
 }
-
 impl Row {
     pub fn input(self, scratch: &mut Vec<[u64; 2]>) -> Option<WindowInput<'_>> {
         if let Some(base) = self.base {
-            // Append in the common time order, reusing one expansion buffer
-            // across the scan. An additional segment or a late write can
-            // still interleave with the base, even at negative timestamps.
             scratch.clear();
             base.append_to(scratch);
             if self.rest.is_empty() {
@@ -286,12 +291,12 @@ impl Row {
             sealed: None,
         })
     }
-
-    fn finish(self, scratch: &mut Vec<[u64; 2]>) -> Result<Option<Span>> {
+    fn finish(self, s: &mut Vec<[u64; 2]>) -> Result<Option<Span>> {
         if self.rest.is_empty() {
-            return Ok(self.base);
+            Ok(self.base)
+        } else {
+            self.input(s).map(WindowInput::into_span).transpose()
         }
-        self.input(scratch).map(WindowInput::into_span).transpose()
     }
 }
 
@@ -307,13 +312,13 @@ impl Snapshot {
         ids: &[u32],
         lo: i64,
         hi: i64,
-        remaining: &mut usize,
+        rem: &mut usize,
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<Option<Span>>> {
-        let mut scratch = vec![];
-        self.float_rows(ids, lo, hi, remaining, check)?
+        let mut s = vec![];
+        self.float_rows(ids, lo, hi, rem, check)?
             .into_iter()
-            .map(|row| row.finish(&mut scratch))
+            .map(|r| r.finish(&mut s))
             .collect()
     }
     pub fn float_rows(
@@ -321,15 +326,15 @@ impl Snapshot {
         ids: &[u32],
         lo: i64,
         hi: i64,
-        remaining: &mut usize,
+        rem: &mut usize,
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<Row>> {
         let lo = self.retained(lo);
+        let mut rows: Vec<Row> = (0..ids.len()).map(|_| Row::default()).collect();
         if lo > hi {
-            return Ok((0..ids.len()).map(|_| Row::default()).collect());
+            return Ok(rows);
         }
         let mut buf = Buffers::for_snapshot(self);
-        let mut rows: Vec<Row> = (0..ids.len()).map(|_| Row::default()).collect();
         for seg in &self.state.segments {
             if seg.part.max < lo || seg.part.min > hi {
                 continue;
@@ -343,21 +348,19 @@ impl Snapshot {
                 &self.core.stats,
                 &check,
                 |i, c| {
-                    let start = if lo <= c.first { 0 } else { c.cut(lo - 1) };
-                    let end = c.cut(hi);
-                    if start < end {
-                        *remaining = remaining
-                            .checked_sub((end - start) * 16)
+                    let (s, e) = (if lo <= c.first { 0 } else { c.cut(lo - 1) }, c.cut(hi));
+                    if s < e {
+                        *rem = rem
+                            .checked_sub((e - s) * 16)
                             .ok_or(super::SelectionLimit::Memory)?;
                         let span = Span {
                             column: c.clone(),
-                            bounds: start..end,
+                            bounds: s..e,
                         };
-                        let row = &mut rows[i];
-                        if row.base.is_none() {
-                            row.base = Some(span)
+                        if rows[i].base.is_none() {
+                            rows[i].base = Some(span);
                         } else {
-                            span.append_to(&mut row.rest)
+                            span.append_to(&mut rows[i].rest);
                         }
                     }
                     Ok(())
@@ -372,16 +375,13 @@ impl Snapshot {
                 if i % 64 == 0 {
                     check()?;
                 }
-                let mut valid = true;
-                let mut exceeded = false;
-                let first = row.rest.len();
+                let (mut valid, mut exceeded, first) = (true, false, row.rest.len());
                 head.visit(id, bound, lo, hi, |p, _| {
-                    if !p.detail.is_empty() || *remaining < 16 {
-                        exceeded = *remaining < 16;
-                        valid = false;
+                    if !p.detail.is_empty() || *rem < 16 {
+                        (exceeded, valid) = (*rem < 16, false);
                         return false;
                     }
-                    *remaining -= 16;
+                    *rem -= 16;
                     row.rest.push([p.ts as u64, p.bits]);
                     true
                 });
@@ -404,8 +404,31 @@ impl Database {
     pub fn query_block_bytes(&self) -> usize {
         self.inner.core.blocks.bytes()
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl Column {
+    pub(super) fn bits_all<'a>(&'a self, s: &'a mut Vec<u64>) -> &'a [u64] {
+        self.slice(0..self.len, s)
+    }
+    pub(super) fn time_at(&self, i: usize) -> i64 {
+        self.time(i)
+    }
+    pub(super) fn cut_at(&self, t: i64) -> usize {
+        self.cut(t)
+    }
+    pub(super) fn slice_range<'a>(&'a self, r: Range<usize>, s: &'a mut Vec<u64>) -> &'a [u64] {
+        self.slice(r, s)
+    }
+    pub(super) fn packed_deltas_len(&self, r: Range<usize>) -> usize {
+        let Values::Packed(c) = &self.values else {
+            return 0;
+        };
+        c.deltas(&r, self.first, self.stride).data.len()
+    }
+}
+#[cfg(test)]
+impl Database {
     pub(crate) fn decoded_block_columns(&self) -> usize {
         self.inner.core.blocks.decoded_columns_count()
     }
