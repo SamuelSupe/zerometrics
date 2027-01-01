@@ -35,14 +35,18 @@ def clocks(c):
     print("a one-hour-skewed volume was excluded, healthy owners kept serving raw data")
 
     end = (int(time.time())//2-1)*2000
-    for count, offset in [(1, 1500), (2, 500)]:
-        msg = otlp.exponential((end-offset)*10**6, count)
-        histogram = msg.resource_metrics[0].scope_metrics[0].metrics[0].exponential_histogram
-        histogram.aggregation_temporality = 2
-        p = histogram.data_points[0]
-        p.scale = count
-        p.start_time_unix_nano = (end-1900)*10**6
-        assert otlp.push(w, msg) == 0
+    exp = otlp.exponential((end-1500)*10**6, 1)
+    histogram = exp.resource_metrics[0].scope_metrics[0].metrics[0].exponential_histogram
+    histogram.aggregation_temporality = 2
+    p = histogram.data_points[0]
+    p.scale = 1
+    p.start_time_unix_nano = (end-1900)*10**6
+    assert otlp.push(w, exp) == 0
+    explicit = otlp.request(otlp.pb.Metric(name="zm_latency", histogram=otlp.pb.Histogram(
+        aggregation_temporality=2, data_points=[otlp.pb.HistogramDataPoint(
+            start_time_unix_nano=(end-1900)*10**6, time_unix_nano=(end-500)*10**6,
+            count=2, sum=3.0, explicit_bounds=[1.0], bucket_counts=[1, 1])])))
+    assert otlp.push(w, explicit) == 0
 
     def blocked():
         return all(any(g["blocked"] for g in c.status(n)["slots"].values()) for n in c.stores)
