@@ -490,6 +490,17 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Input {
+        pub(crate) fn unresolved_for_test(off: u32, len: u32, ts: i64, bits: u64) -> Self {
+            Self {
+                key: Key { hash: 0, off, len },
+                ts,
+                bits,
+                offset: 0,
+                len: 0,
+            }
+        }
+    }
     #[test]
     fn canonical_labels_preserve_boundaries_and_utf8() {
         let mut batch = Batch::default();

@@ -346,17 +346,17 @@ impl Catalog {
     }
     pub fn insert_batch(&mut self, keys: &[(u64, &[u8])]) -> Result<Vec<SeriesId>> {
         let start = self.len();
-        let out = keys
+        let res: Result<Vec<_>> = keys
             .iter()
             .map(|&(h, k)| self.find(h, k).map_or_else(|| self.register(h, k), Ok))
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         let end = self.len();
         if !self.postings.is_empty() && end - start >= 1_024 {
             self.index_range_parallel(start, end);
         } else {
             (start..end).for_each(|i| self.index_existing_key(i as SeriesId));
         }
-        Ok(out)
+        res
     }
     pub fn register(&mut self, hash: u64, key: &[u8]) -> Result<SeriesId> {
         self.register_key(hash, key, None)
@@ -1814,7 +1814,7 @@ mod tests {
             )?;
             src.insert(fingerprint(&k), &k)?;
         }
-        let _orig_crc = src.key_crc_digest();
+        let orig_crc = src.key_crc_digest();
         let img = src.index_image()?.expect("ZMPS0003");
         let base = img.bytes.clone();
 
@@ -1858,28 +1858,70 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("zm_i9_tamper_{}.idx", std::process::id()));
 
-        // Attack 1 (CRC tautology): corrupt `name_raw` inside CatalogSnapshot (valid UTF-8 byte swap),
-        // re-sign ALL section/dir/header CRCs while preserving `header.prefix_crc` == orig_crc!
+        // Attack 1a (Header prefix_crc mismatch): flip `header.prefix_crc ^= 1` and re-sign;
+        // all names/values/keys/shards/order remain 100% valid, so ONLY `actual_crc == saved_crc` catches it!
         {
             let mut tampered = base.clone();
-            let cat_off = u64::from_le_bytes(tampered[24..32].try_into().unwrap()) as usize;
-            let nl =
-                u32::from_le_bytes(tampered[cat_off..cat_off + 4].try_into().unwrap()) as usize;
-            let nr =
-                u32::from_le_bytes(tampered[cat_off + 4..cat_off + 8].try_into().unwrap()) as usize;
-            let raw_start = cat_off + 8 + nl;
-            // Mutate one ASCII byte inside label name `"lo"` -> `"lx"` (still valid UTF-8!)
-            let pos = tampered[raw_start..raw_start + nr]
-                .windows(2)
-                .position(|w| w == b"lo")
-                .unwrap();
-            tampered[raw_start + pos + 1] = b'x';
+            let flipped = orig_crc ^ 1;
+            tampered[12..16].copy_from_slice(&flipped.to_le_bytes());
             re_sign(&mut tampered);
             std::fs::write(&tmp, &tampered)?;
             let opened = IndexImage::open(&tmp).expect("re-signed CRC passes open()");
             assert!(
                 opened.decode_catalog_speculative().is_err(),
-                "CRC tautology attack MUST fail"
+                "header prefix_crc mismatch MUST fail actual_crc check"
+            );
+        }
+
+        // Attack 1b (Silent LZ4 values_raw bit-flip keeping length, sort order, names, postings, & header.prefix_crc):
+        // mutate the max value `"val-04299-suf"` -> `"val-04299-sug"`, re-LZ4, splice, and re-sign!
+        {
+            let mut tampered = base.clone();
+            let cat_off = u64::from_le_bytes(tampered[24..32].try_into().unwrap()) as usize;
+            let cat_len = u32::from_le_bytes(tampered[32..36].try_into().unwrap()) as usize;
+            let cb = &tampered[cat_off..cat_off + cat_len];
+            let nl = u32::from_le_bytes(cb[0..4].try_into().unwrap()) as usize;
+            let nr = u32::from_le_bytes(cb[4..8].try_into().unwrap()) as usize;
+            let mut off = 8 + nl + nr;
+            let mut blobs = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let orig = u32::from_le_bytes(cb[off..off + 4].try_into().unwrap()) as usize;
+                let clen = u32::from_le_bytes(cb[off + 4..off + 8].try_into().unwrap()) as usize;
+                off += 8;
+                blobs.push((orig, cb[off..off + clen].to_vec()));
+                off += clen;
+            }
+            assert_eq!(off, cb.len());
+            let mut vr = vec![0u8; blobs[1].0];
+            let dec_n = lz4_flex::block::decompress_into(&blobs[1].1, &mut vr)?;
+            assert_eq!(dec_n, vr.len());
+            let needle = b"val-04299-suf";
+            let pos = vr
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("max value in values_raw");
+            vr[pos + needle.len() - 1] = b'g'; // same len, strictly largest -> preserves shard order!
+            blobs[1].1 = lz4_flex::block::compress(&vr);
+            let mut new_cb = cb[..8 + nl + nr].to_vec();
+            for (orig, comp) in &blobs {
+                new_cb.extend_from_slice(&(*orig as u32).to_le_bytes());
+                new_cb.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                new_cb.extend_from_slice(comp);
+            }
+            tampered.truncate(cat_off);
+            tampered.extend_from_slice(&new_cb);
+            tampered[32..36].copy_from_slice(&(new_cb.len() as u32).to_le_bytes());
+            re_sign(&mut tampered);
+            std::fs::write(&tmp, &tampered)?;
+            let opened = IndexImage::open(&tmp).expect("re-signed tampered value passes open()");
+            assert!(
+                opened.decode_catalog_speculative().is_err(),
+                "silent LZ4 value bit-flip MUST fail actual_crc check"
+            );
+            let opened2 = IndexImage::open(&tmp).expect("re-signed open()");
+            assert!(
+                opened2.restore_catalog(orig_crc).is_err(),
+                "restore_catalog(orig_crc) MUST reject silent LZ4 value bit-flip"
             );
         }
 
@@ -2011,6 +2053,41 @@ mod tests {
             },
         );
         let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_batch_partial_error_still_indexes_registered_prefix() -> Result<()> {
+        let mut cat = Catalog::default();
+        let (mut k0, mut k1) = (Vec::new(), Vec::new());
+        model::encode_key(&mut [(model::NAME, "up"), ("job", "api")], &mut k0)?;
+        model::encode_key(&mut [(model::NAME, "up"), ("job", "db")], &mut k1)?;
+        let bad_utf8: &[u8] = &[2, 0, 1, 0, b'a', b'b', 0xff]; // invalid UTF-8 value
+        let err = cat.insert_batch(&[
+            (fingerprint(&k0), k0.as_slice()),
+            (fingerprint(&k1), k1.as_slice()),
+            (fingerprint(bad_utf8), bad_utf8),
+        ]);
+        assert!(err.is_err(), "malformed key must fail insert_batch");
+        assert_eq!(cat.len(), 2);
+        let f_api = Matcher {
+            name: "job".into(),
+            op: 0,
+            value: "api".into(),
+        }
+        .compile()?;
+        let f_db = Matcher {
+            name: "job".into(),
+            op: 0,
+            value: "db".into(),
+        }
+        .compile()?;
+        assert_eq!(cat.matching(std::slice::from_ref(&f_api), 2), vec![0]);
+        assert_eq!(cat.matching(std::slice::from_ref(&f_db), 2), vec![1]);
+        let img = cat.index_image()?.expect("valid index after partial batch");
+        let (restored, crc) = img.decode_catalog_speculative()?;
+        assert_eq!(crc, cat.key_crc_digest());
+        assert_eq!(restored.matching(std::slice::from_ref(&f_db), 2), vec![1]);
         Ok(())
     }
 

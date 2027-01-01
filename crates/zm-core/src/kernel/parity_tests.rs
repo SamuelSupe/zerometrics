@@ -641,24 +641,28 @@ fn prop_i11_write_gather_u32_max_unresolved_key_parity() {
         "i11_write_gather_u32_max",
         256,
         |r| {
-            let tail = 1 + r.next_usize(11) as u32;
+            let tail = 1 + r.next_usize(7) as u32;
             let first = u32::MAX - tail + 1;
-            let total = tail as usize + 1 + r.next_usize(11);
+            let total = (tail as usize + 1 + r.next_usize(9)).max(4);
             let ts = r.edge_i64();
-            let inject_unres = r.bool();
-            let break_at = r.next_usize(total + 2);
+            let exact_carry = r.next_usize(4) != 0;
+            let break_at = if r.bool() {
+                total + 1
+            } else {
+                r.next_usize(total + 2)
+            };
             let vals: Vec<u64> = (0..total).map(|_| r.next_u64()).collect();
             let last_ts: Vec<(i64, u32, u8)> = (0..total)
                 .map(|_| {
-                    let lt = if r.next_usize(5) == 0 {
+                    let lt = if r.next_usize(8) == 0 {
                         ts
                     } else {
                         ts.saturating_sub(1 + r.next_usize(999) as i64)
                     };
                     (
                         lt,
-                        if r.next_usize(10) == 0 { 1 } else { 0 },
-                        if r.next_usize(10) == 0 { 1 } else { 0 },
+                        if r.next_usize(12) == 0 { 1 } else { 0 },
+                        if r.next_usize(12) == 0 { 1 } else { 0 },
                     )
                 })
                 .collect();
@@ -666,19 +670,19 @@ fn prop_i11_write_gather_u32_max_unresolved_key_parity() {
                 first,
                 ts,
                 tail as usize,
-                inject_unres,
+                exact_carry,
                 break_at,
                 vals,
                 last_ts,
             )
         },
-        |(first, ts, tail, inject_unres, break_at, vals, last_ts)| {
-            if vals.len() > 2 {
+        |(first, ts, tail, exact_carry, break_at, vals, last_ts)| {
+            if vals.len() > 4 && *tail < vals.len() - 1 {
                 vec![(
                     *first,
                     *ts,
-                    (*tail).min(vals.len() - 1),
-                    *inject_unres,
+                    *tail,
+                    *exact_carry,
                     *break_at,
                     vals[..vals.len() - 1].to_vec(),
                     last_ts[..last_ts.len() - 1].to_vec(),
@@ -687,26 +691,18 @@ fn prop_i11_write_gather_u32_max_unresolved_key_parity() {
                 Vec::new()
             }
         },
-        |&(first, ts, tail, inject_unres, break_at, ref vals, ref last_ts)| {
-            // Build an unresolved Key whose raw words [off=0, len=1] equal 0x1_0000_0000 (u32::MAX + 1)!
-            let mut batch = Batch::default();
-            let unres_key = batch
-                .canonical_key(&{
-                    let mut k = Vec::new();
-                    crate::model::encode_key(&mut [(crate::model::NAME, "x")], &mut k).unwrap();
-                    k
-                })
-                .unwrap();
-            let mut inputs: Vec<Input> = vals
+        |&(first, ts, tail, exact_carry, break_at, ref vals, ref last_ts)| {
+            let inputs: Vec<Input> = vals
                 .iter()
                 .enumerate()
                 .map(|(i, &bits)| {
-                    if i == tail && inject_unres {
-                        // Place an unresolved key right at the u32::MAX + 1 wraparound slot!
-                        let mut b = Batch::default();
-                        b.push(unres_key, SampleRef::float(ts, f64::from_bits(bits)))
-                            .unwrap();
-                        b.points[0]
+                    if i >= tail {
+                        if exact_carry {
+                            // Exact 64-bit ASM carry value past u32::MAX: (off=i-tail, len=1) => (1<<32)|(i-tail)
+                            Input::unresolved_for_test((i - tail) as u32, 1, ts, bits)
+                        } else {
+                            Input::unresolved_for_test(0, 13, ts, bits)
+                        }
                     } else if i == break_at {
                         Input::resolved(first.wrapping_add(i as u32), ts.wrapping_add(1), bits)
                     } else {
@@ -714,14 +710,6 @@ fn prop_i11_write_gather_u32_max_unresolved_key_parity() {
                     }
                 })
                 .collect();
-            // Also craft exact raw off=0, len=1 unresolved key at `tail` via Batch arena when !inject_unres
-            if !inject_unres && tail < inputs.len() {
-                let mut b = Batch::default();
-                let k = b.key(&mut [(crate::model::NAME, "a")]).unwrap();
-                b.push(k, SampleRef::float(ts, f64::from_bits(vals[tail])))
-                    .unwrap();
-                inputs[tail] = b.points[0];
-            }
             let latest: Vec<Last> = last_ts
                 .iter()
                 .map(|&(t, sub, flags)| Last {
@@ -1050,7 +1038,7 @@ fn prop_i11_codec_postings_buckets_strings_parity() {
                 .collect();
             let ts: Vec<i64> = (0..n)
                 .scan(r.next_usize(1_000_000) as i64, |acc, _| {
-                    *acc = acc.saturating_add(r.next_usize(60_000) as i64);
+                    *acc += 1 + r.next_usize(60_000) as i64;
                     Some(*acc)
                 })
                 .collect();
