@@ -1,7 +1,6 @@
-//! Each slot represents an independent evaluation time. A series contributes
-//! to each lane in the original PromQL visitation order.
+//! Per-step Neumaier summation and adjacent change/reset event masks.
 #[cfg(zero_native)]
-link_leaves!("accumulate", "events");
+use super::{chunks, ffi};
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -10,13 +9,6 @@ pub struct Slot {
     pub correction: f64,
 }
 
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_accumulate(slots: *mut Slot, bytes: usize, row: *const f64);
-    fn zm_events(words: *const u64, bytes: usize, masks: *mut u64, changes: u64);
-}
-
-// Neumaier update. Keep subtraction and both additions separate.
 #[inline]
 pub fn add(sum: &mut f64, c: &mut f64, v: f64) {
     let next = *sum + v;
@@ -30,60 +22,49 @@ pub fn add(sum: &mut f64, c: &mut f64, v: f64) {
 
 pub fn accumulate(slots: &mut [Slot], row: &[f64]) {
     assert_eq!(slots.len(), row.len());
-    let mut i = 0;
-    #[cfg(zero_native)]
-    if super::enabled() {
+    let done = native_chunks!(row.len(), 2, 2, 256, |i, n| {
         const {
-            assert!(size_of::<Slot>() == 16);
-            assert!(std::mem::offset_of!(Slot, value) == 0);
-            assert!(std::mem::offset_of!(Slot, correction) == 8);
+            assert!(
+                size_of::<Slot>() == 16
+                    && std::mem::offset_of!(Slot, value) == 0
+                    && std::mem::offset_of!(Slot, correction) == 8
+            );
         }
-        while row.len() - i >= 2 {
-            let n = (row.len() - i).min(256) & !1;
-            called!(ACCUMULATE);
-            // SAFETY: n independent pairs of doubles in the mutable slice,
-            // at most 4096 bytes, and n input values in a disjoint slice.
-            unsafe { zm_accumulate(slots.as_mut_ptr().add(i), n * 8, row.as_ptr().add(i)) };
-            i += n;
+        called!(ACCUMULATE);
+        unsafe {
+            ffi::zm_accumulate(slots.as_mut_ptr().add(i), n * 8, row.as_ptr().add(i));
         }
-    }
-    while i < row.len() {
-        let s = &mut slots[i];
-        add(&mut s.value, &mut s.correction, row[i]);
-        i += 1;
+        true
+    });
+    for (s, &v) in slots[done..].iter_mut().zip(&row[done..]) {
+        add(&mut s.value, &mut s.correction, v);
     }
 }
 
-/// Append the left index of each adjacent reset or change. Equality is
-/// floating point equality: the two signs of zero are the same value.
 pub fn events(bits: &[u64], changes: bool, out: &mut Vec<usize>) {
     let mut i = 0;
     #[cfg(zero_native)]
-    if super::enabled() && bits.len() >= 17 {
-        let mut masks = [0u64; 32];
-        let invert = if changes { u64::MAX } else { 0 };
-        while bits.len() - i > 8 {
-            let n = (bits.len() - i - 1).min(256) & !7;
+    if bits.len() >= 17 && super::enabled() {
+        let (mut masks, inv) = ([0u64; 32], if changes { u64::MAX } else { 0 });
+        i = chunks(bits.len() - 1, 8, 8, 256, |pos, n| {
             called!(EVENTS);
-            // SAFETY: n adjacent comparisons read n+1 words and initialize
-            // n bytes of masks. Successive slices share one read-only word.
             unsafe {
-                zm_events(
-                    bits.as_ptr().add(i),
+                ffi::zm_events(
+                    bits.as_ptr().add(pos),
                     n * 8,
                     masks.as_mut_ptr(),
                     changes as u64,
-                )
-            };
-            for &m in &masks[..n / 8] {
-                let mut found = (m ^ invert) & 0x0101_0101_0101_0101;
-                while found != 0 {
-                    out.push(i + (found.trailing_zeros() as usize >> 3));
-                    found &= found - 1;
-                }
-                i += 8;
+                );
             }
-        }
+            for (k, &m) in masks[..n / 8].iter().enumerate() {
+                let mut f = (m ^ inv) & 0x0101_0101_0101_0101;
+                while f != 0 {
+                    out.push(pos + k * 8 + (f.trailing_zeros() as usize >> 3));
+                    f &= f - 1;
+                }
+            }
+            true
+        });
     }
     while i + 1 < bits.len() {
         let (a, b) = (f64::from_bits(bits[i]), f64::from_bits(bits[i + 1]));

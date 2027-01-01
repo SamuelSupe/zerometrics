@@ -1,8 +1,7 @@
-//! PromQL numerical kernels: 0-ULP bit-exact 4-series lockstep Neumaier summation & Welford
-//! variance, 0-ULP bit-exact linear regression, single-pass `Point24` extrema / Go-exact clamp /
-//! scalar division, and aligned Native Histogram counter-reset detection & bucket scaling.
+//! PromQL numerical kernels: 0-ULP Neumaier/Welford, linear regression, Point24 ops, histogram scaling.
+#[cfg(zero_native)]
+use super::ffi;
 
-/// ABI-bound 24-byte float sample record matching `zm_promql::FPoint` (`ts`, `val`, `st`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Point24 {
@@ -12,55 +11,54 @@ pub struct Point24 {
 }
 
 #[cfg(zero_native)]
-const _: () = {
-    use std::mem::offset_of;
-    assert!(size_of::<Point24>() == 24);
-    assert!(offset_of!(Point24, ts) == 0);
-    assert!(offset_of!(Point24, val) == 8);
-    assert!(offset_of!(Point24, st) == 16);
-};
-
-#[cfg(zero_native)]
-link_leaves!(
-    "kahan_sum",
-    "linear_regression",
-    "hist_decreased",
-    "welford_var4",
-    "point24_extrema",
-    "point24_clamp",
-    "point24_div_scalar",
-    "hist_scale",
+const _: () = assert!(
+    size_of::<Point24>() == 24
+        && std::mem::offset_of!(Point24, ts) == 0
+        && std::mem::offset_of!(Point24, val) == 8
+        && std::mem::offset_of!(Point24, st) == 16
 );
 
 #[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_kahan_sum(
-        p0: *const Point24,
-        p1: *const Point24,
-        p2: *const Point24,
-        p3: *const Point24,
-        limit: usize,
-        state: *mut f64,
-    );
-    fn zm_linear_regression(pts: *const Point24, limit: usize, t0: *const i64, state: *mut f64);
-    fn zm_hist_decreased(prev: *const f64, cur: *const f64, bytes: usize) -> u64;
-    fn zm_welford_var4(
-        p0: *const Point24,
-        p1: *const Point24,
-        p2: *const Point24,
-        p3: *const Point24,
-        limit: usize,
-        state: *mut f64,
-    );
-    fn zm_point24_extrema(pts: *const Point24, limit: usize, state: *mut u64) -> u64;
-    fn zm_point24_clamp(pts: *mut Point24, limit: usize, bounds: *const f64);
-    fn zm_point24_div_scalar(pts: *mut Point24, limit: usize, scalar: *const f64, reverse: u64);
-    fn zm_hist_scale(buckets: *mut f64, bytes: usize, factor: *const f64, is_div: u64) -> u64;
+fn p24_chunks(start: usize, n: usize, mut f: impl FnMut(usize, usize)) {
+    let mut i = start;
+    while i < n {
+        let c = (n - i).min(128);
+        f(i, (c - 1) * 24 + 1);
+        i += c;
+    }
+}
+macro_rules! p24_groups4 {
+    ($n:expr, $min:expr, |$i:ident, $lim:ident| $body:expr) => {
+        native_chunks!($n, $min, 4, 160, |$i, cnt| {
+            let $lim = (cnt / 4 - 1) * 96 + 1;
+            $body
+        })
+    };
 }
 
-/// 0-ULP bit-exact 4-series lockstep Neumaier summation over four equal-length `Point24` slices.
-/// Each output entry is `Some((sum, c))` when that lane remained finite throughout, or `None`
-/// if it encountered `Inf`/`NaN` (caller falls back to exact Prometheus scalar handling for that lane).
+#[inline]
+fn kahan_add(sum: &mut f64, c: &mut f64, inc: f64) {
+    let t = *sum + inc;
+    if t.is_infinite() || sum.is_infinite() || inc.is_infinite() {
+        (*sum, *c) = (t, 0.0);
+        return;
+    }
+    *c += if sum.abs() >= inc.abs() {
+        (*sum - t) + inc
+    } else {
+        (inc - t) + *sum
+    };
+    *sum = t;
+}
+#[inline]
+fn check_quad(s: [&[Point24]; 4], name: &str) -> usize {
+    let n = s[0].len();
+    assert!(
+        s[1..].iter().all(|x| x.len() == n),
+        "{name} requires equal-length slices"
+    );
+    n
+}
 #[inline]
 pub fn kahan_sum4(
     s0: &[Point24],
@@ -68,153 +66,70 @@ pub fn kahan_sum4(
     s2: &[Point24],
     s3: &[Point24],
 ) -> [Option<(f64, f64)>; 4] {
-    let n = s0.len();
-    assert!(
-        n == s1.len() && n == s2.len() && n == s3.len(),
-        "kahan_sum4 requires equal-length slices"
-    );
+    let s = [s0, s1, s2, s3];
+    let n = check_quad(s, "kahan_sum4");
     if n == 0 {
         return [None; 4];
     }
-    #[cfg(not(zero_native))]
-    let st = [
-        s0[0].val, s1[0].val, s2[0].val, s3[0].val, 0.0, 0.0, 0.0, 0.0,
-    ];
-    #[cfg(zero_native)]
-    let mut st = [
-        s0[0].val, s1[0].val, s2[0].val, s3[0].val, 0.0, 0.0, 0.0, 0.0,
-    ];
     #[cfg(zero_native)]
     if n >= 4 && super::enabled() {
-        let mut i = 1;
-        while i < n {
-            let chunk = (n - i).min(128);
-            let limit = (chunk - 1) * 24 + 1;
+        let mut st = [s0[0].val, s1[0].val, s2[0].val, s3[0].val, 0., 0., 0., 0.];
+        p24_chunks(1, n, |i, lim| {
             called!(KAHAN_SUM);
-            // SAFETY: each slice has `chunk` Point24s from index `i`, so `chunk * 24 >= limit + 16`
-            // readable bytes (with limit <= 3049 <= 3072); `st` is disjoint 64B.
-            unsafe {
-                zm_kahan_sum(
-                    s0.as_ptr().add(i),
-                    s1.as_ptr().add(i),
-                    s2.as_ptr().add(i),
-                    s3.as_ptr().add(i),
-                    limit,
-                    st.as_mut_ptr(),
-                );
-            }
-            i += chunk;
-        }
+            let p = |k: usize| unsafe { s[k].as_ptr().add(i) };
+            unsafe { ffi::zm_kahan_sum(p(0), p(1), p(2), p(3), lim, st.as_mut_ptr()) };
+        });
         return std::array::from_fn(|k| {
             (st[k].is_finite() && st[4 + k].is_finite()).then_some((st[k], st[4 + k]))
         });
     }
-    let slices = [s0, s1, s2, s3];
     std::array::from_fn(|k| {
-        let (mut sum, mut c) = (st[k], 0.0);
-        for p in &slices[k][1..] {
-            let t = sum + p.val;
-            if t.is_infinite() || sum.is_infinite() || p.val.is_infinite() {
+        let (mut sum, mut c) = (s[k][0].val, 0.0);
+        for p in &s[k][1..] {
+            kahan_add(&mut sum, &mut c, p.val);
+            if !sum.is_finite() {
                 return None;
             }
-            if sum.abs() >= p.val.abs() {
-                c += (sum - t) + p.val;
-            } else {
-                c += (p.val - t) + sum;
-            }
-            sum = t;
         }
         (sum.is_finite() && c.is_finite()).then_some((sum, c))
     })
 }
-
-#[inline]
-fn kahan_add(sum: &mut f64, c: &mut f64, inc: f64) {
-    let t = *sum + inc;
-    if t.is_infinite() || sum.is_infinite() || inc.is_infinite() {
-        *sum = t;
-        *c = 0.0;
-        return;
-    }
-    if sum.abs() >= inc.abs() {
-        *c += (*sum - t) + inc;
-    } else {
-        *c += (inc - t) + *sum;
-    }
-    *sum = t;
-}
-
-/// 0-ULP bit-exact `(sum_x, sum_y, sum_xy, sum_x2)` for `deriv` / `predict_linear` directly over
-/// `Point24` with intercept time `t0`.
 #[inline]
 pub fn linear_regression(pts: &[Point24], t0: i64) -> (f64, f64, f64, f64) {
     #[cfg(zero_native)]
     if pts.len() >= 4 && super::enabled() {
         let mut st = [0.0f64; 8];
-        let mut i = 0;
-        while i < pts.len() {
-            let chunk = (pts.len() - i).min(128);
-            let limit = (chunk - 1) * 24 + 1;
+        p24_chunks(0, pts.len(), |i, lim| {
             called!(LINEAR_REGRESSION);
-            // SAFETY: `pts[i..i+chunk]` has `chunk * 24 >= limit + 16` readable bytes (limit <= 3072);
-            // `t0` is 8B and `st` is disjoint 64B.
-            unsafe {
-                zm_linear_regression(pts.as_ptr().add(i), limit, &t0, st.as_mut_ptr());
-            }
-            i += chunk;
-        }
-        if st.iter().all(|v| v.is_finite()) {
-            let sx = st[0] + st[2];
-            let sy = st[1] + st[3];
-            let sxy = st[4] + st[6];
-            let sx2 = st[5] + st[7];
-            if sx.is_finite() && sy.is_finite() && sxy.is_finite() && sx2.is_finite() {
-                return (sx, sy, sxy, sx2);
-            }
+            unsafe { ffi::zm_linear_regression(pts.as_ptr().add(i), lim, &t0, st.as_mut_ptr()) };
+        });
+        let r = (st[0] + st[2], st[1] + st[3], st[4] + st[6], st[5] + st[7]);
+        if st.iter().all(|v| v.is_finite()) && [r.0, r.1, r.2, r.3].iter().all(|v| v.is_finite()) {
+            return r;
         }
     }
-    let (mut sx, mut cx) = (0.0, 0.0);
-    let (mut sy, mut cy) = (0.0, 0.0);
-    let (mut sxy, mut cxy) = (0.0, 0.0);
-    let (mut sx2, mut cx2) = (0.0, 0.0);
+    let (mut s, mut c) = ([0.; 4], [0.; 4]);
     for p in pts {
-        let x = (p.ts.wrapping_sub(t0) as f64) / 1000.0;
-        let y = p.val;
-        kahan_add(&mut sx, &mut cx, x);
-        kahan_add(&mut sy, &mut cy, y);
-        kahan_add(&mut sxy, &mut cxy, x * y);
-        kahan_add(&mut sx2, &mut cx2, x * x);
+        let (x, y) = ((p.ts.wrapping_sub(t0) as f64) / 1000.0, p.val);
+        for (k, v) in [x, y, x * y, x * x].into_iter().enumerate() {
+            kahan_add(&mut s[k], &mut c[k], v);
+        }
     }
-    (sx + cx, sy + cy, sxy + cxy, sx2 + cx2)
+    (s[0] + c[0], s[1] + c[1], s[2] + c[2], s[3] + c[3])
 }
-
-/// True iff any element satisfies `cur[i] < prev[i]` (IEEE-754 strict order; NaN is false).
 #[inline]
 pub fn hist_decreased(prev: &[f64], cur: &[f64]) -> bool {
     assert_eq!(prev.len(), cur.len());
-    #[cfg(not(zero_native))]
-    let i = 0;
-    #[cfg(zero_native)]
-    let mut i = 0;
-    #[cfg(zero_native)]
-    if prev.len() >= 16 && super::enabled() {
-        while prev.len() - i >= 8 {
-            let n = (prev.len() - i).min(512) & !7;
-            called!(HIST_DECREASED);
-            // SAFETY: both slices have at least `n` readable f64s (n*8 <= 4096).
-            if unsafe { zm_hist_decreased(prev.as_ptr().add(i), cur.as_ptr().add(i), n * 8) } != 0 {
-                return true;
-            }
-            i += n;
-        }
-    }
-    prev[i..].iter().zip(&cur[i..]).any(|(p, c)| c < p)
+    #[allow(unused_mut)]
+    let mut dec = false;
+    let done = native_chunks!(prev.len(), 16, 8, 512, |i, n| {
+        called!(HIST_DECREASED);
+        dec = unsafe { ffi::zm_hist_decreased(prev.as_ptr().add(i), cur.as_ptr().add(i), n * 8) }
+            != 0;
+        !dec
+    });
+    dec || prev[done..].iter().zip(&cur[done..]).any(|(p, c)| c < p)
 }
-
-/// 0-ULP bit-exact 4-series lockstep Welford+Kahan variance accumulator over four equal-length
-/// `Point24` slices. Each output entry is `Some(aux + c_aux)` when that lane remained finite
-/// throughout (caller computes `((aux_total / n).max(0.0))` and `.sqrt()` for stddev), or `None`
-/// if any input or intermediate value was non-finite (caller falls back to exact Prometheus scalar).
 #[inline]
 pub fn welford_var4(
     s0: &[Point24],
@@ -222,265 +137,159 @@ pub fn welford_var4(
     s2: &[Point24],
     s3: &[Point24],
 ) -> [Option<f64>; 4] {
-    let n = s0.len();
-    assert!(
-        n == s1.len() && n == s2.len() && n == s3.len(),
-        "welford_var4 requires equal-length slices"
-    );
+    let s = [s0, s1, s2, s3];
+    let n = check_quad(s, "welford_var4");
     if n == 0 {
         return [None; 4];
     }
     #[cfg(zero_native)]
     if n >= 4 && super::enabled() {
         let mut st = [0.0f64; 20];
-        st[0] = s0[0].val;
-        st[1] = s1[0].val;
-        st[2] = s2[0].val;
-        st[3] = s3[0].val;
-        st[16] = 2.0;
-        st[17] = 2.0;
-        st[18] = 1.0;
-        st[19] = 1.0;
-        let mut i = 1;
-        while i < n {
-            let chunk = (n - i).min(128);
-            let limit = (chunk - 1) * 24 + 1;
+        st[..4].copy_from_slice(&[s0[0].val, s1[0].val, s2[0].val, s3[0].val]);
+        st[16..20].copy_from_slice(&[2.0, 2.0, 1.0, 1.0]);
+        p24_chunks(1, n, |i, lim| {
             called!(WELFORD_VAR4);
-            // SAFETY: each slice has `chunk` Point24s from index `i`, so `chunk * 24 >= limit + 16`
-            // readable bytes (`limit <= 3049 <= 3072`); `st` is disjoint 160B.
-            unsafe {
-                zm_welford_var4(
-                    s0.as_ptr().add(i),
-                    s1.as_ptr().add(i),
-                    s2.as_ptr().add(i),
-                    s3.as_ptr().add(i),
-                    limit,
-                    st.as_mut_ptr(),
-                );
-            }
-            i += chunk;
-        }
+            let p = |k: usize| unsafe { s[k].as_ptr().add(i) };
+            unsafe { ffi::zm_welford_var4(p(0), p(1), p(2), p(3), lim, st.as_mut_ptr()) };
+        });
         return std::array::from_fn(|k| {
-            (st[k].is_finite()
-                && st[4 + k].is_finite()
-                && st[8 + k].is_finite()
-                && st[12 + k].is_finite())
-            .then_some(st[8 + k] + st[12 + k])
+            [st[k], st[4 + k], st[8 + k], st[12 + k]]
+                .iter()
+                .all(|v| v.is_finite())
+                .then_some(st[8 + k] + st[12 + k])
         });
     }
-    let slices = [s0, s1, s2, s3];
     std::array::from_fn(|k| {
-        let mut mean = slices[k][0].val;
-        let mut c_mean = 0.0;
-        let mut aux = 0.0;
-        let mut c_aux = 0.0;
-        if !mean.is_finite() {
+        let (mut m, mut cm, mut a, mut ca) = (s[k][0].val, 0.0, 0.0, 0.0);
+        if !m.is_finite() {
             return None;
         }
-        for (i, p) in slices[k].iter().enumerate().skip(1) {
+        for (i, p) in s[k].iter().enumerate().skip(1) {
             if !p.val.is_finite() {
                 return None;
             }
-            let nf = (i + 1) as f64;
-            let d1 = p.val - (mean + c_mean);
-            kahan_add(&mut mean, &mut c_mean, d1 / nf);
-            let d2 = p.val - (mean + c_mean);
-            kahan_add(&mut aux, &mut c_aux, d1 * d2);
+            let d1 = p.val - (m + cm);
+            kahan_add(&mut m, &mut cm, d1 / (i + 1) as f64);
+            kahan_add(&mut a, &mut ca, d1 * (p.val - (m + cm)));
         }
-        (mean.is_finite() && c_mean.is_finite() && aux.is_finite() && c_aux.is_finite())
-            .then_some(aux + c_aux)
+        [m, cm, a, ca]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(a + ca)
     })
 }
-
-/// Direct single-pass stride-24 `Point24` min/max reduction with exact Prometheus `NaN` & signed-zero
-/// semantics. Eliminates copying values into a scratch `Vec<u64>`.
 #[inline]
 pub fn point24_extrema(pts: &[Point24], is_max: bool) -> f64 {
     assert!(!pts.is_empty(), "point24_extrema requires a nonempty slice");
     #[cfg(zero_native)]
     if pts.len() >= 12 && super::enabled() {
-        let mut st = [pts[0].val.to_bits(); 2];
-        let mut i = 0;
-        let mut special = 0u64;
-        while pts.len() - i >= 4 {
-            let groups = ((pts.len() - i) / 4).min(40);
-            let limit = (groups - 1) * 96 + 1;
+        let (mut st, mut special) = ([pts[0].val.to_bits(); 2], 0u64);
+        let done = p24_groups4!(pts.len(), 12, |i, lim| {
             called!(POINT24_EXTREMA);
-            // SAFETY: `pts[i..i + groups*4]` has `groups * 96 == limit + 95` readable bytes
-            // (`limit <= 3745 <= 3840`); `st` is disjoint 16B.
-            special |= unsafe { zm_point24_extrema(pts.as_ptr().add(i), limit, st.as_mut_ptr()) };
-            if special != 0 {
-                break;
-            }
-            i += groups * 4;
-        }
+            special |=
+                unsafe { ffi::zm_point24_extrema(pts.as_ptr().add(i), lim, st.as_mut_ptr()) };
+            special == 0
+        });
         if special == 0 {
             let mut best = f64::from_bits(st[usize::from(is_max)]);
-            let mut tail_special = false;
-            for p in &pts[i..] {
+            if pts[done..].iter().all(|p| {
                 if p.val.is_nan() || p.val.to_bits() == (-0.0f64).to_bits() {
-                    tail_special = true;
-                    break;
+                    return false;
                 }
-                if if is_max { p.val > best } else { p.val < best } {
+                if (is_max && p.val > best) || (!is_max && p.val < best) {
                     best = p.val;
                 }
-            }
-            if !tail_special {
+                true
+            }) {
                 return best;
             }
         }
     }
-    let mut best = pts[0].val;
-    for p in &pts[1..] {
+    pts[1..].iter().fold(pts[0].val, |best, p| {
         if best.is_nan() || (is_max && p.val > best) || (!is_max && p.val < best) {
-            best = p.val;
+            p.val
+        } else {
+            best
         }
-    }
-    best
+    })
 }
 
-#[inline]
-fn go_max(x: f64, y: f64) -> f64 {
-    if (x.is_infinite() && x.is_sign_positive()) || (y.is_infinite() && y.is_sign_positive()) {
-        return f64::INFINITY;
+fn go_extremum(x: f64, y: f64, max: bool) -> f64 {
+    let inf = if max {
+        f64::INFINITY
+    } else {
+        f64::NEG_INFINITY
+    };
+    if x == inf || y == inf {
+        inf
+    } else if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 && y == 0.0 {
+        if x.is_sign_negative() ^ max { x } else { y }
+    } else if (x > y) == max {
+        x
+    } else {
+        y
     }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && y == 0.0 {
-        return if x.is_sign_negative() { y } else { x };
-    }
-    if x > y { x } else { y }
 }
-
-#[inline]
-fn go_min(x: f64, y: f64) -> f64 {
-    if (x.is_infinite() && x.is_sign_negative()) || (y.is_infinite() && y.is_sign_negative()) {
-        return f64::NEG_INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && y == 0.0 {
-        return if x.is_sign_negative() { x } else { y };
-    }
-    if x < y { x } else { y }
-}
-
-/// In-place Go-exact `clamp`/`clamp_min`/`clamp_max` (`math.Max(min_v, math.Min(max_v, x))`)
-/// directly over `Point24` slices, preserving exact Prometheus NaN, `±Inf`, and `±0.0` semantics.
 #[inline]
 pub fn point24_clamp(pts: &mut [Point24], min_v: f64, max_v: f64) {
-    #[cfg(zero_native)]
-    if pts.len() >= 8
-        && !min_v.is_nan()
+    let ok = !min_v.is_nan()
         && !max_v.is_nan()
         && min_v != f64::INFINITY
         && max_v != f64::NEG_INFINITY
-        && min_v <= max_v
-        && super::enabled()
-    {
-        let bounds = [min_v, max_v];
-        let mut i = 0;
-        while pts.len() - i >= 4 {
-            let groups = ((pts.len() - i) / 4).min(40);
-            let limit = (groups - 1) * 96 + 1;
+        && min_v <= max_v;
+    let done = if ok {
+        p24_groups4!(pts.len(), 8, |i, lim| {
             called!(POINT24_CLAMP);
-            // SAFETY: `pts[i..i + groups*4]` has `groups * 96 == limit + 95` read-writable bytes
-            // (`limit <= 3745 <= 3840`); `bounds` is disjoint 16B.
+            let bounds = [min_v, max_v];
             unsafe {
-                zm_point24_clamp(pts.as_mut_ptr().add(i), limit, bounds.as_ptr());
+                ffi::zm_point24_clamp(pts.as_mut_ptr().add(i), lim, bounds.as_ptr());
             }
-            i += groups * 4;
-        }
-        for p in &mut pts[i..] {
-            p.val = go_max(min_v, go_min(max_v, p.val));
-        }
-        return;
-    }
-    for p in pts {
-        p.val = go_max(min_v, go_min(max_v, p.val));
+            true
+        })
+    } else {
+        0
+    };
+    for p in &mut pts[done..] {
+        p.val = go_extremum(min_v, go_extremum(max_v, p.val, false), true);
     }
 }
-
-/// In-place IEEE-754 scalar division over `Point24`: `p.val /= scalar` when `!reverse`,
-/// or `p.val = scalar / p.val` when `reverse`.
 #[inline]
 pub fn point24_div_scalar(pts: &mut [Point24], scalar: f64, reverse: bool) {
-    #[cfg(zero_native)]
-    if pts.len() >= 64 && super::enabled() {
-        let mut i = 0;
-        while pts.len() - i >= 4 {
-            let groups = ((pts.len() - i) / 4).min(40);
-            let limit = (groups - 1) * 96 + 1;
-            called!(POINT24_DIV_SCALAR);
-            // SAFETY: `pts[i..i + groups*4]` has `groups * 96 == limit + 95` read-writable bytes
-            // (`limit <= 3745 <= 3840`); `&scalar` is disjoint 8B.
-            unsafe {
-                zm_point24_div_scalar(pts.as_mut_ptr().add(i), limit, &scalar, u64::from(reverse));
-            }
-            i += groups * 4;
+    let done = p24_groups4!(pts.len(), 64, |i, lim| {
+        called!(POINT24_DIV_SCALAR);
+        unsafe {
+            ffi::zm_point24_div_scalar(pts.as_mut_ptr().add(i), lim, &scalar, u64::from(reverse));
         }
-        if reverse {
-            for p in &mut pts[i..] {
-                p.val = scalar / p.val;
-            }
+        true
+    });
+    for p in &mut pts[done..] {
+        p.val = if reverse {
+            scalar / p.val
         } else {
-            for p in &mut pts[i..] {
-                p.val /= scalar;
-            }
-        }
-        return;
-    }
-    if reverse {
-        for p in pts {
-            p.val = scalar / p.val;
-        }
-    } else {
-        for p in pts {
-            p.val /= scalar;
-        }
+            p.val / scalar
+        };
     }
 }
-
-/// Scale aligned Native Histogram `f64` bucket counts in-place (`*factor` or `/factor`) and
-/// simultaneously detect whether any updated bucket is zero (`+0.0` or `-0.0`).
 #[inline]
 pub fn hist_scale(buckets: &mut [f64], factor: f64, is_div: bool) -> bool {
     let mut has_zero = false;
-    #[cfg(not(zero_native))]
-    let i = 0;
-    #[cfg(zero_native)]
-    let mut i = 0;
-    #[cfg(zero_native)]
-    if buckets.len() >= 64 && super::enabled() {
-        while buckets.len() - i >= 8 {
-            let n = (buckets.len() - i).min(512) & !7;
-            called!(HIST_SCALE);
-            // SAFETY: `buckets[i..i+n]` has `n * 8 <= 4096` read-writable bytes;
-            // `&factor` is disjoint 8B.
-            has_zero |= unsafe {
-                zm_hist_scale(
-                    buckets.as_mut_ptr().add(i),
-                    n * 8,
-                    &factor,
-                    u64::from(is_div),
-                )
-            } != 0;
-            i += n;
-        }
-    }
-    if is_div {
-        for b in &mut buckets[i..] {
-            *b /= factor;
-            has_zero |= *b == 0.0;
-        }
-    } else {
-        for b in &mut buckets[i..] {
-            *b *= factor;
-            has_zero |= *b == 0.0;
-        }
+    let done = native_chunks!(buckets.len(), 64, 8, 512, |i, n| {
+        called!(HIST_SCALE);
+        has_zero |= unsafe {
+            ffi::zm_hist_scale(
+                buckets.as_mut_ptr().add(i),
+                n * 8,
+                &factor,
+                u64::from(is_div),
+            )
+        } != 0;
+        true
+    });
+    for b in &mut buckets[done..] {
+        *b = if is_div { *b / factor } else { *b * factor };
+        has_zero |= *b == 0.0;
     }
     has_zero
 }
@@ -694,7 +503,7 @@ mod tests {
                 let mut want = got.clone();
                 point24_clamp(&mut got, lo, hi);
                 for p in &mut want {
-                    p.val = go_max(lo, go_min(hi, p.val));
+                    p.val = go_extremum(lo, go_extremum(hi, p.val, false), true);
                 }
                 for (g, w) in got.iter().zip(&want) {
                     assert_eq!(g.ts, w.ts);

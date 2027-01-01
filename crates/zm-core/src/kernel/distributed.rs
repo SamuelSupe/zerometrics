@@ -1,90 +1,62 @@
-//! Shared Nothing leaves. The CPU ABI never contains an owned pointer,
-//! a network handle or a tenant decision.
+//! Shared-nothing distributed leaves: rendezvous hashing, dedup masks, replica/block comparison.
+#[cfg(zero_native)]
+use super::ffi;
 use crate::model::Point;
 
-#[cfg(zero_native)]
-link_leaves!(
-    "rendezvous",
-    "timestamp_dedup",
-    "replica_compare",
-    "interval_coverage",
-    "block_diff"
-);
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_rendezvous(lanes: *mut [u64; 2], bytes: usize);
-    fn zm_timestamp_dedup(rows: *const u8, bytes: usize, state: *mut [u64; 2]);
-    fn zm_replica_compare(a: *const u8, bytes: usize, b: *const u8) -> u64;
-    fn zm_interval_coverage(copies: *const usize, bytes: usize, minimum: *const usize) -> u64;
-    fn zm_block_diff(a: *const u8, bytes: usize, b: *const u8) -> u64;
-}
-
-// Exact Q32 -log2(U). The high bit of each widened square gives the
-// next bit of log2(mantissa). No libm, architecture or rounding-mode ties.
-fn cost([significand, exponent]: [u64; 2]) -> u64 {
-    let mut norm = u128::from(significand);
-    let mut fraction = 0u64;
+fn cost([sig, exp]: [u64; 2]) -> u64 {
+    let (mut norm, mut frac) = (u128::from(sig), 0u64);
     for _ in 0..32 {
         norm = (norm * norm) >> 63;
-        fraction <<= 1;
+        frac <<= 1;
         if norm >= (1u128 << 64) {
             norm >>= 1;
-            fraction |= 1;
+            frac |= 1;
         }
     }
-    exponent - fraction
+    exp - frac
 }
 
 pub fn rendezvous(hashes: &[u64], scores: &mut [u64]) {
     assert_eq!(hashes.len(), scores.len());
     let mut buf = [[0; 2]; 64];
-    for (hashes, scores) in hashes.chunks(64).zip(scores.chunks_mut(64)) {
-        let lanes = &mut buf[..hashes.len()];
-        for (lane, &hash) in lanes.iter_mut().zip(hashes) {
-            let x = hash.max(1);
+    for (hs, ss) in hashes.chunks(64).zip(scores.chunks_mut(64)) {
+        let lanes = &mut buf[..hs.len()];
+        for (l, &h) in lanes.iter_mut().zip(hs) {
+            let x = h.max(1);
             let z = x.leading_zeros();
-            *lane = [x << z, (u64::from(z) + 1) << 32];
+            *l = [x << z, (u64::from(z) + 1) << 32];
         }
         #[cfg(zero_native)]
         if super::enabled() {
             called!(RENDEZVOUS);
-            // SAFETY: unique complete pairs, 16*n <= 1024. Both
-            // implementations return the rank in the first word.
-            unsafe { zm_rendezvous(lanes.as_mut_ptr(), std::mem::size_of_val(lanes)) };
-            for (out, lane) in scores.iter_mut().zip(lanes) {
-                *out = lane[0];
-            }
+            unsafe { ffi::zm_rendezvous(lanes.as_mut_ptr(), std::mem::size_of_val(lanes)) };
+            ss.iter_mut().zip(lanes).for_each(|(o, l)| *o = l[0]);
             continue;
         }
-        for (out, &lane) in scores.iter_mut().zip(lanes.iter()) {
-            *out = cost(lane);
-        }
+        ss.iter_mut()
+            .zip(lanes.iter())
+            .for_each(|(o, &l)| *o = cost(l));
     }
 }
 
 #[cfg(zero_native)]
-const _: () = {
-    assert!(size_of::<Point>() == 32);
-    assert!(std::mem::offset_of!(Point, ts) == 0);
-    assert!(std::mem::offset_of!(Point, bits) == 8);
-    assert!(size_of::<usize>() == 8);
-};
+const _: () = assert!(
+    size_of::<Point>() == 32
+        && std::mem::offset_of!(Point, ts) == 0
+        && std::mem::offset_of!(Point, bits) == 8
+        && size_of::<usize>() == 8
+);
 
-/// Mark the first element of each run, including runs spanning 64-row cuts.
 pub fn run_starts(rows: &[Point], previous: u64) -> u64 {
     assert!(rows.len() <= 64);
     #[cfg(zero_native)]
     if super::enabled() && rows.len() >= 4 {
-        let mut state = [previous, 0];
+        let mut st = [previous, 0];
         called!(TIMESTAMP_DEDUP);
-        // SAFETY: each 32-byte record has a timestamp at offset zero.
-        // The 16-byte state is disjoint. No Box pointer crosses as a value.
-        unsafe { zm_timestamp_dedup(rows.as_ptr().cast(), rows.len() * 32, &mut state) };
-        return state[1];
+        unsafe { ffi::zm_timestamp_dedup(rows.as_ptr().cast(), rows.len() * 32, &mut st) };
+        return st[1];
     }
-    let mut last = previous;
-    let mut mask = 0;
+    let (mut last, mut mask) = (previous, 0);
     for (i, row) in rows.iter().enumerate() {
         let t = row.ts as u64;
         mask |= u64::from(t != last) << i;
@@ -99,31 +71,23 @@ pub fn same_points(a: &[Point], b: &[Point]) -> bool {
     }
     #[cfg(zero_native)]
     if super::enabled() && a.len() >= 4 {
-        for (x, y) in a.chunks(128).zip(b.chunks(128)) {
+        let ok = a.chunks(128).zip(b.chunks(128)).all(|(x, y)| {
             called!(REPLICA_COMPARE);
-            // SAFETY: equal-sized slices of at most 4096 bytes. Only
-            // timestamps and raw value bits are read by the leaf.
-            if unsafe { zm_replica_compare(x.as_ptr().cast(), x.len() * 32, y.as_ptr().cast()) }
-                == 0
-            {
-                return false;
+            unsafe {
+                ffi::zm_replica_compare(x.as_ptr().cast(), x.len() * 32, y.as_ptr().cast()) != 0
             }
-        }
-        // A matching histogram sum alone cannot identify a sample.
-        return a.iter().zip(b).all(|(x, y)| x.detail == y.detail);
+        });
+        return ok && a.iter().zip(b).all(|(x, y)| x.detail == y.detail);
     }
     a == b
 }
 
-/// Every virtual slot in the slice must have at least the requested votes.
 pub fn covered(copies: &[usize], minimum: usize) -> bool {
     #[cfg(zero_native)]
     if super::enabled() && copies.len() >= 4 {
-        return copies.chunks(512).all(|part| {
+        return copies.chunks(512).all(|p| {
             called!(INTERVAL_COVERAGE);
-            // SAFETY: the ABI is 64-bit. Each counter is a complete word
-            // and the immutable threshold is separate from the slice.
-            unsafe { zm_interval_coverage(part.as_ptr(), part.len() * 8, &minimum) != 0 }
+            unsafe { ffi::zm_interval_coverage(p.as_ptr(), p.len() * 8, &minimum) != 0 }
         });
     }
     copies.iter().all(|n| *n >= minimum)
@@ -136,15 +100,14 @@ pub fn same_block(a: &[u8], b: &[u8]) -> bool {
     #[cfg(zero_native)]
     if super::enabled() {
         let full = a.len() & !15;
-        for (x, y) in a[..full].chunks(4096).zip(b[..full].chunks(4096)) {
-            called!(BLOCK_DIFF);
-            // SAFETY: possibly unaligned, read-only matching spans.
-            // Each span consists entirely of complete 16-byte lanes.
-            if unsafe { zm_block_diff(x.as_ptr(), x.len(), y.as_ptr()) } != 0 {
-                return false;
-            }
-        }
-        return a[full..] == b[full..];
+        let ok = a[..full]
+            .chunks(4096)
+            .zip(b[..full].chunks(4096))
+            .all(|(x, y)| {
+                called!(BLOCK_DIFF);
+                unsafe { ffi::zm_block_diff(x.as_ptr(), x.len(), y.as_ptr()) == 0 }
+            });
+        return ok && a[full..] == b[full..];
     }
     a == b
 }

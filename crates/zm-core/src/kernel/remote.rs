@@ -1,91 +1,63 @@
-//! Fast path for eight consecutive Remote Write v1 scalar samples with a
-//! fixed64 value followed by a six-byte timestamp. Other protobuf encodings
-//! stay on the general decoder, including omitted zero fields.
-#[cfg(zero_native)]
-use crate::model::{Batch, Input, Key, MAX_POINTS};
+//! Fast paths for 8 consecutive Remote Write v1/v2 fixed64 scalar samples.
+use super::ffi;
+use crate::model::{Batch, Key, MAX_POINTS};
 
-#[cfg(zero_native)]
-link_leaves!("rw_samples", "rw_v2_samples");
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_rw_samples(wire: *const u8, rows: *mut Input, key: *const Key) -> u64;
-    fn zm_rw_v2_samples(wire: *const u8, rows: *mut Input, arena: *mut u8, meta: *const u64)
-    -> u64;
+fn ready(batch: &Batch, wire: &[u8], frame: usize, prefix: &[u8; 3]) -> bool {
+    wire.len() >= frame
+        && wire.starts_with(prefix)
+        && batch.len() <= MAX_POINTS - 8
+        && super::enabled()
 }
 
-#[cfg(zero_native)]
 pub fn group(batch: &mut Batch, key: Key, wire: &mut &[u8]) -> bool {
-    const N: usize = 8;
-    const FRAME: usize = 18 * N;
-    if wire.len() < FRAME
-        || !wire.starts_with(&[18, 16, 9])
-        || batch.len() > MAX_POINTS - N
-        || !super::enabled()
-    {
+    if !ready(batch, wire, 144, &[18, 16, 9]) {
         return false;
     }
-    let rows = &mut batch.points;
-    let start = rows.len();
-    rows.reserve(N);
+    let start = batch.points.len();
+    batch.points.reserve(8);
     called!(RW_SAMPLES);
-    // SAFETY: the ABI assertions in model.rs bind the 40-byte Input and
-    // 16-byte Key layouts. The input has 144 readable bytes. The eight
-    // reserved rows cannot alias wire or key. The leaf writes every field
-    // on success. No partial output is published when any tag mismatches.
     unsafe {
-        if zm_rw_samples(wire.as_ptr(), rows.as_mut_ptr().add(start), &key) != 0 {
+        if ffi::zm_rw_samples(wire.as_ptr(), batch.points.as_mut_ptr().add(start), &key) != 0 {
             return false;
         }
-        rows.set_len(start + N);
+        batch.points.set_len(start + 8);
     }
-    *wire = &wire[FRAME..];
+    *wire = &wire[144..];
     true
 }
 
-/// Fast path for eight consecutive Remote Write v2 scalar samples carrying
-/// a 6-byte varint `start_timestamp` alongside a fixed64 value and 6-byte timestamp.
-#[cfg(zero_native)]
 pub fn group_v2_st(batch: &mut Batch, key: Key, wire: &mut &[u8]) -> bool {
-    const N: usize = 8;
-    const FRAME: usize = 25 * N;
-    const DETAIL: usize = 13 * N;
-    if wire.len() < FRAME
-        || !wire.starts_with(&[18, 23, 9])
-        || batch.len() > MAX_POINTS - N
-        || !super::enabled()
-    {
+    if !ready(batch, wire, 200, &[18, 23, 9]) {
         return false;
     }
-    let Ok(base_off) = u32::try_from(batch.arena.len()) else {
+    let Some(base) = u32::try_from(batch.arena.len())
+        .ok()
+        .filter(|b| b.checked_add(104).is_some())
+    else {
         return false;
     };
-    if base_off.checked_add(DETAIL as u32).is_none() {
-        return false;
-    }
-    // Pack Key's two 64-bit words + base_arena_offset into 24-byte meta.
-    let key_words = key.words();
-    let meta = [key_words[0], key_words[1], u64::from(base_off)];
-    let row_start = batch.points.len();
-    let arena_start = batch.arena.len();
-    batch.points.reserve(N);
-    batch.arena.reserve(DETAIL);
+    let kw = key.words();
+    let (meta, rs, ars) = (
+        [kw[0], kw[1], u64::from(base)],
+        batch.points.len(),
+        batch.arena.len(),
+    );
+    batch.points.reserve(8);
+    batch.arena.reserve(104);
     called!(RW_V2_SAMPLES);
-    // SAFETY: ABI assertions in model.rs bind 40B Input and 16B Key; wire has 200 readable bytes;
-    // reserved rows (320B) and arena (104B) are disjoint from wire and meta.
-    // On failure (nonzero return), neither Vec length is advanced so no partial writes are visible.
     unsafe {
-        if zm_rw_v2_samples(
+        if ffi::zm_rw_v2_samples(
             wire.as_ptr(),
-            batch.points.as_mut_ptr().add(row_start),
-            batch.arena.as_mut_ptr().add(arena_start),
+            batch.points.as_mut_ptr().add(rs),
+            batch.arena.as_mut_ptr().add(ars),
             meta.as_ptr(),
         ) != 0
         {
             return false;
         }
-        batch.points.set_len(row_start + N);
-        batch.arena.set_len(arena_start + DETAIL);
+        batch.points.set_len(rs + 8);
+        batch.arena.set_len(ars + 104);
     }
-    *wire = &wire[FRAME..];
+    *wire = &wire[200..];
     true
 }

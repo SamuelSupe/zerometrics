@@ -1,5 +1,6 @@
-/// The two words are the sparse bucket index and the bits of its count.
-/// Decoded nonempty histogram buckets have strictly positive counts.
+#[cfg(zero_native)]
+use super::ffi;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Bucket {
@@ -7,57 +8,35 @@ pub struct Bucket {
     pub count: f64,
 }
 
-#[cfg(zero_native)]
-link_leaves!("bucket_check", "histogram_merge", "bucket_deltas");
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_histogram_merge(a: *mut i64, bytes: usize, b: *const i64) -> u64;
-    fn zm_bucket_check(old: *const Bucket, new: *const Bucket, bytes: usize) -> u64;
-    fn zm_bucket_deltas(
-        counts: *const u64,
-        bytes: usize,
-        out: *mut i64,
-        init_last: *const u64,
-    ) -> u64;
-}
-
-/// Convert unsigned OTLP dense bucket counts into signed adjacent deltas, rejecting any
-/// count exceeding `i64::MAX`. Returns `None` on overflow.
 pub fn bucket_deltas(counts: &[u64]) -> Option<Vec<i64>> {
     if counts.is_empty() {
         return Some(Vec::new());
     }
-    let mut out: Vec<i64> = Vec::with_capacity(counts.len());
-    #[cfg(not(zero_native))]
-    let (i, last) = (0usize, 0u64);
-    #[cfg(zero_native)]
-    let (mut i, mut last) = (0usize, 0u64);
-    #[cfg(zero_native)]
-    if counts.len() >= 16 && super::enabled() {
-        while counts.len() - i >= 8 {
-            let n = (counts.len() - i).min(512) & !7;
-            called!(BUCKET_DELTAS);
-            // SAFETY: `counts[i..i+n]` has `n*8 <= 4096` readable bytes; `out` has capacity for all elements.
-            let overflow = unsafe {
-                zm_bucket_deltas(
-                    counts.as_ptr().add(i),
-                    n * 8,
-                    out.as_mut_ptr().add(i),
-                    &last,
-                )
-            };
-            if overflow != 0 {
-                return None;
+    #[allow(unused_mut)]
+    let (mut out, mut ok, mut last) = (Vec::<i64>::with_capacity(counts.len()), true, 0u64);
+    let done = native_chunks!(counts.len(), 16, 8, 512, |i, n| {
+        called!(BUCKET_DELTAS);
+        ok = unsafe {
+            ffi::zm_bucket_deltas(
+                counts.as_ptr().add(i),
+                n * 8,
+                out.as_mut_ptr().add(i),
+                &last,
+            )
+        } == 0;
+        if ok {
+            unsafe {
+                out.set_len(i + n);
             }
-            // SAFETY: leaf initialized `[i..i+n]`.
-            unsafe { out.set_len(i + n) };
             last = counts[i + n - 1];
-            i += n;
         }
+        ok
+    });
+    if !ok {
+        return None;
     }
     let mut prev = last as i64;
-    for &v in &counts[i..] {
+    for &v in &counts[done..] {
         let cur = i64::try_from(v).ok()?;
         out.push(cur - prev);
         prev = cur;
@@ -65,64 +44,46 @@ pub fn bucket_deltas(counts: &[u64]) -> Option<Vec<i64>> {
     Some(out)
 }
 
-/// Add identically laid out histogram deltas. Stop before overwriting
-/// the first overflowing bucket, as in the scalar checked-add loop.
 pub fn add_deltas(a: &mut [i64], b: &[i64]) -> bool {
     assert_eq!(a.len(), b.len());
     #[cfg(zero_native)]
     if super::enabled() && a.len() >= 4 {
-        for (x, y) in a.chunks_mut(512).zip(b.chunks(512)) {
+        return a.chunks_mut(512).zip(b.chunks(512)).all(|(x, y)| {
             called!(HISTOGRAM_MERGE);
-            // SAFETY: two disjoint slices, each spanning at most 512
-            // complete 64-bit counters. Only the first is writable.
-            if unsafe { zm_histogram_merge(x.as_mut_ptr(), x.len() * 8, y.as_ptr()) } == 0 {
-                return false;
-            }
-        }
-        return true;
+            unsafe { ffi::zm_histogram_merge(x.as_mut_ptr(), x.len() * 8, y.as_ptr()) != 0 }
+        });
     }
-    for (v, &other) in a.iter_mut().zip(b) {
-        let Some(value) = v.checked_add(other) else {
+    for (v, &o) in a.iter_mut().zip(b) {
+        let Some(val) = v.checked_add(o) else {
             return false;
         };
-        *v = value;
+        *v = val;
     }
     true
 }
 
-/// True when every index matches and the corresponding *unsigned bit
-/// pattern* did not decrease. Different sparse layouts require a merge walk.
 #[inline]
 pub fn bucket_bits_advance(old: &[Bucket], new: &[Bucket]) -> bool {
     if old.len() != new.len() {
         return false;
     }
-    #[cfg(not(zero_native))]
-    let start = 0;
-    #[cfg(zero_native)]
-    let mut start = 0;
-    #[cfg(zero_native)]
-    if old.len() >= 12 && super::enabled() {
+    #[allow(unused_mut)]
+    let mut ok = true;
+    let done = native_chunks!(old.len(), 12, 4, 256, |i, n| {
         const {
-            assert!(size_of::<Bucket>() == 16);
-            assert!(std::mem::offset_of!(Bucket, index) == 0);
-            assert!(std::mem::offset_of!(Bucket, count) == 8);
+            assert!(
+                size_of::<Bucket>() == 16
+                    && std::mem::offset_of!(Bucket, index) == 0
+                    && std::mem::offset_of!(Bucket, count) == 8
+            );
         }
-        while old.len() - start >= 4 {
-            let n = (old.len() - start).min(256) & !3;
-            called!(BUCKET_CHECK);
-            // SAFETY: both spans have n complete records. Unaligned,
-            // overlapping read-only inputs are permitted by the contract.
-            if unsafe { zm_bucket_check(old[start..].as_ptr(), new[start..].as_ptr(), n * 16) } != 0
-            {
-                return false;
-            }
-            start += n;
-        }
-    }
-    old[start..]
+        called!(BUCKET_CHECK);
+        ok = unsafe { ffi::zm_bucket_check(old[i..].as_ptr(), new[i..].as_ptr(), n * 16) } == 0;
+        ok
+    });
+    ok && old[done..]
         .iter()
-        .zip(&new[start..])
+        .zip(&new[done..])
         .all(|(a, b)| a.index == b.index && a.count.to_bits() <= b.count.to_bits())
 }
 

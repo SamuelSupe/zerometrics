@@ -2,81 +2,28 @@
 use crate::model::SampleRef;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Optional counters are compiled out of the benchmark and release binaries.
 #[cfg(feature = "profile-kernels")]
 pub mod profile {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     macro_rules! counters {
-        ($($id:ident),*) => {
-            $(pub(super) static $id: AtomicU64=AtomicU64::new(0);)*
-            pub fn calls()->impl Iterator<Item=(&'static str,u64)> {
-                [$( (stringify!($id),$id.load(Relaxed)) ),*].into_iter()
+        ($($id:ident),* $(,)?) => {
+            $(pub(super) static $id: AtomicU64 = AtomicU64::new(0);)*
+            pub fn calls() -> impl Iterator<Item = (&'static str, u64)> {
+                [$((stringify!($id), $id.load(Relaxed))),*].into_iter()
             }
         };
     }
-    counters!(
-        ASCII,
-        KEYDIFF,
-        ZIP_TIMES,
-        VOTE,
-        RW_SAMPLES,
-        ROUTE,
-        INTERVALS,
-        RENDEZVOUS,
-        REPLICA_COMPARE,
-        TIMESTAMP_DEDUP,
-        INTERVAL_COVERAGE,
-        HISTOGRAM_MERGE,
-        BLOCK_DIFF,
-        ARCHIVE_FILTER,
-        INTERSECT,
-        INVERSIONS,
-        VALUE_INVERSIONS,
-        FLOAT_FLAGS,
-        MINIMUM,
-        MAXIMUM,
-        SUM_EXACT,
-        AFFINE,
-        EXPAND,
-        FIRST_STALE,
-        VARIATION,
-        UNPACK,
-        UNPACK_VALUES,
-        PACK,
-        PACK_WIDE,
-        BUCKET_CHECK,
-        FRESH,
-        HEAD_RUN,
-        WAL_GATHER,
-        REPLICA_GATHER,
-        INDEXED_EXPAND,
-        QUERY_GATHER,
-        INTEGER_CHECK,
-        COLUMN_GATHER,
-        ACCUMULATE,
-        EVENTS,
-        PACKED_FLAGS,
-        PACKED_REDUCE,
-        PACKED_BINS,
-        KAHAN_SUM,
-        LINEAR_REGRESSION,
-        HIST_DECREASED,
-        RW_V2_SAMPLES,
-        BUCKET_DELTAS,
-        XOR_DELTA_DECODE,
-        TS_DELTA_ENCODE,
-        TS_DELTA_DECODE,
-        SAMPLE_TS_DELTA,
-        JSON_SAFE,
-        WELFORD_VAR4,
-        POINT24_EXTREMA,
-        POINT24_CLAMP,
-        POINT24_DIV_SCALAR,
-        HIST_SCALE,
-        ASCII_SCAN,
-        POSTINGS_DIFF,
-        POSTINGS_UNION
-    );
+    counters! {
+        ASCII, KEYDIFF, ZIP_TIMES, VOTE, RW_SAMPLES, ROUTE, INTERVALS, RENDEZVOUS, REPLICA_COMPARE,
+        TIMESTAMP_DEDUP, INTERVAL_COVERAGE, HISTOGRAM_MERGE, BLOCK_DIFF, ARCHIVE_FILTER, INTERSECT,
+        INVERSIONS, VALUE_INVERSIONS, FLOAT_FLAGS, MINIMUM, MAXIMUM, SUM_EXACT, AFFINE, EXPAND,
+        FIRST_STALE, VARIATION, UNPACK, UNPACK_VALUES, PACK, PACK_WIDE, BUCKET_CHECK, FRESH,
+        HEAD_RUN, WAL_GATHER, REPLICA_GATHER, INDEXED_EXPAND, QUERY_GATHER, INTEGER_CHECK,
+        COLUMN_GATHER, ACCUMULATE, EVENTS, PACKED_FLAGS, PACKED_REDUCE, PACKED_BINS, KAHAN_SUM,
+        LINEAR_REGRESSION, HIST_DECREASED, RW_V2_SAMPLES, BUCKET_DELTAS, XOR_DELTA_DECODE,
+        TS_DELTA_ENCODE, TS_DELTA_DECODE, SAMPLE_TS_DELTA, JSON_SAFE, WELFORD_VAR4, POINT24_EXTREMA,
+        POINT24_CLAMP, POINT24_DIV_SCALAR, HIST_SCALE, ASCII_SCAN, POSTINGS_DIFF, POSTINGS_UNION
+    }
 }
 
 #[cfg(zero_native)]
@@ -87,28 +34,46 @@ macro_rules! called {
     };
 }
 
-// Link the exact verifier output. No assembler instructions are embedded here.
+macro_rules! native_chunks {
+    ($len:expr, $min:expr, $step:expr, $max:expr, |$i:ident, $n:ident| $body:expr) => {{
+        #[cfg(zero_native)]
+        {
+            $crate::kernel::chunks($len, $min, $step, $max, |$i, $n| $body)
+        }
+        #[cfg(not(zero_native))]
+        {
+            0usize
+        }
+    }};
+}
+
+#[cfg(zero_native)]
+macro_rules! c_abi {
+    ($($(#[$a:meta])* struct $n:ident { $($f:ident: $t:ty),* $(,)? })*) => {
+        $($(#[$a])* #[repr(C)] struct $n { $($f: $t),* })*
+    };
+}
+
 #[cfg(zero_native)]
 macro_rules! link_leaves {
     ($($name:literal),+ $(,)?) => {
         core::arch::global_asm!(concat!(
             ".pushsection .text.zm_leaf, \"ax\"\n",
-            $(
-                ".balign 32\n.globl zm_", $name, "\n.hidden zm_", $name, "\nzm_", $name, ":\n",
-                ".incbin \"", env!("OUT_DIR"), "/", $name, ".bin\"\n",
-            )+
+            $(".balign 32\n.globl zm_", $name, "\n.hidden zm_", $name, "\nzm_", $name, ":\n.incbin \"", env!("OUT_DIR"), "/", $name, ".bin\"\n",)+
             ".popsection\n"
         ));
     };
 }
 
 mod buckets;
-pub use buckets::{add_deltas, bucket_deltas};
+pub use buckets::{Bucket, add_deltas, bucket_bits_advance, bucket_deltas};
 pub mod codec;
 pub mod distributed;
 mod extrema;
+pub use extrema::{FloatFlags, extreme, float_flags, sum_exact};
 pub mod indexed;
 mod pack;
+pub use pack::pack;
 pub mod packed;
 #[cfg(test)]
 mod parity_tests;
@@ -122,52 +87,121 @@ pub mod replicas;
 pub mod route;
 pub mod steps;
 mod unpack;
-pub mod write;
-pub use buckets::{Bucket, bucket_bits_advance};
-pub use extrema::{FloatFlags, extreme, float_flags, sum_exact};
-pub use pack::pack;
 pub use unpack::Packed;
+pub mod write;
 
 pub const STALE_BITS: u64 = 0x7ff0_0000_0000_0002;
 static ENABLED: AtomicBool = AtomicBool::new(cfg!(zero_native));
 
 #[cfg(zero_native)]
-link_leaves!(
-    "first_stale",
-    "variation",
-    "affine",
-    "expand",
-    "keydiff",
-    "ascii",
-    "ascii_scan",
-    "json_safe",
-    "inversions",
-    "value_inversions",
-);
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_keydiff(a: *const u8, b: *const u8, bytes: usize) -> u64;
-    fn zm_ascii(a: *const u8, bytes: usize) -> u64;
-    fn zm_ascii_scan(bytes: *const u8, len: usize) -> u64;
-    fn zm_json_safe(bytes: *const u8, len: usize) -> u64;
-    fn zm_inversions(a: *const [u64; 2], bytes: usize) -> u64;
-    fn zm_value_inversions(a: *const [u64; 2], bytes: usize) -> u64;
-    fn zm_first_stale(words: *const u64, bytes: usize) -> usize;
-    fn zm_variation(words: *const u64, bytes: usize) -> u64;
-    fn zm_affine(rows: *const u8, bytes: usize) -> u64;
-    fn zm_expand(pairs: *mut [u64; 2], bytes: usize);
+pub(super) mod ffi {
+    use super::{Bucket as Bkt, promql::Point24 as P24, steps::Slot};
+    use crate::{
+        layout::{Last, Row},
+        model::{Input as In, Key},
+    };
+    type P = [u64; 2];
+    type Cu = *const u8;
+    type Mu = *mut u8;
+    type C64 = *const u64;
+    type M64 = *mut u64;
+    type C32 = *const u32;
+    type M32 = *mut u32;
+    type Cf = *const f64;
+    type Mf = *mut f64;
+    type Cp = *const P24;
+    type Ci = *const i64;
+    link_leaves! {
+        "first_stale", "variation", "affine", "expand", "keydiff", "ascii", "ascii_scan", "json_safe",
+        "inversions", "value_inversions", "bucket_check", "histogram_merge", "bucket_deltas",
+        "xor_delta_decode", "ts_delta_encode", "ts_delta_decode", "sample_ts_delta",
+        "rendezvous", "timestamp_dedup", "replica_compare", "interval_coverage", "block_diff",
+        "minimum", "maximum", "sum_exact", "float_flags", "indexed_expand", "pack", "pack_wide",
+        "packed_flags", "packed_reduce", "packed_bins", "intersect", "archive_filter", "postings_diff",
+        "postings_union", "kahan_sum", "linear_regression", "hist_decreased", "welford_var4",
+        "point24_extrema", "point24_clamp", "point24_div_scalar", "hist_scale", "query_gather",
+        "integer_check", "rw_samples", "rw_v2_samples", "zip_times", "vote", "intervals", "route",
+        "accumulate", "events", "unpack", "unpack_values", "head_run", "replica_gather", "fresh",
+        "wal_gather", "column_gather"
+    }
+    macro_rules! ext {
+        ($($(#[$a:meta])* fn $n:ident($($p:ident: $t:ty),*) $(-> $r:ty)?;)+) => {
+            unsafe extern "C" { $($(#[$a])* pub(super) fn $n($($p: $t),*) $(-> $r)?;)+ }
+        };
+    }
+    ext! {
+        fn zm_keydiff(a: Cu, b: Cu, n: usize) -> u64;
+        fn zm_ascii(a: Cu, n: usize) -> u64;
+        fn zm_ascii_scan(a: Cu, n: usize) -> u64;
+        fn zm_json_safe(a: Cu, n: usize) -> u64;
+        fn zm_inversions(a: *const P, n: usize) -> u64;
+        fn zm_value_inversions(a: *const P, n: usize) -> u64;
+        fn zm_first_stale(w: C64, n: usize) -> usize;
+        fn zm_variation(w: C64, n: usize) -> u64;
+        fn zm_affine(r: Cu, n: usize) -> u64;
+        fn zm_expand(p: *mut P, n: usize);
+        fn zm_histogram_merge(a: *mut i64, n: usize, b: Ci) -> u64;
+        fn zm_bucket_check(o: *const Bkt, nw: *const Bkt, n: usize) -> u64;
+        fn zm_bucket_deltas(c: C64, n: usize, o: *mut i64, l: C64) -> u64;
+        fn zm_xor_delta_decode(s: Cu, sf: usize, i: C64, o: usize, d: M64) -> i64;
+        fn zm_ts_delta_encode(t: Ci, n: usize, d: Mu) -> usize;
+        fn zm_ts_delta_decode(s: Cu, sf: usize, i: Ci, o: usize, d: *mut i64) -> i64;
+        fn zm_sample_ts_delta(s: Cu, n: usize, d: Mu) -> usize;
+        fn zm_rendezvous(l: *mut P, n: usize);
+        fn zm_timestamp_dedup(r: Cu, n: usize, s: *mut P);
+        fn zm_replica_compare(a: Cu, n: usize, b: Cu) -> u64;
+        fn zm_interval_coverage(c: *const usize, n: usize, m: *const usize) -> u64;
+        fn zm_block_diff(a: Cu, n: usize, b: Cu) -> u64;
+        fn zm_minimum(b: C64, n: usize) -> u64;
+        fn zm_maximum(b: C64, n: usize) -> u64;
+        fn zm_sum_exact(b: C64, n: usize) -> u64;
+        fn zm_float_flags(b: C64, n: usize) -> u64;
+        fn zm_indexed_expand(d: *mut In, n: usize, s: Cu, st: usize, p: Cu) -> usize;
+        fn zm_pack(d: Mu, n: usize, s: C64, st: usize, p: Cu) -> usize;
+        fn zm_pack_wide(d: Mu, n: usize, s: C64, st: usize, p: Cu) -> usize;
+        fn zm_packed_flags(s: Cu, n: usize, st: Mu, stride: usize);
+        fn zm_packed_reduce(s: Cu, n: usize, st: Mu, stride: usize);
+        #[cfg(target_arch = "aarch64")] fn zm_packed_bins(s: Cu, n: usize, d: Mu, a: Cu, g: usize, st: usize, l: usize) -> usize;
+        #[cfg(not(target_arch = "aarch64"))] fn zm_packed_bins(s: Cu, n: usize, d: Mu, a: Cu, g: usize, st: usize) -> usize;
+        fn zm_archive_filter(a: C32, n: usize, b: C32) -> u64;
+        fn zm_intersect(a: C32, n: usize, b: C32, o: M32) -> usize;
+        fn zm_postings_diff(a: C32, n: usize, b: C32, o: M32, c: M32) -> usize;
+        fn zm_postings_union(a: C32, n: usize, b: C32, o: M32, s: M32) -> usize;
+        fn zm_kahan_sum(a: Cp, b: Cp, c: Cp, d: Cp, l: usize, s: Mf);
+        fn zm_linear_regression(p: Cp, l: usize, t: Ci, s: Mf);
+        fn zm_hist_decreased(p: Cf, c: Cf, n: usize) -> u64;
+        fn zm_welford_var4(a: Cp, b: Cp, c: Cp, d: Cp, l: usize, s: Mf);
+        fn zm_point24_extrema(p: Cp, l: usize, s: M64) -> u64;
+        fn zm_point24_clamp(p: *mut P24, l: usize, b: Cf);
+        fn zm_point24_div_scalar(p: *mut P24, l: usize, s: Cf, r: u64);
+        fn zm_hist_scale(b: Mf, n: usize, f: Cf, d: u64) -> u64;
+        fn zm_query_gather(v: M64, n: usize, p: *const P, a: *const P) -> u64;
+        fn zm_integer_check(v: C64, n: usize, l: C64) -> u64;
+        fn zm_rw_samples(w: Cu, r: *mut In, k: *const Key) -> u64;
+        fn zm_rw_v2_samples(w: Cu, r: *mut In, a: Mu, m: C64) -> u64;
+        fn zm_intervals(i: *const P, n: usize, s: *mut P);
+        fn zm_zip_times(a: *const P, n: usize, b: *const P, d: *mut P) -> u64;
+        fn zm_vote(a: *const P, n: usize, b: *const P, c: *const P, d: *mut P) -> u64;
+        fn zm_route(l: M64, o: usize, k: Cu, c: C64);
+        fn zm_accumulate(s: *mut Slot, n: usize, r: Cf);
+        fn zm_events(w: C64, n: usize, m: M64, c: u64);
+        fn zm_unpack_values(d: M64, n: usize, s: Cu, st: usize, p: Cu) -> usize;
+        fn zm_unpack(d: *mut P, n: usize, s: Cu, st: usize, p: Cu) -> usize;
+        fn zm_fresh(l: *const Last, n: usize, t: Ci) -> u64;
+        fn zm_wal_gather(d: M64, n: usize, s: *const In, st: *mut P) -> u64;
+        fn zm_replica_gather(d: M64, n: usize, s: *const In, p: *const P, l: *const Last) -> u64;
+        fn zm_head_run(d: *mut Row, n: usize, l: M32, s: C64, a: Cu, lt: *mut Last);
+        fn zm_column_gather(d: M64, n: usize, s: Cu, st: *mut P) -> u64;
+    }
 }
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on && cfg!(zero_native), Ordering::Relaxed);
 }
-
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// NEON TBL is available on AArch64. PSHUFB requires SSSE3 on x86-64.
 #[cfg(zero_native)]
 #[inline]
 fn byte_shuffle_enabled() -> bool {
@@ -178,110 +212,96 @@ fn byte_shuffle_enabled() -> bool {
     enabled()
 }
 
-/// Check signed timestamp order before merging late samples into a plain series.
+#[cfg(zero_native)]
+#[inline]
+pub(super) fn chunks(
+    len: usize,
+    min: usize,
+    step: usize,
+    max: usize,
+    mut f: impl FnMut(usize, usize) -> bool,
+) -> usize {
+    if len < min || !enabled() {
+        return 0;
+    }
+    let mut i = 0;
+    while len - i >= step {
+        let n = (len - i).min(max) & !(step - 1);
+        if !f(i, n) {
+            break;
+        }
+        i += n;
+    }
+    i
+}
+
 #[inline]
 pub fn ordered(pairs: &[[u64; 2]]) -> bool {
     sorted_pairs::<false>(pairs)
 }
-
-/// Unsigned order of the raw bit patterns, only numeric order for nonnegative
-/// finite values. The counter reducer checks that condition separately.
 #[inline]
 pub fn value_bits_ordered(pairs: &[[u64; 2]]) -> bool {
     sorted_pairs::<true>(pairs)
 }
-
 #[inline]
 fn sorted_pairs<const VALUES: bool>(pairs: &[[u64; 2]]) -> bool {
     let key = |p: &[u64; 2]| if VALUES { p[1] } else { p[0] ^ (1u64 << 63) };
-    #[cfg(zero_native)]
-    if pairs.len() >= 16 && enabled() {
-        let mut pairs = pairs;
-        while pairs.len() >= 4 {
-            let n = pairs.len().min(256) & !3;
-            #[cfg(feature = "profile-kernels")]
-            if VALUES {
-                called!(VALUE_INVERSIONS);
-            } else {
-                called!(INVERSIONS);
-            }
-            // SAFETY: the leaf reads only complete groups of four 16-byte
-            // pairs. It neither reads the next group nor writes to the input.
-            let bad = unsafe {
-                if VALUES {
-                    zm_value_inversions(pairs.as_ptr(), n * 16)
-                } else {
-                    zm_inversions(pairs.as_ptr(), n * 16)
-                }
-            };
-            if bad != 0 {
-                return false;
-            }
-            if n == pairs.len() {
-                return true;
-            }
-            if key(&pairs[n - 1]) > key(&pairs[n]) {
-                return false;
-            }
-            pairs = &pairs[n..];
-        }
-        return pairs.is_sorted_by_key(key);
-    }
-    pairs.is_sorted_by_key(key)
+    #[allow(unused_mut)]
+    let mut ok = true;
+    let done = native_chunks!(pairs.len(), 16, 4, 256, |i, n| {
+        let p = unsafe { pairs.as_ptr().add(i) };
+        let bad = if VALUES {
+            called!(VALUE_INVERSIONS);
+            unsafe { ffi::zm_value_inversions(p, n * 16) }
+        } else {
+            called!(INVERSIONS);
+            unsafe { ffi::zm_inversions(p, n * 16) }
+        };
+        ok = bad == 0 && (i + n == pairs.len() || key(&pairs[i + n - 1]) <= key(&pairs[i + n]));
+        ok
+    });
+    ok && pairs[done..].is_sorted_by_key(key)
 }
-
-/// A high bit in a length or a UTF-8 code unit selects full label validation.
 #[inline]
 pub fn ascii(bytes: &[u8]) -> bool {
     #[cfg(zero_native)]
     if bytes.len() >= 100 && enabled() {
-        if bytes.len() >= 193 {
-            if cfg!(target_arch = "x86_64") || (bytes.len() & 63) != 0 {
-                let mut rest = bytes;
-                while rest.len() >= 64 {
-                    let n = rest.len().min(4096);
-                    called!(ASCII_SCAN);
-                    // SAFETY: contract bounds `64 <= n <= 4096`, pure read-only over `rest[..n]`.
-                    if unsafe { zm_ascii_scan(rest.as_ptr(), n) } != 0 {
-                        return false;
-                    }
-                    rest = &rest[n..];
+        if bytes.len() >= 193 && (cfg!(target_arch = "x86_64") || (bytes.len() & 63) != 0) {
+            let mut rest = bytes;
+            while rest.len() >= 64 {
+                let n = rest.len().min(4096);
+                called!(ASCII_SCAN);
+                if unsafe { ffi::zm_ascii_scan(rest.as_ptr(), n) } != 0 {
+                    return false;
                 }
-                return rest.is_ascii();
+                rest = &rest[n..];
             }
-        } else if matches!(bytes.len(), 100..=127 | 152..=191) {
+            return rest.is_ascii();
+        }
+        if matches!(bytes.len(), 100..=127 | 152..=191) {
             called!(ASCII);
-            // SAFETY: read-only over the exact, possibly unaligned byte range
-            // allowed by the leaf contract. Only its high result bit is used.
-            return unsafe { zm_ascii(bytes.as_ptr(), bytes.len()) < 128 };
+            return unsafe { ffi::zm_ascii(bytes.as_ptr(), bytes.len()) < 128 };
         }
     }
     bytes.is_ascii()
 }
-
-/// True iff every byte can be written directly inside a JSON string literal
-/// without escaping (`b >= 0x20 && b != b'"' && b != b'\\'`).
 #[inline]
 pub fn is_json_safe(bytes: &[u8]) -> bool {
+    #[allow(unused_mut)]
+    let mut rest = bytes;
     #[cfg(zero_native)]
-    if bytes.len() >= 16 && enabled() {
-        let mut rest = bytes;
+    if rest.len() >= 16 && enabled() {
         while rest.len() >= 16 {
             let n = rest.len().min(4096);
             called!(JSON_SAFE);
-            // SAFETY: contract bounds `16 <= n <= 4096`, pure read-only over `rest[..n]`.
-            if unsafe { zm_json_safe(rest.as_ptr(), n) } != 0 {
+            if unsafe { ffi::zm_json_safe(rest.as_ptr(), n) } != 0 {
                 return false;
             }
             rest = &rest[n..];
         }
-        return !rest.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
     }
-    !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    !rest.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
 }
-
-/// The hash table narrows candidates. Only a full byte comparison can
-/// establish series identity, including for an actual fingerprint collision.
 #[inline]
 pub fn key_equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -290,15 +310,10 @@ pub fn key_equal(a: &[u8], b: &[u8]) -> bool {
     #[cfg(zero_native)]
     if (64..=4096).contains(&a.len()) && enabled() {
         called!(KEYDIFF);
-        // SAFETY: the slices have equal, contract-bounded lengths. Full
-        // 64-byte regions plus the final 64 cover unaligned, aliased keys.
-        return unsafe { zm_keydiff(a.as_ptr(), b.as_ptr(), a.len()) == 0 };
+        return unsafe { ffi::zm_keydiff(a.as_ptr(), b.as_ptr(), a.len()) == 0 };
     }
     a == b
 }
-
-/// Both the timestamp and the raw 64-bit value form arithmetic progressions,
-/// modulo 2^64. The encoder separately checks timestamp ordering and side data.
 #[inline]
 pub fn affine(rows: &[SampleRef<'_>]) -> bool {
     if rows.len() < 3 {
@@ -307,100 +322,75 @@ pub fn affine(rows: &[SampleRef<'_>]) -> bool {
     #[cfg(zero_native)]
     if rows.len() >= 24 && enabled() {
         const {
-            assert!(size_of::<SampleRef>() == 32);
-            assert!(std::mem::offset_of!(SampleRef, ts) == 0);
-            assert!(std::mem::offset_of!(SampleRef, bits) == 8);
+            assert!(
+                size_of::<SampleRef>() == 32
+                    && std::mem::offset_of!(SampleRef, ts) == 0
+                    && std::mem::offset_of!(SampleRef, bits) == 8
+            );
         }
         let mut tail = rows;
         loop {
             let part = &tail[..tail.len().min(128)];
             called!(AFFINE);
-            // SAFETY: only bytes 0..16 of each 32-byte record are read. The
-            // detail slice and all bytes outside the 4096-byte span are ignored.
-            if unsafe { zm_affine(part.as_ptr().cast(), std::mem::size_of_val(part)) } != 0 {
+            if unsafe { ffi::zm_affine(part.as_ptr().cast(), std::mem::size_of_val(part)) } != 0 {
                 return false;
             }
             if tail.len() <= 128 {
                 return true;
             }
-            // The last two records fix the slope of the next chunk.
             tail = &tail[126..];
         }
     }
-    let dt = rows[1].ts.wrapping_sub(rows[0].ts);
-    let db = rows[1].bits.wrapping_sub(rows[0].bits);
+    let (dt, db) = (
+        rows[1].ts.wrapping_sub(rows[0].ts),
+        rows[1].bits.wrapping_sub(rows[0].bits),
+    );
     rows[1..]
         .windows(2)
         .all(|w| w[1].ts.wrapping_sub(w[0].ts) == dt && w[1].bits.wrapping_sub(w[0].bits) == db)
 }
-
-/// Append exact timestamp/value pairs directly into the query buffer.
 #[inline]
 pub fn expand(out: &mut Vec<[u64; 2]>, first: [u64; 2], delta: [u64; 2], count: usize) {
     out.reserve(count);
-    #[cfg(zero_native)]
-    if count >= 10 && enabled() {
-        let mut done = 0;
-        while done < count {
-            let n = (count - done).min(256);
-            let offset = done as u64;
-            let start = [
-                first[0].wrapping_add(delta[0].wrapping_mul(offset)),
-                first[1].wrapping_add(delta[1].wrapping_mul(offset)),
-            ];
-            let len = out.len();
-            let buf = &mut out.spare_capacity_mut()[..n];
-            buf[0].write(start);
-            if n > 1 {
-                buf[1].write(delta);
-                called!(EXPAND);
-                // SAFETY: the leaf reads only the initialized first two pairs
-                // and writes exactly n pairs, inside the reserved allocation.
-                unsafe {
-                    zm_expand(buf.as_mut_ptr().cast(), n * 16);
-                }
-            }
-            // SAFETY: a lone tail was initialized by write(), longer slices by the leaf.
-            unsafe {
-                out.set_len(len + n);
-            }
-            done += n;
-        }
-        return;
-    }
-    out.extend((0..count as u64).map(|i| {
+    let step = |i: u64| {
         [
             first[0].wrapping_add(i.wrapping_mul(delta[0])),
             first[1].wrapping_add(i.wrapping_mul(delta[1])),
         ]
-    }));
+    };
+    let done = native_chunks!(count, 10, 1, 256, |done, n| {
+        let (len, buf) = (out.len(), &mut out.spare_capacity_mut()[..n]);
+        buf[0].write(step(done as u64));
+        if n > 1 {
+            buf[1].write(delta);
+            called!(EXPAND);
+            unsafe { ffi::zm_expand(buf.as_mut_ptr().cast(), n * 16) };
+        }
+        unsafe { out.set_len(len + n) };
+        true
+    });
+    out.extend((done as u64..count as u64).map(step));
 }
-
 #[inline]
 pub fn first_stale(values: &[u64]) -> Option<usize> {
     #[cfg(zero_native)]
     if values.len() >= 12 && enabled() {
-        for (i, chunk) in values.chunks(512).enumerate() {
-            let n = std::mem::size_of_val(chunk);
+        for (i, ch) in values.chunks(512).enumerate() {
+            let n = std::mem::size_of_val(ch);
             called!(FIRST_STALE);
-            // SAFETY: each slice is aligned, read-only, and within the verified 4096-byte domain.
-            let offset = unsafe { zm_first_stale(chunk.as_ptr(), n) };
-            if offset < n {
-                return Some(i * 512 + offset / 8);
+            let off = unsafe { ffi::zm_first_stale(ch.as_ptr(), n) };
+            if off < n {
+                return Some(i * 512 + off / 8);
             }
         }
         return None;
     }
     first_stale_rust(values)
 }
-
 #[inline]
 pub fn first_stale_rust(values: &[u64]) -> Option<usize> {
     values.iter().position(|v| *v == STALE_BITS)
 }
-
-/// All bit positions that vary anywhere in this column. A zero result
-/// permits an exact constant encoding, including signed zero and NaN payloads.
 #[inline]
 pub fn variation(values: &[u64]) -> u64 {
     let Some(&base) = values.first() else {
@@ -408,15 +398,11 @@ pub fn variation(values: &[u64]) -> u64 {
     };
     #[cfg(zero_native)]
     if values.len() >= 2048 && enabled() {
-        let mut mask = 0;
-        for chunk in values.chunks(512) {
+        return values.chunks(512).fold(0, |m, ch| {
             called!(VARIATION);
-            // SAFETY: the verified leaf only reads whole words below the
-            // 4096-byte bound. Also compare the base across chunk boundaries.
-            mask |= unsafe { zm_variation(chunk.as_ptr(), std::mem::size_of_val(chunk)) };
-            mask |= base ^ chunk[0];
-        }
-        return mask;
+            m | (base ^ ch[0])
+                | unsafe { ffi::zm_variation(ch.as_ptr(), std::mem::size_of_val(ch)) }
+        });
     }
     values.iter().fold(0, |m, v| m | (base ^ *v))
 }

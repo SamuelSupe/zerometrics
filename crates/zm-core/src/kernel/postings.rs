@@ -1,61 +1,30 @@
-//! Set operations over strictly increasing series IDs, without decoding Roaring containers.
+//! Set operations over strictly increasing series IDs.
 #[cfg(zero_native)]
-link_leaves!(
-    "intersect",
-    "archive_filter",
-    "postings_diff",
-    "postings_union"
-);
+use super::ffi;
 
 #[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_archive_filter(a: *const u32, bytes: usize, b: *const u32) -> u64;
-    fn zm_intersect(a: *const u32, bytes: usize, b: *const u32, out: *mut u32) -> usize;
-    fn zm_postings_diff(
-        a: *const u32,
-        bytes: usize,
-        b: *const u32,
-        out: *mut u32,
-        cursors: *mut u32,
-    ) -> usize;
-    fn zm_postings_union(
-        a: *const u32,
-        bytes: usize,
-        b: *const u32,
-        out: *mut u32,
-        state: *mut u32,
-    ) -> usize;
+fn advance_pair(a: &mut &[u32], b: &mut &[u32], n: usize) {
+    let end = (*a)[n - 1].min((*b)[n - 1]);
+    *a = &a[a[..n].partition_point(|&v| v <= end)..];
+    *b = &b[b[..n].partition_point(|&v| v <= end)..];
 }
 
 pub fn intersect(mut a: &[u32], mut b: &[u32], out: &mut [u32]) -> usize {
-    let mut written = 0;
+    let mut w = 0;
     #[cfg(zero_native)]
     if super::enabled() {
         while a.len().min(b.len()) >= 16 {
             let n = a.len().min(b.len()).min(128);
-            let dst = &mut out[written..written + n];
             called!(INTERSECT);
-            // SAFETY: both inputs and the disjoint output span n complete
-            // u32 words. The leaf emits each shared ID at most once.
-            written += unsafe { zm_intersect(a.as_ptr(), n * 4, b.as_ptr(), dst.as_mut_ptr()) };
-            // A longer list can still match IDs beyond the smaller last
-            // element. Keep that suffix for the next comparison.
-            let end = a[n - 1].min(b[n - 1]);
-            let used = |v: &[u32]| {
-                if v[n - 1] == end {
-                    n
-                } else {
-                    v[..n].partition_point(|&id| id <= end)
-                }
+            w += unsafe {
+                ffi::zm_intersect(a.as_ptr(), n * 4, b.as_ptr(), out[w..w + n].as_mut_ptr())
             };
-            a = &a[used(a)..];
-            b = &b[used(b)..];
+            advance_pair(&mut a, &mut b, n);
         }
     }
     while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
         if x == y {
-            out[written] = x;
-            written += 1;
+            (out[w], w) = (x, w + 1);
         }
         if x <= y {
             a = &a[1..];
@@ -64,53 +33,35 @@ pub fn intersect(mut a: &[u32], mut b: &[u32], out: &mut [u32]) -> usize {
             b = &b[1..];
         }
     }
-    written
+    w
 }
 
-/// Compute the sorted set difference `a \ b` of two strictly increasing `u32`
-/// posting slices into `out` (which must have capacity `>= a.len()`).
-/// Returns the number of written elements.
 pub fn diff(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
     assert!(out.len() >= a.len(), "postings::diff output too small");
     #[cfg(zero_native)]
     if a.len().min(b.len()) >= 16 && super::enabled() {
-        let (mut a, mut b) = (a, b);
-        let mut written = 0usize;
-        let mut cursors = [0u32; 2];
+        let (mut a, mut b, mut w, mut cur) = (a, b, 0, [0u32; 2]);
         while a.len().min(b.len()) >= 16 {
             let n = a.len().min(b.len()).min(1024) & !3;
-            let dst = &mut out[written..written + n];
             called!(POSTINGS_DIFF);
-            // SAFETY: `a[..n]`, `b[..n]`, and `dst[..n]` each span `n * 4 <= 4096`
-            // bytes and `dst` is disjoint from `a`, `b`, and `cursors` (8 bytes).
-            let w = unsafe {
-                zm_postings_diff(
+            w += unsafe {
+                ffi::zm_postings_diff(
                     a.as_ptr(),
                     n * 4,
                     b.as_ptr(),
-                    dst.as_mut_ptr(),
-                    cursors.as_mut_ptr(),
+                    out[w..w + n].as_mut_ptr(),
+                    cur.as_mut_ptr(),
                 )
             };
-            debug_assert!(w <= n);
-            written += w;
-            let ai = cursors[0] as usize;
-            let bi = cursors[1] as usize;
-            debug_assert!(ai <= n && bi <= n);
-            if ai == 0 && bi == 0 {
-                // Rare wide-gap block: `a[0..4]` spans all of `b[0..n]`.
-                // Finish those 4 elements against their overlapping prefix of `b`.
-                let end_a = a[3];
-                let b_end = b.partition_point(|&v| v <= end_a);
-                written += diff_scalar(&a[..4], &b[..b_end], &mut out[written..]);
-                a = &a[4..];
-                b = &b[b_end..];
+            if cur == [0, 0] {
+                let be = b.partition_point(|&v| v <= a[3]);
+                w += diff_scalar(&a[..4], &b[..be], &mut out[w..]);
+                (a, b) = (&a[4..], &b[be..]);
             } else {
-                a = &a[ai..];
-                b = &b[bi..];
+                (a, b) = (&a[cur[0] as usize..], &b[cur[1] as usize..]);
             }
         }
-        return written + diff_scalar(a, b, &mut out[written..]);
+        return w + diff_scalar(a, b, &mut out[w..]);
     }
     diff_scalar(a, b, out)
 }
@@ -119,101 +70,63 @@ pub fn diff(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
 fn diff_scalar(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
     let (mut i, mut j, mut k) = (0, 0, 0);
     while i < a.len() && j < b.len() {
-        let x = a[i];
-        let y = b[j];
-        if x < y {
-            out[k] = x;
-            k += 1;
-            i += 1;
-        } else if x > y {
+        if a[i] < b[j] {
+            (out[k], k, i) = (a[i], k + 1, i + 1);
+        } else if a[i] > b[j] {
             j += 1;
         } else {
-            i += 1;
-            j += 1;
+            (i, j) = (i + 1, j + 1);
         }
     }
-    if i < a.len() {
-        let rem = &a[i..];
-        out[k..k + rem.len()].copy_from_slice(rem);
-        k += rem.len();
-    }
-    k
+    let rem = &a[i..];
+    out[k..k + rem.len()].copy_from_slice(rem);
+    k + rem.len()
 }
 
-/// Compute the sorted deduplicated union `a ∪ b` of two strictly increasing
-/// `u32` posting slices into `out` (which must have capacity `>= a.len() + b.len()`).
-/// Returns the number of written elements.
 pub fn union(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
-    let need = a
-        .len()
-        .checked_add(b.len())
-        .expect("postings::union length overflow");
-    assert!(out.len() >= need, "postings::union output too small");
+    assert!(
+        out.len() >= a.len().checked_add(b.len()).expect("union overflow"),
+        "union output too small"
+    );
     #[cfg(zero_native)]
     if a.len().min(b.len()) >= 32 && super::enabled() {
-        let mut a = a;
-        let mut b = b;
-        // Emit the smallest element first so `prev` is strictly less than every
-        // remaining element (avoiding any sentinel collision with 0 or u32::MAX).
-        let x0 = a[0];
-        let y0 = b[0];
-        let first = x0.min(y0);
+        let first = a[0].min(b[0]);
         out[0] = first;
-        let mut written = 1usize;
-        a = &a[usize::from(x0 <= y0)..];
-        b = &b[usize::from(y0 <= x0)..];
-        // Seed the 4-element sorted carry vector from `a[..4]`.
-        let mut state = [a[0], a[1], a[2], a[3], first, 0, 0, 0];
+        let (mut a, mut b, mut w) = (
+            &a[usize::from(a[0] <= b[0])..],
+            &b[usize::from(b[0] <= a[0])..],
+            1,
+        );
+        let mut st = [a[0], a[1], a[2], a[3], first, 0, 0, 0];
         a = &a[4..];
         while a.len() >= 4 && b.len() >= 4 {
             let n = a.len().min(b.len()).min(1024) & !3;
-            let dst = &mut out[written..written + n];
             called!(POSTINGS_UNION);
-            // SAFETY: `a[..n]`, `b[..n]`, and `dst[..n]` each span `n * 4 <= 4096`
-            // bytes, `state` is 32 bytes, and `dst`/`state` are disjoint from all
-            // other pointers.
-            let w = unsafe {
-                zm_postings_union(
+            w += unsafe {
+                ffi::zm_postings_union(
                     a.as_ptr(),
                     n * 4,
                     b.as_ptr(),
-                    dst.as_mut_ptr(),
-                    state.as_mut_ptr(),
+                    out[w..w + n].as_mut_ptr(),
+                    st.as_mut_ptr(),
                 )
             };
-            debug_assert!(w <= n);
-            written += w;
-            let ai = state[5] as usize;
-            let bi = state[6] as usize;
-            debug_assert!(ai <= n && bi <= n && (ai > 0 || bi > 0));
-            a = &a[ai..];
-            b = &b[bi..];
+            (a, b) = (&a[st[5] as usize..], &b[st[6] as usize..]);
         }
-        // Drain the 4-element carry (deduplicating any internal duplicates or `<= prev`)
-        // together with the <= 3 element exhausted tail and the remaining slice.
-        let prev = state[4];
-        let mut carry_dedup = [0u32; 4];
-        let mut cn = 0usize;
-        let mut last = prev;
-        for &v in &state[..4] {
+        let (prev, mut carry, mut cn, mut last) = (st[4], [0u32; 4], 0, st[4]);
+        for &v in &st[..4] {
             if v > last {
-                carry_dedup[cn] = v;
-                cn += 1;
-                last = v;
+                (carry[cn], cn, last) = (v, cn + 1, v);
             }
         }
         let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-        let mut si = 0usize;
-        while si < short.len() && short[si] <= prev {
-            si += 1;
-        }
-        let mut small_buf = [0u32; 7];
-        let sn = union_scalar(&carry_dedup[..cn], &short[si..], &mut small_buf);
-        let mut li = 0usize;
-        while li < long.len() && long[li] <= prev {
-            li += 1;
-        }
-        return written + union_scalar(&small_buf[..sn], &long[li..], &mut out[written..]);
+        let (si, li) = (
+            short.partition_point(|&v| v <= prev),
+            long.partition_point(|&v| v <= prev),
+        );
+        let mut small = [0u32; 7];
+        let sn = union_scalar(&carry[..cn], &short[si..], &mut small);
+        return w + union_scalar(&small[..sn], &long[li..], &mut out[w..]);
     }
     union_scalar(a, b, out)
 }
@@ -222,51 +135,28 @@ pub fn union(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
 fn union_scalar(a: &[u32], b: &[u32], out: &mut [u32]) -> usize {
     let (mut i, mut j, mut k) = (0, 0, 0);
     while i < a.len() && j < b.len() {
-        let x = a[i];
-        let y = b[j];
-        if x < y {
-            out[k] = x;
-            i += 1;
-        } else if y < x {
-            out[k] = y;
-            j += 1;
-        } else {
-            out[k] = x;
-            i += 1;
-            j += 1;
-        }
+        let (x, y) = (a[i], b[j]);
+        out[k] = x.min(y);
+        i += usize::from(x <= y);
+        j += usize::from(y <= x);
         k += 1;
     }
-    if i < a.len() {
-        let rem = &a[i..];
-        out[k..k + rem.len()].copy_from_slice(rem);
-        k += rem.len();
-    } else if j < b.len() {
-        let rem = &b[j..];
-        out[k..k + rem.len()].copy_from_slice(rem);
-        k += rem.len();
-    }
-    k
+    let rem = if i < a.len() { &a[i..] } else { &b[j..] };
+    out[k..k + rem.len()].copy_from_slice(rem);
+    k + rem.len()
 }
 
-/// Determine whether two sorted ID lists intersect without allocating
-/// the intersection. Keep any suffix beyond the smaller last ID.
-pub fn overlaps(a: &[u32], b: &[u32]) -> bool {
-    #[cfg(zero_native)]
-    let (mut a, mut b) = (a, b);
+#[allow(unused_mut)]
+pub fn overlaps(mut a: &[u32], mut b: &[u32]) -> bool {
     #[cfg(zero_native)]
     if super::enabled() {
         while a.len().min(b.len()) >= 8 {
             let n = a.len().min(b.len()).min(128);
             called!(ARCHIVE_FILTER);
-            // SAFETY: both spans contain n complete u32 values. At
-            // most 2*n iterations are needed before one span is empty.
-            if unsafe { zm_archive_filter(a.as_ptr(), n * 4, b.as_ptr()) } != 0 {
+            if unsafe { ffi::zm_archive_filter(a.as_ptr(), n * 4, b.as_ptr()) } != 0 {
                 return true;
             }
-            let last = a[n - 1].min(b[n - 1]);
-            a = &a[a[..n].partition_point(|&v| v <= last)..];
-            b = &b[b[..n].partition_point(|&v| v <= last)..];
+            advance_pair(&mut a, &mut b, n);
         }
     }
     let (small, large) = if a.len() > b.len() { (b, a) } else { (a, b) };

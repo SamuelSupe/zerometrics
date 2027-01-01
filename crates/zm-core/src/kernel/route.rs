@@ -1,14 +1,8 @@
-//! Seed-zero XXH3-64 for 17..=128 byte keys. This is the same routing
-//! function as xxhash_rust, including overlapping first and last stripes.
-link_leaves!("route");
-unsafe extern "C" {
-    fn zm_route(lanes: *mut u64, last_offset: usize, keys: *const u8, constants: *const u64);
-}
+//! Seed-zero XXH3-64 batch routing for 17..=128 byte keys.
+use super::ffi;
 pub const WIDTH: usize = 32;
 pub const MAX: usize = 128;
 
-// XXH3 default mixing words in little endian, XXH64 PRIME_1,
-// PRIME_MX1, and a runtime virtual-slot mask.
 const MIX: [u64; 19] = [
     0xbe4b_a423_396c_feb8,
     0x1cad_21f7_2c81_017c,
@@ -47,12 +41,9 @@ impl Block {
             mix,
         }
     }
-
     pub fn push(&mut self, i: usize, write: impl FnOnce(&mut [u8; MAX]) -> usize) {
         let row = &mut self.keys[i];
         let n = write(row);
-        // Stage only the suffix read by XXH3. No untrusted offsets
-        // cross the leaf ABI. All load addresses are constant within a row.
         assert!((17..=MAX).contains(&n));
         let half = n.div_ceil(32) * 16;
         if n != MAX {
@@ -60,15 +51,11 @@ impl Block {
         }
         self.lanes[i] = n as u64;
     }
-
     pub fn finish(&mut self, n: usize) -> &[u64] {
         assert!((1..=WIDTH).contains(&n));
         called!(ROUTE);
-        // SAFETY: the last row offset is a multiple of 128 in 0..=3968.
-        // Lanes, keys and mixing words occupy disjoint initialized buffers
-        // of 256, 4096 and 152 bytes. The leaf updates one u64 per row.
         unsafe {
-            zm_route(
+            ffi::zm_route(
                 self.lanes.as_mut_ptr(),
                 (n - 1) * MAX,
                 self.keys.as_ptr().cast(),

@@ -8,4 +8,5 @@ pub mod io_uring;
 pub mod kernel;
 pub mod layout;
 pub mod model;
+pub mod prop;
 pub mod wire;

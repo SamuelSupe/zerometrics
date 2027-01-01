@@ -1,13 +1,5 @@
 #[cfg(zero_native)]
-link_leaves!("minimum", "maximum", "sum_exact", "float_flags");
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_minimum(bits: *const u64, bytes: usize) -> u64;
-    fn zm_maximum(bits: *const u64, bytes: usize) -> u64;
-    fn zm_sum_exact(bits: *const u64, bytes: usize) -> u64;
-    fn zm_float_flags(bits: *const u64, bytes: usize) -> u64;
-}
+use super::ffi;
 
 #[derive(Debug, PartialEq)]
 pub struct FloatFlags {
@@ -15,115 +7,74 @@ pub struct FloatFlags {
     pub vector_extrema: bool,
 }
 
-/// Reject non-finite samples. Keep signed zero and subnormal extrema on the
-/// ordered scalar path. Unsigned bit order implies float order only when
-/// all sign bits are clear, which follows from a sorted run's final word.
 pub fn float_flags(bits: &[u64]) -> Option<FloatFlags> {
-    let mut ordered = true;
-    let mut vector = true;
-    let mut previous = 0;
-    let mut inspect = |word: u64| {
-        let magnitude = word & !(1u64 << 63);
-        vector &= (word == 0) | (magnitude >= 1 << 52);
-        magnitude < f64::INFINITY.to_bits()
+    #[allow(unused_mut)]
+    let (mut ordered, mut vector, mut prev, mut ok) = (true, true, 0u64, true);
+    let mut inspect = |w: u64| {
+        let mag = w & !(1u64 << 63);
+        vector &= (w == 0) | (mag >= 1 << 52);
+        mag < f64::INFINITY.to_bits()
     };
-    #[cfg(not(zero_native))]
-    let rest = bits;
-    #[cfg(zero_native)]
-    let mut rest = bits;
-    #[cfg(zero_native)]
-    if bits.len() >= 16 && super::enabled() {
-        while rest.len() >= 8 {
-            let n = rest.len().min(512) & !7;
-            let group = &rest[..n];
-            called!(FLOAT_FLAGS);
-            // SAFETY: read-only groups of eight words, at most 4096 bytes.
-            let flags = unsafe { zm_float_flags(group.as_ptr(), n * 8) };
-            ordered &= previous <= group[0] && flags & 2 == 0;
-            previous = group[n - 1];
-            if flags & 1 != 0 && !group.iter().copied().all(&mut inspect) {
-                return None;
-            }
-            rest = &rest[n..];
-        }
+    let done = native_chunks!(bits.len(), 16, 8, 512, |i, n| {
+        let g = &bits[i..i + n];
+        called!(FLOAT_FLAGS);
+        let fl = unsafe { ffi::zm_float_flags(g.as_ptr(), n * 8) };
+        ordered &= prev <= g[0] && fl & 2 == 0;
+        prev = g[n - 1];
+        ok = fl & 1 == 0 || g.iter().copied().all(&mut inspect);
+        ok
+    });
+    if !ok {
+        return None;
     }
-    for &word in rest {
-        if !inspect(word) {
+    for &w in &bits[done..] {
+        if !inspect(w) {
             return None;
         }
-        ordered &= previous <= word;
-        previous = word;
+        (ordered, prev) = (ordered && prev <= w, w);
     }
     Some(FloatFlags {
-        ascending: ordered && previous >> 63 == 0,
+        ascending: ordered && prev >> 63 == 0,
         vector_extrema: vector,
     })
 }
 
-/// Sum integer-valued binary64 samples when the sum of their absolute
-/// values is at most 2^53. Only then is reassociation lossless.
 #[inline]
 pub fn sum_exact(bits: &[u64]) -> f64 {
+    #[allow(unused_mut)]
     let mut sum = 0.;
-    #[cfg(not(zero_native))]
-    let rest = bits;
-    #[cfg(zero_native)]
-    let mut rest = bits;
-    #[cfg(zero_native)]
-    if bits.len() >= 8 && super::enabled() {
-        while rest.len() >= 8 {
-            let n = rest.len().min(512) & !7;
-            // SAFETY: the leaf only reads the specified 64-byte groups.
-            called!(SUM_EXACT);
-            sum += f64::from_bits(unsafe { zm_sum_exact(rest.as_ptr(), n * 8) });
-            rest = &rest[n..];
-        }
-    }
-    for &word in rest {
-        sum += f64::from_bits(word);
-    }
-    sum
+    let done = native_chunks!(bits.len(), 8, 8, 512, |i, n| {
+        called!(SUM_EXACT);
+        sum += f64::from_bits(unsafe { ffi::zm_sum_exact(bits.as_ptr().add(i), n * 8) });
+        true
+    });
+    bits[done..].iter().fold(sum, |s, &w| s + f64::from_bits(w))
 }
 
-/// Reduce a nonempty slice of finite binary64 words with no negative zero.
-/// Those invariants are established when the query column is loaded.
 #[inline]
 pub fn extreme<const MAX: bool>(bits: &[u64]) -> f64 {
     assert!(!bits.is_empty(), "extreme requires a nonempty slice");
-    let mut value = f64::from_bits(bits[0]);
-    #[cfg(not(zero_native))]
-    let rest = bits;
-    #[cfg(zero_native)]
-    let mut rest = bits;
-    #[cfg(zero_native)]
-    if bits.len() >= 8 && super::enabled() {
-        while rest.len() >= 8 {
-            let n = rest.len().min(512) & !7;
-            // SAFETY: n is a positive multiple of eight and n*8 <= 4096.
-            // Both read-only leaves cover exactly these complete groups.
-            let word = unsafe {
-                if MAX {
-                    called!(MAXIMUM);
-                    zm_maximum(rest.as_ptr(), n * 8)
-                } else {
-                    called!(MINIMUM);
-                    zm_minimum(rest.as_ptr(), n * 8)
-                }
-            };
-            let f = f64::from_bits(word);
-            if if MAX { f > value } else { f < value } {
-                value = f;
+    let mut val = f64::from_bits(bits[0]);
+    let mut fold = |f: f64| {
+        if (MAX && f > val) || (!MAX && f < val) {
+            val = f;
+        }
+    };
+    let done = native_chunks!(bits.len(), 8, 8, 512, |i, n| {
+        let w = unsafe {
+            if MAX {
+                called!(MAXIMUM);
+                ffi::zm_maximum(bits.as_ptr().add(i), n * 8)
+            } else {
+                called!(MINIMUM);
+                ffi::zm_minimum(bits.as_ptr().add(i), n * 8)
             }
-            rest = &rest[n..];
-        }
-    }
-    for &word in rest {
-        let f = f64::from_bits(word);
-        if if MAX { f > value } else { f < value } {
-            value = f;
-        }
-    }
-    value
+        };
+        fold(f64::from_bits(w));
+        true
+    });
+    bits[done..].iter().for_each(|&w| fold(f64::from_bits(w)));
+    val
 }
 
 #[cfg(test)]

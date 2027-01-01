@@ -1,52 +1,39 @@
-//! Ordered plain replica columns. A failed pass leaves the original columns
-//! untouched, so a later collision still has every vote.
+//! Ordered plain replica columns and Delta interval deduplication.
+#[cfg(zero_native)]
+use super::ffi;
 type Pair = [u64; 2];
-
-#[cfg(zero_native)]
-link_leaves!("zip_times", "vote", "intervals");
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_intervals(intervals: *const Pair, bytes: usize, state: *mut Pair);
-    fn zm_zip_times(a: *const Pair, bytes: usize, b: *const Pair, dst: *mut Pair) -> u64;
-    fn zm_vote(a: *const Pair, bytes: usize, b: *const Pair, c: *const Pair, dst: *mut Pair)
-    -> u64;
-}
 
 fn vote(a: &[Pair], b: &[Pair], c: &[Pair]) -> Option<Vec<Pair>> {
     if a.len() != b.len() || b.len() != c.len() {
         return None;
     }
-    let mut result = Vec::<Pair>::with_capacity(a.len());
+    let mut out = Vec::<Pair>::with_capacity(a.len());
     #[cfg(zero_native)]
     if super::enabled() {
         for i in (0..a.len()).step_by(256) {
             let n = (a.len() - i).min(256);
             called!(VOTE);
-            // SAFETY: same-length inputs. One 16-byte record per column
-            // per iteration, output disjoint and 16*n <= 4096. The leaf
-            // initializes the entire chunk iff it returns zero.
             unsafe {
-                if zm_vote(
+                if ffi::zm_vote(
                     a.as_ptr().add(i),
                     n * 16,
                     b.as_ptr().add(i),
                     c.as_ptr().add(i),
-                    result.as_mut_ptr().add(i),
+                    out.as_mut_ptr().add(i),
                 ) != 0
                 {
                     return None;
                 }
-                result.set_len(i + n);
+                out.set_len(i + n);
             }
         }
-        return Some(result);
+        return Some(out);
     }
     for ((x, y), z) in a.iter().zip(b).zip(c) {
         if x[0] != y[0] || y[0] != z[0] {
             return None;
         }
-        result.push(if x == y || x == z {
+        out.push(if x == y || x == z {
             *x
         } else if y == z {
             *y
@@ -54,29 +41,26 @@ fn vote(a: &[Pair], b: &[Pair], c: &[Pair]) -> Option<Vec<Pair>> {
             return None;
         });
     }
-    Some(result)
+    Some(out)
 }
 
 fn ordered(mut a: &[Pair], mut b: &[Pair]) -> Option<Vec<Pair>> {
-    let mut result = Vec::<Pair>::with_capacity(a.len() + b.len());
+    let mut out = Vec::<Pair>::with_capacity(a.len() + b.len());
     #[cfg(zero_native)]
     if super::enabled() {
         while a.len().min(b.len()) >= 8 {
-            let n = a.len().min(b.len()).min(256);
-            let off = result.len();
+            let (n, off) = (a.len().min(b.len()).min(256), out.len());
             called!(ZIP_TIMES);
-            // SAFETY: there are n readable pairs on each side, the leaf
-            // advances each side at most once per output, and only full
-            // success exposes the n initialized non-overlapping outputs.
             unsafe {
-                if zm_zip_times(a.as_ptr(), n * 16, b.as_ptr(), result.as_mut_ptr().add(off)) != 0 {
+                if ffi::zm_zip_times(a.as_ptr(), n * 16, b.as_ptr(), out.as_mut_ptr().add(off)) != 0
+                {
                     return None;
                 }
-                result.set_len(off + n);
+                out.set_len(off + n);
             }
-            let through = result[off + n - 1][0] as i64;
-            a = &a[a[..n].partition_point(|r| r[0] as i64 <= through)..];
-            b = &b[b[..n].partition_point(|r| r[0] as i64 <= through)..];
+            let thru = out[off + n - 1][0] as i64;
+            a = &a[a[..n].partition_point(|r| r[0] as i64 <= thru)..];
+            b = &b[b[..n].partition_point(|r| r[0] as i64 <= thru)..];
         }
     }
     while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
@@ -84,19 +68,19 @@ fn ordered(mut a: &[Pair], mut b: &[Pair]) -> Option<Vec<Pair>> {
             return None;
         }
         if x[0] as i64 <= y[0] as i64 {
-            result.push(x);
+            out.push(x);
             a = &a[1..];
             if x[0] == y[0] {
                 b = &b[1..];
             }
         } else {
-            result.push(y);
+            out.push(y);
             b = &b[1..];
         }
     }
-    result.extend_from_slice(a);
-    result.extend_from_slice(b);
-    Some(result)
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    Some(out)
 }
 
 pub fn merge(columns: &[Vec<Pair>]) -> Option<Vec<Pair>> {
@@ -113,9 +97,6 @@ pub fn merge(columns: &[Vec<Pair>]) -> Option<Vec<Pair>> {
     }
 }
 
-/// Intervals have already been deduplicated in order of end time.
-/// Keep the first finish and reject later events that overlap it. Use a
-/// 64-bit selection mask per block so no heap-owned sample has to cross ABI.
 pub fn intervals(rows: &mut Vec<crate::model::Point>) {
     #[cfg(zero_native)]
     if rows.len() >= 32 && super::enabled() && select_intervals(rows).is_some() {
@@ -123,39 +104,41 @@ pub fn intervals(rows: &mut Vec<crate::model::Point>) {
     }
     let mut end = i128::MIN;
     rows.retain(|p| {
-        let sample = p.as_ref();
-        if (sample.start_ns() as i128) < end {
+        let s = p.as_ref();
+        if (s.start_ns() as i128) < end {
             return false;
         }
-        end = sample.end_ns();
+        end = s.end_ns();
         true
     });
 }
 
 #[cfg(zero_native)]
 fn select_intervals(rows: &mut Vec<crate::model::Point>) -> Option<()> {
-    let mut masks = smallvec::SmallVec::<[u64; 16]>::new();
-    let mut pairs = [[0; 2]; 64];
-    let mut state = [0; 2];
-    let mut unchanged = true;
-    for group in rows.chunks(64) {
-        for (p, dst) in group.iter().zip(&mut pairs) {
+    let (mut masks, mut pairs, mut st, mut same) = (
+        smallvec::SmallVec::<[u64; 16]>::new(),
+        [[0; 2]; 64],
+        [0; 2],
+        true,
+    );
+    for g in rows.chunks(64) {
+        for (p, dst) in g.iter().zip(&mut pairs) {
             let s = p.as_ref();
             *dst = [s.start_ns(), u64::try_from(s.end_ns()).ok()?];
         }
         called!(INTERVALS);
-        // SAFETY: two disjoint arrays. The leaf reads exactly n pairs
-        // (n <= 64) and updates the previous end and one selection mask.
-        unsafe { zm_intervals(pairs.as_ptr(), group.len() * 16, &mut state) }
-        unchanged &= state[1].count_ones() as usize == group.len();
-        masks.push(state[1]);
+        unsafe {
+            ffi::zm_intervals(pairs.as_ptr(), g.len() * 16, &mut st);
+        }
+        same &= st[1].count_ones() as usize == g.len();
+        masks.push(st[1]);
     }
-    if !unchanged {
+    if !same {
         let mut i = 0;
         rows.retain(|_| {
-            let selected = masks[i / 64] & (1 << (i % 64)) != 0;
+            let keep = masks[i / 64] & (1 << (i % 64)) != 0;
             i += 1;
-            selected
+            keep
         });
     }
     Some(())

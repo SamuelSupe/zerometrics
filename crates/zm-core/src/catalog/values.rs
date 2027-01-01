@@ -1,975 +1,424 @@
-//! Per-label-name inverted index backed by global `ValueId`s (zero duplicate strings),
-//! uncompressed per-label presence `RoaringBitmap` (avoiding `IntervalStore` bit-by-bit
-//! disjointness scans), lazily-maintained sorted value order, zero-startup-decode lazy
-//! `mmap` posting shards, and persisted/in-memory adaptive trigram indexes.
+//! Unified per-label inverted index: read-only `mmap` base shards + zero-hydration live
+//! write overlay, lazily sorted dictionary, adaptive 16-shard trigram index, and parallel SIMD scan.
 use super::arena::StringPool;
-use super::index::{IndexBacking, LazyShardRef, decode_shard_entry, decode_shard_posting};
-use super::trigram::{MmapTrigram, TRIGRAM_THRESHOLD, TrigramIndex};
+use super::index::{IndexBacking, LazyShardRef, decode_shard_posting};
+use super::trigram::{MmapTrigram, TRIGRAM_THRESHOLD, TrigramIndex, TrigramLookup};
 use super::{Postings, ValueId};
 use crate::model::SeriesId;
 use anyhow::Result;
-use hashbrown::{HashTable, hash_table::Entry};
+use hashbrown::{HashMap, HashTable};
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use std::{borrow::Cow, cmp::Ordering, ops::ControlFlow, sync::Arc};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrd};
+use std::{borrow::Cow, ops::ControlFlow, sync::Arc};
 
-#[inline(always)]
-fn hash_u32(v: u32) -> u64 {
+type DeltaMap = HashMap<u32, Postings, foldhash::fast::RandomState>;
+fn h32(v: u32) -> u64 {
     (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+fn lb(len: usize, mut lt: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        if lt(m) {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    lo
+}
+fn eb<'a>(ents: &[LabelValueEntry], s: u32, p: &'a StringPool) -> &'a [u8] {
+    p.get_bytes(ents[s as usize].val_id)
 }
 
 pub(super) struct LabelValueEntry {
     pub(super) val_id: ValueId,
     pub(super) first: SeriesId,
-    /// When `None`, `first` is the entire singleton posting list.
     pub(super) many: Option<Box<Postings>>,
 }
-
 impl LabelValueEntry {
-    #[inline]
     pub(super) fn postings(&self) -> Cow<'_, Postings> {
-        match self.many.as_deref() {
-            Some(postings) => Cow::Borrowed(postings),
-            None => Cow::Owned(Postings::One(self.first)),
-        }
-    }
-
-    #[inline]
-    pub(super) fn posting_len(&self) -> usize {
-        match self.many.as_deref() {
-            Some(postings) => postings.len(),
-            None => 1,
-        }
+        self.many
+            .as_deref()
+            .map_or_else(|| Cow::Owned(Postings::One(self.first)), Cow::Borrowed)
     }
 }
 
-/// Lazily-maintained lexicographical ordering over `LabelStorage::Mem::entries`.
-#[derive(Default)]
-struct SortedOrder {
-    slots: Vec<u32>,
-    indexed_len: usize,
-    identity_sorted: bool,
-    tail_slots: Vec<u32>,
-    tail_end: usize,
-}
-
-impl SortedOrder {
-    fn identity(len: usize) -> Self {
-        Self {
-            slots: Vec::new(),
-            indexed_len: len,
-            identity_sorted: true,
-            tail_slots: Vec::new(),
-            tail_end: len,
-        }
-    }
-
-    #[inline]
-    fn base_slot(&self, pos: usize) -> u32 {
-        if self.identity_sorted {
-            pos as u32
-        } else {
-            self.slots[pos]
-        }
-    }
-
-    #[inline]
-    fn is_up_to_date(&self, total_len: usize) -> bool {
-        self.tail_end == total_len
-    }
-
-    fn build_full(entries: &[LabelValueEntry], pool: &StringPool) -> Self {
-        let total = entries.len();
-        let already_sorted = total <= 1
-            || entries
-                .windows(2)
-                .all(|w| pool.get_bytes(w[0].val_id) < pool.get_bytes(w[1].val_id));
-        if already_sorted {
-            return Self::identity(total);
-        }
-        let mut slots: Vec<u32> = (0..total as u32).collect();
-        if total >= 8_192 {
-            slots.par_sort_unstable_by(|&a, &b| {
-                pool.get_bytes(entries[a as usize].val_id)
-                    .cmp(pool.get_bytes(entries[b as usize].val_id))
-            });
-        } else {
-            slots.sort_unstable_by(|&a, &b| {
-                pool.get_bytes(entries[a as usize].val_id)
-                    .cmp(pool.get_bytes(entries[b as usize].val_id))
-            });
-        }
-        Self {
-            slots,
-            indexed_len: total,
-            identity_sorted: false,
-            tail_slots: Vec::new(),
-            tail_end: total,
-        }
-    }
-
-    fn update_tail_sequential(&mut self, entries: &[LabelValueEntry], pool: &StringPool) {
-        let total = entries.len();
-        if self.tail_end >= total {
-            return;
-        }
-        self.tail_slots
-            .extend((self.tail_end as u32)..(total as u32));
-        self.tail_slots.sort_unstable_by(|&a, &b| {
-            pool.get_bytes(entries[a as usize].val_id)
-                .cmp(pool.get_bytes(entries[b as usize].val_id))
-        });
-        self.tail_end = total;
-    }
-}
-
-/// Zero-startup-decode lazy `mmap` posting shards for a high-cardinality label.
-/// Shards are strictly sorted by ascending lex order of `pool.get_bytes(val_id)`.
 pub(super) struct LazyMmapLabel {
     pub(super) backing: Arc<IndexBacking>,
     pub(super) total_values: usize,
     pub(super) shards: Vec<LazyShardRef>,
     pub(super) trigram_mmap: Option<MmapTrigram>,
 }
-
 impl LazyMmapLabel {
-    #[inline]
-    fn locate_global_slot(&self, slot: u32) -> Option<(&LazyShardRef, usize)> {
+    fn locate(&self, slot: u32) -> (&LazyShardRef, usize) {
         let s = slot as usize;
-        if s >= self.total_values || self.shards.is_empty() {
-            return None;
-        }
+        let sh = &self.shards[self.shards.partition_point(|sh| sh.base_slot <= s) - 1];
+        (sh, s - sh.base_slot)
+    }
+    fn val_id_at(&self, slot: u32) -> ValueId {
+        let (sh, l) = self.locate(slot);
+        sh.val_id(self.backing.as_slice(), l)
+    }
+    fn find_by_bytes(&self, target: &[u8], pool: &StringPool) -> Option<(&LazyShardRef, usize)> {
+        let d = self.backing.as_slice();
+        let at = |s: &LazyShardRef, i| pool.get_bytes(s.val_id(d, i));
         let idx = self
             .shards
-            .partition_point(|sh| sh.base_slot <= s)
+            .partition_point(|s| at(s, 0) <= target)
             .checked_sub(1)?;
         let sh = &self.shards[idx];
-        let local = s - sh.base_slot;
-        (local < sh.value_count).then_some((sh, local))
+        let p = lb(sh.value_count, |m| at(sh, m) < target);
+        (p < sh.value_count && at(sh, p) == target).then_some((sh, p))
     }
-
-    /// O(log V) binary search directly inside `mmap` shards for `target_bytes`.
-    fn find_by_bytes(&self, target: &[u8], pool: &StringPool) -> Option<(&LazyShardRef, usize)> {
-        if self.shards.is_empty() {
-            return None;
-        }
-        let data = self.backing.as_slice();
-        let shard_idx = self
-            .shards
-            .partition_point(|sh| pool.get_bytes(sh.val_id(data, 0)) <= target)
-            .checked_sub(1)?;
-        let sh = &self.shards[shard_idx];
-        let mut lo = 0usize;
-        let mut hi = sh.value_count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match pool.get_bytes(sh.val_id(data, mid)).cmp(target) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some((sh, mid)),
-            }
-        }
-        None
-    }
-
-    /// O(log V + matches) prefix scan directly inside `mmap` shards.
-    fn collect_prefix_slots(&self, prefix: &[u8], pool: &StringPool, out: &mut Vec<u32>) {
+    fn prefix_slots(&self, pfx: &[u8], pool: &StringPool, out: &mut Vec<u32>) {
         if self.shards.is_empty() {
             return;
         }
-        let data = self.backing.as_slice();
-        // Find first shard that could contain strings >= prefix.
-        let mut shard_idx = self
+        let d = self.backing.as_slice();
+        let at = |s: &LazyShardRef, i| pool.get_bytes(s.val_id(d, i));
+        let start = self
             .shards
-            .partition_point(|sh| pool.get_bytes(sh.val_id(data, 0)) < prefix)
+            .partition_point(|s| at(s, 0) < pfx)
             .saturating_sub(1);
-        while shard_idx < self.shards.len() {
-            let sh = &self.shards[shard_idx];
-            let mut lo = 0usize;
-            let mut hi = sh.value_count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if pool.get_bytes(sh.val_id(data, mid)) < prefix {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            for local in lo..sh.value_count {
-                let vid = sh.val_id(data, local);
-                if pool.get_bytes(vid).starts_with(prefix) {
-                    out.push((sh.base_slot + local) as u32);
-                } else {
+        for sh in &self.shards[start..] {
+            for l in lb(sh.value_count, |m| at(sh, m) < pfx)..sh.value_count {
+                if !at(sh, l).starts_with(pfx) {
                     return;
                 }
-            }
-            shard_idx += 1;
-        }
-    }
-
-    /// Strictly sequential hydration: called from `LabelIndex::push(&mut self)` under
-    /// `catalog.write()`, so it must NEVER invoke Rayon (preventing AB-BA pool-starvation
-    /// deadlocks when Rayon workers wait on `catalog.read()`).
-    fn hydrate_entries(&self) -> Vec<LabelValueEntry> {
-        let data = self.backing.as_slice();
-        let mut all = Vec::with_capacity(self.total_values);
-        for sh in &self.shards {
-            for local in 0..sh.value_count {
-                let vid = sh.val_id(data, local);
-                let (first, many) =
-                    decode_shard_entry(data, sh, local).expect("validated mmap shard entry");
-                all.push(LabelValueEntry {
-                    val_id: vid,
-                    first,
-                    many: many.map(Box::new),
-                });
+                out.push((sh.base_slot + l) as u32);
             }
         }
-        all
     }
-}
-
-enum LabelStorage {
-    Mem {
-        entries: Vec<LabelValueEntry>,
-        by_val: HashTable<u32>,
-        sorted: RwLock<SortedOrder>,
-        trigram: RwLock<Option<TrigramIndex>>,
-        trigram_mmap: Option<MmapTrigram>,
-    },
-    Lazy(LazyMmapLabel),
 }
 
 pub(super) struct LabelIndex {
-    storage: LabelStorage,
-    /// Stored as uncompressed `Postings::Large(Box<RoaringBitmap>)` (NEVER run-compressed
-    /// in RAM!) so `is_disjoint` uses fast word-level SIMD bitmap operations rather than
-    /// `roaring::IntervalStore`'s bit-by-bit scan.
+    base: Option<LazyMmapLabel>,
+    entries: Vec<LabelValueEntry>,
+    base_deltas: DeltaMap,
+    by_val: HashTable<u32>,
+    sorted: RwLock<Vec<u32>>,
+    trigram: RwLock<Option<TrigramIndex>>,
+    regex_queries: AtomicU32,
     name_postings: Postings,
 }
-
 impl Default for LabelIndex {
     fn default() -> Self {
         Self {
-            storage: LabelStorage::Mem {
-                entries: Vec::new(),
-                by_val: HashTable::new(),
-                sorted: RwLock::new(SortedOrder::default()),
-                trigram: RwLock::new(None),
-                trigram_mmap: None,
-            },
+            base: None,
+            entries: Vec::new(),
+            base_deltas: DeltaMap::default(),
+            by_val: HashTable::new(),
+            sorted: RwLock::new(Vec::new()),
+            trigram: RwLock::new(None),
+            regex_queries: AtomicU32::new(0),
             name_postings: Postings::Large(Box::new(RoaringBitmap::new())),
         }
     }
 }
 
 impl LabelIndex {
-    pub(super) fn from_restored_sorted(
-        entries: Vec<LabelValueEntry>,
-        by_val: HashTable<u32>,
-        mut name_postings: RoaringBitmap,
-        trigram_mmap: Option<MmapTrigram>,
-    ) -> Self {
-        name_postings.remove_run_compression();
-        let len = entries.len();
+    pub(super) fn from_lazy_mmap(lazy: LazyMmapLabel, mut bmp: RoaringBitmap) -> Self {
+        bmp.remove_run_compression();
         Self {
-            storage: LabelStorage::Mem {
-                entries,
-                by_val,
-                sorted: RwLock::new(SortedOrder::identity(len)),
-                trigram: RwLock::new(None),
-                trigram_mmap,
-            },
-            name_postings: Postings::Large(Box::new(name_postings)),
+            base: Some(lazy),
+            name_postings: Postings::Large(Box::new(bmp)),
+            ..Self::default()
         }
     }
-
-    pub(super) fn from_lazy_mmap(lazy: LazyMmapLabel, mut name_postings: RoaringBitmap) -> Self {
-        name_postings.remove_run_compression();
-        Self {
-            storage: LabelStorage::Lazy(lazy),
-            name_postings: Postings::Large(Box::new(name_postings)),
-        }
+    fn base_len(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.total_values)
     }
-
-    #[inline]
     pub(super) fn len(&self) -> usize {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => entries.len(),
-            LabelStorage::Lazy(lazy) => lazy.total_values,
-        }
+        self.base_len() + self.entries.len()
     }
-
-    #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    #[inline]
     pub(super) fn as_lazy(&self) -> Option<&LazyMmapLabel> {
-        match &self.storage {
-            LabelStorage::Lazy(lazy) => Some(lazy),
-            LabelStorage::Mem { .. } => None,
-        }
+        self.base.as_ref()
     }
-
-    #[inline]
+    pub(super) fn is_pure_lazy(&self) -> bool {
+        self.base.is_some() && self.entries.is_empty() && self.base_deltas.is_empty()
+    }
     pub(super) fn name_postings(&self) -> &RoaringBitmap {
         match &self.name_postings {
             Postings::Large(b) => b,
-            _ => unreachable!("name_postings is always Postings::Large"),
+            _ => unreachable!(),
         }
     }
-
-    #[inline]
     pub(super) fn name_postings_ref(&self) -> &Postings {
         &self.name_postings
     }
 
-    /// Hydrate a lazy `mmap` label into mutable `Mem` storage (only needed when new live
-    /// writes or WAL-tail recovery touch this label after restart).
-    fn ensure_mut_mem(&mut self) {
-        if matches!(self.storage, LabelStorage::Mem { .. }) {
-            return;
+    fn base_postings(&self, slot: u32) -> Result<(ValueId, Postings)> {
+        let base = self.base.as_ref().unwrap();
+        let ((sh, l), d) = (base.locate(slot), base.backing.as_slice());
+        let mut p = decode_shard_posting(d, sh, l)?;
+        if let Some(delta) = self.base_deltas.get(&slot) {
+            p = p.append_strictly_greater(delta);
         }
-        let LabelStorage::Lazy(lazy) = std::mem::replace(
-            &mut self.storage,
-            LabelStorage::Mem {
-                entries: Vec::new(),
-                by_val: HashTable::new(),
-                sorted: RwLock::new(SortedOrder::default()),
-                trigram: RwLock::new(None),
-                trigram_mmap: None,
-            },
-        ) else {
-            unreachable!();
-        };
-        let entries = lazy.hydrate_entries();
-        let mut by_val = HashTable::with_capacity(entries.len());
-        for (slot, e) in entries.iter().enumerate() {
-            let h = hash_u32(e.val_id);
-            by_val.insert_unique(h, slot as u32, |&s| hash_u32(entries[s as usize].val_id));
-        }
-        let len = entries.len();
-        self.storage = LabelStorage::Mem {
-            entries,
-            by_val,
-            sorted: RwLock::new(SortedOrder::identity(len)),
-            trigram: RwLock::new(None),
-            trigram_mmap: lazy.trigram_mmap,
-        };
+        Ok((sh.val_id(d, l), p))
     }
 
     #[inline]
-    pub(super) fn push(&mut self, id: SeriesId, val_id: ValueId, val_is_new_global: bool) {
-        self.ensure_mut_mem();
+    fn find_entry(&self, val_id: ValueId) -> Option<usize> {
+        self.by_val
+            .find(h32(val_id), |&s| self.entries[s as usize].val_id == val_id)
+            .map(|&s| s as usize)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        id: SeriesId,
+        val_id: ValueId,
+        new_global: bool,
+        pool: &StringPool,
+    ) {
         if let Postings::Large(bmp) = &mut self.name_postings
             && bmp.try_push(id).is_err()
         {
             bmp.insert(id);
         }
-        let LabelStorage::Mem {
-            entries, by_val, ..
-        } = &mut self.storage
-        else {
-            unreachable!();
-        };
-        let h = hash_u32(val_id);
-        if val_is_new_global {
-            let slot = entries.len() as u32;
-            entries.push(LabelValueEntry {
-                val_id,
-                first: id,
-                many: None,
-            });
-            let entries_ref = &*entries;
-            by_val.insert_unique(h, slot, |&s| hash_u32(entries_ref[s as usize].val_id));
-            return;
-        }
-        match by_val.entry(
-            h,
-            |&slot| entries[slot as usize].val_id == val_id,
-            |&slot| hash_u32(entries[slot as usize].val_id),
-        ) {
-            Entry::Occupied(entry) => {
-                let slot = *entry.get() as usize;
-                let r = &mut entries[slot];
+        if !new_global {
+            if let Some(l) = self.find_entry(val_id) {
+                let r = &mut self.entries[l];
                 r.many
                     .get_or_insert_with(|| Box::new(Postings::One(r.first)))
                     .push(id);
+                return;
             }
-            Entry::Vacant(entry) => {
-                let slot = entries.len() as u32;
-                entries.push(LabelValueEntry {
-                    val_id,
-                    first: id,
-                    many: None,
-                });
-                entry.insert(slot);
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn slot_of(&self, val_id: ValueId, pool: &StringPool) -> Option<u32> {
-        match &self.storage {
-            LabelStorage::Mem {
-                entries, by_val, ..
-            } => {
-                let h = hash_u32(val_id);
-                by_val
-                    .find(h, |&slot| entries[slot as usize].val_id == val_id)
-                    .copied()
-            }
-            LabelStorage::Lazy(lazy) => {
-                let (sh, local) = lazy.find_by_bytes(pool.get_bytes(val_id), pool)?;
-                Some((sh.base_slot + local) as u32)
+            if let Some(base) = &self.base
+                && let Some((sh, loc)) = base.find_by_bytes(pool.get_bytes(val_id), pool)
+            {
+                self.base_deltas
+                    .entry((sh.base_slot + loc) as u32)
+                    .and_modify(|p| p.push(id))
+                    .or_insert(Postings::One(id));
+                return;
             }
         }
+        let local = self.entries.len() as u32;
+        self.entries.push(LabelValueEntry {
+            val_id,
+            first: id,
+            many: None,
+        });
+        let ents = &self.entries;
+        self.by_val
+            .insert_unique(h32(val_id), local, |&s| h32(ents[s as usize].val_id));
     }
-
     #[inline]
     pub(super) fn get_by_val(
         &self,
         val_id: ValueId,
         pool: &StringPool,
     ) -> Option<Cow<'_, Postings>> {
-        match &self.storage {
-            LabelStorage::Mem {
-                entries, by_val, ..
-            } => {
-                let h = hash_u32(val_id);
-                by_val
-                    .find(h, |&slot| entries[slot as usize].val_id == val_id)
-                    .map(|&slot| entries[slot as usize].postings())
-            }
-            LabelStorage::Lazy(lazy) => {
-                let (sh, local) = lazy.find_by_bytes(pool.get_bytes(val_id), pool)?;
-                let p = decode_shard_posting(lazy.backing.as_slice(), sh, local).ok()?;
-                Some(Cow::Owned(p))
-            }
+        if let Some(l) = self.find_entry(val_id) {
+            return Some(self.entries[l].postings());
         }
+        let (sh, loc) = self
+            .base
+            .as_ref()?
+            .find_by_bytes(pool.get_bytes(val_id), pool)?;
+        Some(Cow::Owned(
+            self.base_postings((sh.base_slot + loc) as u32).ok()?.1,
+        ))
     }
-
-    /// Return `(val_id, Cow<Postings>)` for a local `slot` (works for both `Mem` and `Lazy`).
-    #[inline]
-    pub(super) fn slot_val_and_postings(&self, slot: u32) -> (ValueId, Cow<'_, Postings>) {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                let e = &entries[slot as usize];
-                (e.val_id, e.postings())
-            }
-            LabelStorage::Lazy(lazy) => {
-                let (sh, local) = lazy.locate_global_slot(slot).expect("valid lazy slot");
-                let data = lazy.backing.as_slice();
-                let vid = sh.val_id(data, local);
-                let p =
-                    decode_shard_posting(data, sh, local).expect("validated lazy shard posting");
-                (vid, Cow::Owned(p))
-            }
-        }
-    }
-
-    /// Fast O(1) `val_id` lookup for `slot` without decoding its posting list yet.
     #[inline]
     pub(super) fn slot_val_id(&self, slot: u32) -> ValueId {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => entries[slot as usize].val_id,
-            LabelStorage::Lazy(lazy) => {
-                let (sh, local) = lazy.locate_global_slot(slot).expect("valid lazy slot");
-                sh.val_id(lazy.backing.as_slice(), local)
-            }
-        }
-    }
-
-    /// True if sorted iteration can run immediately without a blocking re-sort.
-    #[inline]
-    pub(super) fn is_sorted_ready(&self) -> bool {
-        match &self.storage {
-            LabelStorage::Lazy(_) => true,
-            LabelStorage::Mem {
-                entries, sorted, ..
-            } => {
-                let total = entries.len();
-                if total <= 2_048 {
-                    return true;
-                }
-                let guard = sorted.read();
-                guard.is_up_to_date(total)
-                    || (guard.indexed_len > 0 && total - guard.indexed_len <= 1_024)
-            }
-        }
-    }
-
-    fn ensure_sorted_mem(
-        entries: &[LabelValueEntry],
-        sorted: &RwLock<SortedOrder>,
-        pool: &StringPool,
-    ) {
-        let total = entries.len();
-        let need_full_rebuild = {
-            let guard = sorted.read();
-            if guard.is_up_to_date(total) {
-                return;
-            }
-            let unsorted_since_base = total - guard.indexed_len;
-            let rebuild_threshold = (guard.indexed_len / 16).max(4_096);
-            guard.indexed_len == 0 || unsorted_since_base > rebuild_threshold
-        };
-        if need_full_rebuild {
-            // Run any parallel Rayon sort completely outside the write lock to prevent
-            // work-stealing self-deadlock on non-reentrant `RwLock::write`.
-            let built = SortedOrder::build_full(entries, pool);
-            let mut guard = sorted.write();
-            if !guard.is_up_to_date(total) {
-                *guard = built;
-            }
+        let b = self.base_len();
+        if (slot as usize) < b {
+            self.base.as_ref().unwrap().val_id_at(slot)
         } else {
-            // Strictly sequential small-tail update (no Rayon work under lock).
-            let mut guard = sorted.write();
-            if !guard.is_up_to_date(total) {
-                guard.update_tail_sequential(entries, pool);
-            }
+            self.entries[slot as usize - b].val_id
         }
     }
-
-    /// Stream `(val_str, first_id, many_postings)` in strictly ascending lexicographical order
-    /// with instant `ControlFlow::Break` early termination (`O(K)` for `limit=K`).
+    #[inline]
+    pub(super) fn slot_val_and_postings(&self, slot: u32) -> (ValueId, Cow<'_, Postings>) {
+        let b = self.base_len();
+        if (slot as usize) < b {
+            let (v, p) = self.base_postings(slot).expect("validated slot");
+            (v, Cow::Owned(p))
+        } else {
+            let e = &self.entries[slot as usize - b];
+            (e.val_id, e.postings())
+        }
+    }
+    pub(super) fn is_sorted_ready(&self) -> bool {
+        let (n, k) = (self.entries.len(), self.sorted.read().len());
+        n <= 2_048 || k == n || (k > 0 && n - k <= 1_024)
+    }
+    fn ensure_sorted(&self, pool: &StringPool) {
+        let (n, old) = (self.entries.len(), self.sorted.read().len());
+        if n == 0 || old == n {
+            return;
+        }
+        let cmp = |&a: &u32, &b: &u32| eb(&self.entries, a, pool).cmp(eb(&self.entries, b, pool));
+        if n >= 8_192 && (old == 0 || n - old > (old / 8).max(2_048)) {
+            let mut full: Vec<u32> = (0..n as u32).collect();
+            full.par_sort_unstable_by(cmp);
+            let mut g = self.sorted.write();
+            if g.len() < n {
+                *g = full;
+            }
+            return;
+        }
+        let mut g = self.sorted.write();
+        let cur = g.len();
+        if cur < n {
+            g.extend(cur as u32..n as u32);
+            g.sort_by(cmp);
+        }
+    }
+    pub(super) fn for_each_sorted_slot<B>(
+        &self,
+        pool: &StringPool,
+        mut f: impl FnMut(u32) -> Result<ControlFlow<B>>,
+    ) -> Result<ControlFlow<B>> {
+        let b = self.base_len();
+        self.ensure_sorted(pool);
+        let es = self.sorted.read();
+        let (mut bi, mut ei) = (0, 0);
+        while bi < b || ei < es.len() {
+            let slot = if bi < b
+                && (ei >= es.len()
+                    || pool.get_bytes(self.base.as_ref().unwrap().val_id_at(bi as u32))
+                        <= eb(&self.entries, es[ei], pool))
+            {
+                (bi += 1, (bi - 1) as u32).1
+            } else {
+                (ei += 1, (b + es[ei - 1] as usize) as u32).1
+            };
+            if let ControlFlow::Break(br) = f(slot)? {
+                return Ok(ControlFlow::Break(br));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
     pub(super) fn try_for_each_sorted<'a, B>(
         &'a self,
         pool: &'a StringPool,
         mut f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
-        match &self.storage {
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        let vid = sh.val_id(data, local);
-                        let (first, many) = decode_shard_entry(data, sh, local)?;
-                        if let ControlFlow::Break(b) = f(pool.get_str(vid), first, many.as_ref())? {
-                            return Ok(ControlFlow::Break(b));
-                        }
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
+        self.for_each_sorted_slot(pool, |s| {
+            let (v, p) = self.slot_val_and_postings(s);
+            match p.as_ref() {
+                Postings::One(first) => f(pool.get_str(v), *first, None),
+                p => f(pool.get_str(v), p.first_id(), Some(p)),
             }
-            LabelStorage::Mem {
-                entries, sorted, ..
-            } => {
-                if entries.is_empty() {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                Self::ensure_sorted_mem(entries, sorted, pool);
-                let guard = sorted.read();
-                let base_len = guard.indexed_len;
-                let tail = &guard.tail_slots;
-                if tail.is_empty() {
-                    if guard.identity_sorted {
-                        for e in &entries[..base_len] {
-                            if let ControlFlow::Break(b) =
-                                f(pool.get_str(e.val_id), e.first, e.many.as_deref())?
-                            {
-                                return Ok(ControlFlow::Break(b));
-                            }
-                        }
-                    } else {
-                        for &slot in &guard.slots {
-                            let e = &entries[slot as usize];
-                            if let ControlFlow::Break(b) =
-                                f(pool.get_str(e.val_id), e.first, e.many.as_deref())?
-                            {
-                                return Ok(ControlFlow::Break(b));
-                            }
-                        }
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let mut bi = 0usize;
-                let mut ti = 0usize;
-                while bi < base_len && ti < tail.len() {
-                    let bslot = guard.base_slot(bi);
-                    let tslot = tail[ti];
-                    let be = &entries[bslot as usize];
-                    let te = &entries[tslot as usize];
-                    let bs = pool.get_str(be.val_id);
-                    let ts = pool.get_str(te.val_id);
-                    let (s, e) = match bs.as_bytes().cmp(ts.as_bytes()) {
-                        Ordering::Less | Ordering::Equal => {
-                            bi += 1;
-                            (bs, be)
-                        }
-                        Ordering::Greater => {
-                            ti += 1;
-                            (ts, te)
-                        }
-                    };
-                    if let ControlFlow::Break(b) = f(s, e.first, e.many.as_deref())? {
-                        return Ok(ControlFlow::Break(b));
-                    }
-                }
-                while bi < base_len {
-                    let e = &entries[guard.base_slot(bi) as usize];
-                    bi += 1;
-                    if let ControlFlow::Break(b) =
-                        f(pool.get_str(e.val_id), e.first, e.many.as_deref())?
-                    {
-                        return Ok(ControlFlow::Break(b));
-                    }
-                }
-                while ti < tail.len() {
-                    let e = &entries[tail[ti] as usize];
-                    ti += 1;
-                    if let ControlFlow::Break(b) =
-                        f(pool.get_str(e.val_id), e.first, e.many.as_deref())?
-                    {
-                        return Ok(ControlFlow::Break(b));
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
+        })
+    }
+    pub(super) fn prefix_slots(&self, pool: &StringPool, pfx: &[u8], out: &mut Vec<u32>) {
+        if let Some(base) = &self.base {
+            base.prefix_slots(pfx, pool, out);
+        }
+        if self.entries.is_empty() {
+            return;
+        }
+        let b = self.base_len() as u32;
+        self.ensure_sorted(pool);
+        let g = self.sorted.read();
+        for &l in &g[lb(g.len(), |m| eb(&self.entries, g[m], pool) < pfx)..] {
+            if !eb(&self.entries, l, pool).starts_with(pfx) {
+                break;
             }
+            out.push(b + l);
         }
     }
-
-    /// Collect all `slot`s in strictly ascending lex order (used by `index_image` on `Mem` labels).
-    pub(super) fn sorted_slots_snapshot(&self, pool: &StringPool) -> Vec<u32> {
-        let LabelStorage::Mem {
-            entries, sorted, ..
-        } = &self.storage
-        else {
-            return (0..self.len() as u32).collect();
-        };
-        let total = entries.len();
-        if total == 0 {
-            return Vec::new();
-        }
-        Self::ensure_sorted_mem(entries, sorted, pool);
-        let guard = sorted.read();
-        let base_len = guard.indexed_len;
-        let tail = &guard.tail_slots;
-        if tail.is_empty() {
-            return if guard.identity_sorted {
-                (0..base_len as u32).collect()
-            } else {
-                guard.slots.clone()
-            };
-        }
-        let mut out = Vec::with_capacity(total);
-        let mut bi = 0usize;
-        let mut ti = 0usize;
-        while bi < base_len && ti < tail.len() {
-            let bs = guard.base_slot(bi);
-            let ts = tail[ti];
-            if pool.get_bytes(entries[bs as usize].val_id)
-                <= pool.get_bytes(entries[ts as usize].val_id)
-            {
-                out.push(bs);
-                bi += 1;
-            } else {
-                out.push(ts);
-                ti += 1;
-            }
-        }
-        while bi < base_len {
-            out.push(guard.base_slot(bi));
-            bi += 1;
-        }
-        out.extend_from_slice(&tail[ti..]);
-        out
-    }
-
-    /// Access `Mem` entries directly (used by `index_image` when serializing `Mem` labels).
-    pub(super) fn mem_entries(&self) -> Option<&[LabelValueEntry]> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => Some(entries),
-            LabelStorage::Lazy(_) => None,
-        }
-    }
-
-    /// O(log V + matches) prefix search over the sorted dictionary. Appends matching `slot`s
-    /// into `out`.
-    pub(super) fn prefix_slots(&self, pool: &StringPool, prefix: &[u8], out: &mut Vec<u32>) {
-        match &self.storage {
-            LabelStorage::Lazy(lazy) => lazy.collect_prefix_slots(prefix, pool, out),
-            LabelStorage::Mem {
-                entries, sorted, ..
-            } => {
-                if entries.is_empty() {
-                    return;
-                }
-                Self::ensure_sorted_mem(entries, sorted, pool);
-                let guard = sorted.read();
-                let base_len = guard.indexed_len;
-                let mut lo = 0usize;
-                let mut hi = base_len;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let slot = guard.base_slot(mid);
-                    if pool.get_bytes(entries[slot as usize].val_id) < prefix {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                for pos in lo..base_len {
-                    let slot = guard.base_slot(pos);
-                    if pool
-                        .get_bytes(entries[slot as usize].val_id)
-                        .starts_with(prefix)
-                    {
-                        out.push(slot);
-                    } else {
-                        break;
-                    }
-                }
-                if !guard.tail_slots.is_empty() {
-                    let start = guard.tail_slots.partition_point(|&slot| {
-                        pool.get_bytes(entries[slot as usize].val_id) < prefix
-                    });
-                    for &slot in &guard.tail_slots[start..] {
-                        if pool
-                            .get_bytes(entries[slot as usize].val_id)
-                            .starts_with(prefix)
-                        {
-                            out.push(slot);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn ensure_trigram_mem(
-        entries: &[LabelValueEntry],
-        trigram: &RwLock<Option<TrigramIndex>>,
+    pub(super) fn scan_slots_parallel(
+        &self,
         pool: &StringPool,
-    ) -> bool {
-        let len = entries.len();
-        if len <= TRIGRAM_THRESHOLD {
-            return false;
-        }
-        let need_full_build = {
-            let guard = trigram.read();
-            match guard.as_ref() {
-                Some(t) if t.indexed_len() == len => return true,
-                Some(_) => false,
-                None => true,
-            }
-        };
-        if need_full_build {
-            let built = TrigramIndex::build_parallel(entries, pool);
-            let mut guard = trigram.write();
-            if guard.as_ref().is_none_or(|t| t.indexed_len() < len) {
-                *guard = Some(built);
-            }
+        pred: impl Fn(&[u8]) -> bool + Sync,
+    ) -> Vec<u32> {
+        let total = self.len();
+        (0..total.div_ceil(4_096))
+            .into_par_iter()
+            .flat_map_iter(|c| {
+                let end = ((c + 1) * 4_096).min(total);
+                (c * 4_096..end)
+                    .filter(|&s| pred(pool.get_bytes(self.slot_val_id(s as u32))))
+                    .map(|s| s as u32)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    fn ensure_trigram(&self, tail_only: bool, pool: &StringPool) {
+        let b = self.base_len();
+        let (base_slot, want) = if tail_only {
+            (b, self.entries.len())
         } else {
-            let mut guard = trigram.write();
-            if let Some(t) = guard.as_mut() {
-                t.update_incremental(entries, pool);
-            }
+            (0, self.len())
+        };
+        let cur = self.trigram.read().as_ref().map(TrigramIndex::indexed_len);
+        if cur == Some(want) {
+            return;
         }
-        true
+        if cur.is_none() {
+            let vid = |i: usize| {
+                if tail_only {
+                    self.entries[i].val_id
+                } else {
+                    self.slot_val_id(i as u32)
+                }
+            };
+            let built = TrigramIndex::build_parallel(want, vid, base_slot, pool);
+            let mut g = self.trigram.write();
+            if g.as_ref().is_none_or(|t| t.indexed_len() < want) {
+                *g = Some(built);
+            }
+        } else if let Some(t) = self.trigram.write().as_mut() {
+            t.update_incremental(b, &self.entries, pool);
+        }
     }
-
-    /// Query persisted `MmapTrigram` (zero cold build!) or in-memory `TrigramIndex`.
-    /// When a hydrated `Mem` label has a persisted `trigram_mmap` plus a small appended tail,
-    /// combines `trigram_mmap` candidates with the small tail range `mm.indexed_len()..len`
-    /// (verified downstream by SIMD `memmem` / regex) to avoid a full rebuild!
-    fn query_trigram(
+    pub(super) fn query_trigram(
         &self,
         pool: &StringPool,
-        mmap_q: impl FnOnce(&MmapTrigram) -> Option<RoaringBitmap>,
-        mem_q: impl FnOnce(&TrigramIndex) -> Option<RoaringBitmap>,
+        q: impl Fn(&dyn TrigramLookup) -> Option<RoaringBitmap>,
     ) -> Option<RoaringBitmap> {
-        match &self.storage {
-            LabelStorage::Lazy(lazy) => lazy.trigram_mmap.as_ref().and_then(mmap_q),
-            LabelStorage::Mem {
-                entries,
-                trigram,
-                trigram_mmap,
-                ..
-            } => {
-                if let Some(mm) = trigram_mmap {
-                    let tail = entries.len().saturating_sub(mm.indexed_len());
-                    if tail <= 2_048 {
-                        let mut bmp = mmap_q(mm)?;
-                        if tail > 0 {
-                            bmp.insert_range((mm.indexed_len() as u32)..(entries.len() as u32));
-                        }
-                        return Some(bmp);
-                    }
+        if let Some(mm) = self.base.as_ref().and_then(|b| b.trigram_mmap.as_ref()) {
+            let (mut bmp, tail, b) = (q(mm)?, self.entries.len(), self.base_len());
+            if tail > 0 && tail <= 256 {
+                bmp.insert_range(b as u32..(b + tail) as u32);
+            } else if tail > 256 {
+                self.ensure_trigram(true, pool);
+                if let Some(tb) = self.trigram.read().as_ref().and_then(|t| q(t)) {
+                    bmp |= tb;
                 }
-                if !Self::ensure_trigram_mem(entries, trigram, pool) {
-                    return None;
-                }
-                trigram.read().as_ref().and_then(mem_q)
             }
+            return Some(bmp);
         }
-    }
-
-    pub(super) fn trigram_literal(&self, pool: &StringPool, lit: &[u8]) -> Option<RoaringBitmap> {
-        if lit.len() < 3 {
+        let cold = self.trigram.read().is_none()
+            && self.regex_queries.fetch_add(1, AtomicOrd::Relaxed) == 0;
+        if self.len() <= TRIGRAM_THRESHOLD || cold {
             return None;
         }
-        self.query_trigram(pool, |m| m.query_literal(lit), |t| t.query_literal(lit))
+        self.ensure_trigram(false, pool);
+        self.trigram.read().as_ref().and_then(|t| q(t))
     }
-
-    pub(super) fn trigram_required(
-        &self,
-        pool: &StringPool,
-        lits: &[String],
-    ) -> Option<RoaringBitmap> {
-        if !lits.iter().any(|s| s.len() >= 3) {
-            return None;
-        }
-        self.query_trigram(pool, |m| m.query_required(lits), |t| t.query_required(lits))
-    }
-
-    pub(super) fn trigram_any_of(
-        &self,
-        pool: &StringPool,
-        lits: &[String],
-    ) -> Option<RoaringBitmap> {
-        if lits.is_empty() || lits.iter().any(|s| s.len() < 3) {
-            return None;
-        }
-        self.query_trigram(pool, |m| m.query_any_of(lits), |t| t.query_any_of(lits))
-    }
-
-    pub(super) fn try_for_each_raw<'a, B>(
-        &'a self,
-        pool: &'a StringPool,
-        mut f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
-    ) -> Result<ControlFlow<B>> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                for e in entries {
-                    if let ControlFlow::Break(b) =
-                        f(pool.get_str(e.val_id), e.first, e.many.as_deref())?
-                    {
-                        return Ok(ControlFlow::Break(b));
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
-            }
-            LabelStorage::Lazy(_) => self.try_for_each_sorted(pool, f),
-        }
-    }
-
-    pub(super) fn try_for_each_postings_raw<B>(
-        &self,
-        mut f: impl FnMut(SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
-    ) -> Result<ControlFlow<B>> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                for e in entries {
-                    if let ControlFlow::Break(b) = f(e.first, e.many.as_deref())? {
-                        return Ok(ControlFlow::Break(b));
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
-            }
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        let (first, many) = decode_shard_entry(data, sh, local)?;
-                        if let ControlFlow::Break(b) = f(first, many.as_ref())? {
-                            return Ok(ControlFlow::Break(b));
-                        }
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
-            }
-        }
-    }
-
-    pub(super) fn for_each_value<'a>(
-        &'a self,
-        pool: &'a StringPool,
-        mut f: impl FnMut(&'a str, Cow<'a, Postings>) -> Result<()>,
-    ) -> Result<()> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                for e in entries {
-                    f(pool.get_str(e.val_id), e.postings())?;
-                }
-                Ok(())
-            }
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        let vid = sh.val_id(data, local);
-                        let p = decode_shard_posting(data, sh, local)?;
-                        f(pool.get_str(vid), Cow::Owned(p))?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub(super) fn collect_value_strs<'a>(&'a self, pool: &'a StringPool) -> Vec<&'a str> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                entries.iter().map(|e| pool.get_str(e.val_id)).collect()
-            }
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                let mut out = Vec::with_capacity(lazy.total_values);
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        out.push(pool.get_str(sh.val_id(data, local)));
-                    }
-                }
-                out
-            }
-        }
-    }
-
     pub(super) fn collect_value_counts<'a>(
         &'a self,
         pool: &'a StringPool,
     ) -> Vec<(&'a str, usize)> {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => entries
-                .iter()
-                .map(|e| (pool.get_str(e.val_id), e.posting_len()))
-                .collect(),
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                let mut out = Vec::with_capacity(lazy.total_values);
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        let vid = sh.val_id(data, local);
-                        let len = sh.posting_len(data, local);
-                        out.push((pool.get_str(vid), len));
-                    }
+        let b = self.base_len();
+        (0..self.len() as u32)
+            .map(|s| {
+                if (s as usize) < b {
+                    let base = self.base.as_ref().unwrap();
+                    let ((sh, l), d) = (base.locate(s), base.backing.as_slice());
+                    let cnt =
+                        sh.posting_len(d, l) + self.base_deltas.get(&s).map_or(0, Postings::len);
+                    (pool.get_str(sh.val_id(d, l)), cnt)
+                } else {
+                    let e = &self.entries[s as usize - b];
+                    (
+                        pool.get_str(e.val_id),
+                        e.many.as_deref().map_or(1, Postings::len),
+                    )
                 }
-                out
-            }
-        }
-    }
-
-    pub(super) fn total_posting_count(&self) -> usize {
-        match &self.storage {
-            LabelStorage::Mem { entries, .. } => {
-                entries.iter().map(LabelValueEntry::posting_len).sum()
-            }
-            LabelStorage::Lazy(lazy) => {
-                let data = lazy.backing.as_slice();
-                let mut sum = 0usize;
-                for sh in &lazy.shards {
-                    for local in 0..sh.value_count {
-                        sum += sh.posting_len(data, local);
-                    }
-                }
-                sum
-            }
-        }
+            })
+            .collect()
     }
 }

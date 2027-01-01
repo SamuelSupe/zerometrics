@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use hashbrown::{HashMap, HashTable, hash_table::Entry};
 use rayon::prelude::*;
 use regex::Regex;
@@ -20,7 +20,7 @@ mod values;
 use arena::StringPool;
 pub use index::IndexImage;
 pub use keys::KeyBytes;
-use keys::Keys;
+use keys::{Keys, PushPairs};
 pub use plan::{MatcherPlan, analyze_regex_plan, contains_bytes, normalize_re2_pattern};
 pub use postings::Postings;
 use trigram::TRIGRAM_THRESHOLD;
@@ -28,11 +28,7 @@ use values::LabelIndex;
 
 const SMALL_IDS: usize = 128;
 pub const ID_SHARDS: usize = 64;
-
-/// Compact interned label name identifier (`0..label_name_count`).
 pub type NameId = u32;
-/// Compact globally interned label value identifier (`0..value_count`).
-/// Two values are equal if and only if their `ValueId`s are equal.
 pub type ValueId = u32;
 
 #[inline]
@@ -46,174 +42,65 @@ pub struct Matcher {
     pub op: u8,
     pub value: String,
 }
-
 #[derive(Clone, Debug)]
 pub struct Filter {
     pub matcher: Matcher,
     re: Option<Arc<Regex>>,
 }
-
 impl Matcher {
     pub fn compile(self) -> Result<Filter> {
         ensure!(self.op <= 3 && !self.name.is_empty(), "invalid matcher");
         let re = (self.op >= 2)
-            .then(|| Regex::new(&format!(r"^(?s:{})$", self.value)))
+            .then(|| Regex::new(&normalize_re2_pattern(&self.value)))
             .transpose()?
             .map(Arc::new);
         Ok(Filter { matcher: self, re })
     }
 }
-
 impl Filter {
     pub fn matches(&self, v: &str) -> bool {
-        let eq = match &self.re {
-            None => self.matcher.value == v,
-            Some(re) => re.is_match(v),
-        };
+        let eq = self
+            .re
+            .as_ref()
+            .map_or_else(|| self.matcher.value == v, |r| r.is_match(v));
         eq ^ (self.matcher.op & 1 != 0)
     }
 }
 
-/// Compact residual regex evaluation cache without an 8,192-entry thrashing cliff.
-/// Uses a small uncapped `HashMap<ValueId, bool>` for narrow candidate bounds, a
-/// direct 2-bit-per-`ValueId` bitset when global value cardinality is compact, or
-/// a 2-bit-per-slot bitset indexed by label slot for minimal RAM.
-enum ResidualCacheKind {
-    Sparse(HashMap<ValueId, bool, foldhash::fast::RandomState>),
-    DirectValueBits(Vec<u64>),
-    LabelSlotBits(Vec<u64>),
+type Residual = (
+    usize,
+    NameId,
+    bool,
+    HashMap<ValueId, bool, foldhash::fast::RandomState>,
+);
+struct PlanState<'a> {
+    inc: Vec<Cow<'a, Postings>>,
+    exc: Vec<Cow<'a, Postings>>,
+    res: Vec<Residual>,
+    bound: usize,
 }
-
-struct ResidualMatcher<'a> {
-    filter_idx: usize,
-    op: u8,
-    name_id: Option<NameId>,
-    empty_result: bool,
-    cache: ResidualCacheKind,
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-impl<'a> ResidualMatcher<'a> {
-    fn new(
-        filter_idx: usize,
-        op: u8,
-        name_id: Option<NameId>,
-        empty_result: bool,
-        bound: usize,
-        label_values: usize,
-        global_values: usize,
-    ) -> Self {
-        let cache = if op <= 1 || name_id.is_none() || (bound < 4_096 && bound * 32 < label_values)
-        {
-            ResidualCacheKind::Sparse(HashMap::with_hasher(foldhash::fast::RandomState::default()))
-        } else if global_values <= label_values.saturating_mul(4).max(65_536) {
-            ResidualCacheKind::DirectValueBits(vec![0u64; global_values.div_ceil(32)])
-        } else {
-            ResidualCacheKind::LabelSlotBits(vec![0u64; label_values.div_ceil(32)])
-        };
-        Self {
-            filter_idx,
-            op,
-            name_id,
-            empty_result,
-            cache,
-            _marker: std::marker::PhantomData,
-        }
+impl PlanState<'_> {
+    fn single_within(&self, vis: usize) -> bool {
+        self.res.is_empty()
+            && self.exc.is_empty()
+            && self.inc.len() == 1
+            && self.inc[0].max_id().is_none_or(|m| (m as usize) < vis)
     }
-
-    #[inline]
-    fn get_2bit(words: &[u64], idx: usize) -> u8 {
-        let word = words[idx >> 5];
-        ((word >> ((idx & 31) * 2)) & 3) as u8
-    }
-
-    #[inline]
-    fn set_2bit(words: &mut [u64], idx: usize, val: bool) {
-        let code: u64 = if val { 2 } else { 1 };
-        words[idx >> 5] |= code << ((idx & 31) * 2);
-    }
-
-    #[inline]
-    fn eval(
-        &mut self,
-        cat: &Catalog,
-        series_id: SeriesId,
-        regex_matches: &mut impl FnMut(usize, &str) -> bool,
-    ) -> bool {
-        let Some(nid) = self.name_id else {
-            return self.empty_result;
-        };
-        let Some(vid) = cat.keys.label_value_id(series_id, nid) else {
-            return self.empty_result;
-        };
-        match self.op {
-            0 => false, // label is present & non-empty, cannot equal ""
-            1 => true,  // label is present & non-empty, != ""
-            _ => match &mut self.cache {
-                ResidualCacheKind::Sparse(map) => {
-                    if let Some(&res) = map.get(&vid) {
-                        return res;
-                    }
-                    let res = regex_matches(self.filter_idx, cat.values.get_str(vid));
-                    map.insert(vid, res);
-                    res
-                }
-                ResidualCacheKind::DirectValueBits(words) => {
-                    let idx = vid as usize;
-                    let state = Self::get_2bit(words, idx);
-                    if state != 0 {
-                        return state == 2;
-                    }
-                    let res = regex_matches(self.filter_idx, cat.values.get_str(vid));
-                    Self::set_2bit(words, idx, res);
-                    res
-                }
-                ResidualCacheKind::LabelSlotBits(words) => {
-                    let Some(slot) = cat.postings[nid as usize].slot_of(vid, &cat.values) else {
-                        return regex_matches(self.filter_idx, cat.values.get_str(vid));
-                    };
-                    let idx = slot as usize;
-                    let state = Self::get_2bit(words, idx);
-                    if state != 0 {
-                        return state == 2;
-                    }
-                    let res = regex_matches(self.filter_idx, cat.values.get_str(vid));
-                    Self::set_2bit(words, idx, res);
-                    res
-                }
-            },
-        }
-    }
-}
-
-enum MatchPlan<'a> {
-    Empty,
-    Eval {
-        include: Vec<Cow<'a, Postings>>,
-        exclude: Vec<Cow<'a, Postings>>,
-        residual: Vec<ResidualMatcher<'a>>,
-        bound: usize,
-    },
 }
 
 pub struct Catalog {
     names: StringPool,
     values: StringPool,
-    /// All interned `NameId`s kept in strict bytewise lexicographical order of label name.
     name_order: Vec<NameId>,
     keys: Keys,
-    ids: Box<[HashTable<SeriesId>; ID_SHARDS]>,
-    /// Per-label-name inverted index, directly indexed by `NameId`.
+    ids: Box<[HashTable<(u64, SeriesId)>; ID_SHARDS]>,
     postings: Vec<LabelIndex>,
     metric_name_id: Option<NameId>,
-    type_name_id: Option<NameId>,
-    unit_name_id: Option<NameId>,
     key_crc: crc32fast::Hasher,
     indexed_on_open: usize,
     index_attempt: std::sync::atomic::AtomicUsize,
     pub metadata: BTreeMap<String, Metadata>,
 }
-
 impl Default for Catalog {
     fn default() -> Self {
         Self::with_capacity(0)
@@ -221,50 +108,41 @@ impl Default for Catalog {
 }
 
 impl Catalog {
+    fn new_ids(cap: usize) -> Box<[HashTable<(u64, SeriesId)>; ID_SHARDS]> {
+        Box::new(std::array::from_fn(|_| HashTable::with_capacity(cap)))
+    }
     pub fn with_capacity(n: usize) -> Self {
-        let per_shard = if n == 0 {
+        let cap = if n == 0 {
             0
         } else {
-            (n / ID_SHARDS) + (n / (ID_SHARDS * 8)).max(16)
+            n / ID_SHARDS + (n / (ID_SHARDS * 8)).max(16)
         };
-        let ids: Vec<HashTable<SeriesId>> = (0..ID_SHARDS)
-            .map(|_| HashTable::with_capacity(per_shard))
-            .collect();
-        let ids: Box<[HashTable<SeriesId>; ID_SHARDS]> = ids
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("exact shard count"));
         Self {
             names: StringPool::with_capacity(64),
             values: StringPool::with_capacity(n.saturating_add(n / 2)),
             name_order: Vec::with_capacity(64),
             keys: Keys::with_capacity(n),
-            ids,
+            ids: Self::new_ids(cap),
             postings: Vec::with_capacity(64),
             metric_name_id: None,
-            type_name_id: None,
-            unit_name_id: None,
             key_crc: crc32fast::Hasher::new(),
             indexed_on_open: 0,
             index_attempt: std::sync::atomic::AtomicUsize::new(0),
             metadata: BTreeMap::new(),
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
     fn from_restored_snapshot(
         names: StringPool,
         values: StringPool,
-        name_order: Vec<NameId>,
         keys: Keys,
-        ids: Box<[HashTable<SeriesId>; ID_SHARDS]>,
+        ids: Box<[HashTable<(u64, SeriesId)>; ID_SHARDS]>,
         postings: Vec<LabelIndex>,
-        metric_name_id: Option<NameId>,
-        type_name_id: Option<NameId>,
-        unit_name_id: Option<NameId>,
-        prefix_crc: u32,
+        key_crc: crc32fast::Hasher,
         through: usize,
     ) -> Self {
+        let mut name_order: Vec<NameId> = (0..names.len() as NameId).collect();
+        name_order.sort_unstable_by(|&a, &b| names.get_bytes(a).cmp(names.get_bytes(b)));
+        let metric_name_id = names.get(model::NAME);
         Self {
             names,
             values,
@@ -273,105 +151,68 @@ impl Catalog {
             ids,
             postings,
             metric_name_id,
-            type_name_id,
-            unit_name_id,
-            key_crc: crc32fast::Hasher::new_with_initial(prefix_crc),
+            key_crc,
             indexed_on_open: through,
             index_attempt: std::sync::atomic::AtomicUsize::new(through),
             metadata: BTreeMap::new(),
         }
     }
-
     pub fn len(&self) -> usize {
         self.keys.len()
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
-
-    #[inline]
     pub fn find(&self, hash: u64, key: &[u8]) -> Option<SeriesId> {
+        let eq = |&(h, id): &(u64, SeriesId)| {
+            h == hash && self.keys.equals(id, &self.names, &self.values, key)
+        };
         self.ids[id_shard_index(hash)]
-            .find(hash, |id| {
-                self.keys.equals(*id, &self.names, &self.values, key)
-            })
-            .copied()
+            .find(hash, eq)
+            .map(|&(_, id)| id)
     }
-
-    #[inline]
+    pub fn find_batch(&self, q: &[(u64, &[u8])]) -> Vec<Option<SeriesId>> {
+        q.par_iter()
+            .with_min_len(1_024)
+            .map(|&(h, k)| self.find(h, k))
+            .collect()
+    }
     pub fn key_equals(&self, id: SeriesId, raw: &[u8]) -> bool {
         self.keys.equals(id, &self.names, &self.values, raw)
     }
-
-    #[inline]
     pub fn key(&self, id: SeriesId) -> KeyBytes {
         self.keys.decode_small(id, &self.names, &self.values)
     }
-
-    #[inline]
     pub fn key_into(&self, id: SeriesId, out: &mut Vec<u8>) {
         self.keys.decode_into(id, &self.names, &self.values, out);
     }
-
-    #[inline]
     pub fn label(&self, id: SeriesId, name: &str) -> &str {
-        let Some(nid) = self.names.get(name) else {
-            return "";
-        };
-        let Some(vid) = self.keys.label_value_id(id, nid) else {
-            return "";
-        };
-        self.values.get_str(vid)
+        self.names
+            .get(name)
+            .and_then(|n| self.keys.label_value_id(id, n))
+            .map_or("", |v| self.values.get_str(v))
     }
-
-    // -------------------------------------------------------------------------
-    // Public Read-Only `NameId` / `ValueId` Projection API (for P0.2 & P1)
-    // -------------------------------------------------------------------------
-
-    /// Resolve label name to its compact `NameId` (`0..names.len()`).
-    #[inline]
     pub fn name_id(&self, name: &str) -> Option<NameId> {
         self.names.get(name)
     }
-
-    /// Resolve `__name__` to its `NameId` if any series has been registered.
-    #[inline]
     pub fn metric_name_id(&self) -> Option<NameId> {
         self.metric_name_id
     }
-
-    /// Return the pre-validated UTF-8 label name for `id` (zero UTF-8 recheck).
-    #[inline]
     pub fn name_str(&self, id: NameId) -> &str {
         self.names.get_str(id)
     }
-
-    /// Resolve a label value string to its global `ValueId` (interned once across all labels).
-    #[inline]
     pub fn value_id(&self, value: &str) -> Option<ValueId> {
         self.values.get(value)
     }
-
-    /// Return the pre-validated UTF-8 label value for `id` (zero UTF-8 recheck).
-    #[inline]
     pub fn value_str(&self, id: ValueId) -> &str {
         self.values.get_str(id)
     }
-
-    /// Total distinct interned label values across the catalog (`ValueId` domain `0..value_count()`).
-    #[inline]
     pub fn value_count(&self) -> usize {
         self.values.len()
     }
-
-    /// Fast O(labels_per_series) single-label lookup returning `Option<ValueId>`.
-    #[inline]
     pub fn series_label_value_id(&self, id: SeriesId, name: NameId) -> Option<ValueId> {
         self.keys.label_value_id(id, name)
     }
-
-    /// Single-pass projection of multiple label names into `out` (`out.len() == names.len()`).
-    #[inline]
     pub fn series_label_value_ids(
         &self,
         id: SeriesId,
@@ -380,24 +221,12 @@ impl Catalog {
     ) {
         self.keys.label_value_ids(id, names, out);
     }
-
-    /// Visit every `(NameId, ValueId)` pair on series `id` in canonical label-name byte order.
-    #[inline]
     pub fn for_each_series_pair(&self, id: SeriesId, f: impl FnMut(NameId, ValueId)) {
         self.keys.for_each_pair(id, f);
     }
-
-    /// Append all `(NameId, ValueId)` pairs of series `id` into `out` (clears `out` first),
-    /// in canonical label-name byte order.
-    #[inline]
     pub fn series_pairs_into(&self, id: SeriesId, out: &mut Vec<(NameId, ValueId)>) {
-        out.clear();
-        self.keys.for_each_pair(id, |nid, vid| out.push((nid, vid)));
+        self.series_pairs_without(id, &[], false, out);
     }
-
-    /// Append all `(NameId, ValueId)` pairs of series `id` excluding `exclude` (and optionally
-    /// `__name__`) into `out` (clears `out` first), in canonical label-name byte order.
-    #[inline]
     pub fn series_pairs_without(
         &self,
         id: SeriesId,
@@ -406,20 +235,13 @@ impl Catalog {
         out: &mut Vec<(NameId, ValueId)>,
     ) {
         out.clear();
-        let metric_nid = self.metric_name_id;
-        self.keys.for_each_pair(id, |nid, vid| {
-            if drop_name && Some(nid) == metric_nid {
-                return;
+        let mn = self.metric_name_id;
+        self.keys.for_each_pair(id, |n, v| {
+            if !(drop_name && Some(n) == mn) && !exclude.contains(&n) {
+                out.push((n, v));
             }
-            if exclude.contains(&nid) {
-                return;
-            }
-            out.push((nid, vid));
         });
     }
-
-    /// Compare two `NameId`s by canonical label-name bytewise order.
-    #[inline]
     pub fn name_cmp(&self, a: NameId, b: NameId) -> Ordering {
         if a == b {
             Ordering::Equal
@@ -427,1096 +249,588 @@ impl Catalog {
             self.names.get_bytes(a).cmp(self.names.get_bytes(b))
         }
     }
-
-    /// Encode canonical-name-ordered `(NameId, ValueId)` pairs into Prometheus canonical key bytes
-    /// (clears `out` first).
-    #[inline]
     pub fn encode_pairs_into(&self, pairs: &[(NameId, ValueId)], out: &mut Vec<u8>) {
         out.clear();
-        for &(nid, vid) in pairs {
-            let k = self.names.get_bytes(nid);
-            let v = self.values.get_bytes(vid);
-            out.extend_from_slice(&(k.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(v.len() as u16).to_le_bytes());
-            out.extend_from_slice(k);
-            out.extend_from_slice(v);
+        for &(n, v) in pairs {
+            keys::push_kv(self.names.get_bytes(n), self.values.get_bytes(v), |s| {
+                out.extend_from_slice(s)
+            });
         }
     }
-
-    /// Encode arbitrary-order `(NameId, ValueId)` pairs into canonical key bytes, sorting by
-    /// canonical label-name order only if not already sorted.
-    #[inline]
     pub fn encode_pairs_sorted_into(&self, pairs: &[(NameId, ValueId)], out: &mut Vec<u8>) {
         if pairs
             .windows(2)
             .all(|w| self.names.get_bytes(w[0].0) < self.names.get_bytes(w[1].0))
         {
-            self.encode_pairs_into(pairs, out);
-            return;
+            return self.encode_pairs_into(pairs, out);
         }
-        let mut sorted: SmallVec<[(NameId, ValueId); 16]> = SmallVec::from_slice(pairs);
-        sorted.sort_unstable_by(|a, b| self.names.get_bytes(a.0).cmp(self.names.get_bytes(b.0)));
-        self.encode_pairs_into(&sorted, out);
+        let mut s: SmallVec<[(NameId, ValueId); 16]> = SmallVec::from_slice(pairs);
+        s.sort_unstable_by(|a, b| self.name_cmp(a.0, b.0));
+        self.encode_pairs_into(&s, out);
     }
-
-    /// Per-label-name presence `RoaringBitmap` (all `SeriesId`s carrying label `name`).
-    #[inline]
+    fn active_label(&self, name: &str) -> Option<&LabelIndex> {
+        self.postings
+            .get(self.names.get(name)? as usize)
+            .filter(|l| !l.is_empty())
+    }
     pub fn label_name_postings(&self, name: &str) -> Option<&RoaringBitmap> {
-        let nid = self.names.get(name)?;
-        let li = self.postings.get(nid as usize)?;
-        (!li.is_empty()).then(|| li.name_postings())
+        self.label_name_postings_by_id(self.names.get(name)?)
     }
-
-    /// Per-label-name presence `RoaringBitmap` by `NameId`.
-    #[inline]
     pub fn label_name_postings_by_id(&self, name: NameId) -> Option<&RoaringBitmap> {
-        let li = self.postings.get(name as usize)?;
-        (!li.is_empty()).then(|| li.name_postings())
+        self.postings
+            .get(name as usize)
+            .filter(|l| !l.is_empty())
+            .map(LabelIndex::name_postings)
     }
-
-    /// O(1) Roaring container disjointness check testing whether any series `< visible`
-    /// carrying label `name` is also present in `bitmap`.
-    #[inline]
     pub fn label_name_intersects_bitmap(
         &self,
         name: &str,
         bitmap: &RoaringBitmap,
         visible: usize,
     ) -> bool {
-        let Some(p) = self.label_name_postings(name) else {
-            return false;
-        };
-        if bitmap.is_empty() || visible == 0 {
-            return false;
-        }
-        let max_id = (visible - 1).min(u32::MAX as usize) as u32;
-        if p.max().is_none_or(|m| m <= max_id) || bitmap.max().is_none_or(|m| m <= max_id) {
-            !p.is_disjoint(bitmap)
-        } else {
-            p.iter()
-                .take_while(|&id| id <= max_id)
-                .any(|id| bitmap.contains(id))
-        }
+        self.active_label(name)
+            .is_some_and(|l| l.name_postings_ref().intersects_bitmap(bitmap, visible))
     }
-
-    /// True if sorted iteration over `name`'s values will not trigger a blocking re-sort.
-    #[inline]
     pub fn is_label_sorted_ready(&self, name: &str) -> bool {
-        self.names
-            .get(name)
-            .and_then(|nid| self.postings.get(nid as usize))
+        self.active_label(name)
             .is_none_or(LabelIndex::is_sorted_ready)
     }
-
-    /// Project label entries directly from the compact interned representation without
-    /// reconstructing or reparsing dropped labels. Returns the full canonical key byte length.
-    #[inline]
-    pub fn project_key(
-        &self,
-        id: SeriesId,
-        grouping: Option<&[String]>,
-        without: bool,
-        plain: bool,
-        drop_name: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<usize> {
-        out.clear();
-        let mut orig_len = 0usize;
-        let metric_nid = self.metric_name_id;
-        let type_nid = self.type_name_id;
-        let unit_nid = self.unit_name_id;
-        let mut meta_err = false;
-        self.keys.for_each_pair(id, |nid, vid| {
-            if meta_err {
-                return;
-            }
-            if Some(nid) == type_nid || Some(nid) == unit_nid {
-                meta_err = true;
-                return;
-            }
-            let k = self.names.get_bytes(nid);
-            let v = self.values.get_bytes(vid);
-            orig_len += 4 + k.len() + v.len();
-            let is_name = Some(nid) == metric_nid;
-            let dropped = is_name && drop_name;
-            let keep = if plain {
-                true
-            } else {
-                let member = grouping.is_some_and(|g| g.iter().any(|s| s.as_bytes() == k));
-                if without { !is_name && !member } else { member }
-            };
-            if keep && !dropped {
-                out.extend_from_slice(&(k.len() as u16).to_le_bytes());
-                out.extend_from_slice(&(v.len() as u16).to_le_bytes());
-                out.extend_from_slice(k);
-                out.extend_from_slice(v);
-            }
-        });
-        ensure!(!meta_err, "metadata labels");
-        Ok(orig_len)
-    }
-
-    fn register_new_name(
-        nid: NameId,
-        names: &StringPool,
-        name_order: &mut Vec<NameId>,
-        postings: &mut Vec<LabelIndex>,
-        metric_name_id: &mut Option<NameId>,
-        type_name_id: &mut Option<NameId>,
-        unit_name_id: &mut Option<NameId>,
-    ) {
-        let name_bytes = names.get_bytes(nid);
-        if name_bytes == model::NAME.as_bytes() {
-            *metric_name_id = Some(nid);
-        } else if name_bytes == b"__type__" {
-            *type_name_id = Some(nid);
-        } else if name_bytes == b"__unit__" {
-            *unit_name_id = Some(nid);
-        }
-        let pos = name_order.partition_point(|&existing| names.get_bytes(existing) < name_bytes);
-        name_order.insert(pos, nid);
-        if postings.len() <= nid as usize {
-            postings.resize_with(nid as usize + 1, LabelIndex::default);
-        }
-    }
-
-    pub fn insert(&mut self, hash: u64, key: &[u8]) -> Result<SeriesId> {
+    fn push_key_inner(
+        &mut self,
+        key: &[u8],
+        out_pairs: Option<&mut PushPairs>,
+    ) -> Result<SeriesId> {
         ensure!(self.len() < model::MAX_SERIES, "series id limit reached");
         let id = self.len() as SeriesId;
-        let mut pairs: SmallVec<[(NameId, ValueId, bool); 16]> = SmallVec::new();
-        {
-            let name_order = &mut self.name_order;
-            let postings = &mut self.postings;
-            let metric_nid = &mut self.metric_name_id;
-            let type_nid = &mut self.type_name_id;
-            let unit_nid = &mut self.unit_name_id;
-            self.keys.push(
-                key,
-                &mut self.names,
-                &mut self.values,
-                Some(&mut pairs),
-                |nid, names| {
-                    Self::register_new_name(
-                        nid, names, name_order, postings, metric_nid, type_nid, unit_nid,
-                    );
-                },
-            )?;
-        }
-        self.key_crc.update(&(key.len() as u16).to_le_bytes());
-        self.key_crc.update(key);
-        let keys = &self.keys;
-        let names = &self.names;
-        let values = &self.values;
-        self.ids[id_shard_index(hash)]
-            .insert_unique(hash, id, |id| keys.fingerprint(*id, names, values));
-        for (nid, vid, val_is_new) in pairs {
-            self.postings[nid as usize].push(id, vid, val_is_new);
-        }
-        Ok(id)
-    }
-
-    pub fn register(&mut self, hash: u64, key: &[u8]) -> Result<SeriesId> {
-        ensure!(self.len() < model::MAX_SERIES, "series id limit reached");
-        let id = self.len() as SeriesId;
-        {
-            let name_order = &mut self.name_order;
-            let postings = &mut self.postings;
-            let metric_nid = &mut self.metric_name_id;
-            let type_nid = &mut self.type_name_id;
-            let unit_nid = &mut self.unit_name_id;
-            self.keys.push(
-                key,
-                &mut self.names,
-                &mut self.values,
-                None,
-                |nid, names| {
-                    Self::register_new_name(
-                        nid, names, name_order, postings, metric_nid, type_nid, unit_nid,
-                    );
-                },
-            )?;
-        }
-        self.key_crc.update(&(key.len() as u16).to_le_bytes());
-        self.key_crc.update(key);
-        let keys = &self.keys;
-        let names = &self.names;
-        let values = &self.values;
-        self.ids[id_shard_index(hash)]
-            .insert_unique(hash, id, |id| keys.fingerprint(*id, names, values));
-        Ok(id)
-    }
-
-    /// Append a validated recovered key into the arena without probing `ids` yet.
-    /// Caller must update `key_crc` and finalize with `populate_recovered_ids_with_index`.
-    pub fn append_recovered_key(&mut self, key: &[u8]) -> Result<SeriesId> {
-        ensure!(self.len() < model::MAX_SERIES, "series id limit reached");
-        let id = self.len() as SeriesId;
-        let name_order = &mut self.name_order;
-        let postings = &mut self.postings;
-        let metric_nid = &mut self.metric_name_id;
-        let type_nid = &mut self.type_name_id;
-        let unit_nid = &mut self.unit_name_id;
+        let (ord, post, mn) = (
+            &mut self.name_order,
+            &mut self.postings,
+            &mut self.metric_name_id,
+        );
         self.keys.push(
             key,
             &mut self.names,
             &mut self.values,
-            None,
+            out_pairs,
             |nid, names| {
-                Self::register_new_name(
-                    nid, names, name_order, postings, metric_nid, type_nid, unit_nid,
-                );
+                let nb = names.get_bytes(nid);
+                if nb == model::NAME.as_bytes() {
+                    *mn = Some(nid);
+                }
+                ord.insert(ord.partition_point(|&e| names.get_bytes(e) < nb), nid);
+                if post.len() <= nid as usize {
+                    post.resize_with(nid as usize + 1, LabelIndex::default);
+                }
             },
         )?;
         Ok(id)
     }
-
+    fn register_key(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        out: Option<&mut PushPairs>,
+    ) -> Result<SeriesId> {
+        let id = self.push_key_inner(key, out)?;
+        self.update_key_crc_for(key);
+        self.ids[id_shard_index(hash)].insert_unique(hash, (hash, id), |&(h, _)| h);
+        Ok(id)
+    }
+    pub fn insert(&mut self, hash: u64, key: &[u8]) -> Result<SeriesId> {
+        let mut pairs = PushPairs::new();
+        let id = self.register_key(hash, key, Some(&mut pairs))?;
+        pairs
+            .into_iter()
+            .for_each(|(n, v, nw)| self.postings[n as usize].push(id, v, nw, &self.values));
+        Ok(id)
+    }
+    pub fn insert_batch(&mut self, keys: &[(u64, &[u8])]) -> Result<Vec<SeriesId>> {
+        let start = self.len();
+        let out = keys
+            .iter()
+            .map(|&(h, k)| self.find(h, k).map_or_else(|| self.register(h, k), Ok))
+            .collect::<Result<Vec<_>>>()?;
+        let end = self.len();
+        if !self.postings.is_empty() && end - start >= 1_024 {
+            self.index_range_parallel(start, end);
+        } else {
+            (start..end).for_each(|i| self.index_existing_key(i as SeriesId));
+        }
+        Ok(out)
+    }
+    pub fn register(&mut self, hash: u64, key: &[u8]) -> Result<SeriesId> {
+        self.register_key(hash, key, None)
+    }
+    pub fn append_recovered_key(&mut self, key: &[u8]) -> Result<SeriesId> {
+        self.push_key_inner(key, None)
+    }
     pub fn update_key_crc_for(&mut self, key: &[u8]) {
         self.key_crc.update(&(key.len() as u16).to_le_bytes());
         self.key_crc.update(key);
     }
-
     pub fn combine_key_crc(&mut self, other: &crc32fast::Hasher) {
         self.key_crc.combine(other);
     }
-
-    /// Populate and duplicate-check all 64 hash shards in parallel after loading keys.
-    /// Optionally overlaps restoring a verified `IndexImage` snapshot (`postings.idx`)
-    /// on the same immutable `Keys` + `StringPool` arenas.
-    pub fn populate_recovered_ids_with_index(
-        &mut self,
-        shard_entries: Vec<Vec<(u64, SeriesId)>>,
-        saved: Option<(IndexImage, u32)>,
-    ) -> Result<()> {
-        ensure!(shard_entries.len() == ID_SHARDS, "invalid shard count");
-        let keys = &self.keys;
-        let names = &self.names;
-        let values = &self.values;
-        let ids = &mut self.ids;
-        let (ids_res, index_res) = rayon::join(
-            || {
-                ids.par_iter_mut()
-                    .zip(shard_entries.into_par_iter())
-                    .try_for_each(|(table, entries)| -> Result<()> {
-                        if entries.len() > table.capacity() {
-                            table.reserve(entries.len() - table.len(), |&existing| {
-                                keys.fingerprint(existing, names, values)
-                            });
-                        }
-                        for (hash, id) in entries {
-                            ensure!((id as usize) < keys.len(), "series id out of bounds");
-                            match table.entry(
-                                hash,
-                                |&existing| keys.equals_id(existing, id),
-                                |&existing| keys.fingerprint(existing, names, values),
-                            ) {
-                                Entry::Occupied(_) => anyhow::bail!("duplicate series definition"),
-                                Entry::Vacant(slot) => {
-                                    slot.insert(id);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-            },
-            || {
-                saved.map(|(image, prefix_crc)| {
-                    let through = image.through;
-                    (
-                        through,
-                        image.decode_prefix(keys, names, values, prefix_crc),
-                    )
-                })
-            },
-        );
-        ids_res?;
-        if let Some((through, res)) = index_res {
-            match res {
-                Ok(postings) => {
-                    self.postings = postings;
-                    self.indexed_on_open = through;
-                    self.index_attempt
-                        .store(through, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(e) => tracing::warn!(%e, "will rebuild inverted index"),
-            }
-        }
-        Ok(())
+    pub fn key_crc_digest(&self) -> u32 {
+        self.key_crc.clone().finalize()
     }
-
-    /// Insert trailing recovered series IDs (appended after a snapshot prefix) into the 64
-    /// hash shards in parallel with duplicate detection.
-    pub fn populate_recovered_ids_tail(
-        &mut self,
-        shard_entries: Vec<Vec<(u64, SeriesId)>>,
+    fn insert_shard_entries(
+        ids: &mut [HashTable<(u64, SeriesId)>; ID_SHARDS],
+        keys: &Keys,
+        shards: Vec<Vec<(u64, SeriesId)>>,
     ) -> Result<()> {
-        ensure!(shard_entries.len() == ID_SHARDS, "invalid shard count");
-        let keys = &self.keys;
-        let names = &self.names;
-        let values = &self.values;
-        self.ids
-            .par_iter_mut()
-            .zip(shard_entries.into_par_iter())
-            .try_for_each(|(table, entries)| -> Result<()> {
-                if entries.is_empty() {
-                    return Ok(());
-                }
-                let needed = table.len() + entries.len();
-                if needed > table.capacity() {
-                    table.reserve(entries.len(), |&existing| {
-                        keys.fingerprint(existing, names, values)
-                    });
-                }
-                for (hash, id) in entries {
+        ensure!(shards.len() == ID_SHARDS, "invalid shard count");
+        ids.par_iter_mut()
+            .zip(shards.into_par_iter())
+            .try_for_each(|(tbl, ents)| -> Result<()> {
+                tbl.reserve(ents.len(), |&(h, _)| h);
+                for (h, id) in ents {
                     ensure!((id as usize) < keys.len(), "series id out of bounds");
-                    match table.entry(
-                        hash,
-                        |&existing| keys.equals_id(existing, id),
-                        |&existing| keys.fingerprint(existing, names, values),
-                    ) {
-                        Entry::Occupied(_) => anyhow::bail!("duplicate series definition"),
-                        Entry::Vacant(slot) => {
-                            slot.insert(id);
-                        }
-                    }
+                    let eq = |&(eh, eid): &(u64, SeriesId)| eh == h && keys.equals_id(eid, id);
+                    let Entry::Vacant(s) = tbl.entry(h, eq, |&(eh, _)| eh) else {
+                        bail!("duplicate series definition");
+                    };
+                    s.insert((h, id));
                 }
                 Ok(())
             })
     }
-
-    pub fn key_crc_digest(&self) -> u32 {
-        self.key_crc.clone().finalize()
+    fn install_index(&mut self, through: usize, res: Result<Vec<LabelIndex>>) {
+        match res {
+            Ok(p) => {
+                (self.postings, self.indexed_on_open) = (p, through);
+                self.index_attempt
+                    .store(through, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => tracing::warn!(%e, "will rebuild inverted index"),
+        }
     }
-
+    pub fn populate_recovered_ids_with_index(
+        &mut self,
+        shards: Vec<Vec<(u64, SeriesId)>>,
+        saved: Option<(IndexImage, u32)>,
+    ) -> Result<()> {
+        let (keys, names, values, ids) = (&self.keys, &self.names, &self.values, &mut self.ids);
+        let (ids_res, idx_res) = rayon::join(
+            || Self::insert_shard_entries(ids, keys, shards),
+            || saved.map(|(img, crc)| (img.through, img.decode_prefix(keys, names, values, crc))),
+        );
+        ids_res?;
+        if let Some((through, res)) = idx_res {
+            self.install_index(through, res);
+        }
+        Ok(())
+    }
+    pub fn populate_recovered_ids_tail(&mut self, shards: Vec<Vec<(u64, SeriesId)>>) -> Result<()> {
+        Self::insert_shard_entries(&mut self.ids, &self.keys, shards)
+    }
     pub(super) fn index_existing_key(&mut self, id: SeriesId) {
-        let keys = &self.keys;
-        let postings = &mut self.postings;
+        let (keys, values, postings) = (&self.keys, &self.values, &mut self.postings);
         keys.for_each_pair(id, |nid, vid| {
-            postings[nid as usize].push(id, vid, false);
+            postings[nid as usize].push(id, vid, false, values)
         });
     }
-
     pub fn matching(&self, filters: &[Filter], visible: usize) -> Vec<SeriesId> {
-        let matchers: Vec<_> = filters.iter().map(|f| f.matcher.clone()).collect();
-        self.matching_with(&matchers, visible, |i, s| filters[i].matches(s))
+        let ms: Vec<_> = filters.iter().map(|f| f.matcher.clone()).collect();
+        self.matching_with(&ms, visible, |i, s| filters[i].matches(s))
     }
-
     pub fn matching_with(
         &self,
         filters: &[Matcher],
         visible: usize,
-        regex_matches: impl FnMut(usize, &str) -> bool,
+        re: impl FnMut(usize, &str) -> bool,
     ) -> Vec<SeriesId> {
-        self.try_matching(filters, visible, usize::MAX, regex_matches, || Ok(()))
+        self.try_matching(filters, visible, usize::MAX, re, || Ok(()))
             .expect("unlimited selection")
+    }
+    fn narrow_slots(&self, li: &LabelIndex, plan: &MatcherPlan) -> Option<Vec<u32>> {
+        let (pfx, sfx, req, any) = plan.narrow_parts()?;
+        let ok = |vb: &[u8]| {
+            pfx.is_none_or(|p| vb.starts_with(p))
+                && sfx.is_none_or(|s| vb.ends_with(s))
+                && req.iter().all(|r| contains_bytes(vb, r.as_bytes()))
+                && (any.is_empty() || any.iter().any(|a| contains_bytes(vb, a.as_bytes())))
+        };
+        let keep = |s: &u32| ok(self.values.get_bytes(li.slot_val_id(*s)));
+        if let Some(p) = pfx {
+            let mut slots = Vec::new();
+            li.prefix_slots(&self.values, p, &mut slots);
+            if slots.len() > 4_096
+                && let Some(t) = li.query_trigram(&self.values, |t| t.query_required(req))
+            {
+                slots.retain(|s| t.contains(*s));
+            }
+            slots.retain(keep);
+            return Some(slots);
+        }
+        if let Some(bmp) = li.query_trigram(&self.values, |t| {
+            match (t.query_required(req), t.query_any_of(any)) {
+                (Some(a), Some(b)) => Some(&a & &b),
+                (a, b) => a.or(b),
+            }
+        }) {
+            return Some(bmp.iter().filter(keep).collect());
+        }
+        (li.len() >= TRIGRAM_THRESHOLD).then(|| li.scan_slots_parallel(&self.values, ok))
     }
 
     fn plan_matchers<'a>(
         &'a self,
         filters: &[Matcher],
         visible: usize,
-        regex_matches: &mut impl FnMut(usize, &str) -> bool,
+        re: &mut impl FnMut(usize, &str) -> bool,
         check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<MatchPlan<'a>> {
-        let mut include: Vec<Cow<'a, Postings>> = Vec::new();
-        let mut exclude: Vec<Cow<'a, Postings>> = Vec::new();
-        let mut bound = visible;
-        let mut residual: Vec<ResidualMatcher<'a>> = Vec::new();
+    ) -> Result<Option<PlanState<'a>>> {
+        let (mut inc, mut exc, mut bound, mut res) = (Vec::new(), Vec::new(), visible, Vec::new());
         check()?;
-
-        // Pass 1: Non-empty exact `=` / `!=` via O(1) dictionary + integer ValueId lookup.
-        for m in filters.iter().filter(|m| m.op <= 1 && !m.value.is_empty()) {
-            let p = self
-                .names
-                .get(m.name.as_str())
-                .zip(self.values.get(m.value.as_str()))
-                .and_then(|(nid, vid)| self.postings[nid as usize].get_by_val(vid, &self.values));
-            match (p, m.op) {
-                (None, 0) => return Ok(MatchPlan::Empty),
-                (Some(set), 0) => {
-                    bound = bound.min(set.len());
-                    include.push(set);
-                }
-                (Some(set), _) => exclude.push(set),
+        for m in filters.iter().filter(|m| m.op <= 1) {
+            let p = if m.value.is_empty() {
+                self.active_label(&m.name)
+                    .map(|l| Cow::Borrowed(l.name_postings_ref()))
+            } else {
+                self.label_postings(&m.name, &m.value)
+            };
+            match (p, (m.op == 0) ^ m.value.is_empty()) {
+                (None, true) => return Ok(None),
+                (Some(s), true) => (bound = bound.min(s.len()), inc.push(s)).1,
+                (Some(s), false) => exc.push(s),
                 _ => {}
             }
         }
-
-        // Pass 2: Empty exact `=""` / `!=""` in O(1) using per-label presence RoaringBitmap.
-        for m in filters.iter().filter(|m| m.op <= 1 && m.value.is_empty()) {
-            let li = self
-                .names
-                .get(m.name.as_str())
-                .map(|nid| &self.postings[nid as usize])
-                .filter(|li| !li.is_empty());
-            match (li, m.op) {
-                (None, 1) => return Ok(MatchPlan::Empty),
-                (None, _) => {}
-                (Some(li), 1) => {
-                    bound = bound.min(li.name_postings().len() as usize);
-                    include.push(Cow::Borrowed(li.name_postings_ref()));
-                }
-                (Some(li), _) => {
-                    exclude.push(Cow::Borrowed(li.name_postings_ref()));
-                }
-            }
-        }
-
-        // Pass 3: Regex `=~` / `!~` using structured MatcherPlan (Exact, ExactSet, Sorted Prefix,
-        // adaptive Trigram Substring / HIR RequiredLiterals) + lazy C \ E negative pushdown.
-        for (i, m) in filters.iter().enumerate() {
-            if m.op <= 1 {
-                continue;
-            }
+        let mut items: SmallVec<[_; 8]> = filters
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.op >= 2)
+            .map(|(i, m)| (i, m, analyze_regex_plan(&m.value)))
+            .collect();
+        items.sort_unstable_by_key(|(_, m, p)| (p.cost_rank(), self.label_value_count(&m.name)));
+        for (i, m, plan) in items {
             check()?;
-            let default = regex_matches(i, "");
-            let Some(nid) = self.names.get(m.name.as_str()) else {
-                if !default {
-                    return Ok(MatchPlan::Empty);
+            let def = re(i, "");
+            let Some(nid) = self
+                .names
+                .get(&m.name)
+                .filter(|&n| !self.postings[n as usize].is_empty())
+            else {
+                if !def {
+                    return Ok(None);
                 }
                 continue;
             };
-            let li = &self.postings[nid as usize];
-            if li.is_empty() {
-                if !default {
-                    return Ok(MatchPlan::Empty);
-                }
-                continue;
-            }
-
-            let plan = analyze_regex_plan(&m.value);
-            let inner_matches_empty = if m.op == 2 { default } else { !default };
-
-            // Handle MatchAll immediately.
-            if matches!(plan, MatcherPlan::MatchAll) {
-                if m.op == 2 && default {
+            let (li, inner_empty) = (&self.postings[nid as usize], (m.op == 2) == def);
+            let np = Cow::Borrowed(li.name_postings_ref());
+            match &plan {
+                MatcherPlan::MatchAll if m.op == 2 && def => continue,
+                MatcherPlan::MatchAll if m.op == 3 && !def => return Ok(None),
+                MatcherPlan::Exact(s) if s.is_empty() && m.op == 2 && def => {
+                    exc.push(np);
                     continue;
                 }
-                if m.op == 3 && !default {
-                    return Ok(MatchPlan::Empty);
-                }
+                _ => {}
             }
-
-            // Handle exact empty pattern `=~ ""` / `!~ ""` via O(1) presence bitmap.
-            if matches!(&plan, MatcherPlan::Exact(s) if s.is_empty()) {
-                if m.op == 2 && default {
-                    exclude.push(Cow::Borrowed(li.name_postings_ref()));
-                    continue;
+            let exact_lits = match &plan {
+                MatcherPlan::Exact(s) => Some(std::slice::from_ref(s)),
+                MatcherPlan::ExactSet(ls) if ls.len() * 4 < li.len() && li.len() > 16 => {
+                    Some(ls.as_slice())
                 }
-                if m.op == 3 && !default {
-                    bound = bound.min(li.name_postings().len() as usize);
-                    include.push(Cow::Borrowed(li.name_postings_ref()));
-                    continue;
-                }
-            }
-
-            // Handle `!~ "|a|b"` (empty + finite non-empty set under `!~`):
-            // equivalent to `has_label AND value NOT IN {a, b}` in O(|set|).
-            if m.op == 3
-                && inner_matches_empty
-                && let MatcherPlan::ExactSet(lits) = &plan
-                && lits.len() * 4 < li.len()
-                && li.len() > 16
-            {
-                bound = bound.min(li.name_postings().len() as usize);
-                include.push(Cow::Borrowed(li.name_postings_ref()));
-                for lit in lits {
-                    if lit.is_empty() {
-                        continue;
-                    }
-                    if let Some(vid) = self.values.get(lit.as_str())
+                _ => None,
+            };
+            let mut push_lits = |lits: &[String], want: bool, dst: &mut Vec<Cow<'a, Postings>>| {
+                let mut sum = 0;
+                for lit in lits.iter().filter(|s| !s.is_empty() || want) {
+                    if let Some(vid) = self.values.get(lit)
                         && let Some(p) = li.get_by_val(vid, &self.values)
-                        && !regex_matches(i, self.values.get_str(vid))
+                        && (re(i, self.values.get_str(vid)) != def) == want
                     {
-                        exclude.push(p);
+                        sum += p.len();
+                        dst.push(p);
                     }
                 }
+                sum
+            };
+            if m.op == 3
+                && inner_empty
+                && let Some(ls) = exact_lits
+            {
+                bound = bound.min(np.len());
+                inc.push(np);
+                push_lits(ls, false, &mut exc);
                 continue;
             }
-
-            let mut sets: Vec<Cow<'a, Postings>> = Vec::new();
-            let mut count = 0usize;
-            let mut handled = false;
-
-            if !inner_matches_empty {
-                match &plan {
-                    MatcherPlan::Exact(lit) => {
-                        if let Some(vid) = self.values.get(lit.as_str())
-                            && let Some(p) = li.get_by_val(vid, &self.values)
-                            && regex_matches(i, self.values.get_str(vid)) != default
-                        {
-                            count += p.len();
-                            sets.push(p);
-                        }
-                        handled = true;
-                    }
-                    MatcherPlan::ExactSet(lits) if lits.len() * 4 < li.len() && li.len() > 16 => {
-                        for lit in lits {
-                            if let Some(vid) = self.values.get(lit.as_str())
-                                && let Some(p) = li.get_by_val(vid, &self.values)
-                                && regex_matches(i, self.values.get_str(vid)) != default
-                            {
-                                count += p.len();
-                                sets.push(p);
-                            }
-                        }
-                        handled = true;
-                    }
-                    MatcherPlan::Prefix(prefix) if li.len() > 64 && bound > 64 => {
-                        let mut slots = Vec::new();
-                        li.prefix_slots(&self.values, prefix.as_bytes(), &mut slots);
-                        for (j, slot) in slots.into_iter().enumerate() {
-                            if j.is_multiple_of(512) {
-                                check()?;
-                            }
-                            let vid = li.slot_val_id(slot);
-                            if regex_matches(i, self.values.get_str(vid)) != default {
-                                let (_, p) = li.slot_val_and_postings(slot);
-                                count += p.len();
-                                sets.push(p);
-                            }
-                        }
-                        handled = true;
-                    }
-                    MatcherPlan::Substring(lit)
-                        if lit.len() >= 3 && li.len() > TRIGRAM_THRESHOLD && bound > 64 =>
-                    {
-                        if let Some(cands) = li.trigram_literal(&self.values, lit.as_bytes()) {
-                            let finder = memchr::memmem::Finder::new(lit.as_bytes());
-                            for (j, slot) in cands.iter().enumerate() {
-                                if j.is_multiple_of(512) {
-                                    check()?;
-                                }
-                                let vid = li.slot_val_id(slot);
-                                let val_bytes = self.values.get_bytes(vid);
-                                if finder.find(val_bytes).is_some()
-                                    && regex_matches(i, self.values.get_str(vid)) != default
-                                {
-                                    let (_, p) = li.slot_val_and_postings(slot);
-                                    count += p.len();
-                                    sets.push(p);
-                                }
-                            }
-                            handled = true;
-                        }
-                    }
-                    MatcherPlan::Filtered {
-                        prefix,
-                        suffix,
-                        required,
-                        any_of,
-                    } if li.len() > 64 && bound > 64 => {
-                        let mut narrowed: Option<Vec<u32>> = None;
-                        if let Some(p) = prefix {
-                            let mut slots = Vec::new();
-                            li.prefix_slots(&self.values, p.as_bytes(), &mut slots);
-                            if slots.len() > 4_096
-                                && let Some(tri) = li.trigram_required(&self.values, required)
-                            {
-                                slots.retain(|s| tri.contains(*s));
-                            }
-                            narrowed = Some(slots);
-                        } else if let Some(tri) = li.trigram_required(&self.values, required) {
-                            let mut slots = Vec::with_capacity(tri.len() as usize);
-                            if let Some(any_tri) = li.trigram_any_of(&self.values, any_of) {
-                                slots.extend((tri & any_tri).iter());
-                            } else {
-                                slots.extend(tri.iter());
-                            }
-                            narrowed = Some(slots);
-                        } else if let Some(any_tri) = li.trigram_any_of(&self.values, any_of) {
-                            let mut slots = Vec::with_capacity(any_tri.len() as usize);
-                            slots.extend(any_tri.iter());
-                            narrowed = Some(slots);
-                        }
-
-                        if let Some(slots) = narrowed {
-                            let p_bytes = prefix.as_deref().map(str::as_bytes);
-                            let s_bytes = suffix.as_deref().map(str::as_bytes);
-                            for (j, slot) in slots.into_iter().enumerate() {
-                                if j.is_multiple_of(512) {
-                                    check()?;
-                                }
-                                let vid = li.slot_val_id(slot);
-                                let vb = self.values.get_bytes(vid);
-                                if p_bytes.is_some_and(|p| !vb.starts_with(p)) {
-                                    continue;
-                                }
-                                if s_bytes.is_some_and(|s| !vb.ends_with(s)) {
-                                    continue;
-                                }
-                                if required.iter().any(|r| !contains_bytes(vb, r.as_bytes())) {
-                                    continue;
-                                }
-                                if regex_matches(i, self.values.get_str(vid)) != default {
-                                    let (_, p) = li.slot_val_and_postings(slot);
-                                    count += p.len();
-                                    sets.push(p);
-                                }
-                            }
-                            handled = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if !handled {
-                if li.len() > (bound / 4).clamp(1, 65_536) {
-                    residual.push(ResidualMatcher::new(
-                        i,
-                        m.op,
-                        Some(nid),
-                        default,
-                        bound,
-                        li.len(),
-                        self.values.len(),
-                    ));
+            let mut sets = Vec::new();
+            let count = if !inner_empty && let Some(ls) = exact_lits {
+                push_lits(ls, true, &mut sets)
+            } else {
+                let narrowed = (!inner_empty && li.len() > 64 && bound > 64)
+                    .then(|| self.narrow_slots(li, &plan))
+                    .flatten();
+                if narrowed.is_none() && li.len() > (bound / 4).clamp(1, 65_536) {
+                    res.push((i, nid, def, HashMap::with_hasher(Default::default())));
                     continue;
                 }
-                let sub_finder = match &plan {
-                    MatcherPlan::Substring(lit) if !inner_matches_empty => {
-                        Some(memchr::memmem::Finder::new(lit.as_bytes()))
-                    }
-                    _ => None,
+                let slots: Box<dyn Iterator<Item = u32>> = match narrowed {
+                    Some(v) => Box::new(v.into_iter()),
+                    None => Box::new(0..li.len() as u32),
                 };
-                let mut j = 0usize;
-                li.for_each_value(&self.values, |val_str, p| {
+                let mut c = 0;
+                for (j, slot) in slots.enumerate() {
                     if j.is_multiple_of(512) {
                         check()?;
                     }
-                    j += 1;
-                    let fast_skip = if let Some(ref finder) = sub_finder {
-                        finder.find(val_str.as_bytes()).is_none()
-                    } else {
-                        false
-                    };
-                    if !fast_skip && regex_matches(i, val_str) != default {
-                        count += p.len();
+                    if re(i, self.values.get_str(li.slot_val_id(slot))) != def {
+                        let (_, p) = li.slot_val_and_postings(slot);
+                        c += p.len();
                         sets.push(p);
                     }
-                    Ok(())
-                })?;
-            }
-
+                }
+                c
+            };
             if count == 0 {
-                if !default {
-                    return Ok(MatchPlan::Empty);
+                if !def {
+                    return Ok(None);
                 }
             } else if sets.len() > 1 && count > bound.saturating_mul(4) {
-                residual.push(ResidualMatcher::new(
-                    i,
-                    m.op,
-                    Some(nid),
-                    default,
-                    bound,
-                    li.len(),
-                    self.values.len(),
-                ));
-            } else if default {
-                exclude.push(Postings::union(sets));
+                res.push((i, nid, def, HashMap::with_hasher(Default::default())));
+            } else if def {
+                exc.push(Postings::union(sets));
             } else {
                 bound = bound.min(count);
-                include.push(Postings::union(sets));
+                inc.push(Postings::union(sets));
             }
         }
-
-        include.sort_unstable_by_key(|set| set.len());
-        Ok(MatchPlan::Eval {
-            include,
-            exclude,
-            residual,
+        inc.sort_unstable_by_key(|s| s.len());
+        Ok(Some(PlanState {
+            inc,
+            exc,
+            res,
             bound,
-        })
+        }))
     }
-
-    /// Evaluate selector matchers returning a compact [`Cow<'_, Postings>`] without
-    /// flattening large `RoaringBitmap` postings to `Vec<SeriesId>` when avoidable.
-    /// Ideal for metadata endpoints (`/labels`, `/label/:name/values`, `/series`).
+    fn collapse_large<'a>(
+        inc: &mut Vec<Cow<'a, Postings>>,
+        exc: &mut Vec<Cow<'a, Postings>>,
+        vis: Option<usize>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<RoaringBitmap>> {
+        let is_lg = |p: &Cow<'_, Postings>| matches!(p.as_ref(), Postings::Large(_));
+        if inc.is_empty()
+            || !inc.iter().all(is_lg)
+            || (inc.len() == 1 && !exc.iter().any(is_lg) && vis.is_none())
+        {
+            return Ok(None);
+        }
+        let mut bits = match (vis, inc.remove(0).as_ref()) {
+            (Some(v), p) => p.to_bitmap(v),
+            (None, Postings::Large(b)) => (**b).clone(),
+            _ => unreachable!(),
+        };
+        for p in inc.drain(..) {
+            check()?;
+            if let Postings::Large(b) = p.as_ref() {
+                bits &= b.as_ref();
+            }
+        }
+        for p in exc.iter() {
+            check()?;
+            if let Postings::Large(b) = p.as_ref() {
+                bits -= b.as_ref();
+            } else if vis.is_some() {
+                p.iter().for_each(|id| _ = bits.remove(id));
+            }
+        }
+        if vis.is_some() {
+            exc.clear();
+        } else {
+            exc.retain(|p| !is_lg(p));
+        }
+        Ok(Some(bits))
+    }
     pub fn try_matching_postings<'a>(
         &'a self,
         filters: &[Matcher],
         visible: usize,
-        mut regex_matches: impl FnMut(usize, &str) -> bool,
+        mut re: impl FnMut(usize, &str) -> bool,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Cow<'a, Postings>> {
-        let visible = visible.min(self.len());
-        if visible == 0 {
-            return Ok(Cow::Owned(Postings::Small(Vec::new())));
+        let vis = visible.min(self.len());
+        let empty = Cow::Owned(Postings::Small(Vec::new()));
+        if vis == 0 {
+            return Ok(empty);
         }
-        let MatchPlan::Eval {
-            mut include,
-            exclude,
-            residual,
-            bound,
-        } = self.plan_matchers(filters, visible, &mut regex_matches, &mut check)?
-        else {
-            return Ok(Cow::Owned(Postings::Small(Vec::new())));
+        let Some(mut st) = self.plan_matchers(filters, vis, &mut re, &mut check)? else {
+            return Ok(empty);
         };
-
-        // Zero-copy fast path: single include posting with no excludes/residuals and all IDs visible.
-        if residual.is_empty()
-            && exclude.is_empty()
-            && include.len() == 1
-            && include[0].max_id().is_none_or(|m| (m as usize) < visible)
-        {
-            return Ok(include.pop().unwrap());
+        if st.single_within(vis) {
+            return Ok(st.inc.pop().unwrap());
         }
-
-        // Pure RoaringBitmap intersection/subtraction when residual is empty and at least one
-        // Large include is present (avoids materializing a giant `Vec<u32>`).
-        if residual.is_empty()
-            && !include.is_empty()
-            && include
-                .iter()
-                .all(|p| matches!(p.as_ref(), Postings::Large(_)))
-            && (include.len() > 1 || !exclude.is_empty())
+        if st.res.is_empty()
+            && (st.inc.len() > 1 || !st.exc.is_empty())
+            && let Some(bits) =
+                Self::collapse_large(&mut st.inc, &mut st.exc, Some(vis), &mut check)?
         {
-            let first = include.remove(0);
-            let mut bits = first.to_bitmap(visible);
-            for p in &include {
-                check()?;
-                match p.as_ref() {
-                    Postings::Large(b) => bits &= b.as_ref(),
-                    _ => unreachable!(),
-                }
-                if bits.is_empty() {
-                    return Ok(Cow::Owned(Postings::Small(Vec::new())));
-                }
-            }
-            for p in &exclude {
-                check()?;
-                match p.as_ref() {
-                    Postings::Large(b) => bits -= b.as_ref(),
-                    Postings::One(id) => {
-                        bits.remove(*id);
-                    }
-                    Postings::Small(ids) => {
-                        for &id in ids {
-                            bits.remove(id);
-                        }
-                    }
-                }
-                if bits.is_empty() {
-                    return Ok(Cow::Owned(Postings::Small(Vec::new())));
-                }
-            }
-            return Ok(Cow::Owned(Postings::Large(Box::new(bits))));
+            return Ok(if bits.is_empty() {
+                empty
+            } else {
+                Cow::Owned(Postings::Large(Box::new(bits)))
+            });
         }
-
-        // General path: finish evaluation and wrap sorted IDs.
-        let ids = self.finish_matching(
-            include,
-            exclude,
-            residual,
-            bound,
-            visible,
-            usize::MAX,
-            &mut regex_matches,
-            &mut check,
-        )?;
-        Ok(Cow::Owned(Postings::from_sorted_ids(ids)))
+        Ok(Cow::Owned(Postings::from_sorted_ids(
+            self.finish_matching(st, vis, usize::MAX, &mut re, &mut check)?,
+        )))
     }
-
-    /// Intersect positive postings starting with the smallest one. A predicate
-    /// matching the empty string excludes only the stored values it rejects,
-    /// so a series missing that label is still visible.
     pub fn try_matching(
         &self,
         filters: &[Matcher],
         visible: usize,
         limit: usize,
-        mut regex_matches: impl FnMut(usize, &str) -> bool,
+        mut re: impl FnMut(usize, &str) -> bool,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Vec<SeriesId>> {
-        let visible = visible.min(self.len());
-        let MatchPlan::Eval {
-            include,
-            exclude,
-            residual,
-            bound,
-        } = self.plan_matchers(filters, visible, &mut regex_matches, &mut check)?
-        else {
+        let vis = visible.min(self.len());
+        let Some(st) = self.plan_matchers(filters, vis, &mut re, &mut check)? else {
             return Ok(Vec::new());
         };
-        self.finish_matching(
-            include,
-            exclude,
-            residual,
-            bound,
-            visible,
-            limit,
-            &mut regex_matches,
-            &mut check,
-        )
+        self.finish_matching(st, vis, limit, &mut re, &mut check)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_matching<'a>(
-        &'a self,
-        mut include: Vec<Cow<'a, Postings>>,
-        mut exclude: Vec<Cow<'a, Postings>>,
-        mut residual: Vec<ResidualMatcher<'a>>,
-        mut bound: usize,
-        visible: usize,
+    fn finish_matching(
+        &self,
+        mut st: PlanState<'_>,
+        vis: usize,
         limit: usize,
-        regex_matches: &mut impl FnMut(usize, &str) -> bool,
+        re: &mut impl FnMut(usize, &str) -> bool,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<SeriesId>> {
-        // Wide predicates can intersect compressed containers once instead
-        // of probing every other posting for each candidate. Keep narrow
-        // lookups and low selection limits lazy.
-        if bound.min(limit) >= 2048
-            && include
-                .iter()
-                .all(|p| matches!(p.as_ref(), Postings::Large(_)))
-            && let Some((first, others)) = include.split_first_mut()
-            && (!others.is_empty()
-                || exclude
-                    .iter()
-                    .any(|p| matches!(p.as_ref(), Postings::Large(_))))
+        if st.bound.min(limit) >= 2048
+            && let Some(bits) = Self::collapse_large(&mut st.inc, &mut st.exc, None, check)?
         {
-            if let Postings::Large(bits) = first.to_mut() {
-                for p in others {
-                    check()?;
-                    if let Postings::Large(set) = p.as_ref() {
-                        *bits.as_mut() &= set.as_ref();
-                    }
-                }
-                for p in &exclude {
-                    if let Postings::Large(set) = p.as_ref() {
-                        check()?;
-                        *bits.as_mut() -= set.as_ref();
-                    }
-                }
-                bound = bound.min(bits.len() as usize);
-            }
-            include.truncate(1);
-            exclude.retain(|p| !matches!(p.as_ref(), Postings::Large(_)));
+            st.bound = st.bound.min(bits.len() as usize);
+            st.inc.push(Cow::Owned(Postings::Large(Box::new(bits))));
         }
-
-        // Fast direct-collect path when only one posting remains and there are no excludes/residuals.
-        if include.len() == 1 && exclude.is_empty() && residual.is_empty() {
-            let p = include[0].as_ref();
-            if p.max_id().is_none_or(|m| (m as usize) < visible) {
-                let len = p.len();
-                ensure!(len <= limit, crate::model::SelectionLimit::Series(limit));
-                let mut ids = Vec::with_capacity(len);
-                match p {
-                    Postings::One(id) => ids.push(*id),
-                    Postings::Small(v) => ids.extend_from_slice(v),
-                    Postings::Large(b) => ids.extend(b.iter()),
-                }
-                return Ok(ids);
-            }
+        if st.single_within(vis) {
+            ensure!(
+                st.inc[0].len() <= limit,
+                model::SelectionLimit::Series(limit)
+            );
+            return Ok(st.inc[0].iter().collect());
         }
-
-        let (mut buf_a, mut buf_b);
-        let mut used = 1;
-        let candidates: Box<dyn Iterator<Item = SeriesId> + '_> = if bound.min(limit) >= 16
-            && let Some(first) = include.first()
-            && let Postings::Small(a) = first.as_ref()
+        let (mut cur, mut tmp, mut used, mut small) = ([0; SMALL_IDS], [0; SMALL_IDS], 1, None);
+        if st.bound.min(limit) >= 16
+            && let Some(Postings::Small(a)) = st.inc.first().map(Cow::as_ref)
             && a.len() <= SMALL_IDS
         {
-            buf_a = [0; SMALL_IDS];
-            buf_b = [0; SMALL_IDS];
-            let mut cur_len = a.len();
-            let mut use_a = false;
-            let mut has_buf = false;
-            if let Some(second) = include.get(1)
-                && let Postings::Small(b) = second.as_ref()
+            let mut len = a.len();
+            if let Some(Postings::Small(b)) = st.inc.get(1).map(Cow::as_ref)
                 && b.len() <= SMALL_IDS
             {
-                cur_len = crate::kernel::postings::intersect(a, b, &mut buf_a);
-                bound = bound.min(cur_len);
-                used = 2;
-                use_a = true;
-                has_buf = true;
+                len = crate::kernel::postings::intersect(a, b, &mut cur);
+                (st.bound, used, small) = (st.bound.min(len), 2, Some(len));
             }
-            if cur_len >= 16
-                && exclude
+            if len >= 16
+                && st
+                    .exc
                     .iter()
-                    .any(|p| matches!(p.as_ref(), Postings::Small(ex) if ex.len() >= 16))
+                    .any(|p| matches!(p.as_ref(), Postings::Small(e) if e.len() >= 16))
             {
-                for p in &exclude {
-                    if let Postings::Small(ex) = p.as_ref() {
-                        if cur_len == 0 {
-                            break;
-                        }
-                        if !has_buf {
-                            cur_len = crate::kernel::postings::diff(a, ex, &mut buf_a);
-                            use_a = true;
-                            has_buf = true;
-                        } else if use_a {
-                            cur_len =
-                                crate::kernel::postings::diff(&buf_a[..cur_len], ex, &mut buf_b);
-                            use_a = false;
-                        } else {
-                            cur_len =
-                                crate::kernel::postings::diff(&buf_b[..cur_len], ex, &mut buf_a);
-                            use_a = true;
-                        }
+                for p in &st.exc {
+                    if let Postings::Small(ex) = p.as_ref()
+                        && len > 0
+                    {
+                        let src = if small.is_some() { &cur[..len] } else { a };
+                        len = crate::kernel::postings::diff(src, ex, &mut tmp);
+                        std::mem::swap(&mut cur, &mut tmp);
+                        small = Some(len);
                     }
                 }
-                exclude.retain(|p| !matches!(p.as_ref(), Postings::Small(_)));
-                bound = bound.min(cur_len);
+                st.exc.retain(|p| !matches!(p.as_ref(), Postings::Small(_)));
+                st.bound = st.bound.min(len);
             }
-            if has_buf {
-                if use_a {
-                    Box::new(buf_a[..cur_len].iter().copied())
-                } else {
-                    Box::new(buf_b[..cur_len].iter().copied())
-                }
-            } else {
-                first.iter()
-            }
-        } else if let Some(p) = include.first() {
-            p.iter()
-        } else {
-            Box::new(0..visible as SeriesId)
+        }
+        let cands: Box<dyn Iterator<Item = SeriesId> + '_> = match (small, st.inc.first()) {
+            (Some(n), _) => Box::new(cur[..n].iter().copied()),
+            (None, Some(p)) => p.iter(),
+            (None, None) => Box::new(0..vis as SeriesId),
         };
-        let mut ids = Vec::with_capacity(bound.min(limit).min(128_000));
-        for (j, id) in candidates
-            .take_while(|&id| (id as usize) < visible)
-            .enumerate()
-        {
+        let mut ids = Vec::with_capacity(st.bound.min(limit).min(128_000));
+        for (j, id) in cands.take_while(|&id| (id as usize) < vis).enumerate() {
             if j % 4096 == 0 {
                 check()?;
             }
-            if include.iter().skip(used).any(|set| !set.contains(id))
-                || exclude.iter().any(|set| set.contains(id))
+            if st.inc.iter().skip(used).any(|s| !s.contains(id))
+                || st.exc.iter().any(|s| s.contains(id))
             {
                 continue;
             }
-            if residual
-                .iter_mut()
-                .all(|rm| rm.eval(self, id, regex_matches))
-            {
-                ensure!(
-                    ids.len() < limit,
-                    crate::model::SelectionLimit::Series(limit)
-                );
+            let ok = st.res.iter_mut().all(|(idx, nid, empty, cache)| {
+                self.keys.label_value_id(id, *nid).map_or(*empty, |vid| {
+                    *cache
+                        .entry(vid)
+                        .or_insert_with(|| re(*idx, self.values.get_str(vid)))
+                })
+            });
+            if ok {
+                ensure!(ids.len() < limit, model::SelectionLimit::Series(limit));
                 ids.push(id);
             }
         }
         Ok(ids)
     }
-
     pub fn label_stats(&self) -> Vec<(&str, usize)> {
-        let mut counts: Vec<_> = self
-            .name_order
-            .iter()
-            .filter_map(|&nid| {
-                let len = self.postings[nid as usize].len();
-                (len > 0).then(|| (self.names.get_str(nid), len))
-            })
+        let mut cs: Vec<_> = self
+            .label_names()
+            .map(|n| (n, self.label_value_count(n)))
             .collect();
-        counts.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
-        counts
+        cs.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+        cs
     }
-
     pub fn label_names(&self) -> impl Iterator<Item = &str> {
         self.name_order
             .iter()
-            .filter(|&&nid| !self.postings[nid as usize].is_empty())
-            .map(|&nid| self.names.get_str(nid))
+            .filter(|&&n| !self.postings[n as usize].is_empty())
+            .map(|&n| self.names.get_str(n))
     }
-
     pub fn label_name_count(&self) -> usize {
-        self.postings.iter().filter(|li| !li.is_empty()).count()
+        self.postings.iter().filter(|l| !l.is_empty()).count()
     }
-
     pub fn label_value_count(&self, name: &str) -> usize {
         self.names
             .get(name)
-            .map_or(0, |nid| self.postings[nid as usize].len())
+            .map_or(0, |n| self.postings[n as usize].len())
     }
-
-    pub fn for_each_label_value(
-        &self,
-        name: &str,
-        f: impl FnMut(&str, Cow<'_, Postings>) -> Result<()>,
-    ) -> Result<()> {
-        if let Some(nid) = self.names.get(name) {
-            self.postings[nid as usize].for_each_value(&self.values, f)?;
-        }
-        Ok(())
-    }
-
-    pub fn try_for_each_label_value<'a, B>(
-        &'a self,
-        name: &str,
-        f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
-    ) -> Result<ControlFlow<B>> {
-        if let Some(nid) = self.names.get(name) {
-            return self.postings[nid as usize].try_for_each_raw(&self.values, f);
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// Stream `(value_str, first_id, many_postings)` in strictly ascending lexicographical order
-    /// with instant `ControlFlow::Break` early termination (`O(K)` for `limit=K`).
     pub fn try_for_each_label_value_sorted<'a, B>(
         &'a self,
         name: &str,
         f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
-        if let Some(nid) = self.names.get(name) {
-            return self.postings[nid as usize].try_for_each_sorted(&self.values, f);
+        match self.names.get(name) {
+            Some(n) => self.postings[n as usize].try_for_each_sorted(&self.values, f),
+            None => Ok(ControlFlow::Continue(())),
         }
-        Ok(ControlFlow::Continue(()))
     }
-
-    /// Short-circuiting label posting scan that skips UTF-8 decoding of value bytes.
-    pub fn try_for_each_label_posting<B>(
-        &self,
-        name: &str,
-        f: impl FnMut(SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
-    ) -> Result<ControlFlow<B>> {
-        if let Some(nid) = self.names.get(name) {
-            return self.postings[nid as usize].try_for_each_postings_raw(f);
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
     pub fn label_postings(&self, name: &str, value: &str) -> Option<Cow<'_, Postings>> {
-        let nid = self.names.get(name)?;
-        let vid = self.values.get(value)?;
-        self.postings[nid as usize].get_by_val(vid, &self.values)
+        self.active_label(name)?
+            .get_by_val(self.values.get(value)?, &self.values)
     }
-
     pub fn metric_names(&self) -> impl Iterator<Item = &str> {
-        let list = self
-            .metric_name_id
-            .map(|nid| self.postings[nid as usize].collect_value_strs(&self.values))
-            .unwrap_or_default();
-        list.into_iter()
+        let li = self.metric_name_id.map(|n| &self.postings[n as usize]);
+        (0..li.map_or(0, LabelIndex::len) as u32)
+            .map(move |s| self.values.get_str(li.unwrap().slot_val_id(s)))
     }
-
     pub fn has_metric_before(&self, name: &str, visible: usize) -> bool {
-        let Some(nid) = self.metric_name_id else {
-            return false;
-        };
-        let Some(vid) = self.values.get(name) else {
-            return false;
-        };
-        self.postings[nid as usize]
-            .get_by_val(vid, &self.values)
-            .and_then(|set| set.iter().next())
+        self.label_postings(model::NAME, name)
+            .and_then(|s| s.iter().next())
             .is_some_and(|id| (id as usize) < visible)
     }
-
     pub fn label_pairs(&self) -> usize {
         self.postings.iter().map(LabelIndex::len).sum()
     }
-
     pub fn top_metrics(&self, n: usize) -> Vec<(&str, usize)> {
-        let mut metrics = self
+        let mut ms = self
             .metric_name_id
-            .map(|nid| self.postings[nid as usize].collect_value_counts(&self.values))
+            .map(|m| self.postings[m as usize].collect_value_counts(&self.values))
             .unwrap_or_default();
-        metrics.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
-        metrics.truncate(n);
-        metrics
+        ms.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+        ms.truncate(n);
+        ms
     }
 }
 
@@ -1524,6 +838,7 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::model::fingerprint;
+    use crate::prop;
 
     #[test]
     fn restored_label_values_survive_page_boundaries_and_posting_growth() -> Result<()> {
@@ -1543,7 +858,6 @@ mod tests {
             source.insert(fingerprint(&key), &key)?;
             restored.register(fingerprint(&key), &key)?;
         }
-        // host=主机65 starts near the end of a key on the next arena page.
         let image = source.index_image()?.unwrap();
         drop(source);
         image.restore(&mut restored);
@@ -1767,23 +1081,25 @@ mod tests {
         let mut c = Catalog::default();
         for i in 0..400u32 {
             let mut k = Vec::new();
-            let host = format!("h{}", i % 10);
-            let group = format!("g{}", i % 4);
-            let role = format!("r{}", i % 8);
+            let (host, group, role, id_s) = (
+                format!("h{}", i % 10),
+                format!("g{}", i % 4),
+                format!("r{}", i % 8),
+                i.to_string(),
+            );
             model::encode_key(
                 &mut [
                     (model::NAME, "req"),
                     ("host", &host),
                     ("group", &group),
                     ("role", &role),
-                    ("id", &i.to_string()),
+                    ("id", &id_s),
                 ],
                 &mut k,
             )
             .unwrap();
             c.insert(fingerprint(&k), &k).unwrap();
         }
-        // Small union (<= 128), large union (> 128 from Small sets), and Small diff (!= / !~)
         for case in [
             vec![("host", 2, "h0|h1|h2"), ("role", 1, "r0")],
             vec![("host", 2, "h0|h1"), ("role", 3, "r1|r2")],
@@ -1817,7 +1133,6 @@ mod tests {
 
     #[test]
     fn high_card_trigram_sorted_presence_sharded_reload_and_value_id_api() -> Result<()> {
-        // 105,000 series (> TRIGRAM_THRESHOLD=4096 and > SHARD_VALUES=16384 and > 8192 residual cache).
         let n = 105_000usize;
         let mut c = Catalog::with_capacity(n);
         let mut raw_keys = Vec::with_capacity(n);
@@ -1853,35 +1168,29 @@ mod tests {
             }
         }
 
-        // 1. Verify NameId / ValueId read-only projection API & zero-copy round-trip.
         let nid_name = c.metric_name_id().expect("__name__");
         assert_eq!(c.name_id(model::NAME), Some(nid_name));
         assert_eq!(c.name_str(nid_name), model::NAME);
-        let nid_reg = c.name_id("region").unwrap();
-        let nid_a = c.name_id("tag_a").unwrap();
-        let nid_eph = c.name_id("ephemeral_only").unwrap();
+        let (nid_reg, nid_a, nid_eph) = (
+            c.name_id("region").unwrap(),
+            c.name_id("tag_a").unwrap(),
+            c.name_id("ephemeral_only").unwrap(),
+        );
         let mut out_vids = [None; 3];
         c.series_label_value_ids(0, &[nid_name, nid_reg, nid_eph], &mut out_vids);
         assert_eq!(c.value_str(out_vids[0].unwrap()), "metric_alpha");
         assert_eq!(c.value_str(out_vids[1].unwrap()), "east");
         assert_eq!(out_vids[2], None);
-        assert_eq!(
-            c.value_id("metric_alpha"),
-            out_vids[0],
-            "global ValueId must match"
-        );
+        assert_eq!(c.value_id("metric_alpha"), out_vids[0]);
         assert!(c.value_count() >= n);
-        let mut pairs = Vec::new();
+        let (mut pairs, mut reencoded, mut without) = (Vec::new(), Vec::new(), Vec::new());
         c.series_pairs_into(0, &mut pairs);
-        let mut reencoded = Vec::new();
         c.encode_pairs_into(&pairs, &mut reencoded);
         assert_eq!(reencoded, raw_keys[0]);
-        // Reversed pairs sorted back into exact canonical key bytes.
         let mut reversed = pairs.clone();
         reversed.reverse();
         c.encode_pairs_sorted_into(&reversed, &mut reencoded);
         assert_eq!(reencoded, raw_keys[0]);
-        let mut without = Vec::new();
         c.series_pairs_without(0, &[nid_reg], true, &mut without);
         assert!(
             without
@@ -1891,11 +1200,9 @@ mod tests {
         assert_eq!(c.name_cmp(nid_name, nid_reg), Ordering::Less);
         assert_eq!(
             c.series_label_value_id(60_000, nid_a),
-            c.series_label_value_id(60_000, nid_eph),
-            "identical strings across different labels share one global ValueId"
+            c.series_label_value_id(60_000, nid_eph)
         );
 
-        // 2. Verify Per-Label-Name presence RoaringBitmap (O(1) disjointness).
         let alpha_bmp = match c
             .label_postings(model::NAME, "metric_alpha")
             .unwrap()
@@ -1912,8 +1219,7 @@ mod tests {
         );
         assert_eq!(c.label_name_postings_by_id(nid_eph).unwrap().len(), 45_000);
 
-        // 3. Verify Trigram substring, negative regex, prefix, HIR required/any_of, and residual.
-        let check_cases = [
+        for case in [
             vec![
                 (model::NAME, 0, "metric_alpha"),
                 ("tag_a", 2, ".*deadbeef.*"),
@@ -1921,6 +1227,7 @@ mod tests {
             vec![(model::NAME, 0, "metric_alpha"), ("tag_b", 2, ".*00042.*")],
             vec![(model::NAME, 0, "metric_alpha"), ("tag_b", 3, ".*000.*")],
             vec![(model::NAME, 0, "metric_alpha"), ("tag_a", 2, "alpha-.*")],
+            vec![(model::NAME, 0, "metric_alpha"), ("tag_a", 2, ".*-v13")],
             vec![
                 (model::NAME, 0, "metric_alpha"),
                 ("tag_a", 2, ".*(deadbeef|cafebabe).*"),
@@ -1935,13 +1242,11 @@ mod tests {
             ],
             vec![("ephemeral_only", 1, "")],
             vec![(model::NAME, 0, "metric_alpha"), ("ephemeral_only", 0, "")],
-            // Case-insensitive regex (no case-sensitive literal -> exercises 2-bit residual cache).
             vec![
                 (model::NAME, 0, "metric_alpha"),
                 ("tag_b", 2, "(?i)grp-0001[0-5]"),
             ],
-        ];
-        for case in &check_cases {
+        ] {
             let filters: Vec<_> = case
                 .iter()
                 .map(|&(name, op, val)| {
@@ -1965,21 +1270,19 @@ mod tests {
             assert_eq!(got, expected, "mismatch for case {case:?}");
         }
 
-        // 4. Verify sorted value dictionary early-stop `limit=K`.
-        let mut first_100 = Vec::new();
-        let mut visited = 0usize;
+        let (mut first_100, mut visited) = (Vec::new(), 0usize);
         let _ = c.try_for_each_label_value_sorted("tag_a", |v, _, _| {
             visited += 1;
             first_100.push(v.to_owned());
-            if first_100.len() == 100 {
-                return Ok(ControlFlow::Break(()));
-            }
-            Ok(ControlFlow::Continue(()))
+            Ok(if first_100.len() == 100 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
         })?;
         assert_eq!(visited, 100);
         assert!(first_100.windows(2).all(|w| w[0] < w[1]));
 
-        // 5. Incremental append AFTER trigram & sorted caches were populated.
         for i in n..n + 200 {
             let mut k = Vec::new();
             let tag_a = if i == n + 50 {
@@ -2013,17 +1316,13 @@ mod tests {
         })?;
         assert_eq!(first_val, "aaa-000-deadbeef-new");
 
-        // 6. Unbounded multi-shard ZMPS0002 persistence + mmap open + corruption rejection.
-        let image = c
-            .index_image()?
-            .expect("must emit unbounded ZMPS0002 image");
-        let tmp_dir = std::env::temp_dir();
-        let idx_path = tmp_dir.join(format!("zm_p1_sharded_test_{}.idx", std::process::id()));
+        let image = c.index_image()?.expect("ZMPS0003 image");
+        let idx_path =
+            std::env::temp_dir().join(format!("zm_p1_sharded_test_{}.idx", std::process::id()));
         std::fs::write(&idx_path, &image.bytes)?;
-        let opened = IndexImage::open(&idx_path).expect("mmap open must succeed");
+        let opened = IndexImage::open(&idx_path).expect("mmap open");
         assert_eq!(opened.through, c.len());
 
-        // Restore onto a fresh catalog populated via append_recovered_key + shard entries.
         let mut restored = Catalog::with_capacity(c.len());
         let mut shard_entries: Vec<Vec<(u64, SeriesId)>> =
             (0..ID_SHARDS).map(|_| Vec::new()).collect();
@@ -2047,25 +1346,26 @@ mod tests {
             45_000
         );
 
-        // Verify corruption detection across header, directory, and shard payload.
         for flip_pos in [10usize, 20, 32, image.bytes.len() - 10] {
             let mut bad = image.bytes.clone();
             bad[flip_pos] ^= 0x55;
             std::fs::write(&idx_path, &bad)?;
-            assert!(
-                IndexImage::open(&idx_path).is_none(),
-                "corrupted byte at {flip_pos} must be rejected"
-            );
+            assert!(IndexImage::open(&idx_path).is_none());
         }
         let _ = std::fs::remove_file(&idx_path);
 
-        // 7. Verify Utf8Arena rejects invalid UTF-8 at public Catalog boundary (zero UB).
         let mut bad_key = Vec::new();
         bad_key.extend_from_slice(&8u16.to_le_bytes());
         bad_key.extend_from_slice(&2u16.to_le_bytes());
         bad_key.extend_from_slice(b"__name__");
         bad_key.extend_from_slice(&[0xFF, 0xFE]);
+        let names_before = restored.names.len();
         assert!(restored.insert(fingerprint(&bad_key), &bad_key).is_err());
+        assert_eq!(
+            restored.names.len(),
+            names_before,
+            "failed insert must not leak names"
+        );
         Ok(())
     }
 
@@ -2085,23 +1385,20 @@ mod tests {
             value: ".*needle42.*".into(),
         }
         .compile()?;
-        // Hammer the exact same cold label from 32 parallel Rayon tasks simultaneously
-        // (both `ensure_sorted` via `par_sort_unstable_by` and `ensure_trigram` via `build_parallel`).
         let results: Vec<(usize, usize)> = (0..32)
             .into_par_iter()
             .map(|i| {
                 if i % 2 == 0 {
-                    let ids = c.matching(std::slice::from_ref(&f), n);
-                    (ids.len(), 0)
+                    (c.matching(std::slice::from_ref(&f), n).len(), 0)
                 } else {
                     let mut count = 0usize;
                     let _ = c.try_for_each_label_value_sorted("k", |_, _, _| {
                         count += 1;
-                        if count == 50 {
-                            Ok(ControlFlow::Break(()))
+                        Ok(if count == 50 {
+                            ControlFlow::Break(())
                         } else {
-                            Ok(ControlFlow::Continue(()))
-                        }
+                            ControlFlow::Continue(())
+                        })
                     });
                     (0, count)
                 }
@@ -2119,7 +1416,7 @@ mod tests {
 
     #[test]
     fn zmps0003_lazy_mmap_persisted_trigram_and_catalog_snapshot_restore() -> Result<()> {
-        let n = 22_000usize; // > TRIGRAM_THRESHOLD (4096) and > SHARD_VALUES (16384)
+        let n = 22_000usize;
         let mut src = Catalog::with_capacity(n);
         for i in 0..n {
             let mut k = Vec::new();
@@ -2151,24 +1448,30 @@ mod tests {
             std::env::temp_dir().join(format!("zm_p1_zmps0003_{}.idx", std::process::id()));
         std::fs::write(&idx_path, &image.bytes)?;
 
-        // Restore full Catalog directly from mmap ZMPS0003 without replaying series.log.
         let opened = IndexImage::open(&idx_path).expect("mmap open");
-        assert!(opened.has_catalog_snapshot());
-        assert_eq!(opened.prefix_crc(), expected_crc);
         let mut restored = opened.restore_catalog(expected_crc)?;
         assert_eq!(restored.len(), n);
         assert_eq!(restored.indexed_on_open(), n);
         assert_eq!(restored.key_crc_digest(), expected_crc);
 
-        // High-card labels stay lazy mmap-backed (0 eager posting decode); low-card hydrated.
-        let nid_high = restored.name_id("high").unwrap();
-        let nid_zone = restored.name_id("zone").unwrap();
-        assert!(restored.postings[nid_high as usize].as_lazy().is_some());
-        assert!(restored.postings[nid_zone as usize].as_lazy().is_none());
+        let (nid_high, nid_zone) = (
+            restored.name_id("high").unwrap(),
+            restored.name_id("zone").unwrap(),
+        );
+        assert!(
+            restored.postings[nid_high as usize]
+                .as_lazy()
+                .is_some_and(|l| l.trigram_mmap.is_some())
+        );
+        assert!(
+            restored.postings[nid_zone as usize]
+                .as_lazy()
+                .is_some_and(|l| l.trigram_mmap.is_none())
+        );
 
-        // Cold substring / negative / prefix / HIR any_of / exact / sorted limit=50 directly on mmap.
         for case in [
             vec![(model::NAME, 0, "m_one"), ("high", 2, ".*deadbeef.*")],
+            vec![(model::NAME, 0, "m_one"), ("high", 2, ".*-end")],
             vec![(model::NAME, 0, "m_one"), ("high", 3, ".*000.*")],
             vec![(model::NAME, 0, "m_one"), ("high", 2, "pfx-.*")],
             vec![
@@ -2195,28 +1498,29 @@ mod tests {
                 "lazy mmap mismatch for {case:?}"
             );
         }
-        // Still lazy after all read queries!
         assert!(restored.postings[nid_high as usize].as_lazy().is_some());
 
         let mut sorted_50 = Vec::new();
         let _ = restored.try_for_each_label_value_sorted("high", |v, _, _| {
             sorted_50.push(v.to_owned());
-            if sorted_50.len() == 50 {
-                Ok(ControlFlow::Break(()))
+            Ok(if sorted_50.len() == 50 {
+                ControlFlow::Break(())
             } else {
-                Ok(ControlFlow::Continue(()))
-            }
+                ControlFlow::Continue(())
+            })
         })?;
         assert_eq!(sorted_50.len(), 50);
         assert!(sorted_50.windows(2).all(|w| w[0] < w[1]));
 
-        // Live append + trailing recovery matches fresh `src` key_crc & query results identically!
-        for i in n..n + 30 {
+        // Live append (> 2,800 new values AND updates to existing base values) stays zero-hydration overlay!
+        for i in n..n + 2_800 {
             let mut k = Vec::new();
             let high = if i == n + 5 {
                 "aaa-live-deadbeef".to_owned()
+            } else if i == n + 6 {
+                "pfx-deadbeef-002000".to_owned() // existing lazy base slot -> base_deltas!
             } else {
-                format!("zzz-live-{i}")
+                format!("zzz-live-{i}-end")
             };
             model::encode_key(
                 &mut [(model::NAME, "m_one"), ("high", &high), ("zone", "a")],
@@ -2226,7 +1530,30 @@ mod tests {
             src.insert(h, &k)?;
             restored.insert(h, &k)?;
         }
+        assert!(
+            restored.postings[nid_high as usize].as_lazy().is_some(),
+            "live writes must NOT hydrate lazy base"
+        );
         assert_eq!(restored.key_crc_digest(), src.key_crc_digest());
+        for pat in [".*deadbeef.*", ".*-end", "pfx-deadbeef-002000", "aaa-.*"] {
+            let f = [Matcher {
+                name: "high".into(),
+                op: 2,
+                value: pat.into(),
+            }
+            .compile()?];
+            assert_eq!(
+                restored.matching(&f, restored.len()),
+                src.matching(&f, src.len()),
+                "overlay mismatch for {pat}"
+            );
+        }
+        // Re-persisting an overlay-modified lazy label round-trips cleanly!
+        let image2 = restored.index_image()?.expect("re-persist overlay image");
+        std::fs::write(&idx_path, &image2.bytes)?;
+        let restored2 = IndexImage::open(&idx_path)
+            .unwrap()
+            .restore_catalog(src.key_crc_digest())?;
         let f_sub = [Matcher {
             name: "high".into(),
             op: 2,
@@ -2234,24 +1561,19 @@ mod tests {
         }
         .compile()?];
         assert_eq!(
-            restored.matching(&f_sub, restored.len()),
+            restored2.matching(&f_sub, restored2.len()),
             src.matching(&f_sub, src.len())
         );
 
-        // Wrong prefix CRC rejects restore_catalog cleanly.
         let wrong = IndexImage::open(&idx_path).expect("open");
-        assert!(wrong.restore_catalog(expected_crc ^ 1).is_err());
+        assert!(wrong.restore_catalog(src.key_crc_digest() ^ 1).is_err());
 
-        // Single-bit corruption in header, directory, shard, trigram, or catalog snapshot fails open().
-        let len = image.bytes.len();
+        let len = image2.bytes.len();
         for pos in [12usize, 20, 48, len / 3, (len * 2) / 3, len - 8] {
-            let mut bad = image.bytes.clone();
+            let mut bad = image2.bytes.clone();
             bad[pos] ^= 0x42;
             std::fs::write(&idx_path, &bad)?;
-            assert!(
-                IndexImage::open(&idx_path).is_none(),
-                "corruption at byte {pos}/{len} must be rejected"
-            );
+            assert!(IndexImage::open(&idx_path).is_none());
         }
         let _ = std::fs::remove_file(&idx_path);
         Ok(())
@@ -2259,15 +1581,8 @@ mod tests {
 
     #[test]
     fn q92_uncompressed_presence_disjointness_at_1m_series() -> Result<()> {
-        // Reproduce exact Q92 container-boundary geometry at 1,000,000 series:
-        // Series [0..300_000) belong to metric A (sharing container #4 at 262,144..327,679),
-        // Series [300_000..1_000_000) belong to metric B with 15 distinct labels.
         let mut metric_a = RoaringBitmap::new();
         metric_a.insert_range(0..300_000u32);
-        // Keep metric_a as uncompressed BitmapStore (like Postings::Large).
-
-        // Build 15 disjoint presence bitmaps (series 300_000..1_000_000) serialized with
-        // optimize() on disk and decompressed via remove_run_compression() on load.
         let mut loaded_presence = Vec::with_capacity(15);
         for _ in 0..15 {
             let mut bmp = RoaringBitmap::new();
@@ -2279,51 +1594,556 @@ mod tests {
             restored.remove_run_compression();
             loaded_presence.push(restored);
         }
-
         let start = std::time::Instant::now();
-        let mut hits = 0usize;
-        for p in &loaded_presence {
-            if !p.is_disjoint(&metric_a) {
-                hits += 1;
-            }
-        }
-        let elapsed = start.elapsed();
+        let hits = loaded_presence
+            .iter()
+            .filter(|p| !p.is_disjoint(&metric_a))
+            .count();
         assert_eq!(hits, 0);
-        // Even in debug builds, uncompressed BitmapStore word-AND disjointness across 15
-        // 700k-series bitmaps finishes in microseconds (vs >5ms with IntervalStore).
-        assert!(
-            elapsed.as_millis() < 20,
-            "15x 1M-series presence disjointness took {elapsed:?} (expected sub-ms in release)"
-        );
+        assert!(start.elapsed().as_millis() < 20);
         Ok(())
     }
 
     #[test]
     fn snapshot_string_pool_rejects_split_utf8_and_duplicates() -> Result<()> {
-        // Split 2-byte UTF-8 sequence 'é' ([0xC3, 0xA9]) across two adjacent 1-byte spans:
-        // whole-page from_utf8 would pass, so per-string char-boundary check must reject it.
         let split_lens = [1u16.to_le_bytes(), 1u16.to_le_bytes()].concat();
-        let split_raw = [0xC3u8, 0xA9u8];
-        assert!(
-            StringPool::from_snapshot_bytes(&split_lens, &split_raw).is_err(),
-            "split UTF-8 codepoint across snapshot spans must be rejected"
-        );
-
-        // Duplicate strings in snapshot must be rejected cleanly.
+        assert!(StringPool::from_snapshot_bytes(&split_lens, &[0xC3u8, 0xA9u8]).is_err());
         let dup_lens = [3u16.to_le_bytes(), 3u16.to_le_bytes()].concat();
-        let dup_raw = b"foofoo";
-        assert!(
-            StringPool::from_snapshot_bytes(&dup_lens, dup_raw).is_err(),
-            "duplicate snapshot strings must be rejected"
-        );
-
-        // Valid multi-byte UTF-8 strings on proper boundaries succeed.
+        assert!(StringPool::from_snapshot_bytes(&dup_lens, b"foofoo").is_err());
         let ok_raw = "é主机";
         let ok_lens = [2u16.to_le_bytes(), 6u16.to_le_bytes()].concat();
         let pool = StringPool::from_snapshot_bytes(&ok_lens, ok_raw.as_bytes())?;
-        assert_eq!(pool.len(), 2);
-        assert_eq!(pool.get_str(0), "é");
-        assert_eq!(pool.get_str(1), "主机");
+        assert_eq!(
+            (pool.len(), pool.get_str(0), pool.get_str(1)),
+            (2, "é", "主机")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prop_i1_string_pool_bijective_utf8_and_split_boundaries() {
+        prop::check(
+            "i1_string_pool",
+            256,
+            |r| r.vec(32, |r| r.utf8_string(24)),
+            |v| prop::shrink_vec(v, |s| prop::shrink_string(s)),
+            |strings| -> Result<()> {
+                let mut pool = StringPool::default();
+                let mut map = HashMap::<String, u32>::new();
+                for s in strings {
+                    let (id, is_new) = pool.intern_bytes(s.as_bytes())?;
+                    match map.get(s) {
+                        Some(&prev) => ensure!(id == prev && !is_new, "bijectivity broken"),
+                        None => {
+                            ensure!(is_new && id as usize == map.len(), "id not dense");
+                            map.insert(s.clone(), id);
+                        }
+                    }
+                    ensure!(
+                        pool.get_str(id) == s.as_str() && pool.get(s) == Some(id),
+                        "roundtrip mismatch"
+                    );
+                }
+                let (lens, raw) = pool.serialize_snapshot(pool.len());
+                let restored = StringPool::from_snapshot_bytes(&lens, &raw)?;
+                ensure!(restored.len() == pool.len(), "snapshot len mismatch");
+                for id in 0..pool.len() as u32 {
+                    ensure!(
+                        restored.get_str(id) == pool.get_str(id),
+                        "snapshot str mismatch"
+                    );
+                }
+                // Split multi-byte UTF-8 char across snapshot boundary must always be rejected.
+                for s in strings {
+                    if let Some((idx, ch)) = s.char_indices().find(|(_, c)| c.len_utf8() > 1) {
+                        let b = s.as_bytes();
+                        let cut = idx + 1;
+                        let bad_lens = [
+                            (cut as u16).to_le_bytes(),
+                            ((b.len() - cut) as u16).to_le_bytes(),
+                        ]
+                        .concat();
+                        ensure!(
+                            StringPool::from_snapshot_bytes(&bad_lens, b).is_err(),
+                            "split char {ch:?} accepted"
+                        );
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_i2_re2_unbalanced_parens_nested_classes_and_matcher_plan_soundness() {
+        // Explicit regression checks for Critical #3 & High unbalanced-paren anchor escapes.
+        for bad in [r"a)|(?:b", r")|(", r"foo)bar", r"(unclosed"] {
+            assert!(
+                Matcher {
+                    name: "x".into(),
+                    op: 2,
+                    value: bad.into()
+                }
+                .compile()
+                .is_err(),
+                "unbalanced pattern {bad:?} must fail compile"
+            );
+            assert!(
+                Regex::new(&normalize_re2_pattern(bad)).is_err(),
+                "normalized {bad:?} must fail"
+            );
+        }
+        // Critical #3: `r"abc[[a]]xyz"` must agree between `Matcher::compile` and `analyze_regex_plan`.
+        let mut cat_crit = Catalog::default();
+        for (i, v) in ["abcaxyz", "abca]xyz", "abc[]xyz", "abc[xyz"]
+            .iter()
+            .enumerate()
+        {
+            let mut k = Vec::new();
+            model::encode_key(
+                &mut [(model::NAME, "m"), ("id", &i.to_string()), ("v", v)],
+                &mut k,
+            )
+            .unwrap();
+            cat_crit.insert(fingerprint(&k), &k).unwrap();
+        }
+        let f_crit = Matcher {
+            name: "v".into(),
+            op: 2,
+            value: r"abc[[a]]xyz".into(),
+        }
+        .compile()
+        .unwrap();
+        assert!(!f_crit.matches("abcaxyz"));
+        assert!(f_crit.matches("abca]xyz"));
+        assert!(f_crit.matches("abc[]xyz"));
+        assert_eq!(
+            cat_crit.matching(std::slice::from_ref(&f_crit), 4),
+            vec![1, 2]
+        );
+
+        // Build a >TRIGRAM_THRESHOLD catalog once to exercise ALL index paths (trigram, cold SIMD,
+        // suffix, prefix, ExactSet, Filtered, Full) across randomized regexes.
+        let n = 4_200usize;
+        let mut cat = Catalog::with_capacity(n);
+        let mut rng = prop::Rng::new(0x12_C0DE);
+        let mut batch_keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = match i % 8 {
+                0 => format!("api-v{i}-prod"),
+                1 => format!("x-deadbeef-{i}-end"),
+                2 => format!("abc[{i}]xyz"),
+                3 => format!("主机-{i}-éé"),
+                4 => format!("foo|bar-{i}"),
+                _ => format!("{}-{i}", rng.utf8_string(10)),
+            };
+            let mut k = Vec::new();
+            model::encode_key(
+                &mut [(model::NAME, "m"), ("id", &i.to_string()), ("v", &v)],
+                &mut k,
+            )
+            .unwrap();
+            batch_keys.push((fingerprint(&k), k));
+        }
+        let refs: Vec<(u64, &[u8])> = batch_keys.iter().map(|(h, k)| (*h, k.as_slice())).collect();
+        let inserted = cat.insert_batch(&refs).unwrap();
+        assert_eq!(inserted.len(), n);
+        assert_eq!(
+            cat.find_batch(&refs)
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>(),
+            inserted
+        );
+
+        prop::check(
+            "i2_matcher_plan_soundness",
+            256,
+            |r| (r.regex_pattern(3), if r.bool() { 2u8 } else { 3u8 }),
+            |(pat, op)| {
+                prop::shrink_string(pat)
+                    .into_iter()
+                    .map(|p| (p, *op))
+                    .collect()
+            },
+            |(pat, op)| -> Result<()> {
+                let compiled = Matcher {
+                    name: "v".into(),
+                    op: *op,
+                    value: pat.clone(),
+                }
+                .compile();
+                let norm_res = Regex::new(&normalize_re2_pattern(pat));
+                ensure!(
+                    compiled.is_ok() == norm_res.is_ok(),
+                    "compile vs normalize_re2_pattern diverged"
+                );
+                let Ok(filter) = compiled else {
+                    return Ok(());
+                };
+                let got = cat.matching(std::slice::from_ref(&filter), n);
+                let expected: Vec<SeriesId> = (0..n as SeriesId)
+                    .filter(|&id| filter.matches(cat.label(id, "v")))
+                    .collect();
+                ensure!(
+                    got == expected,
+                    "matcher mismatch for op={op} pat={pat:?} (plan={:?})",
+                    analyze_regex_plan(pat)
+                );
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_i9_zmps0003_rejects_tautology_tampering_and_matches_replay() -> Result<()> {
+        // Build a >4096-value catalog so lazy shards + MmapTrigram + CatalogSnapshot are all active.
+        let n = 4_300usize;
+        let mut src = Catalog::with_capacity(n);
+        for i in 0..n {
+            let mut k = Vec::new();
+            let v = format!("val-{i:05}-suf");
+            model::encode_key(
+                &mut [
+                    (model::NAME, "m"),
+                    ("hi", &v),
+                    ("lo", if i % 2 == 0 { "a" } else { "b" }),
+                ],
+                &mut k,
+            )?;
+            src.insert(fingerprint(&k), &k)?;
+        }
+        let _orig_crc = src.key_crc_digest();
+        let img = src.index_image()?.expect("ZMPS0003");
+        let base = img.bytes.clone();
+
+        // Helper: recompute header CRC, directory CRC, and every shard/trigram/catalog CRC on a tampered image
+        // while keeping `header.prefix_crc` UNCHANGED so only semantic validation (I9) can catch it!
+        let re_sign = |buf: &mut [u8]| {
+            let label_cnt = u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize;
+            let shard_cnt = u32::from_le_bytes(buf[20..24].try_into().unwrap()) as usize;
+            let cat_off = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
+            let cat_len = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize;
+            let mut p = 40usize;
+            for _ in 0..label_cnt {
+                let nlen = u16::from_le_bytes(buf[p..p + 2].try_into().unwrap()) as usize;
+                p += 2 + nlen + 12;
+                let toff = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap()) as usize;
+                let tlen = u32::from_le_bytes(buf[p + 8..p + 12].try_into().unwrap()) as usize;
+                if tlen > 0 {
+                    let tcrc = crc32fast::hash(&buf[toff..toff + tlen]);
+                    buf[p + 12..p + 16].copy_from_slice(&tcrc.to_le_bytes());
+                }
+                let blen = u32::from_le_bytes(buf[p + 16..p + 20].try_into().unwrap()) as usize;
+                p += 20 + blen;
+            }
+            for _ in 0..shard_cnt {
+                let soff = u64::from_le_bytes(buf[p + 8..p + 16].try_into().unwrap()) as usize;
+                let slen = u32::from_le_bytes(buf[p + 16..p + 20].try_into().unwrap()) as usize;
+                let scrc = crc32fast::hash(&buf[soff..soff + slen]);
+                buf[p + 20..p + 24].copy_from_slice(&scrc.to_le_bytes());
+                p += 24;
+            }
+            if cat_len > 0 {
+                let ccrc = crc32fast::hash(&buf[cat_off..cat_off + cat_len]);
+                buf[p..p + 4].copy_from_slice(&ccrc.to_le_bytes());
+            }
+            p += 4;
+            let dcrc = crc32fast::hash(&buf[40..p]);
+            buf[p..p + 4].copy_from_slice(&dcrc.to_le_bytes());
+            let hcrc = crc32fast::hash(&buf[..36]);
+            buf[36..40].copy_from_slice(&hcrc.to_le_bytes());
+        };
+
+        let tmp = std::env::temp_dir().join(format!("zm_i9_tamper_{}.idx", std::process::id()));
+
+        // Attack 1 (CRC tautology): corrupt `name_raw` inside CatalogSnapshot (valid UTF-8 byte swap),
+        // re-sign ALL section/dir/header CRCs while preserving `header.prefix_crc` == orig_crc!
+        {
+            let mut tampered = base.clone();
+            let cat_off = u64::from_le_bytes(tampered[24..32].try_into().unwrap()) as usize;
+            let nl =
+                u32::from_le_bytes(tampered[cat_off..cat_off + 4].try_into().unwrap()) as usize;
+            let nr =
+                u32::from_le_bytes(tampered[cat_off + 4..cat_off + 8].try_into().unwrap()) as usize;
+            let raw_start = cat_off + 8 + nl;
+            // Mutate one ASCII byte inside label name `"lo"` -> `"lx"` (still valid UTF-8!)
+            let pos = tampered[raw_start..raw_start + nr]
+                .windows(2)
+                .position(|w| w == b"lo")
+                .unwrap();
+            tampered[raw_start + pos + 1] = b'x';
+            re_sign(&mut tampered);
+            std::fs::write(&tmp, &tampered)?;
+            let opened = IndexImage::open(&tmp).expect("re-signed CRC passes open()");
+            assert!(
+                opened.decode_catalog_speculative().is_err(),
+                "CRC tautology attack MUST fail"
+            );
+        }
+
+        // Attack 2 (Unsorted MmapTrigram directory): swap first two trigram directory entries and re-sign!
+        {
+            let mut tampered = base.clone();
+            let label_cnt = u32::from_le_bytes(tampered[16..20].try_into().unwrap()) as usize;
+            let mut p = 40usize;
+            let mut tri_off = 0usize;
+            for _ in 0..label_cnt {
+                let nlen = u16::from_le_bytes(tampered[p..p + 2].try_into().unwrap()) as usize;
+                p += 2 + nlen + 12;
+                let toff = u64::from_le_bytes(tampered[p..p + 8].try_into().unwrap()) as usize;
+                let tlen = u32::from_le_bytes(tampered[p + 8..p + 12].try_into().unwrap()) as usize;
+                if tlen > 0 {
+                    tri_off = toff;
+                }
+                let blen =
+                    u32::from_le_bytes(tampered[p + 16..p + 20].try_into().unwrap()) as usize;
+                p += 20 + blen;
+            }
+            assert!(tri_off > 0);
+            let e0: [u8; 12] = tampered[tri_off + 8..tri_off + 20].try_into().unwrap();
+            let e1: [u8; 12] = tampered[tri_off + 20..tri_off + 32].try_into().unwrap();
+            tampered[tri_off + 8..tri_off + 20].copy_from_slice(&e1);
+            tampered[tri_off + 20..tri_off + 32].copy_from_slice(&e0);
+            re_sign(&mut tampered);
+            std::fs::write(&tmp, &tampered)?;
+            let opened = IndexImage::open(&tmp).expect("re-signed open()");
+            assert!(
+                opened.decode_catalog_speculative().is_err(),
+                "unsorted MmapTrigram MUST fail"
+            );
+        }
+
+        // Attack 3 (Corrupted lazy shard entry at local > 0): swap singleton SeriesId of local=1 and local=2!
+        {
+            let mut tampered = base.clone();
+            let label_cnt = u32::from_le_bytes(tampered[16..20].try_into().unwrap()) as usize;
+            let shard_cnt = u32::from_le_bytes(tampered[20..24].try_into().unwrap()) as usize;
+            let mut p = 40usize;
+            for _ in 0..label_cnt {
+                let nlen = u16::from_le_bytes(tampered[p..p + 2].try_into().unwrap()) as usize;
+                p += 2 + nlen + 28;
+                let blen = u32::from_le_bytes(tampered[p..p + 4].try_into().unwrap()) as usize;
+                p += 4 + blen;
+            }
+            let mut lazy_shard_off = 0usize;
+            let mut lazy_vc = 0usize;
+            for _ in 0..shard_cnt {
+                let vc = u32::from_le_bytes(tampered[p + 4..p + 8].try_into().unwrap()) as usize;
+                let soff = u64::from_le_bytes(tampered[p + 8..p + 16].try_into().unwrap()) as usize;
+                if vc > 4_096 {
+                    lazy_shard_off = soff;
+                    lazy_vc = vc;
+                    break;
+                }
+                p += 24;
+            }
+            assert!(lazy_vc > 4_096);
+            let meta_base = lazy_shard_off + 4 + lazy_vc * 4;
+            let m1: [u8; 4] = tampered[meta_base + 4..meta_base + 8].try_into().unwrap();
+            let m2: [u8; 4] = tampered[meta_base + 8..meta_base + 12].try_into().unwrap();
+            tampered[meta_base + 4..meta_base + 8].copy_from_slice(&m2);
+            tampered[meta_base + 8..meta_base + 12].copy_from_slice(&m1);
+            re_sign(&mut tampered);
+            std::fs::write(&tmp, &tampered)?;
+            let opened = IndexImage::open(&tmp).expect("re-signed open()");
+            assert!(
+                opened.decode_catalog_speculative().is_err(),
+                "corrupted lazy shard local>0 MUST fail"
+            );
+        }
+
+        // Property check: random label sets snapshot -> restore_catalog == full replay!
+        prop::check(
+            "i9_snapshot_replay_parity",
+            64,
+            |r| r.vec(48, |r| r.label_set(4)),
+            |v| prop::shrink_vec(v, |_| vec![]),
+            |series| -> Result<()> {
+                let mut cat = Catalog::default();
+                for labels in series {
+                    if labels.iter().any(|(_, v)| v.is_empty()) {
+                        continue;
+                    }
+                    let mut pairs: Vec<(&str, &str)> = labels
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    let mut raw = Vec::new();
+                    if model::encode_key(&mut pairs, &mut raw).is_err() {
+                        continue;
+                    }
+                    let h = fingerprint(&raw);
+                    if cat.find(h, &raw).is_none() {
+                        cat.insert(h, &raw)?;
+                    }
+                }
+                if cat.is_empty() {
+                    return Ok(());
+                }
+                let crc = cat.key_crc_digest();
+                let img = cat.index_image()?.unwrap();
+                let (restored, actual_crc) = img.decode_catalog_speculative()?;
+                ensure!(
+                    actual_crc == crc
+                        && restored.key_crc_digest() == crc
+                        && restored.len() == cat.len(),
+                    "CRC/len mismatch"
+                );
+                for id in 0..cat.len() as SeriesId {
+                    ensure!(restored.key(id) == cat.key(id), "key mismatch at {id}");
+                }
+                for name in cat.label_names() {
+                    let f = Matcher {
+                        name: name.into(),
+                        op: 1,
+                        value: String::new(),
+                    }
+                    .compile()?;
+                    ensure!(
+                        restored.matching(std::slice::from_ref(&f), restored.len())
+                            == cat.matching(std::slice::from_ref(&f), cat.len()),
+                        "query mismatch"
+                    );
+                }
+                Ok(())
+            },
+        );
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release speedup benchmark for gauntlet-core handoff"]
+    fn bench_gauntlet_speedups() -> Result<()> {
+        use std::time::Instant;
+        let n = 100_000usize;
+        let mut keys_raw = Vec::with_capacity(n);
+        let mut buf = Vec::new();
+        for i in 0..n {
+            buf.clear();
+            let pod = if i % 1000 == 0 {
+                format!("svc-{i:06}-deadbeef-prod")
+            } else if i % 500 == 0 {
+                format!("svc-{i:06}-prod")
+            } else {
+                format!("svc-{i:06}-staging")
+            };
+            model::encode_key(
+                &mut [("__name__", "http_requests_total"), ("pod", &pod)],
+                &mut buf,
+            )?;
+            keys_raw.push((fingerprint(&buf), buf.clone()));
+        }
+        let t0 = Instant::now();
+        let mut cat_seq = Catalog::with_capacity(n);
+        for (h, k) in &keys_raw {
+            cat_seq.insert(*h, k)?;
+        }
+        let seq_insert_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let refs: Vec<(u64, &[u8])> = keys_raw.iter().map(|(h, k)| (*h, k.as_slice())).collect();
+        let t1 = Instant::now();
+        let mut cat_batch = Catalog::with_capacity(n);
+        cat_batch.insert_batch(&refs)?;
+        let batch_insert_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let t_fb = Instant::now();
+        let found = cat_batch.find_batch(&refs);
+        let find_batch_ms = t_fb.elapsed().as_secs_f64() * 1e3;
+        assert!(found.iter().all(Option::is_some));
+
+        // Linear regex baseline on 100k values
+        let re_sfx = Regex::new(&normalize_re2_pattern(".*-prod"))?;
+        let re_q72 = Regex::new(&normalize_re2_pattern(".*deadbeef.*"))?;
+        let all_vals: Vec<&str> = (0..n as SeriesId)
+            .map(|id| cat_seq.label(id, "pod"))
+            .collect();
+        let t_lin_sfx = Instant::now();
+        let lin_sfx: usize = all_vals.iter().filter(|v| re_sfx.is_match(v)).count();
+        let lin_sfx_ms = t_lin_sfx.elapsed().as_secs_f64() * 1e3;
+        let t_lin_q72 = Instant::now();
+        let lin_q72: usize = all_vals.iter().filter(|v| re_q72.is_match(v)).count();
+        let lin_q72_ms = t_lin_q72.elapsed().as_secs_f64() * 1e3;
+
+        // MatcherPlan::Suffix & Cold Regex Q72 (cold parallel SIMD vs warm 16-shard trigram)
+        let f_sfx = Matcher {
+            name: "pod".into(),
+            op: 2,
+            value: ".*-prod".into(),
+        }
+        .compile()?;
+        let f_q72 = Matcher {
+            name: "pod".into(),
+            op: 2,
+            value: ".*deadbeef.*".into(),
+        }
+        .compile()?;
+        let t_q72_cold = Instant::now();
+        let q72_cold = cat_seq.matching(std::slice::from_ref(&f_q72), cat_seq.len());
+        let q72_cold_ms = t_q72_cold.elapsed().as_secs_f64() * 1e3;
+        let t_q72_build = Instant::now();
+        let q72_warm1 = cat_seq.matching(std::slice::from_ref(&f_q72), cat_seq.len());
+        let q72_build_ms = t_q72_build.elapsed().as_secs_f64() * 1e3;
+        let t_q72_warm = Instant::now();
+        let q72_warm = cat_seq.matching(std::slice::from_ref(&f_q72), cat_seq.len());
+        let q72_warm_ms = t_q72_warm.elapsed().as_secs_f64() * 1e3;
+        let t_sfx_warm = Instant::now();
+        let sfx_warm = cat_seq.matching(std::slice::from_ref(&f_sfx), cat_seq.len());
+        let sfx_warm_ms = t_sfx_warm.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(q72_cold.len(), lin_q72);
+        assert_eq!(q72_warm1.len(), lin_q72);
+        assert_eq!(q72_warm.len(), lin_q72);
+        assert_eq!(sfx_warm.len(), lin_sfx);
+
+        // Post-restart lazy-mmap zero-hydration first write + tail > 2048 incremental trigram
+        let img = cat_seq.index_image()?.unwrap();
+        let (mut restored, _) = img.decode_catalog_speculative()?;
+        buf.clear();
+        model::encode_key(
+            &mut [
+                ("__name__", "http_requests_total"),
+                ("pod", "post-restart-deadbeef-prod"),
+            ],
+            &mut buf,
+        )?;
+        let h_new = fingerprint(&buf);
+        let t_first_wr = Instant::now();
+        restored.insert(h_new, &buf)?;
+        let first_write_us = t_first_wr.elapsed().as_secs_f64() * 1e6;
+        for i in 0..3_000usize {
+            buf.clear();
+            let pod = if i == 2500 {
+                "tail-2500-deadbeef-prod".to_owned()
+            } else {
+                format!("tail-{i:06}-staging")
+            };
+            model::encode_key(
+                &mut [("__name__", "http_requests_total"), ("pod", &pod)],
+                &mut buf,
+            )?;
+            restored.insert(fingerprint(&buf), &buf)?;
+        }
+        let t_tail_q = Instant::now();
+        let tail_hits = restored.matching(std::slice::from_ref(&f_q72), restored.len());
+        let tail_q_ms = t_tail_q.elapsed().as_secs_f64() * 1e3;
+        let t_tail_q2 = Instant::now();
+        let tail_hits2 = restored.matching(std::slice::from_ref(&f_q72), restored.len());
+        let tail_q2_ms = t_tail_q2.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(tail_hits.len(), lin_q72 + 2);
+        assert_eq!(tail_hits2.len(), lin_q72 + 2);
+
+        println!(
+            "SPEEDUP_BENCH n={n}:\n  \
+             insert_seq={seq_insert_ms:.2}ms | insert_batch={batch_insert_ms:.2}ms | find_batch={find_batch_ms:.2}ms\n  \
+             linear_suffix={lin_sfx_ms:.3}ms | indexed_suffix={sfx_warm_ms:.3}ms ({:.1}x)\n  \
+             linear_q72={lin_q72_ms:.3}ms | cold_q72_par_simd={q72_cold_ms:.3}ms ({:.1}x) | trigram_build+q={q72_build_ms:.2}ms | warm_q72_trigram={q72_warm_ms:.3}ms ({:.1}x)\n  \
+             post_restart_first_write={first_write_us:.1}us | post_restart_tail3000_q1={tail_q_ms:.3}ms | post_restart_tail3000_q2={tail_q2_ms:.3}ms",
+            lin_sfx_ms / sfx_warm_ms.max(1e-6),
+            lin_q72_ms / q72_cold_ms.max(1e-6),
+            lin_q72_ms / q72_warm_ms.max(1e-6),
+        );
         Ok(())
     }
 }

@@ -1,162 +1,123 @@
-//! Storage non-PACKED codec kernels: adjacent XOR delta encode/decode and irregular
-//! LEB128 timestamp delta encode/decode (including zero-copy `SampleRef` stride-32 encoding).
+//! Storage non-PACKED codec kernels: adjacent XOR delta and irregular LEB128 timestamp deltas.
+#[cfg(zero_native)]
+use super::ffi;
 use crate::model::SampleRef;
 use anyhow::{Result, bail, ensure};
 
 #[cfg(zero_native)]
-link_leaves!(
-    "xor_delta_decode",
-    "ts_delta_encode",
-    "ts_delta_decode",
-    "sample_ts_delta",
-);
-
-#[cfg(zero_native)]
-unsafe extern "C" {
-    fn zm_xor_delta_decode(
-        src: *const u8,
-        src_safe_end: usize,
-        init_bits: *const u64,
-        out_bytes: usize,
-        dst: *mut u64,
-    ) -> i64;
-    fn zm_ts_delta_encode(ts: *const i64, bytes: usize, dst: *mut u8) -> usize;
-    fn zm_ts_delta_decode(
-        src: *const u8,
-        src_safe_end: usize,
-        init_ts: *const i64,
-        out_bytes: usize,
-        dst: *mut i64,
-    ) -> i64;
-    fn zm_sample_ts_delta(samples: *const u8, bytes: usize, dst: *mut u8) -> usize;
-}
-
-/// Encode adjacent XOR deltas of `words` (length >= 2) into `out` without zero-filling slack.
-/// Pure Rust: serial 1..9B variable-width packing has no SIMD width parallelism and benchmarks
-/// showed LLVM's `spare_capacity_mut` loop matches or beats a Zerolang leaf after FFI/chunking.
-pub fn xor_delta_encode(words: &[u64], out: &mut Vec<u8>) {
-    let transitions = words.len().saturating_sub(1);
-    if transitions == 0 {
-        return;
+fn decode_chunked<T: Copy>(
+    src: &[u8],
+    dst: &mut [T],
+    init: T,
+    (min_dst, guard, max_safe): (usize, usize, usize),
+    mut call: impl FnMut(*const u8, usize, &T, usize, *mut T) -> i64,
+) -> Result<(usize, usize, T)> {
+    let (mut pos, mut out_idx, mut cur) = (0usize, 0usize, init);
+    if dst.len() >= min_dst && src.len() > guard && super::enabled() {
+        while out_idx < dst.len() && src.len().saturating_sub(pos) > guard {
+            let (cw, safe) = (
+                (dst.len() - out_idx).min(256),
+                (src.len() - pos - guard).min(max_safe),
+            );
+            let p = unsafe {
+                call(
+                    src.as_ptr().add(pos),
+                    safe,
+                    &cur,
+                    cw * 8,
+                    dst.as_mut_ptr().add(out_idx),
+                )
+            };
+            ensure!(p >= 0, "invalid codec stream");
+            let (c, wb) = (
+                ((p as u64) >> 32) as usize,
+                ((p as u64) & 0xffff_ffff) as usize,
+            );
+            ensure!(
+                wb.is_multiple_of(8) && wb / 8 <= cw && c <= src.len() - pos,
+                "bad kernel return"
+            );
+            if wb == 0 {
+                break;
+            }
+            (pos, out_idx, cur) = (pos + c, out_idx + wb / 8, dst[out_idx + wb / 8 - 1]);
+        }
     }
-    let Some(reserve_bytes) = transitions.checked_mul(9).and_then(|n| n.checked_add(8)) else {
-        panic!("xor_delta_encode capacity overflow");
+    Ok((pos, out_idx, cur))
+}
+pub fn xor_delta_encode(words: &[u64], out: &mut Vec<u8>) {
+    let Some((&first, rest)) = words.split_first() else {
+        return;
     };
-    out.reserve(reserve_bytes);
-    let base_len = out.len();
+    out.reserve(
+        rest.len()
+            .checked_mul(9)
+            .and_then(|n| n.checked_add(8))
+            .expect("xor overflow"),
+    );
+    let (base, mut pos, mut prev) = (out.len(), 0, first);
     let spare = out.spare_capacity_mut();
-    let mut pos = 0usize;
-    let mut prev = words[0];
-    for &cur in &words[1..] {
+    for &cur in rest {
         let xor = prev ^ cur;
         prev = cur;
         if xor == 0 {
             spare[pos].write(0);
             pos += 1;
         } else {
-            let start = (xor.trailing_zeros() >> 3) as usize;
-            let end = 8 - (xor.leading_zeros() >> 3) as usize;
-            let w = end - start;
-            spare[pos].write(((start << 4) | w) as u8);
-            let shifted = (xor >> (start * 8)).to_le_bytes();
-            for (dst, &byte) in spare[pos + 1..pos + 9].iter_mut().zip(&shifted) {
-                dst.write(byte);
-            }
-            pos += 1 + w;
-        }
-    }
-    debug_assert!(pos <= transitions * 9);
-    // SAFETY: every byte in `[0..pos]` was initialized via `MaybeUninit::write` above,
-    // and `pos <= transitions * 9 < reserve_bytes <= spare.len()`.
-    unsafe { out.set_len(base_len + pos) };
-}
-
-/// Decode `count` adjacent-XOR encoded value words following `init_bits` into `dst`.
-/// Returns the exact number of input bytes consumed from `src`.
-pub fn xor_delta_decode(src: &[u8], init_bits: u64, dst: &mut [u64]) -> Result<usize> {
-    #[cfg(not(zero_native))]
-    let pos = 0usize;
-    #[cfg(zero_native)]
-    let mut pos = 0usize;
-    let mut out_idx = 0usize;
-    let mut bits = init_bits;
-    #[cfg(zero_native)]
-    if dst.len() >= 16 && src.len() >= 16 && super::enabled() {
-        while out_idx < dst.len() && src.len().saturating_sub(pos) >= 9 {
-            let chunk_words = (dst.len() - out_idx).min(256);
-            let safe_end = (src.len() - pos - 8).min(2312);
-            if safe_end == 0 {
-                break;
-            }
-            called!(XOR_DELTA_DECODE);
-            // SAFETY: leaf only reads `[pos, pos + safe_end + 8)` which stays inside `src`,
-            // and writes up to `chunk_words * 8 <= 2048` bytes into disjoint `dst[out_idx..]`.
-            let packed = unsafe {
-                zm_xor_delta_decode(
-                    src.as_ptr().add(pos),
-                    safe_end,
-                    &bits,
-                    chunk_words * 8,
-                    dst.as_mut_ptr().add(out_idx),
-                )
-            };
-            if packed < 0 {
-                bail!("invalid XOR window");
-            }
-            let packed = packed as u64;
-            let consumed = (packed >> 32) as usize;
-            let written_bytes = (packed & 0xffff_ffff) as usize;
-            ensure!(
-                written_bytes.is_multiple_of(8)
-                    && written_bytes / 8 <= chunk_words
-                    && consumed <= src.len() - pos,
-                "invalid XOR decoder kernel return"
+            let (s, e) = (
+                (xor.trailing_zeros() >> 3) as usize,
+                8 - (xor.leading_zeros() >> 3) as usize,
             );
-            let written_words = written_bytes / 8;
-            if written_words == 0 {
-                break;
+            spare[pos].write(((s << 4) | (e - s)) as u8);
+            for (d, &b) in spare[pos + 1..pos + 9]
+                .iter_mut()
+                .zip(&(xor >> (s * 8)).to_le_bytes())
+            {
+                d.write(b);
             }
-            pos += consumed;
-            out_idx += written_words;
-            bits = dst[out_idx - 1];
+            pos += 1 + (e - s);
         }
     }
+    unsafe {
+        out.set_len(base + pos);
+    }
+}
+pub fn xor_delta_decode(src: &[u8], init_bits: u64, dst: &mut [u64]) -> Result<usize> {
+    #[cfg(zero_native)]
+    let (pos, mut out_idx, mut bits) =
+        decode_chunked(src, dst, init_bits, (16, 8, 2312), |s, sf, c, ob, d| {
+            called!(XOR_DELTA_DECODE);
+            unsafe { ffi::zm_xor_delta_decode(s, sf, c, ob, d) }
+        })?;
+    #[cfg(not(zero_native))]
+    let (pos, mut out_idx, mut bits) = (0, 0, init_bits);
     let mut data = &src[pos..];
     while out_idx < dst.len() {
         let Some((&desc, rest)) = data.split_first() else {
-            bail!("truncated value column");
+            bail!("truncated value column")
         };
         data = rest;
         if desc != 0 {
-            let offset = (desc >> 4) as usize;
-            let width = (desc & 15) as usize;
+            let (off, w) = ((desc >> 4) as usize, (desc & 15) as usize);
             ensure!(
-                width > 0 && width + offset <= 8 && data.len() >= width,
+                w > 0 && w + off <= 8 && data.len() >= w,
                 "invalid XOR window"
             );
-            if data.len() >= 8 {
-                let raw = u64::from_le_bytes(data[..8].try_into().unwrap());
-                let mask = u64::MAX >> (64 - width * 8);
-                bits ^= (raw & mask) << (offset * 8);
-            } else {
-                let mut bytes = [0u8; 8];
-                bytes[offset..offset + width].copy_from_slice(&data[..width]);
-                bits ^= u64::from_le_bytes(bytes);
-            }
-            data = &data[width..];
+            let mut bytes = [0u8; 8];
+            bytes[off..off + w].copy_from_slice(&data[..w]);
+            bits ^= u64::from_le_bytes(bytes);
+            data = &data[w..];
         }
-        dst[out_idx] = bits;
-        out_idx += 1;
+        (dst[out_idx], out_idx) = (bits, out_idx + 1);
     }
     Ok(src.len() - data.len())
 }
-
 #[inline]
 fn read_var_strict(s: &mut &[u8]) -> Result<u64> {
     let mut v = 0u64;
     for i in 0..10 {
         let Some((&b, tail)) = s.split_first() else {
-            bail!("truncated integer");
+            bail!("truncated integer")
         };
         *s = tail;
         ensure!(i != 9 || b <= 1, "integer overflow");
@@ -167,213 +128,67 @@ fn read_var_strict(s: &mut &[u8]) -> Result<u64> {
     }
     bail!("oversized integer")
 }
-
-#[inline]
-fn ts_delta_decode_rust(src: &[u8], mut ts: i64, dst: &mut [i64]) -> Result<usize> {
-    let mut pos = 0usize;
-    let mut out_idx = 0usize;
-    let safe_end = src.len().saturating_sub(10);
-    while out_idx < dst.len() && pos < safe_end {
-        if dst.len() - out_idx >= 4 && ts <= i64::MAX - 65536 {
-            let w = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
-            if (w & 0x8080_8080_8080_8080) == 0x0080_0080_0080_0080 {
-                let d0 = ((w & 0x7f) | ((w & 0x7f00) >> 1)) as i64;
-                let d1 = (((w >> 16) & 0x7f) | (((w >> 16) & 0x7f00) >> 1)) as i64;
-                let d2 = (((w >> 32) & 0x7f) | (((w >> 32) & 0x7f00) >> 1)) as i64;
-                let d3 = (((w >> 48) & 0x7f) | (((w >> 48) & 0x7f00) >> 1)) as i64;
-                if d0 > 0 && d1 > 0 && d2 > 0 && d3 > 0 {
-                    let t0 = ts + d0;
-                    let t1 = t0 + d1;
-                    let t2 = t1 + d2;
-                    let t3 = t2 + d3;
-                    dst[out_idx] = t0;
-                    dst[out_idx + 1] = t1;
-                    dst[out_idx + 2] = t2;
-                    dst[out_idx + 3] = t3;
-                    ts = t3;
-                    pos += 8;
-                    out_idx += 4;
-                    continue;
-                }
-            }
-        }
-        let w = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
-        let (delta, adv) = if (w & 0x80) == 0 {
-            (w & 0x7f, 1usize)
-        } else if (w & 0x8000) == 0 {
-            ((w & 0x7f) | ((w & 0x7f00) >> 1), 2)
-        } else if (w & 0x80_0000) == 0 {
-            ((w & 0x7f) | ((w & 0x7f00) >> 1) | ((w & 0x7f_0000) >> 2), 3)
-        } else if (w & 0x8000_0000) == 0 {
-            (
-                (w & 0x7f)
-                    | ((w & 0x7f00) >> 1)
-                    | ((w & 0x7f_0000) >> 2)
-                    | ((w & 0x7f00_0000) >> 3),
-                4,
-            )
-        } else {
-            let mut s = &src[pos..];
-            let before = s.len();
-            let d = read_var_strict(&mut s)?;
-            (d, before - s.len())
-        };
-        let next = ts.wrapping_add(delta as i64);
-        ensure!(next > ts, "invalid timestamp delta");
-        ts = next;
-        dst[out_idx] = ts;
-        pos += adv;
-        out_idx += 1;
-    }
-    let mut tail = &src[pos..];
-    while out_idx < dst.len() {
-        let Some((&b0, r0)) = tail.split_first() else {
-            bail!("truncated integer");
-        };
-        let delta = if b0 < 0x80 {
-            tail = r0;
-            u64::from(b0)
-        } else if let Some((&b1, r1)) = r0.split_first()
-            && b1 < 0x80
-        {
-            tail = r1;
-            u64::from(b0 & 0x7f) | (u64::from(b1) << 7)
-        } else {
-            read_var_strict(&mut tail)?
-        };
-        let next = ts.wrapping_add(delta as i64);
-        ensure!(next > ts, "invalid timestamp delta");
-        ts = next;
-        dst[out_idx] = ts;
-        out_idx += 1;
-    }
-    Ok(src.len() - tail.len())
-}
-
-/// Decode `dst.len()` LEB128 irregular timestamp deltas starting after `init_ts` into `dst`,
-/// enforcing strict signed monotonicity (`ts.wrapping_add(delta as i64) > ts`).
-/// Returns the exact number of input bytes consumed from `src`.
 pub fn ts_delta_decode(src: &[u8], init_ts: i64, dst: &mut [i64]) -> Result<usize> {
     if dst.is_empty() {
         return Ok(0);
     }
-    #[cfg(not(zero_native))]
-    let pos = 0usize;
     #[cfg(zero_native)]
-    let mut pos = 0usize;
-    #[cfg(not(zero_native))]
-    let out_idx = 0usize;
-    #[cfg(zero_native)]
-    let mut out_idx = 0usize;
-    #[cfg(not(zero_native))]
-    let ts = init_ts;
-    #[cfg(zero_native)]
-    let mut ts = init_ts;
-
-    #[cfg(zero_native)]
-    if dst.len() >= 32 && src.len() > 16 && super::enabled() {
-        while out_idx < dst.len() && src.len().saturating_sub(pos) > 16 {
-            let chunk = (dst.len() - out_idx).min(256);
-            let safe_end = (src.len() - pos - 16).min(2560);
-            if safe_end == 0 {
-                break;
-            }
+    let (pos, out_idx, mut ts) =
+        decode_chunked(src, dst, init_ts, (32, 16, 2560), |s, sf, c, ob, d| {
             called!(TS_DELTA_DECODE);
-            // SAFETY: leaf reads only `[pos, pos + safe_end + 16)` inside `src`, reads 8B from `&ts`,
-            // and writes only `written_bytes <= chunk * 8 <= 2048` bytes into disjoint `dst[out_idx..]`.
-            let packed = unsafe {
-                zm_ts_delta_decode(
-                    src.as_ptr().add(pos),
-                    safe_end,
-                    &ts,
-                    chunk * 8,
-                    dst.as_mut_ptr().add(out_idx),
-                )
-            };
-            if packed < 0 {
-                bail!("invalid timestamp delta");
-            }
-            let packed = packed as u64;
-            let consumed = (packed >> 32) as usize;
-            let written_bytes = (packed & 0xffff_ffff) as usize;
-            ensure!(
-                written_bytes.is_multiple_of(8)
-                    && written_bytes / 8 <= chunk
-                    && consumed <= src.len() - pos,
-                "invalid timestamp decoder kernel return"
-            );
-            let written_words = written_bytes / 8;
-            if written_words == 0 {
-                break;
-            }
-            pos += consumed;
-            out_idx += written_words;
-            ts = dst[out_idx - 1];
-        }
+            unsafe { ffi::zm_ts_delta_decode(s, sf, c, ob, d) }
+        })?;
+    #[cfg(not(zero_native))]
+    let (pos, out_idx, mut ts) = (0, 0, init_ts);
+    let mut tail = &src[pos..];
+    for slot in &mut dst[out_idx..] {
+        let next = ts.wrapping_add(read_var_strict(&mut tail)? as i64);
+        ensure!(next > ts, "invalid timestamp delta");
+        (ts, *slot) = (next, next);
     }
-    if out_idx < dst.len() {
-        let tail_consumed = ts_delta_decode_rust(&src[pos..], ts, &mut dst[out_idx..])?;
-        return Ok(pos + tail_consumed);
-    }
-    Ok(pos)
+    Ok(src.len() - tail.len())
 }
-
 #[inline]
-fn push_varint_fast(out: &mut Vec<u8>, mut v: u64) {
-    if v < 0x80 {
-        out.push(v as u8);
-    } else if v < 0x4000 {
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
         out.push(((v & 0x7f) as u8) | 0x80);
-        out.push((v >> 7) as u8);
-    } else if v < 0x20_0000 {
-        out.push(((v & 0x7f) as u8) | 0x80);
-        out.push((((v >> 7) & 0x7f) as u8) | 0x80);
-        out.push((v >> 14) as u8);
-    } else {
-        while v >= 0x80 {
-            out.push(((v & 0x7f) as u8) | 0x80);
-            v >>= 7;
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+#[cfg(zero_native)]
+fn encode_chunked(
+    out: &mut Vec<u8>,
+    trans: usize,
+    (max_chunk, res, max_w): (usize, usize, usize),
+    mut f: impl FnMut(usize, usize, *mut u8) -> usize,
+) {
+    let mut i = 0;
+    while i < trans {
+        let (chunk, start) = ((trans - i).min(max_chunk), out.len());
+        out.reserve(res);
+        let w = f(i, chunk, unsafe { out.as_mut_ptr().add(start) });
+        assert!(w <= max_w, "varint encode overflow");
+        unsafe {
+            out.set_len(start + w);
         }
-        out.push(v as u8);
+        i += chunk;
     }
 }
-
-/// Encode adjacent unsigned deltas of `ts` (length >= 2) as LEB128 varints into `out`.
 pub fn ts_delta_encode(ts: &[i64], out: &mut Vec<u8>) {
     if ts.len() < 2 {
         return;
     }
-    #[cfg(not(zero_native))]
-    let i = 0usize;
-    #[cfg(zero_native)]
-    let mut i = 0usize;
     #[cfg(zero_native)]
     if ts.len() >= 17 && super::enabled() {
-        let transitions = ts.len() - 1;
-        while i < transitions {
-            let chunk = (transitions - i).min(256);
-            out.reserve(2576);
-            let start = out.len();
+        return encode_chunked(out, ts.len() - 1, (256, 2576, 2576), |i, c, dst| {
             called!(TS_DELTA_ENCODE);
-            // SAFETY: `ts[i..i+chunk+1]` has `chunk*8 + 8` readable bytes (chunk*8 <= 2048);
-            // `out` has 2576 bytes of disjoint spare capacity.
-            let written = unsafe {
-                zm_ts_delta_encode(ts.as_ptr().add(i), chunk * 8, out.as_mut_ptr().add(start))
-            };
-            assert!(written <= 2576, "ts_delta_encode output exceeded capacity");
-            // SAFETY: leaf initialized `[start..start+written]` where `written <= 2576`.
-            unsafe { out.set_len(start + written) };
-            i += chunk;
-        }
-        return;
+            unsafe { ffi::zm_ts_delta_encode(ts.as_ptr().add(i), c * 8, dst) }
+        });
     }
-    for pair in ts[i..].windows(2) {
-        push_varint_fast(out, pair[1].wrapping_sub(pair[0]) as u64);
-    }
+    ts.windows(2)
+        .for_each(|p| push_varint(out, p[1].wrapping_sub(p[0]) as u64));
 }
-
-/// Zero-copy stride-32 `SampleRef` irregular timestamp delta LEB128 encoder.
-/// Reads `SampleRef::ts` directly at byte offset 0 without allocating an intermediate `Vec<i64>`.
 pub fn sample_ts_delta(samples: &[SampleRef<'_>], out: &mut Vec<u8>) {
     if samples.len() < 2 {
         return;
@@ -381,41 +196,19 @@ pub fn sample_ts_delta(samples: &[SampleRef<'_>], out: &mut Vec<u8>) {
     #[cfg(zero_native)]
     if samples.len() >= 17 && super::enabled() {
         const {
-            assert!(size_of::<SampleRef<'_>>() == 32);
-            assert!(std::mem::offset_of!(SampleRef<'_>, ts) == 0);
+            assert!(
+                size_of::<SampleRef<'_>>() == 32 && std::mem::offset_of!(SampleRef<'_>, ts) == 0
+            );
         }
-        let transitions = samples.len() - 1;
-        let mut i = 0usize;
-        while i < transitions {
-            // Multiple of 4 (124 * 32 = 3968 <= 4064; 125 * 32 = 4000 <= 4096) keeps
-            // every full chunk 100% inside the 4-wide batch path.
-            let chunk = (transitions - i).min(124);
-            out.reserve(1296);
-            let start = out.len();
+        return encode_chunked(out, samples.len() - 1, (124, 1296, 1270), |i, c, dst| {
             called!(SAMPLE_TS_DELTA);
-            // SAFETY: `samples[i..=i+chunk]` has `(chunk + 1) * 32 <= 4000` readable bytes,
-            // only reading `ts` at offset 0 of each 32-byte `SampleRef`; `out` has 1296 bytes
-            // of disjoint spare capacity (`124 * 10 + 16 = 1256 <= 1296`).
-            let written = unsafe {
-                zm_sample_ts_delta(
-                    samples.as_ptr().add(i).cast(),
-                    chunk * 32,
-                    out.as_mut_ptr().add(start),
-                )
-            };
-            assert!(written <= 1270, "sample_ts_delta output exceeded capacity");
-            // SAFETY: leaf initialized `[start..start+written]` where `written <= 1270 <= 1296`.
-            unsafe { out.set_len(start + written) };
-            i += chunk;
-        }
-        return;
+            unsafe { ffi::zm_sample_ts_delta(samples.as_ptr().add(i).cast(), c * 32, dst) }
+        });
     }
     out.reserve((samples.len() - 1).saturating_mul(3));
-    let mut prev = samples[0].ts;
-    for p in &samples[1..] {
-        push_varint_fast(out, p.ts.wrapping_sub(prev) as u64);
-        prev = p.ts;
-    }
+    samples
+        .windows(2)
+        .for_each(|p| push_varint(out, p[1].ts.wrapping_sub(p[0].ts) as u64));
 }
 
 #[cfg(test)]

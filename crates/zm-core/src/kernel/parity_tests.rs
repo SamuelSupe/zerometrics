@@ -622,3 +622,583 @@ fn remaining_kernels_empty_and_single_element_smoke() {
     let sample_ref = SampleRef::float(0, 1.0);
     assert!(kernel::affine(&[sample_ref]));
 }
+
+fn bits_eq(a: f64, b: f64) -> bool {
+    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+}
+fn opt_bits_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => bits_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn prop_i11_write_gather_u32_max_unresolved_key_parity() {
+    use crate::prop;
+    prop::check(
+        "i11_write_gather_u32_max",
+        256,
+        |r| {
+            let tail = 1 + r.next_usize(11) as u32;
+            let first = u32::MAX - tail + 1;
+            let total = tail as usize + 1 + r.next_usize(11);
+            let ts = r.edge_i64();
+            let inject_unres = r.bool();
+            let break_at = r.next_usize(total + 2);
+            let vals: Vec<u64> = (0..total).map(|_| r.next_u64()).collect();
+            let last_ts: Vec<(i64, u32, u8)> = (0..total)
+                .map(|_| {
+                    let lt = if r.next_usize(5) == 0 {
+                        ts
+                    } else {
+                        ts.saturating_sub(1 + r.next_usize(999) as i64)
+                    };
+                    (
+                        lt,
+                        if r.next_usize(10) == 0 { 1 } else { 0 },
+                        if r.next_usize(10) == 0 { 1 } else { 0 },
+                    )
+                })
+                .collect();
+            (
+                first,
+                ts,
+                tail as usize,
+                inject_unres,
+                break_at,
+                vals,
+                last_ts,
+            )
+        },
+        |(first, ts, tail, inject_unres, break_at, vals, last_ts)| {
+            if vals.len() > 2 {
+                vec![(
+                    *first,
+                    *ts,
+                    (*tail).min(vals.len() - 1),
+                    *inject_unres,
+                    *break_at,
+                    vals[..vals.len() - 1].to_vec(),
+                    last_ts[..last_ts.len() - 1].to_vec(),
+                )]
+            } else {
+                Vec::new()
+            }
+        },
+        |&(first, ts, tail, inject_unres, break_at, ref vals, ref last_ts)| {
+            // Build an unresolved Key whose raw words [off=0, len=1] equal 0x1_0000_0000 (u32::MAX + 1)!
+            let mut batch = Batch::default();
+            let unres_key = batch
+                .canonical_key(&{
+                    let mut k = Vec::new();
+                    crate::model::encode_key(&mut [(crate::model::NAME, "x")], &mut k).unwrap();
+                    k
+                })
+                .unwrap();
+            let mut inputs: Vec<Input> = vals
+                .iter()
+                .enumerate()
+                .map(|(i, &bits)| {
+                    if i == tail && inject_unres {
+                        // Place an unresolved key right at the u32::MAX + 1 wraparound slot!
+                        let mut b = Batch::default();
+                        b.push(unres_key, SampleRef::float(ts, f64::from_bits(bits)))
+                            .unwrap();
+                        b.points[0]
+                    } else if i == break_at {
+                        Input::resolved(first.wrapping_add(i as u32), ts.wrapping_add(1), bits)
+                    } else {
+                        Input::resolved(first.wrapping_add(i as u32), ts, bits)
+                    }
+                })
+                .collect();
+            // Also craft exact raw off=0, len=1 unresolved key at `tail` via Batch arena when !inject_unres
+            if !inject_unres && tail < inputs.len() {
+                let mut b = Batch::default();
+                let k = b.key(&mut [(crate::model::NAME, "a")]).unwrap();
+                b.push(k, SampleRef::float(ts, f64::from_bits(vals[tail])))
+                    .unwrap();
+                inputs[tail] = b.points[0];
+            }
+            let latest: Vec<Last> = last_ts
+                .iter()
+                .map(|&(t, sub, flags)| Last {
+                    ts: t,
+                    sub_ns: sub,
+                    flags: u32::from(flags),
+                })
+                .collect();
+
+            // Scalar reference for gather
+            let (mut ref_w, mut ref_mask) = (Vec::new(), 0u64);
+            let base = inputs[0].bits;
+            for (i, p) in inputs.iter().enumerate() {
+                let Some(exp) = u32::try_from(i).ok().and_then(|o| first.checked_add(o)) else {
+                    break;
+                };
+                if !p.plain_at(exp, ts) {
+                    break;
+                }
+                ref_mask |= p.bits ^ base;
+                ref_w.push(p.bits);
+            }
+            let mut got_w = Vec::new();
+            let got_mask = write::gather(&inputs, first, ts, &mut got_w);
+            if got_w != ref_w || got_mask != ref_mask {
+                return Err(format!(
+                    "gather mismatch: got len={} mask={got_mask:#x}, ref len={} mask={ref_mask:#x}",
+                    got_w.len(),
+                    ref_w.len()
+                ));
+            }
+            if got_w.len() > tail {
+                return Err(format!(
+                    "gather wrapped past u32::MAX! len={} > tail={tail}",
+                    got_w.len()
+                ));
+            }
+
+            // Scalar reference for replica_gather
+            let (mut ref_rw, mut ref_valid) = (Vec::new(), true);
+            for (i, p) in inputs.iter().enumerate() {
+                let Some(exp) = u32::try_from(i).ok().and_then(|o| first.checked_add(o)) else {
+                    break;
+                };
+                if !p.plain_at(exp, ts) {
+                    break;
+                }
+                let l = &latest[i];
+                ref_valid &= l.ts < ts && l.sub_ns == 0 && l.flags == 0;
+                ref_rw.push(p.bits);
+            }
+            let mut got_rw = Vec::new();
+            let got_valid = write::replica_gather(&inputs, first, ts, &latest, &mut got_rw);
+            if got_rw != ref_rw || got_valid != ref_valid {
+                return Err(format!(
+                    "replica_gather mismatch: got len={} valid={got_valid}, ref len={} valid={ref_valid}",
+                    got_rw.len(),
+                    ref_rw.len()
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_i11_promql_0ulp_parity() {
+    use crate::prop;
+    fn kahan_ref(sum: &mut f64, c: &mut f64, inc: f64) {
+        let t = *sum + inc;
+        if t.is_infinite() || sum.is_infinite() || inc.is_infinite() {
+            (*sum, *c) = (t, 0.0);
+            return;
+        }
+        *c += if sum.abs() >= inc.abs() {
+            (*sum - t) + inc
+        } else {
+            (inc - t) + *sum
+        };
+        *sum = t;
+    }
+    fn go_ext(x: f64, y: f64, max: bool) -> f64 {
+        let inf = if max {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+        if x == inf || y == inf {
+            return inf;
+        }
+        if x.is_nan() || y.is_nan() {
+            return f64::NAN;
+        }
+        if x == 0.0 && y == 0.0 {
+            return if x.is_sign_negative() ^ max { x } else { y };
+        }
+        if (x > y) == max { x } else { y }
+    }
+    prop::check(
+        "i11_promql_0ulp",
+        256,
+        |r| {
+            let n = [0, 1, 3, 4, 7, 8, 12, 16, 33, 64, 130][r.next_usize(11)];
+            let t0 = r.next_usize(1_000_000) as i64 * 1000;
+            let quad: [Vec<promql::Point24>; 4] = std::array::from_fn(|_| {
+                (0..n)
+                    .map(|i| promql::Point24 {
+                        ts: t0 + (i as i64) * 15_000 + r.next_usize(500) as i64,
+                        val: if r.next_usize(4) == 0 {
+                            r.edge_f64()
+                        } else {
+                            ((r.next_usize(2000) as f64) - 1000.0) * 0.125
+                        },
+                        st: 0,
+                    })
+                    .collect()
+            });
+            let (lo, hi, sc) = (r.edge_f64(), r.edge_f64(), r.edge_f64());
+            (t0, quad, lo, hi, sc)
+        },
+        |(t0, quad, lo, hi, sc)| {
+            if quad[0].len() > 1 {
+                let half = quad[0].len() / 2;
+                vec![(
+                    *t0,
+                    std::array::from_fn(|k| quad[k][..half].to_vec()),
+                    *lo,
+                    *hi,
+                    *sc,
+                )]
+            } else {
+                Vec::new()
+            }
+        },
+        |(t0, quad, lo, hi, sc)| {
+            let n = quad[0].len();
+            // 1. kahan_sum4
+            let got_k = promql::kahan_sum4(&quad[0], &quad[1], &quad[2], &quad[3]);
+            for k in 0..4 {
+                let ref_k = if n == 0 {
+                    None
+                } else {
+                    let (mut sum, mut c) = (quad[k][0].val, 0.0);
+                    let mut ok = sum.is_finite();
+                    for p in &quad[k][1..] {
+                        if !ok {
+                            break;
+                        }
+                        kahan_ref(&mut sum, &mut c, p.val);
+                        ok &= sum.is_finite() && c.is_finite();
+                    }
+                    ok.then_some((sum, c))
+                };
+                match (got_k[k], ref_k) {
+                    (Some((gs, gc)), Some((rs, rc))) if bits_eq(gs, rs) && bits_eq(gc, rc) => {}
+                    (None, None) => {}
+                    _ => return Err(format!("kahan_sum4[{k}] got={:?} ref={ref_k:?}", got_k[k])),
+                }
+            }
+            // 2. welford_var4
+            let got_w = promql::welford_var4(&quad[0], &quad[1], &quad[2], &quad[3]);
+            for k in 0..4 {
+                let ref_w = if n == 0 || !quad[k][0].val.is_finite() {
+                    None
+                } else {
+                    let (mut m, mut cm, mut a, mut ca) = (quad[k][0].val, 0.0, 0.0, 0.0);
+                    let mut ok = true;
+                    for (i, p) in quad[k].iter().enumerate().skip(1) {
+                        if !p.val.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        let d1 = p.val - (m + cm);
+                        kahan_ref(&mut m, &mut cm, d1 / (i + 1) as f64);
+                        kahan_ref(&mut a, &mut ca, d1 * (p.val - (m + cm)));
+                    }
+                    (ok && [m, cm, a, ca].iter().all(|v| v.is_finite())).then_some(a + ca)
+                };
+                if !opt_bits_eq(got_w[k], ref_w) {
+                    return Err(format!(
+                        "welford_var4[{k}] got={:?} ref={ref_w:?}",
+                        got_w[k]
+                    ));
+                }
+            }
+            // 3. linear_regression
+            let glr = promql::linear_regression(&quad[0], *t0);
+            let (mut s, mut c) = ([0.0; 4], [0.0; 4]);
+            for p in &quad[0] {
+                let (x, y) = ((p.ts.wrapping_sub(*t0) as f64) / 1000.0, p.val);
+                for (k, v) in [x, y, x * y, x * x].into_iter().enumerate() {
+                    kahan_ref(&mut s[k], &mut c[k], v);
+                }
+            }
+            let rlr = (s[0] + c[0], s[1] + c[1], s[2] + c[2], s[3] + c[3]);
+            if !(bits_eq(glr.0, rlr.0)
+                && bits_eq(glr.1, rlr.1)
+                && bits_eq(glr.2, rlr.2)
+                && bits_eq(glr.3, rlr.3))
+            {
+                return Err(format!("linreg got={glr:?} ref={rlr:?}"));
+            }
+            // 4. point24_extrema, clamp, div_scalar, hist_decreased, hist_scale
+            if n > 0 {
+                for is_max in [false, true] {
+                    let g = promql::point24_extrema(&quad[0], is_max);
+                    let mut r = quad[0][0].val;
+                    for p in &quad[0][1..] {
+                        if r.is_nan() || (is_max && p.val > r) || (!is_max && p.val < r) {
+                            r = p.val;
+                        }
+                    }
+                    if !bits_eq(g, r) {
+                        return Err(format!("extrema(max={is_max}) got={g:?} ref={r:?}"));
+                    }
+                }
+            }
+            let (mut cl, mut ref_cl) = (quad[0].clone(), quad[0].clone());
+            promql::point24_clamp(&mut cl, *lo, *hi);
+            for p in &mut ref_cl {
+                p.val = go_ext(*lo, go_ext(*hi, p.val, false), true);
+            }
+            for (i, (a, b)) in cl.iter().zip(&ref_cl).enumerate() {
+                if !bits_eq(a.val, b.val) && !(a.val == 0.0 && b.val == 0.0) {
+                    return Err(format!(
+                        "clamp[{i}] lo={lo} hi={hi} got={} ref={}",
+                        a.val, b.val
+                    ));
+                }
+            }
+            for rev in [false, true] {
+                let mut dv = quad[0].clone();
+                promql::point24_div_scalar(&mut dv, *sc, rev);
+                for (i, (a, orig)) in dv.iter().zip(&quad[0]).enumerate() {
+                    let exp = if rev { *sc / orig.val } else { orig.val / *sc };
+                    if !bits_eq(a.val, exp) {
+                        return Err(format!(
+                            "div_scalar(rev={rev})[{i}] got={} ref={exp}",
+                            a.val
+                        ));
+                    }
+                }
+            }
+            let prev: Vec<f64> = quad[0].iter().map(|p| p.val).collect();
+            let cur: Vec<f64> = quad[1].iter().map(|p| p.val).collect();
+            if promql::hist_decreased(&prev, &cur) != prev.iter().zip(&cur).any(|(p, c)| c < p) {
+                return Err("hist_decreased mismatch".into());
+            }
+            for is_div in [false, true] {
+                let (mut b, mut rb) = (prev.clone(), prev.clone());
+                let gz = promql::hist_scale(&mut b, *sc, is_div);
+                let mut rz = false;
+                for v in &mut rb {
+                    *v = if is_div { *v / *sc } else { *v * *sc };
+                    rz |= *v == 0.0;
+                }
+                if gz != rz || !b.iter().zip(&rb).all(|(&x, &y)| bits_eq(x, y)) {
+                    return Err(format!("hist_scale(div={is_div}) mismatch"));
+                }
+            }
+            // 5. extrema::float_flags, sum_exact, extreme
+            let words: Vec<u64> = prev.iter().map(|v| v.to_bits()).collect();
+            let ff = float_flags(&words);
+            let all_ok = words.iter().all(|&w| f64::from_bits(w).is_finite());
+            if ff.is_some() != all_ok {
+                return Err(format!(
+                    "float_flags presence mismatch: got={ff:?} all_ok={all_ok}"
+                ));
+            }
+            if let Some(f) = ff {
+                let exp_asc = words.is_sorted() && words.last().is_none_or(|&w| w >> 63 == 0);
+                let exp_vec = words
+                    .iter()
+                    .all(|&w| w == 0 || (w & !(1u64 << 63)) >= (1u64 << 52));
+                if f.ascending != exp_asc || f.vector_extrema != exp_vec {
+                    return Err(format!(
+                        "float_flags mismatch: got={f:?} exp=({exp_asc},{exp_vec})"
+                    ));
+                }
+                if !words.is_empty() && f.vector_extrema {
+                    let emin = extreme::<false>(&words);
+                    let emax = extreme::<true>(&words);
+                    let rmin = words
+                        .iter()
+                        .map(|&w| f64::from_bits(w))
+                        .fold(f64::INFINITY, f64::min);
+                    let rmax = words
+                        .iter()
+                        .map(|&w| f64::from_bits(w))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if !bits_eq(emin, rmin) || !bits_eq(emax, rmax) {
+                        return Err(format!(
+                            "extreme mismatch ({emin},{emax}) vs ({rmin},{rmax})"
+                        ));
+                    }
+                }
+            }
+            let ints: Vec<u64> = (0..n)
+                .map(|i| (((i as i64) - 50) as f64).to_bits())
+                .collect();
+            let ref_sum = ints.iter().fold(0.0f64, |acc, &w| acc + f64::from_bits(w));
+            if !bits_eq(sum_exact(&ints), ref_sum) {
+                return Err("sum_exact mismatch".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_i11_codec_postings_buckets_strings_parity() {
+    use crate::prop;
+    prop::check(
+        "i11_codec_postings_buckets_strings",
+        256,
+        |r| {
+            let n = [0, 1, 15, 16, 17, 63, 64, 65, 128, 257][r.next_usize(10)];
+            let words: Vec<u64> = (0..n)
+                .map(|_| {
+                    if r.bool() {
+                        r.edge_f64().to_bits()
+                    } else {
+                        r.next_u64()
+                    }
+                })
+                .collect();
+            let ts: Vec<i64> = (0..n)
+                .scan(r.next_usize(1_000_000) as i64, |acc, _| {
+                    *acc = acc.saturating_add(r.next_usize(60_000) as i64);
+                    Some(*acc)
+                })
+                .collect();
+            let mut a: Vec<u32> = (0..n).map(|_| r.next_usize(300) as u32).collect();
+            let mut b: Vec<u32> = (0..n).map(|_| r.next_usize(300) as u32).collect();
+            a.sort_unstable();
+            a.dedup();
+            b.sort_unstable();
+            b.dedup();
+            let bytes: Vec<u8> = (0..n).map(|_| r.next_usize(256) as u8).collect();
+            let cnts: Vec<u64> = (0..n)
+                .map(|_| {
+                    if r.next_usize(40) == 0 {
+                        u64::MAX
+                    } else {
+                        r.next_usize(100_000) as u64
+                    }
+                })
+                .collect();
+            (words, ts, a, b, bytes, cnts)
+        },
+        |(words, ts, a, b, bytes, cnts)| {
+            if words.len() > 1 {
+                let m = words.len() / 2;
+                vec![(
+                    words[..m].to_vec(),
+                    ts[..m].to_vec(),
+                    a[..a.len() / 2].to_vec(),
+                    b[..b.len() / 2].to_vec(),
+                    bytes[..m].to_vec(),
+                    cnts[..m].to_vec(),
+                )]
+            } else {
+                Vec::new()
+            }
+        },
+        |(words, ts, a, b, bytes, cnts)| -> Result<(), String> {
+            // 1. XOR delta roundtrip
+            if let Some((&base, rest)) = words.split_first() {
+                let mut enc = Vec::new();
+                let mut prev = base;
+                for &w in rest {
+                    let x = w ^ prev;
+                    if x == 0 {
+                        enc.push(0);
+                    } else {
+                        let off = (x.trailing_zeros() / 8) as usize;
+                        let wid = 8 - (x.leading_zeros() / 8) as usize - off;
+                        enc.push(((off as u8) << 4) | wid as u8);
+                        enc.extend_from_slice(&x.to_le_bytes()[off..off + wid]);
+                    }
+                    prev = w;
+                }
+                let mut dec = vec![0u64; rest.len()];
+                let used = codec::xor_delta_decode(&enc, base, &mut dec)
+                    .map_err(|e| format!("xor_delta_decode err: {e}"))?;
+                if used != enc.len() || dec != rest {
+                    return Err("xor_delta_decode mismatch".into());
+                }
+            }
+            // 2. Timestamp delta encode/decode + sample_ts_delta
+            if ts.len() >= 2 {
+                let mut enc = Vec::new();
+                codec::ts_delta_encode(ts, &mut enc);
+                let mut dec = vec![0i64; ts.len() - 1];
+                let used = codec::ts_delta_decode(&enc, ts[0], &mut dec)
+                    .map_err(|e| format!("ts_delta_decode err: {e}"))?;
+                if used != enc.len() || dec != ts[1..] {
+                    return Err("ts_delta roundtrip mismatch".into());
+                }
+                let srefs: Vec<SampleRef<'_>> =
+                    ts.iter().map(|&t| SampleRef::float(t, 1.0)).collect();
+                let mut enc2 = Vec::new();
+                codec::sample_ts_delta(&srefs, &mut enc2);
+                if enc2 != enc {
+                    return Err("sample_ts_delta != ts_delta_encode".into());
+                }
+            }
+            // 3. Postings intersect / diff / union / overlaps
+            let mut out = vec![0u32; a.len() + b.len()];
+            let ri: Vec<u32> = a
+                .iter()
+                .copied()
+                .filter(|x| b.binary_search(x).is_ok())
+                .collect();
+            let rd: Vec<u32> = a
+                .iter()
+                .copied()
+                .filter(|x| b.binary_search(x).is_err())
+                .collect();
+            let mut ru = a.clone();
+            ru.extend_from_slice(b);
+            ru.sort_unstable();
+            ru.dedup();
+            let ni = postings::intersect(a, b, &mut out);
+            if out[..ni] != ri {
+                return Err("postings::intersect mismatch".into());
+            }
+            let nd = postings::diff(a, b, &mut out);
+            if out[..nd] != rd {
+                return Err("postings::diff mismatch".into());
+            }
+            let nu = postings::union(a, b, &mut out);
+            if out[..nu] != ru {
+                return Err("postings::union mismatch".into());
+            }
+            if postings::overlaps(a, b) != !ri.is_empty() {
+                return Err("postings::overlaps mismatch".into());
+            }
+            // 4. ascii / is_json_safe / key_equal / first_stale / variation / bucket_deltas
+            if ascii(bytes) != bytes.is_ascii() {
+                return Err("ascii mismatch".into());
+            }
+            let exp_js = !bytes.iter().any(|&c| c < 0x20 || c == b'"' || c == b'\\');
+            if is_json_safe(bytes) != exp_js {
+                return Err("is_json_safe mismatch".into());
+            }
+            if !key_equal(bytes, bytes) {
+                return Err("key_equal self false".into());
+            }
+            if !bytes.is_empty() {
+                let mut flipped = bytes.clone();
+                flipped[bytes.len() / 2] ^= 1;
+                if key_equal(bytes, &flipped) {
+                    return Err("key_equal missed flip".into());
+                }
+            }
+            if first_stale(words) != words.iter().position(|&w| w == STALE_BITS) {
+                return Err("first_stale mismatch".into());
+            }
+            let exp_var = words
+                .first()
+                .map_or(0, |&b0| words.iter().fold(0, |m, &w| m | (b0 ^ w)));
+            if variation(words) != exp_var {
+                return Err("variation mismatch".into());
+            }
+            let exp_bd: Option<Vec<i64>> = cnts
+                .iter()
+                .try_fold((0i64, Vec::with_capacity(cnts.len())), |(p, mut v), &c| {
+                    let cur = i64::try_from(c).ok()?;
+                    v.push(cur - p);
+                    Some((cur, v))
+                })
+                .map(|x| x.1);
+            if bucket_deltas(cnts) != exp_bd {
+                return Err("bucket_deltas mismatch".into());
+            }
+            Ok(())
+        },
+    );
+}
