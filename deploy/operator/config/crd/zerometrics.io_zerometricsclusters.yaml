@@ -1,0 +1,436 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: zerometricsclusters.zerometrics.io
+  labels:
+    app.kubernetes.io/name: zm-operator
+    app.kubernetes.io/part-of: zerometrics
+spec:
+  group: zerometrics.io
+  scope: Namespaced
+  names:
+    plural: zerometricsclusters
+    singular: zerometricscluster
+    kind: ZeroMetricsCluster
+    listKind: ZeroMetricsClusterList
+    shortNames:
+      - zmc
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Storage
+          type: integer
+          jsonPath: .status.readyStorageReplicas
+        - name: DesiredStorage
+          type: integer
+          jsonPath: .spec.storage.replicas
+        - name: Insert
+          type: integer
+          jsonPath: .status.readyInsertReplicas
+        - name: Select
+          type: integer
+          jsonPath: .status.readySelectReplicas
+        - name: Version
+          type: string
+          jsonPath: .spec.version
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          description: ZeroMetricsCluster defines a managed HA ZeroMetrics time-series cluster.
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: Desired state of the ZeroMetricsCluster.
+              type: object
+              properties:
+                version:
+                  description: ZeroMetrics container image tag.
+                  type: string
+                  default: "0.7.0"
+                image:
+                  description: ZeroMetrics container image repository (without tag).
+                  type: string
+                  default: ghcr.io/samuelsupe/zerometrics
+                storage:
+                  description: Stateful storage tier configuration.
+                  type: object
+                  properties:
+                    replicas:
+                      description: Number of storage StatefulSet replicas (minimum 3 for HA/RF3).
+                      type: integer
+                      format: int32
+                      minimum: 3
+                      default: 3
+                    resources:
+                      description: Container CPU/memory requests and limits for zm-storage.
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                    storageClassName:
+                      description: Kubernetes StorageClass name for storage PVCs.
+                      type: string
+                    volumeSize:
+                      description: PersistentVolumeClaim storage size per storage replica.
+                      type: string
+                      default: 100Gi
+                    zones:
+                      description: Ordered failure-domain availability zones assigned across storage pods.
+                      type: array
+                      items:
+                        type: string
+                insert:
+                  description: Stateless ingestion tier (zm-insert) configuration.
+                  type: object
+                  properties:
+                    replicas:
+                      description: Number of zm-insert Deployment replicas.
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 2
+                    resources:
+                      description: Container CPU/memory requests and limits for zm-insert.
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                select:
+                  description: Stateless PromQL query tier (zm-select) configuration.
+                  type: object
+                  properties:
+                    replicas:
+                      description: Number of zm-select Deployment replicas.
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 2
+                    resources:
+                      description: Container CPU/memory requests and limits for zm-select.
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                replicationFactor:
+                  description: Replication factor across storage nodes.
+                  type: integer
+                  format: int32
+                  minimum: 1
+                  default: 3
+                writeMode:
+                  description: Durability and replication acknowledgement mode.
+                  type: string
+                  enum:
+                    - quorum
+                    - all
+                    - async
+                    - fast
+                  default: quorum
+                discovery:
+                  description: Dynamic peer discovery configuration.
+                  type: object
+                  properties:
+                    mode:
+                      description: Discovery strategy for storage/gateway peers.
+                      type: string
+                      enum:
+                        - dns_srv
+                        - seeds
+                      default: dns_srv
+                    pollIntervalMs:
+                      description: Peer discovery poll interval in milliseconds.
+                      type: integer
+                      format: int64
+                      minimum: 500
+                      default: 5000
+                    leaseTtlMs:
+                      description: Peer liveness lease TTL in milliseconds.
+                      type: integer
+                      format: int64
+                      minimum: 1000
+                      default: 30000
+                    seeds:
+                      description: Explicit seed peer addresses when mode is seeds.
+                      type: array
+                      items:
+                        type: string
+                autoscale:
+                  description: Online resharding and safe scale-in draining controls.
+                  type: object
+                  properties:
+                    enabled:
+                      description: Enable operator-managed online cluster scaling coordination.
+                      type: boolean
+                      default: true
+                    autoReshard:
+                      description: Automatically trigger ring resharding on storage replica changes.
+                      type: boolean
+                      default: true
+                    drainBeforeShrink:
+                      description: Evacuate and reshard departing storage pods before shrinking StatefulSet.
+                      type: boolean
+                      default: true
+                    rebalanceTimeoutSeconds:
+                      description: Maximum seconds to wait for an online reshard operation before marking Degraded.
+                      type: integer
+                      format: int64
+                      minimum: 10
+                      default: 600
+                exemplars:
+                  description: Exemplar ingest and storage controls.
+                  type: object
+                  properties:
+                    mode:
+                      description: How incoming exemplars are handled.
+                      type: string
+                      enum:
+                        - store
+                        - drop
+                        - reject
+                      default: store
+                    maxEntries:
+                      description: Maximum exemplars retained in the ring buffer.
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      default: 100000
+                    retention:
+                      description: Exemplar retention duration (e.g. 1h, 24h).
+                      type: string
+                      default: 1h
+                cardinalityLimits:
+                  description: Per-metric and per-label cardinality guardrails.
+                  type: object
+                  properties:
+                    maxSeriesPerMetric:
+                      description: Global maximum active series allowed per metric name (0 disables).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    maxValuesPerLabel:
+                      description: Global maximum distinct values allowed per label name (0 disables).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    maxLabelNamesPerSeries:
+                      description: Maximum number of label pairs allowed per time series (0 disables).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    maxLabelValueLen:
+                      description: Maximum byte length of any label value (0 disables).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    metricLimits:
+                      description: Explicit per-metric active series limit overrides.
+                      type: object
+                      additionalProperties:
+                        type: integer
+                        format: int64
+                        minimum: 1
+                objectStorage:
+                  description: Cold-tier object storage backend configuration.
+                  type: object
+                  properties:
+                    service:
+                      description: Object storage service backend.
+                      type: string
+                      enum:
+                        - s3
+                        - gcs
+                        - azblob
+                        - oss
+                        - cos
+                        - fs
+                    bucket:
+                      description: Bucket or container name for cloud object backends.
+                      type: string
+                    endpoint:
+                      description: Optional custom object storage endpoint URL.
+                      type: string
+                    region:
+                      description: Cloud region name (e.g. us-east-1).
+                      type: string
+                    root:
+                      description: Key prefix or filesystem root path.
+                      type: string
+                    credentialMode:
+                      description: Credential resolution mode (ambient cloud IAM/IRSA/Workload Identity or mounted Secret file).
+                      type: string
+                      enum:
+                        - ambient
+                        - file
+                      default: ambient
+                    credentialSecretRef:
+                      description: Kubernetes Secret name mounted when credentialMode is file.
+                      type: string
+                    serviceAccountName:
+                      description: Kubernetes ServiceAccount bound to pods for cloud IAM/IRSA/Workload Identity.
+                      type: string
+                auth:
+                  description: Authentication and label-scoped RBAC policy.
+                  type: object
+                  properties:
+                    mode:
+                      description: Authentication verification mode.
+                      type: string
+                      enum:
+                        - oidc
+                        - jwt
+                        - trusted_gateway_mtls
+                      default: jwt
+                    issuer:
+                      description: Expected OIDC or JWT token issuer.
+                      type: string
+                    audience:
+                      description: Expected OIDC or JWT token audience.
+                      type: string
+                    jwksUrl:
+                      description: JWKS endpoint URL (https://, http://, or file://) for OIDC verification.
+                      type: string
+                    rbacRoles:
+                      description: Named RBAC roles mapping actions and PromQL label scope selectors.
+                      type: object
+                      additionalProperties:
+                        type: object
+                        properties:
+                          actions:
+                            type: array
+                            items:
+                              type: string
+                          labelSelectors:
+                            type: array
+                            items:
+                              type: string
+                hotReload:
+                  description: Live zero-downtime config reload configuration.
+                  type: object
+                  properties:
+                    enabled:
+                      description: Reload running pods via HTTP POST instead of triggering pod restarts on config changes.
+                      type: boolean
+                      default: true
+                    endpointPath:
+                      description: HTTP reload endpoint path on ZeroMetrics pods.
+                      type: string
+                      default: /-/reload
+            status:
+              description: Observed state of the ZeroMetricsCluster.
+              type: object
+              properties:
+                phase:
+                  description: High-level lifecycle phase of the cluster.
+                  type: string
+                  enum:
+                    - Pending
+                    - Reconciling
+                    - Scaling
+                    - Resharding
+                    - Ready
+                    - Degraded
+                observedGeneration:
+                  description: Most recent metadata.generation observed by the operator.
+                  type: integer
+                  format: int64
+                readyStorageReplicas:
+                  description: Count of ready zm-storage replicas.
+                  type: integer
+                  format: int32
+                readyInsertReplicas:
+                  description: Count of ready zm-insert replicas.
+                  type: integer
+                  format: int32
+                readySelectReplicas:
+                  description: Count of ready zm-select replicas.
+                  type: integer
+                  format: int32
+                configHash:
+                  description: SHA-256 hex digest of the last applied ConfigMap payload.
+                  type: string
+                reshardStatus:
+                  description: Detailed status of the current or most recent online reshard operation.
+                  type: object
+                  properties:
+                    phase:
+                      type: string
+                    operationId:
+                      type: string
+                    direction:
+                      type: string
+                    fromReplicas:
+                      type: integer
+                      format: int32
+                    targetReplicas:
+                      type: integer
+                      format: int32
+                    totalSlotMoves:
+                      type: integer
+                      format: int64
+                    completedSlotMoves:
+                      type: integer
+                      format: int64
+                    bytesMigrated:
+                      type: integer
+                      format: int64
+                    message:
+                      type: string
+                    lastTransitionTime:
+                      type: string
+                conditions:
+                  description: Standard Kubernetes status conditions.
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string

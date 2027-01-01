@@ -1,0 +1,106 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zerometrics-system
+  labels:
+    app.kubernetes.io/name: zm-operator
+    app.kubernetes.io/part-of: zerometrics
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zm-operator
+  namespace: zerometrics-system
+  labels:
+    app.kubernetes.io/name: zm-operator
+    app.kubernetes.io/part-of: zerometrics
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: zm-operator-role
+  labels:
+    app.kubernetes.io/name: zm-operator
+    app.kubernetes.io/part-of: zerometrics
+rules:
+  - apiGroups:
+      - zerometrics.io
+    resources:
+      - zerometricsclusters
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - zerometrics.io
+    resources:
+      - zerometricsclusters/status
+    verbs:
+      - get
+      - update
+      - patch
+  - apiGroups:
+      - zerometrics.io
+    resources:
+      - zerometricsclusters/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - apps
+    resources:
+      - statefulsets
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - services
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zm-operator-rolebinding
+  labels:
+    app.kubernetes.io/name: zm-operator
+    app.kubernetes.io/part-of: zerometrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: zm-operator-role
+subjects:
+  - kind: ServiceAccount
+    name: zm-operator
+    namespace: zerometrics-system

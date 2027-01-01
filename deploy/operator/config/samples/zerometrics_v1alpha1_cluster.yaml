@@ -1,0 +1,122 @@
+apiVersion: zerometrics.io/v1alpha1
+kind: ZeroMetricsCluster
+metadata:
+  name: prod-metrics
+  namespace: observability
+  labels:
+    app.kubernetes.io/part-of: zerometrics
+spec:
+  # Container image repository and release tag
+  image: ghcr.io/samuelsupe/zerometrics
+  version: "0.7.0"
+
+  # 3-zone HA storage tier (minimum 3 replicas for RF3 durability)
+  storage:
+    replicas: 3
+    storageClassName: gp3
+    volumeSize: 200Gi
+    zones:
+      - us-east-1a
+      - us-east-1b
+      - us-east-1c
+    resources:
+      requests:
+        cpu: "2"
+        memory: 8Gi
+      limits:
+        cpu: "8"
+        memory: 16Gi
+
+  # Stateless ingestion gateways (Prometheus Remote Write / OTLP / Influx)
+  insert:
+    replicas: 2
+    resources:
+      requests:
+        cpu: "1"
+        memory: 1Gi
+      limits:
+        cpu: "4"
+        memory: 4Gi
+
+  # Stateless PromQL query gateways
+  select:
+    replicas: 2
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
+
+  # RF3 synchronous quorum durability
+  replicationFactor: 3
+  writeMode: quorum
+
+  # Kubernetes headless Service DNS SRV dynamic peer discovery
+  discovery:
+    mode: dns_srv
+    pollIntervalMs: 5000
+    leaseTtlMs: 30000
+
+  # Online zero-downtime resharding and safe drain-before-shrink protection
+  autoscale:
+    enabled: true
+    autoReshard: true
+    drainBeforeShrink: true
+    rebalanceTimeoutSeconds: 600
+
+  # Store Prometheus/OTLP exemplars natively for trace correlation
+  exemplars:
+    mode: store
+    maxEntries: 200000
+    retention: 2h
+
+  # Cardinality guardrails isolating runaway metrics/labels without impacting healthy traffic
+  cardinalityLimits:
+    maxSeriesPerMetric: 100000
+    maxValuesPerLabel: 50000
+    maxLabelNamesPerSeries: 64
+    maxLabelValueLen: 1024
+    metricLimits:
+      http_request_duration_seconds_bucket: 500000
+      grpc_server_handled_total: 250000
+
+  # Cold-tier AWS S3 archival using IRSA ambient workload identity (no static keys)
+  objectStorage:
+    service: s3
+    bucket: acme-zerometrics-cold-prod
+    region: us-east-1
+    root: clusters/prod-metrics
+    credentialMode: ambient
+    serviceAccountName: zerometrics-s3-irsa
+
+  # Enterprise OIDC verification + label-scoped PromQL RBAC
+  auth:
+    mode: oidc
+    issuer: https://sso.acme.internal/realms/platform
+    audience: zerometrics-prod
+    jwksUrl: https://sso.acme.internal/realms/platform/protocol/openid-connect/certs
+    rbacRoles:
+      platform-admin:
+        actions:
+          - read
+          - write
+          - admin
+          - platform
+      payments-reader:
+        actions:
+          - read
+        labelSelectors:
+          - 'namespace="payments"'
+          - 'env=~"prod|staging"'
+      ingest-writer:
+        actions:
+          - write
+        labelSelectors:
+          - 'cluster="prod-eks-1"'
+
+  # Live HTTP config hot-reload without restarting storage/gateway pods
+  hotReload:
+    enabled: true
+    endpointPath: /-/reload
