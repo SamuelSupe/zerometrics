@@ -105,6 +105,21 @@
 .VPDoc .vp-doc .custom-block { border-radius: 8px; padding: 16px 20px; }
 .VPDoc .vp-doc .custom-block p { line-height: 1.8; }
 .VPDoc .vp-doc details > summary { cursor: pointer; color: var(--vp-c-brand-1); }
+.VPDoc .vp-doc .report-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 20px 0 28px; }
+.VPDoc .vp-doc .report-card { display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; border-radius: 10px; border: 1px solid var(--vp-c-divider); background: var(--vp-c-bg-alt); }
+.VPDoc .vp-doc .report-card.featured { border-color: color-mix(in srgb, var(--vp-c-brand-1) 42%, var(--vp-c-divider)); background: linear-gradient(135deg, var(--vp-c-brand-soft) 0%, var(--vp-c-bg-alt) 62%); }
+.VPDoc .vp-doc .report-card-tag { display: inline-flex; width: fit-content; font-size: 12px; font-weight: 620; padding: 2px 9px; border-radius: 999px; color: var(--vp-c-brand-1); background: var(--vp-c-bg); border: 1px solid color-mix(in srgb, var(--vp-c-brand-1) 25%, var(--vp-c-divider)); }
+.VPDoc .vp-doc .report-card h3 { margin: 0; font-size: 17px; line-height: 1.45; }
+.VPDoc .vp-doc .report-card p { margin: 0; font-size: 14px; color: var(--vp-c-text-2); line-height: 1.7; }
+.VPDoc .vp-doc .report-card-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: auto; padding-top: 4px; }
+.VPDoc .vp-doc .report-btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 7px; font-size: 13px; font-weight: 580; text-decoration: none !important; transition: background .18s, border-color .18s, color .18s; }
+.VPDoc .vp-doc .report-btn.primary { background: var(--vp-c-brand-3); color: #fff !important; }
+.VPDoc .vp-doc .report-btn.primary:hover { background: var(--vp-c-brand-2); }
+.VPDoc .vp-doc .report-btn.secondary { background: var(--vp-c-bg); color: var(--vp-c-text-1) !important; border: 1px solid var(--vp-c-divider); }
+.VPDoc .vp-doc .report-btn.secondary:hover { border-color: var(--vp-c-brand-1); color: var(--vp-c-brand-1) !important; }
+@media (max-width: 720px) {
+  .VPDoc .vp-doc .report-cards { grid-template-columns: 1fr; }
+}
 .VPDocAsideOutline .outline-link { font-size: 13px; }
 @media (max-width: 767px) {
   :root { --vp-nav-height: 60px; --vp-nav-logo-height: 27px; }

@@ -1,4 +1,4 @@
-# ZeroMetrics 0.6.0 单机运维手册
+# ZeroMetrics 0.7.0 单机运维手册
 
 首次部署使用空卷。鉴权、配额、OpenDAL、在线备份和删除步骤见[租户与冷热分层运维](tenancy.md)。
 
@@ -20,6 +20,9 @@ python3 scripts/tenant_dev.py --tenant 202
 | `data_dir` | `data` | 相对进程工作目录。建议部署时指定绝对路径 |
 | `http_addr`、`grpc_addr` | `127.0.0.1:8428`、`127.0.0.1:4317` | 分别是 Prometheus API 与 OTLP/HTTP、OTLP/gRPC 的监听地址 |
 | `wal` | `sync` | 可选 `async`，两种模式共用恢复格式 |
+| `io_engine` | `auto` | Linux I/O 引擎：`auto`（自动探测原生 `io_uring` 并在受限时回退 POSIX）、`uring`（强制 `io_uring`）、`posix`。也可通过 `--io-engine` 或环境变量 `ZM_IO_ENGINE` 覆盖 |
+| `verify_segments` | `footer_and_index` | 启动时校验段脚与索引摘要以缩短冷重启时间；深度巡检可改为 `full`（支持 `--verify-segments`） |
+| `segment_compression` | `auto` | `auto`（L0 热段 LZ4、L1+ 压实段并行 Zstd）、`lz4` 或 `zstd`（支持 `--segment-compression`） |
 | `flush_interval` | `1s` | 异步同步目标间隔。I/O 阻塞时可能超时 |
 | `tenants[].policy.backfill_window` | `2h` | 写入时间下界为接收时间减去该时长。恰好在下界的点可写，已经回收的区间无法重建 |
 | `tenants[].policy.raw_retention` | `0s` | 无自动过期。有限保留须大于补写窗口，且至少覆盖补写窗口加最长汇总间隔 |
@@ -113,11 +116,12 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 | 检查点与合并 | checkpoint_pending、checkpoints_total、head_points、head_bytes、block_points、block_bytes、blocks、merges_total、merge_pending_bytes、merge_oldest_seconds |
 | 分级 | tier_bytes、tier_windows、tier_pending_windows、tier_eligible_windows、tier_oldest_seconds，按 tier 分组 |
 | 查询 | queries_total、queries_active、queries_slow_total、query_errors_total、query_seconds_total、range_cache_hits_total、range_cache_shift_hits_total、range_cache_bytes |
+| 原生 `io_uring` | io_uring_enabled、io_uring_submissions_total、io_uring_enters_total、io_uring_read_ops_total、io_uring_read_bytes_total、io_uring_write_ops_total、io_uring_write_bytes_total、io_uring_fsync_ops_total、io_uring_fadvise_ops_total、io_uring_fallbacks_total |
 | 批量求值 | batch_queries_total、batch_fallbacks_total、query_block_hits_total、query_block_misses_total、query_block_cache_bytes |
 
 对照某条查询时，先在两个进程关闭范围结果缓存，使用同一检查点的独立副本，在其中一个进程加 `--no-batch-queries`。保持表达式、数据版本、时间戳与步长相同。只想测量机器码内核的作用时，保持批量求值开启，仅在一侧设置 `--no-zerolang`。这三个开关互相独立。
 
-0.6.0 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
+0.7.0 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
 
 `batch_fallbacks_total` 只计入已尝试批量求值、随后转回上游引擎的请求。复杂表达式、显式统计请求等可以直接进入上游引擎。页命中按读取的页计数，每个查询可访问多页。小内存部署建议结合容器内存上限、写入尖峰和实际命中率调整页预算，重启后逐渐预热。缓存、并发查询工作区与写入占用应分别预留空间。
 
@@ -134,10 +138,35 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ## 停机备份与恢复
 
-0.6.0 只接受带租户身份的新卷。WAL 模式和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
+0.7.0 只接受带租户身份的新卷。WAL 模式、I/O 引擎和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
 
 1. 暂停上游写入，确认队列排空。请求一次检查点。发送 SIGTERM，等待进程完全退出。
 2. 备份整个数据目录、配置及所用二进制的摘要。检查点、字典和 WAL 有共同的版本边界，仅复制其中一部分不能形成有效备份。保留独立副本。启用对象层时仅复制本地卷无法恢复已淘汰的原始块和汇总，必须保护该快照引用的全部远程对象、对应绑定、凭据与密钥，或另外生成独立租户备份。
 3. 在新的空目录还原，使用相同版本和配置启动。核对 `/-/ready`、恢复点计数、近期与历史查询，再用单独的探针时序验证读写。切回上游前检查时钟偏差。
 4. 遇到异常退出，直接用原目录重启。服务校验清单、字典、页和日志，丢弃活动日志末尾不完整的追加。已完成记录或数据块的校验错误会阻止启动。先保留现场，从完整副本恢复，不要手工截短日志、删掉清单或拼接多个目录。
 5. 磁盘不足或写盘错误时，检查文件系统可用空间、权限、系统日志和最后一个检查点。保留当前目录并解决底层故障后重启。重试所有没有收到明确响应的批次，以样本时间和原始内容对账。
+
+## v0.7.0 原生 `io_uring`、段校验压缩与系统包路径
+
+### `--io-engine` 与 `io_uring` 运行时调优
+
+- **优先级**：命令行 `--io-engine auto|uring|posix`（兼容 `io_uring` / `io-uring` 别名）优先于环境变量 `ZM_IO_ENGINE`，两者均优先于 YAML 中的 `io_engine` 字段。
+- **内存锁定与文件句柄**：Linux `io_uring` 需要足够的锁定内存与文件描述符上限；生产环境建议在 systemd 单元中配置 `LimitMEMLOCK=infinity` 与 `LimitNOFILE=1048576`，在容器编排中设置 `ulimits.memlock: unlimited`。
+- **监控与回退排查**：通过 `/metrics` 关注 `zerometrics_io_uring_enabled`（应为 `1`）、批提交效率 `rate(zerometrics_io_uring_submissions_total[5m]) / rate(zerometrics_io_uring_enters_total[5m])`，以及 `zerometrics_io_uring_fallbacks_total`（健康状态应恒为 `0`）。若容器 seccomp 策略限制了 `io_uring_setup`，默认 `auto` 模式会平滑回退至 POSIX 并记录警告，显式 `--io-engine uring` 则会拒绝启动以便提前发现环境问题。
+
+### `--verify-segments` 与 `--segment-compression`
+
+- **`--verify-segments footer_and_index|full`**（YAML `verify_segments`，默认 `footer_and_index`）：`footer_and_index` 在启动时校验段尾与索引完整性（百万序列冷重启约 103–133 ms）；若发生过存储介质故障需做深度全页巡检，可临时指定 `--verify-segments full` 重启校验。
+- **`--segment-compression auto|lz4|zstd`**（YAML `segment_compression`，默认 `auto`）：`auto` 在 L0 热段使用 LZ4 换取最高写入吞吐，在 L1+ 合并压实时自动切换并行 Zstd 降低占盘；极度敏感于磁盘容量时可显式指定 `zstd`，偏重低 CPU 解压时可指定 `lz4`。
+
+### 系统包（`.deb` / `.rpm` / `install.sh --systemd`）标准目录布局
+
+通过官方 `.deb`、`.rpm` 或 `scripts/install.sh --systemd` 安装后，默认采用以下标准化运维路径：
+
+| 用途 | 标准路径 |
+| --- | --- |
+| 可执行文件 | `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zmmigrate}`（`install.sh` 默认 `/usr/local/bin`） |
+| 主配置文件 | `/etc/zerometrics/zerometrics.yaml`（包升级保留本地修改） |
+| 环境变量文件 | `/etc/default/zerometrics`（默认 `ZM_IO_ENGINE=auto`、`RUST_LOG=info`） |
+| 数据与日志目录 | `/var/lib/zerometrics`、`/var/log/zerometrics`（属主 `zerometrics:zerometrics`） |
+| systemd 服务单元 | `/lib/systemd/system/zerometrics.service`（RPM 位于 `/usr/lib/systemd/system/`）及集群角色单元 `zerometrics-{storage,insert,select}.service` |

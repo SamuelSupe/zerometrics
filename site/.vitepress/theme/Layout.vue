@@ -19,7 +19,7 @@ const section = computed(() => {
         <span aria-hidden="true" class="vpi-chevron-right" /> {{ section }}
       </nav>
       <div v-if="section === '历史版本'" class="archive-notice">
-        本页保留旧版设计与测试条件。使用 0.6.0 时请查阅<a :href="withBase('/docs/cluster-design.html')">集群架构</a>、<a :href="withBase('/docs/cluster.html')">运维手册</a>和<a :href="withBase('/docs/testing.html')">验证说明</a>。
+        本页保留旧版设计与测试条件。使用 0.7.0 时请查阅<a :href="withBase('/docs/cluster-design.html')">集群架构</a>、<a :href="withBase('/docs/cluster.html')">运维手册</a>和<a :href="withBase('/docs/testing.html')">验证说明</a>。
       </div>
     </template>
   </DefaultTheme.Layout>

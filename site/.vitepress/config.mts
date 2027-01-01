@@ -19,9 +19,10 @@ export default defineConfig({
     logo: '/logo.svg',
     nav: [
       { text: '文档中心', link: '/guide', activeMatch: '^/(guide|start|connect|docs/)' },
+      { text: '打包与部署', link: '/deploy' },
       { text: 'PromQL', link: '/promql' },
-      { text: '性能基准', link: '/benchmarks' },
-      { text: 'v0.6.0', link: repo + '/releases/tag/v0.6.0' },
+      { text: '与 VM 对比', link: '/benchmarks' },
+      { text: 'v0.7.0', link: repo + '/releases/tag/v0.7.0' },
     ],
     sidebar: [
       {
@@ -42,6 +43,7 @@ export default defineConfig({
       {
         text: '部署与运维', collapsed: false,
         items: [
+          { text: '部署与打包方案', link: '/deploy' },
           { text: '单机配置与运维', link: '/docs/operations' },
           { text: '集群部署与恢复', link: '/docs/cluster' },
           { text: '租户与冷热分层', link: '/docs/tenancy' },
@@ -60,7 +62,8 @@ export default defineConfig({
       {
         text: '性能与验证', collapsed: false,
         items: [
-          { text: '性能基准与报告', link: '/benchmarks' },
+          { text: 'ZeroMetrics vs VictoriaMetrics', link: '/benchmarks' },
+          { text: 'v0.7.0 架构演进与工程验证', link: '/docs/vs-victoriametrics' },
           { text: '构建与验证', link: '/docs/testing' },
         ],
       },

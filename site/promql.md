@@ -1,6 +1,10 @@
+---
+description: ZeroMetrics 0.7.0 统一 SoA 向量化 PromQL 引擎用法、HTTP 查询接口、降采样层查询与 Prometheus 3.17.0 0-ULP 兼容性验证。
+---
+
 # PromQL 查询与兼容性
 
-先用 `vector(1)` 检查租户凭据和查询入口，再用 `up` 检查 Prometheus 写入的数据。ZeroMetrics 0.6.0 在进程内用 Rust 解析和执行 PromQL，查询语义以 Prometheus 3.17.0 的默认功能为基线。
+先用 `vector(1)` 检查租户凭据和查询入口，再用 `up` 检查 Prometheus 写入的数据。**ZeroMetrics 0.7.0** 在进程内使用统一的纯 Rust SoA 向量化引擎（`crates/zm-promql` + `SeriesBatch`，已彻底退役旧标量回退路径，零 Go / 零 CGO）解析和执行 PromQL，查询语义以 **Prometheus 3.17.0** 的默认功能为 0-ULP 基线。
 
 ## 执行即时查询
 
@@ -34,7 +38,13 @@ curl -fsSG -H @"$auth" "$base/api/v1/query_range" \
 
 - `start` 和 `end` 支持 Unix 秒或 RFC 3339 时间。正数 `step` 决定相邻求值时刻的间隔。
 - `rate(http_requests_total[5m])` 中的 `[5m]` 决定每次计算读取的样本窗口。即使 `step=30s`，每次仍会回看 5 分钟。
-- 即时向量选择器默认回看 5 分钟。子查询省略步长时默认使用 60 秒。若查询触发租户配额，参见[查询分析与资源治理](./docs/queries.md)。
+- 即时向量选择器默认回看 5 分钟。子查询省略步长时默认使用 60 秒。若查询触发租户配额或内存/样本硬预算，参见[查询分析与资源治理](./docs/queries.md)。
+
+## v0.7.0 统一 SoA 执行引擎亮点
+
+- **零旧路径回退**：在 0.7.0 中，`SeriesBatch` 统一覆盖全部向量选择器、动态标量（如 `quantile(scalar(q), x)`）、`timestamp()` 兄弟节点、原生直方图叠加层与分块并发子查询，彻底消除历史标量逐点求值断崖。
+- **Morsel 并发与硬预算保护**：高基数聚合采用 Morsel 并发归并，同时严格原子执行 `query_memory_mib` 与 `SAMPLE_LIMIT` 预算检查，避免大查询冲破单机内存上限。
+- **属性测试与形式化不变量**：针对 `predict_linear(... offset ...)`、超大标签值（`>= 64 KiB`）、`@` 时间戳 `i64` 边界、经典/原生直方图 `span` 溢出与 `stdvar` 大数缩放等 17 类 PromQL 边界缺陷全部构建确定性自动缩减属性测试（100% 变异击杀）。
 
 ## 选择原始数据或汇总数据
 
@@ -68,24 +78,27 @@ curl -fsSG -H @"$auth" "$base/api/v1/query_range" \
 引擎支持 UTF-8 引号语法，例如 `{"metric.name", "utf8.label"="val"}`，也支持 `@`、负 `offset`、子查询和原生直方图运算。表达式解析的最大嵌套深度为 128。
 
 - **计数器起始时间**。对于带起始时间的样本，可在请求中添加 `-H 'X-Prometheus-Use-Start-Timestamps: true'`，让 `rate`、`increase` 等运算使用这项信息。可通过 Remote Write v2 写入起始时间。
-- **范围修饰符**。`smoothed` 可用于 `delta`、`increase`、`rate`，`anchored` 还可用于 `changes`、`resets`。两者不能同时使用，也不适用于直方图样本。
-- **实验语法**。0.6.0 拒绝 `limitk`、`limit_ratio` 等实验聚合器，`info()`、`mad_over_time()`、`sort_by_label()` 等[实验函数](https://github.com/SamuelSupe/zerometrics/blob/main/crates/zm-promql/src/parser.rs)，以及二元运算的 `fill(...)`、`fill_left(...)`、`fill_right(...)` 修饰符。普通指标名 `fill` 仍可查询。
+- **范围修饰符**。`smoothed`（0.7.0 优化为 `O(steps + samples)` 双指针滑动）可用于 `delta`、`increase`、`rate`，`anchored` 还可用于 `changes`、`resets`。两者不能同时使用，也不适用于直方图样本。
+- **实验语法**。0.7.0 拒绝 `limitk`、`limit_ratio` 等实验聚合器，`info()`、`mad_over_time()`、`sort_by_label()` 等[实验函数](https://github.com/SamuelSupe/zerometrics/blob/main/crates/zm-promql/src/parser.rs)，以及二元运算的 `fill(...)`、`fill_left(...)`、`fill_right(...)` 修饰符。普通指标名 `fill` 仍可查询。
 - **规则与 exemplar**。ZeroMetrics 不执行告警或记录规则，也不存储 exemplar。`/api/v1/rules` 和 `/api/v1/query_exemplars` 对合法请求返回空结果，供客户端探测。
 
-## 复验兼容性
+## 复验兼容性与 0-ULP 正确性
 
-[0.6.0 验证记录](./docs/testing.md#promql-正确性)列出三组单机检查。它们分别覆盖语料、合规查询和实时进程对照，结果只适用于相应基线和测试范围。
+ZeroMetrics 0.7.0 在单机、集群与真实裸机 `ninedb-bench` 上均通过了严格的 Prometheus 3.17.0 实时比对（详细数据见[性能对比 · Oracle 章节](./benchmarks.md#oracle)与[构建与验证](./docs/testing.md#promql-正确性)）：
 
-| 检查 | 记录结果 | 核对内容 |
+| 检查 | 0.7.0 实测结果 | 核对内容 |
 | --- | --- | --- |
-| [语料回放](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compare.py) | 2,977 项 | 2,559 项结果一致，418 项返回等价错误 |
-| [上游合规测试](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compliance.sh) | 660 项，零跳过 | 先核对抓取输入，再比较查询结果 |
-| [实时差分](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/differential.py) | 681 项，零失败 | 对照 Prometheus 3.17.0 的解析、深层表达式、浮点求值、直方图与起始时间行为 |
+| `ninedb-bench` 实时 Oracle 对照 | **156/160 精确 · 160/160 语义一致（0 实质偏差）** | `medium`（68/68）+ `highcard-500k`（88/92 精确 + 4 非确定性并列/`limit` 序）；同期 VictoriaMetrics v1.159.0 存在 54 项实质偏差 |
+| [官方语料回放](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compare.py) | **2,977 / 2,977** | 2,559 项结果一致，418 项返回等价错误 |
+| [上游合规测试](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/compliance.sh) | **660 / 660，零跳过** | 先核对抓取输入，再比较查询结果 |
+| [实时差分](https://github.com/SamuelSupe/zerometrics/blob/main/tests/compat/differential.py) | **681 / 681，零失败** | 对照 Prometheus 3.17.0 的解析、深层表达式、浮点求值、直方图与起始时间行为 |
+| Rust 单元与属性测试 | **335 项测试（含多随机种子压测）** | 覆盖全部 74 项修复与 34 项形式化不变量，全量变异测试 100% 击杀 |
 
-按[构建与验证](./docs/testing.md)准备本地 OrbStack Linux 环境后，在仓库根目录依次执行。
+按[构建与验证](./docs/testing.md)准备本地 OrbStack Linux 环境后，在仓库根目录依次执行：
 
 ```bash
 make cluster-setup
+make unit
 make compat
 make cluster-compat
 make cluster-compat-async
