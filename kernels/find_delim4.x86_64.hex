@@ -1,0 +1,113 @@
+0000: 48 83 fe 10 ; cmp rsi,0x10
+0004: 0f 82 c5 01 00 00 ; jb 0x1cf
+000a: 66 0f 6e c2 ; movd xmm0,edx
+000e: 66 0f 60 c0 ; punpcklbw xmm0,xmm0
+0012: 66 0f 61 c0 ; punpcklwd xmm0,xmm0
+0016: 66 0f 70 c8 55 ; pshufd xmm1,xmm0,0x55
+001b: 66 0f 70 d0 aa ; pshufd xmm2,xmm0,0xaa
+0020: 66 0f 70 d8 ff ; pshufd xmm3,xmm0,0xff
+0025: 66 0f 70 c0 00 ; pshufd xmm0,xmm0,0x0
+002a: 31 c9 ; xor ecx,ecx
+002c: 48 83 fe 40 ; cmp rsi,0x40
+0030: 0f 82 02 01 00 00 ; jb 0x138
+0036: 4c 8d 46 c0 ; lea r8,qword ptr [rsi-0x40]
+003a: 66 0f 1f 44 00 00 ; nop
+0040: f3 0f 6f 24 0f ; movdqu xmm4,xmmword ptr [rdi+rcx*1]
+0045: 66 0f 6f ec ; movdqa xmm5,xmm4
+0049: 66 0f 6f f4 ; movdqa xmm6,xmm4
+004d: 66 0f 6f fc ; movdqa xmm7,xmm4
+0051: 66 0f 74 e0 ; pcmpeqb xmm4,xmm0
+0055: 66 0f 74 e9 ; pcmpeqb xmm5,xmm1
+0059: 66 0f 74 f2 ; pcmpeqb xmm6,xmm2
+005d: 66 0f 74 fb ; pcmpeqb xmm7,xmm3
+0061: 66 0f eb e5 ; por xmm4,xmm5
+0065: 66 0f eb f7 ; por xmm6,xmm7
+0069: 66 0f eb e6 ; por xmm4,xmm6
+006d: f3 44 0f 6f 44 0f 10 ; movdqu xmm8,xmmword ptr [rdi+rcx*1+0x10]
+0074: 66 41 0f 6f e8 ; movdqa xmm5,xmm8
+0079: 66 41 0f 6f f0 ; movdqa xmm6,xmm8
+007e: 66 41 0f 6f f8 ; movdqa xmm7,xmm8
+0083: 66 44 0f 74 c0 ; pcmpeqb xmm8,xmm0
+0088: 66 0f 74 e9 ; pcmpeqb xmm5,xmm1
+008c: 66 0f 74 f2 ; pcmpeqb xmm6,xmm2
+0090: 66 0f 74 fb ; pcmpeqb xmm7,xmm3
+0094: 66 44 0f eb c5 ; por xmm8,xmm5
+0099: 66 0f eb f7 ; por xmm6,xmm7
+009d: 66 44 0f eb c6 ; por xmm8,xmm6
+00a2: f3 44 0f 6f 4c 0f 20 ; movdqu xmm9,xmmword ptr [rdi+rcx*1+0x20]
+00a9: 66 41 0f 6f e9 ; movdqa xmm5,xmm9
+00ae: 66 41 0f 6f f1 ; movdqa xmm6,xmm9
+00b3: 66 41 0f 6f f9 ; movdqa xmm7,xmm9
+00b8: 66 44 0f 74 c8 ; pcmpeqb xmm9,xmm0
+00bd: 66 0f 74 e9 ; pcmpeqb xmm5,xmm1
+00c1: 66 0f 74 f2 ; pcmpeqb xmm6,xmm2
+00c5: 66 0f 74 fb ; pcmpeqb xmm7,xmm3
+00c9: 66 44 0f eb cd ; por xmm9,xmm5
+00ce: 66 0f eb f7 ; por xmm6,xmm7
+00d2: 66 44 0f eb ce ; por xmm9,xmm6
+00d7: f3 44 0f 6f 54 0f 30 ; movdqu xmm10,xmmword ptr [rdi+rcx*1+0x30]
+00de: 66 41 0f 6f ea ; movdqa xmm5,xmm10
+00e3: 66 41 0f 6f f2 ; movdqa xmm6,xmm10
+00e8: 66 41 0f 6f fa ; movdqa xmm7,xmm10
+00ed: 66 44 0f 74 d0 ; pcmpeqb xmm10,xmm0
+00f2: 66 0f 74 e9 ; pcmpeqb xmm5,xmm1
+00f6: 66 0f 74 f2 ; pcmpeqb xmm6,xmm2
+00fa: 66 0f 74 fb ; pcmpeqb xmm7,xmm3
+00fe: 66 44 0f eb d5 ; por xmm10,xmm5
+0103: 66 0f eb f7 ; por xmm6,xmm7
+0107: 66 44 0f eb d6 ; por xmm10,xmm6
+010c: 66 0f 6f ec ; movdqa xmm5,xmm4
+0110: 66 41 0f 6f f1 ; movdqa xmm6,xmm9
+0115: 66 41 0f eb e8 ; por xmm5,xmm8
+011a: 66 41 0f eb f2 ; por xmm6,xmm10
+011f: 66 0f eb ee ; por xmm5,xmm6
+0123: 66 0f d7 c5 ; pmovmskb eax,xmm5
+0127: 85 c0 ; test eax,eax
+0129: 75 67 ; jne 0x192
+012b: 48 83 c1 40 ; add rcx,0x40
+012f: 4c 39 c1 ; cmp rcx,r8
+0132: 0f 86 08 ff ff ff ; jbe 0x40
+0138: 4c 8d 46 f0 ; lea r8,qword ptr [rsi-0x10]
+013c: 4c 39 c1 ; cmp rcx,r8
+013f: 77 4d ; ja 0x18e
+0141: 0f 1f 40 00 ; nop
+0145: 66 66 2e 0f 1f 84 00 00 00 00 00 ; nop
+0150: f3 0f 6f 24 0f ; movdqu xmm4,xmmword ptr [rdi+rcx*1]
+0155: 66 0f 6f ec ; movdqa xmm5,xmm4
+0159: 66 0f 6f f4 ; movdqa xmm6,xmm4
+015d: 66 0f 6f fc ; movdqa xmm7,xmm4
+0161: 66 0f 74 e0 ; pcmpeqb xmm4,xmm0
+0165: 66 0f 74 e9 ; pcmpeqb xmm5,xmm1
+0169: 66 0f 74 f2 ; pcmpeqb xmm6,xmm2
+016d: 66 0f 74 fb ; pcmpeqb xmm7,xmm3
+0171: 66 0f eb e5 ; por xmm4,xmm5
+0175: 66 0f eb f7 ; por xmm6,xmm7
+0179: 66 0f eb e6 ; por xmm4,xmm6
+017d: 66 0f d7 c4 ; pmovmskb eax,xmm4
+0181: 85 c0 ; test eax,eax
+0183: 75 40 ; jne 0x1c5
+0185: 48 83 c1 10 ; add rcx,0x10
+0189: 4c 39 c1 ; cmp rcx,r8
+018c: 76 c2 ; jbe 0x150
+018e: 48 89 c8 ; mov rax,rcx
+0191: c3 ; ret
+0192: 66 0f d7 c4 ; pmovmskb eax,xmm4
+0196: 66 45 0f d7 c8 ; pmovmskb r9d,xmm8
+019b: 66 45 0f d7 d1 ; pmovmskb r10d,xmm9
+01a0: 66 45 0f d7 da ; pmovmskb r11d,xmm10
+01a5: 41 c1 e1 10 ; shl r9d,0x10
+01a9: 44 09 c8 ; or eax,r9d
+01ac: 41 c1 e3 10 ; shl r11d,0x10
+01b0: 45 09 da ; or r10d,r11d
+01b3: 49 c1 e2 20 ; shl r10,0x20
+01b7: 4c 09 d0 ; or rax,r10
+01ba: 48 0f bc c0 ; bsf rax,rax
+01be: 83 e0 3f ; and eax,0x3f
+01c1: 48 01 c8 ; add rax,rcx
+01c4: c3 ; ret
+01c5: 0f bc c0 ; bsf eax,eax
+01c8: 83 e0 0f ; and eax,0xf
+01cb: 48 01 c8 ; add rax,rcx
+01ce: c3 ; ret
+01cf: 31 c0 ; xor eax,eax
+01d1: c3 ; ret
