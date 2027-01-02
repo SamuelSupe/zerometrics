@@ -7,6 +7,10 @@ use crate::model::{
     AgentBatch, FlatBatch, FlatLabel, Label, SeriesExemplar, SeriesMetadata,
     canonicalize_flat_slice, normalize_labels, slice_in,
 };
+use crate::scan::{
+    SIMD_MIN_BYTES, find_ascii_ws_or, find_byte, find4, parse_f64, parse_i64_fast, split_lines,
+    validate_utf8,
+};
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
 use std::borrow::Cow;
@@ -141,7 +145,7 @@ pub fn parse_text_exposition(
                 "payload size {} exceeds limit {cap}",
                 body.len()
             );
-            let text = std::str::from_utf8(body).context("scrape payload is not valid UTF-8")?;
+            let text = validate_utf8(body).context("scrape payload is not valid UTF-8")?;
             parse_text_str(
                 text,
                 is_openmetrics,
@@ -156,7 +160,7 @@ pub fn parse_text_exposition(
                 "payload size {} exceeds limit {cap}",
                 body.len()
             );
-            let text = std::str::from_utf8(body).context("scrape payload is not valid UTF-8")?;
+            let text = validate_utf8(body).context("scrape payload is not valid UTF-8")?;
             parse_text_str(
                 text,
                 is_openmetrics,
@@ -168,7 +172,7 @@ pub fn parse_text_exposition(
         Some(_) => SCRAPE_INFLATE_SCRATCH.with(|cell| {
             let mut raw = cell.borrow_mut();
             decompress_bounded_into(body, content_encoding, cap, &mut raw)?;
-            let res = match std::str::from_utf8(&raw) {
+            let res = match validate_utf8(&raw) {
                 Ok(text) => parse_text_str(
                     text,
                     is_openmetrics,
@@ -225,7 +229,7 @@ pub fn parse_text_str(
     let max_exemplars = limits.effective_max_exemplars();
     let mut saw_eof = false;
 
-    for (line_idx, raw_line) in text.split('\n').enumerate() {
+    for (line_idx, raw_line) in split_lines(text).enumerate() {
         let line = trim_ascii_whitespace(raw_line.strip_suffix('\r').unwrap_or(raw_line));
         if line.is_empty() {
             continue;
@@ -468,12 +472,34 @@ fn next_ascii_token(s: &str) -> Option<(&str, &str)> {
     if s.is_empty() {
         return None;
     }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    // The split point is ASCII whitespace (or the end), hence a char boundary.
+    let i = find_ascii_ws_or(s.as_bytes(), b' ');
     Some((&s[..i], &s[i..]))
+}
+
+/// End of an unquoted metric name: first `{` or [`u8::is_ascii_whitespace`] byte.
+#[inline]
+fn metric_name_end(bytes: &[u8]) -> usize {
+    find_ascii_ws_or(bytes, b'{')
+}
+
+/// End of an unquoted label name: first `=`, `,`, `}` or [`u8::is_ascii_whitespace`] byte.
+#[inline]
+fn label_name_end(bytes: &[u8]) -> usize {
+    if bytes.len() < SIMD_MIN_BYTES {
+        return bytes
+            .iter()
+            .position(|&b| matches!(b, b'=' | b',' | b'}') || b.is_ascii_whitespace())
+            .unwrap_or(bytes.len());
+    }
+    let first = find4(bytes, b'=', b',', b'}', b' ');
+    find4(&bytes[..first], b'\t', b'\r', b'\n', 0x0C)
+}
+
+/// First `"`, `\\`, or `\n` inside a quoted string body (or `bytes.len()`).
+#[inline]
+fn quoted_stop(bytes: &[u8]) -> usize {
+    find4(bytes, b'"', b'\\', b'\n', b'"')
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,10 +521,7 @@ fn parse_sample_line_flat(
         rest = parse_label_block_flat(rest, true, name_key_span, &mut batch.flat)?;
     } else {
         let bytes = rest.as_bytes();
-        let mut end = 0;
-        while end < bytes.len() && bytes[end] != b'{' && !bytes[end].is_ascii_whitespace() {
-            end += 1;
-        }
+        let end = metric_name_end(bytes);
         ensure!(end > 0, "missing metric name");
         let name = &rest[..end];
         let (vo, vl) = batch
@@ -537,12 +560,12 @@ fn parse_sample_line_flat(
     }
 
     // Split optional trailing exemplar (`# {trace_id="..."} val [ts]`).
-    let (val_ts_part, exemplar_part) = match rest.as_bytes().iter().position(|&b| b == b'#') {
-        Some(hash_idx) => (
+    let (val_ts_part, exemplar_part) = match find_byte(rest.as_bytes(), b'#') {
+        hash_idx if hash_idx < rest.len() => (
             &rest[..hash_idx],
             Some(trim_ascii_whitespace(&rest[hash_idx + 1..])),
         ),
-        None => (rest, None),
+        _ => (rest, None),
     };
 
     let (val_tok, after_val) =
@@ -611,13 +634,7 @@ fn parse_label_block_flat<'a>(
             let (span, r) = parse_quoted_into_flat(s, flat)?;
             (span, r, true)
         } else {
-            let mut end = 0;
-            while end < bytes.len()
-                && !matches!(bytes[end], b'=' | b',' | b'}')
-                && !bytes[end].is_ascii_whitespace()
-            {
-                end += 1;
-            }
+            let end = label_name_end(bytes);
             ensure!(end > 0, "empty label name");
             let span = if &s[..end] == "__name__" {
                 name_key_span
@@ -683,22 +700,17 @@ fn parse_quoted_into_flat<'a>(
         .strip_prefix('"')
         .context("expected opening '\"' for quoted string")?;
     let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let span = flat
-                    .push_bytes(&bytes[..i])
-                    .context("flat batch arena overflow")?;
-                return Ok((span, &rest[i + 1..]));
-            }
-            b'\\' => break,
-            b'\n' => bail!("unescaped newline inside quoted string"),
-            _ => i += 1,
+    let i = quoted_stop(bytes);
+    match bytes.get(i) {
+        Some(b'"') => {
+            let span = flat
+                .push_bytes(&bytes[..i])
+                .context("flat batch arena overflow")?;
+            return Ok((span, &rest[i + 1..]));
         }
-    }
-    if i >= bytes.len() {
-        bail!("unterminated quoted string");
+        Some(b'\n') => bail!("unescaped newline inside quoted string"),
+        Some(_) => {}
+        None => bail!("unterminated quoted string"),
     }
 
     ESCAPE_SCRATCH.with(|cell| {
@@ -754,13 +766,7 @@ fn parse_label_block_into<'a>(input: &'a str, labels: &mut Vec<Label>) -> Result
             let (k, r) = parse_quoted_str_cow(s)?;
             (k.into_owned(), r)
         } else {
-            let mut end = 0;
-            while end < bytes.len()
-                && !matches!(bytes[end], b'=' | b',' | b'}')
-                && !bytes[end].is_ascii_whitespace()
-            {
-                end += 1;
-            }
+            let end = label_name_end(bytes);
             ensure!(end > 0, "empty label name");
             (s[..end].to_owned(), &s[end..])
         };
@@ -797,19 +803,12 @@ fn parse_quoted_str_cow(input: &str) -> Result<(Cow<'_, str>, &str)> {
         .strip_prefix('"')
         .context("expected opening '\"' for quoted string")?;
     let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                return Ok((Cow::Borrowed(&rest[..i]), &rest[i + 1..]));
-            }
-            b'\\' => break,
-            b'\n' => bail!("unescaped newline inside quoted string"),
-            _ => i += 1,
-        }
-    }
-    if i >= bytes.len() {
-        bail!("unterminated quoted string");
+    let i = quoted_stop(bytes);
+    match bytes.get(i) {
+        Some(b'"') => return Ok((Cow::Borrowed(&rest[..i]), &rest[i + 1..])),
+        Some(b'\n') => bail!("unescaped newline inside quoted string"),
+        Some(_) => {}
+        None => bail!("unterminated quoted string"),
     }
 
     let mut out = String::with_capacity(i.saturating_add(16));
@@ -846,9 +845,8 @@ pub fn parse_prom_float(tok: &str) -> Result<f64> {
     if let Some(&first) = b.first()
         && (first.is_ascii_digit() || (first == b'-' && b.get(1).is_some_and(u8::is_ascii_digit)))
     {
-        return tok
-            .parse::<f64>()
-            .with_context(|| format!("invalid float value {tok:?}"));
+        // Exact `<= 15`-digit integers skip the float parser bit-exactly (0 ULP).
+        return parse_f64(tok).with_context(|| format!("invalid float value {tok:?}"));
     }
     match tok {
         "+Inf" | "Inf" | "+inf" | "inf" | "+INF" | "INF" => Ok(f64::INFINITY),
@@ -861,10 +859,13 @@ pub fn parse_prom_float(tok: &str) -> Result<f64> {
 }
 
 fn parse_prom_timestamp(tok: &str, is_openmetrics: bool) -> Result<i64> {
+    // Integer millisecond timestamps (the Prometheus Text norm): SIMD digit parse, exact.
+    if !is_openmetrics && let Some(ms) = parse_i64_fast(tok.as_bytes()) {
+        return Ok(ms);
+    }
     if is_openmetrics || tok.contains('.') || tok.contains('e') || tok.contains('E') {
-        let secs: f64 = tok
-            .parse()
-            .with_context(|| format!("invalid OpenMetrics timestamp {tok:?}"))?;
+        let secs: f64 =
+            parse_f64(tok).with_context(|| format!("invalid OpenMetrics timestamp {tok:?}"))?;
         ensure!(secs.is_finite(), "non-finite timestamp {tok:?}");
         let ms = secs * 1000.0;
         ensure!(
@@ -1176,6 +1177,100 @@ temp_celsius{loc="d"} NaN
                 rng.bool(),
                 &ScrapeParseLimits::default(),
                 65536,
+            );
+        }
+    }
+
+    #[test]
+    fn simd_prom_text_utf8_escapes_and_numeric_edge_cases() {
+        // Exercises >= 16-byte metric names, label names, quoted label values with escapes and
+        // UTF-8 (Chinese + emoji), 13-digit ms integer timestamps, <=15-digit & >15-digit integer
+        // values (2^53 + 1 must round via std::parse::<f64>), -0.0, NaN, ±Inf, and exemplars.
+        let payload = concat!(
+            "very_long_prometheus_metric_name_for_simd_scan{",
+            "very_long_label_name_exceeding_sixteen_bytes=\"plain_value_longer_than_sixteen_bytes\",",
+            "escaped_label_name=\"prefix_exceeding_sixteen_bytes_with_\\\"quote\\\"_and_\\\\slash\\\\_and_\\nnewline\",",
+            "utf8_city=\"北京市东城区_longer_than_16_bytes\",",
+            "emoji=\"🚀🎉🔥_metric_label_value\"",
+            "} 9007199254740993 1700000000123 # {trace_id=\"0123456789abcdef0123456789abcdef\"} 1.5 1700000000.5\n",
+            "exact_15_digit_counter{k=\"v\"} 999999999999999 1700000000456\n",
+            "neg_zero_gauge{k=\"v\"} -0.0 -1700000000000\n",
+            "neg_zero_int{k=\"v\"} -0 1700000000789\n",
+            "nan_gauge{k=\"v\"} NaN\n",
+            "pos_inf_gauge{k=\"v\"} +Inf\n",
+            "neg_inf_gauge{k=\"v\"} -Inf\n",
+            "{\"utf8.metric.名称.😀\",\"utf8.键\"=\"值\\\"quoted\\\"\"} 42 1700000000999\n"
+        );
+        let batch = parse_text_exposition(
+            payload.as_bytes(),
+            None,
+            false,
+            1000,
+            true,
+            &ScrapeParseLimits::default(),
+            65_536,
+        )
+        .unwrap();
+        let samples = batch.all_samples_cloned();
+        assert_eq!(samples.len(), 8);
+
+        assert_eq!(
+            metric_name(&samples[0].labels),
+            Some("very_long_prometheus_metric_name_for_simd_scan")
+        );
+        assert_eq!(
+            get_label(&samples[0].labels, "escaped_label_name"),
+            Some("prefix_exceeding_sixteen_bytes_with_\"quote\"_and_\\slash\\_and_\nnewline")
+        );
+        assert_eq!(
+            get_label(&samples[0].labels, "utf8_city"),
+            Some("北京市东城区_longer_than_16_bytes")
+        );
+        assert_eq!(
+            get_label(&samples[0].labels, "emoji"),
+            Some("🚀🎉🔥_metric_label_value")
+        );
+        assert_eq!(
+            samples[0].value.to_bits(),
+            "9007199254740993".parse::<f64>().unwrap().to_bits()
+        );
+        assert_eq!(samples[0].ts_ms, 1_700_000_000_123);
+        assert_eq!(batch.exemplars.len(), 1);
+        assert_eq!(batch.exemplars[0].value, 1.5);
+        assert_eq!(batch.exemplars[0].ts_ms, 1_700_000_000_500);
+
+        assert_eq!(samples[1].value.to_bits(), 999_999_999_999_999f64.to_bits());
+        assert_eq!(samples[1].ts_ms, 1_700_000_000_456);
+        assert_eq!(samples[2].value.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(samples[2].ts_ms, -1_700_000_000_000);
+        assert_eq!(samples[3].value.to_bits(), (-0.0f64).to_bits());
+        assert!(samples[4].value.is_nan());
+        assert_eq!(samples[5].value.to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(samples[6].value.to_bits(), f64::NEG_INFINITY.to_bits());
+        assert_eq!(metric_name(&samples[7].labels), Some("utf8.metric.名称.😀"));
+        assert_eq!(
+            get_label(&samples[7].labels, "utf8.键"),
+            Some("值\"quoted\"")
+        );
+        assert_eq!(samples[7].value.to_bits(), 42.0f64.to_bits());
+
+        // Invalid UTF-8 at boundary offsets 0..128 in >= 16-byte payloads MUST fail cleanly.
+        for off in 0..128usize {
+            let mut bad = vec![b'a'; 160];
+            bad[150..].copy_from_slice(b" 1.0 1000\n");
+            bad[off] = 0xFE;
+            assert!(
+                parse_text_exposition(
+                    &bad,
+                    None,
+                    false,
+                    1000,
+                    true,
+                    &ScrapeParseLimits::default(),
+                    65_536,
+                )
+                .is_err(),
+                "expected UTF-8 error at offset {off}"
             );
         }
     }

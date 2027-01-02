@@ -10,6 +10,10 @@ use crate::ingest::{
     PushIngestHandle, TCP_IDLE_TIMEOUT,
 };
 use crate::model::{AgentBatch, FlatBatch, FlatLabel, Label, SeriesSample, normalize_labels};
+use crate::scan::{
+    find_newline, is_ascii, parse_f64, parse_i64, split_byte, split_lines, validate_utf8_ascii,
+    ws_tokens,
+};
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -39,11 +43,11 @@ pub async fn handle_graphite_http(
             return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
         }
     };
-    let Ok(text) = std::str::from_utf8(&raw) else {
+    let Ok((text, ascii)) = validate_utf8_ascii(&raw) else {
         sink.record_error();
         return (StatusCode::BAD_REQUEST, "Graphite body is not valid UTF-8").into_response();
     };
-    match parse_graphite_lines(text, now_ms()) {
+    match parse_graphite_lines_inner(text, ascii, now_ms()) {
         Ok(batch) => {
             sink.submit(batch);
             StatusCode::NO_CONTENT.into_response()
@@ -61,6 +65,11 @@ pub async fn handle_graphite_http(
 
 /// Parse one or more Graphite plaintext lines directly into [`AgentBatch::flat`].
 pub fn parse_graphite_lines(text: &str, default_ts_ms: i64) -> Result<AgentBatch> {
+    parse_graphite_lines_inner(text, is_ascii(text), default_ts_ms)
+}
+
+/// [`parse_graphite_lines`] with a caller-proven `ascii` flag (every byte of `text` `< 0x80`).
+fn parse_graphite_lines_inner(text: &str, ascii: bool, default_ts_ms: i64) -> Result<AgentBatch> {
     let est = (text.len() / 48).clamp(16, MAX_PUSH_SAMPLES);
     let mut batch = AgentBatch {
         samples: Vec::new(),
@@ -75,7 +84,7 @@ pub fn parse_graphite_lines(text: &str, default_ts_ms: i64) -> Result<AgentBatch
         .context("flat batch arena overflow")?;
     let mut lazy_ts = Some(default_ts_ms);
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
+    for (idx, raw_line) in split_lines(text).enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -84,7 +93,7 @@ pub fn parse_graphite_lines(text: &str, default_ts_ms: i64) -> Result<AgentBatch
             batch.flat.len() < MAX_PUSH_SAMPLES,
             "Graphite payload exceeds maximum {MAX_PUSH_SAMPLES} samples"
         );
-        parse_graphite_line_into_flat(line, &mut lazy_ts, name_key_span, &mut batch.flat)
+        parse_graphite_line_into_flat(line, ascii, &mut lazy_ts, name_key_span, &mut batch.flat)
             .with_context(|| format!("invalid Graphite line {}", idx + 1))?;
     }
     Ok(batch)
@@ -93,11 +102,12 @@ pub fn parse_graphite_lines(text: &str, default_ts_ms: i64) -> Result<AgentBatch
 #[inline]
 fn parse_graphite_line_into_flat(
     line: &str,
+    ascii: bool,
     lazy_default_ts_ms: &mut Option<i64>,
     name_key_span: (u32, u32),
     flat: &mut FlatBatch,
 ) -> Result<()> {
-    let mut parts = line.split_whitespace();
+    let mut parts = ws_tokens(line, ascii);
     let raw_path = parts.next().context("missing Graphite metric path")?;
     let val_str = parts.next().context("missing Graphite metric value")?;
     let ts_opt = parts.next();
@@ -106,18 +116,18 @@ fn parse_graphite_line_into_flat(
         "unexpected extra tokens in Graphite line"
     );
 
-    let mut tag_iter = raw_path.split(';');
+    let mut tag_iter = split_byte(raw_path, b';');
     let metric = tag_iter.next().unwrap_or("").trim();
     ensure!(!metric.is_empty(), "empty Graphite metric name");
 
-    let value: f64 = val_str
-        .parse()
-        .with_context(|| format!("invalid Graphite float {val_str:?}"))?;
+    // Exact `<= 15`-digit integers (counters) skip the float parser bit-exactly.
+    let value: f64 =
+        parse_f64(val_str).with_context(|| format!("invalid Graphite float {val_str:?}"))?;
 
     let ts_ms = match ts_opt {
         Some(ts_str) => {
             // Fast integer path (99.9% of Graphite timestamps are Unix seconds integers).
-            if let Ok(n) = ts_str.parse::<i64>() {
+            if let Ok(n) = parse_i64(ts_str) {
                 if n <= 0 {
                     *lazy_default_ts_ms.get_or_insert_with(now_ms)
                 } else if n < 100_000_000_000 {
@@ -180,7 +190,7 @@ fn parse_graphite_line_into_flat(
 
 /// Parse a single Graphite plaintext line: `<path>[;k=v...] <value> [<ts>]`.
 pub fn parse_graphite_line(line: &str, default_ts_ms: i64) -> Result<SeriesSample> {
-    let mut parts = line.split_whitespace();
+    let mut parts = ws_tokens(line, is_ascii(line));
     let raw_path = parts.next().context("missing Graphite metric path")?;
     let val_str = parts.next().context("missing Graphite metric value")?;
     let ts_opt = parts.next();
@@ -189,7 +199,7 @@ pub fn parse_graphite_line(line: &str, default_ts_ms: i64) -> Result<SeriesSampl
         "unexpected extra tokens in Graphite line"
     );
 
-    let mut tag_iter = raw_path.split(';');
+    let mut tag_iter = split_byte(raw_path, b';');
     let metric = tag_iter.next().unwrap_or("").trim();
     ensure!(!metric.is_empty(), "empty Graphite metric name");
 
@@ -205,9 +215,8 @@ pub fn parse_graphite_line(line: &str, default_ts_ms: i64) -> Result<SeriesSampl
     }
     normalize_labels(&mut labels);
 
-    let value: f64 = val_str
-        .parse()
-        .with_context(|| format!("invalid Graphite float {val_str:?}"))?;
+    let value: f64 =
+        parse_f64(val_str).with_context(|| format!("invalid Graphite float {val_str:?}"))?;
 
     let ts_ms = match ts_opt {
         Some(ts_str) => {
@@ -327,7 +336,7 @@ async fn handle_graphite_connection(
         let mut slice = &read_buf[..n];
 
         while !slice.is_empty() {
-            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            if let Some(nl_pos) = find_newline(slice) {
                 let line_bytes: &[u8] = if carry.is_empty() {
                     &slice[..nl_pos]
                 } else {
@@ -348,12 +357,13 @@ async fn handle_graphite_connection(
                     }
                     return;
                 }
-                match std::str::from_utf8(line_bytes) {
-                    Ok(line_str) => {
+                match validate_utf8_ascii(line_bytes) {
+                    Ok((line_str, ascii)) => {
                         let trimmed = line_str.strip_suffix('\r').unwrap_or(line_str).trim();
                         if !trimmed.is_empty() {
                             if parse_graphite_line_into_flat(
                                 trimmed,
+                                ascii,
                                 &mut chunk_default_ts,
                                 name_key_span,
                                 &mut batch.flat,
@@ -391,12 +401,18 @@ async fn handle_graphite_connection(
 
     // Handle final line without trailing newline before EOF.
     if !carry.is_empty() && carry.len() <= MAX_TCP_LINE_BYTES {
-        if let Ok(line_str) = std::str::from_utf8(&carry) {
+        if let Ok((line_str, ascii)) = validate_utf8_ascii(&carry) {
             let trimmed = line_str.strip_suffix('\r').unwrap_or(line_str).trim();
             if !trimmed.is_empty() {
                 let mut ts = None;
-                if parse_graphite_line_into_flat(trimmed, &mut ts, name_key_span, &mut batch.flat)
-                    .is_err()
+                if parse_graphite_line_into_flat(
+                    trimmed,
+                    ascii,
+                    &mut ts,
+                    name_key_span,
+                    &mut batch.flat,
+                )
+                .is_err()
                 {
                     sink.record_error();
                 }
@@ -427,6 +443,122 @@ mod tests {
     use super::*;
     use crate::model::{get_label, metric_name};
     use tokio::io::AsyncWriteExt as _;
+
+    /// Pre-SIMD `std` reference for `(metric, value bits, ts_ms)` of one Graphite line.
+    fn ref_graphite(line: &str, default_ts: i64) -> Option<(String, u64, i64)> {
+        let line = line.strip_suffix('\r').unwrap_or(line).trim();
+        let mut parts = line.split_whitespace();
+        let raw_path = parts.next()?;
+        let val_str = parts.next()?;
+        let ts_opt = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        let metric = raw_path.split(';').next().unwrap_or("").trim();
+        if metric.is_empty() {
+            return None;
+        }
+        let value: f64 = val_str.parse().ok()?;
+        let ts = match ts_opt {
+            Some(t) => match t.parse::<i64>() {
+                Ok(n) if n <= 0 => default_ts,
+                Ok(n) if n < 100_000_000_000 => n.saturating_mul(1_000),
+                Ok(n) => n,
+                Err(_) => {
+                    let f: f64 = t.parse().ok()?;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    if f <= 0.0 {
+                        default_ts
+                    } else if f < 100_000_000_000.0 {
+                        (f * 1000.0).round() as i64
+                    } else {
+                        f.round() as i64
+                    }
+                }
+            },
+            None => default_ts,
+        };
+        Some((metric.to_owned(), value.to_bits(), ts))
+    }
+
+    #[test]
+    fn simd_graphite_parser_matches_std_reference_bit_exact() {
+        let paths = [
+            "a",
+            "servers.web01.cpu.usage_user",
+            "http.lat;env=prod;region=eu-west-1",
+            "温度.北京;城市=东城",
+            "emoji.😀;tag=值",
+            "x;;k=v;=v;k=",
+        ];
+        let values = [
+            "0",
+            "-0",
+            "-0.0",
+            "42",
+            "007",
+            "999999999999999",
+            "9007199254740993",
+            "-9007199254740993",
+            "18446744073709551616",
+            "1.5e-7",
+            "NaN",
+            "inf",
+            "-Infinity",
+            "1_0",
+            "abc",
+        ];
+        let timestamps = [
+            "",
+            "1700000000",
+            "1700000000123",
+            "-5",
+            "0",
+            "1700000000.5",
+            "99999999999",
+            "9223372036854775807",
+            "9223372036854775808",
+            "1e10",
+            "NaN",
+        ];
+        let seps = [" ", "\t", "  ", "\x0B", "\x0C", "\u{a0}", "\u{3000}", " \r"];
+        let mut rng = zm_core::prop::Rng::new(zm_core::prop::Rng::seed_for("zm-agent-graphite"));
+        for _ in 0..6_000 {
+            let mut line = String::from(*rng.choose(&paths));
+            line.push_str(rng.choose(&seps));
+            line.push_str(rng.choose(&values));
+            let ts = *rng.choose(&timestamps);
+            if !ts.is_empty() {
+                line.push_str(rng.choose(&seps));
+                line.push_str(ts);
+            }
+            if rng.next_usize(8) == 0 {
+                line.push_str(" extra");
+            }
+            let want = ref_graphite(&line, 777);
+            let got = parse_graphite_lines(&line, 777).ok().map(|b| {
+                let s = b.all_samples_cloned();
+                assert_eq!(s.len(), 1, "{line:?}");
+                let m = metric_name(&s[0].labels).unwrap_or_default().to_owned();
+                (m, s[0].value.to_bits(), s[0].ts_ms)
+            });
+            assert_eq!(got, want, "{line:?}");
+            if let (Ok(single), Some(w)) = (parse_graphite_line(&line, 777), &want) {
+                assert_eq!(single.value.to_bits(), w.1, "{line:?}");
+                assert_eq!(metric_name(&single.labels), Some(w.0.as_str()), "{line:?}");
+            }
+        }
+        let b = parse_graphite_lines(
+            "long.metric.path.name;city=北京;dc=eu-west-1 12345 1700000000\n",
+            0,
+        )
+        .unwrap();
+        let s = b.all_samples_cloned();
+        assert_eq!(get_label(&s[0].labels, "city"), Some("北京"));
+        assert_eq!(s[0].value.to_bits(), 12_345f64.to_bits());
+    }
 
     #[test]
     fn parses_graphite_plaintext_and_tagged_lines() {

@@ -8,6 +8,7 @@ use crate::ingest::{
     PushIngestHandle, TCP_IDLE_TIMEOUT,
 };
 use crate::model::{AgentBatch, FlatBatch, FlatLabel, Label, SeriesSample, normalize_labels};
+use crate::scan::{find_newline, is_ascii, parse_f64, parse_i64, validate_utf8_ascii, ws_tokens};
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use axum::extract::RawQuery;
@@ -56,8 +57,7 @@ impl<'de> de::Deserialize<'de> for TsdbTimestamp {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                v.trim()
-                    .parse::<i64>()
+                parse_i64(v.trim())
                     .map(TsdbTimestamp)
                     .map_err(|_| E::custom("invalid OpenTSDB string timestamp"))
             }
@@ -94,8 +94,7 @@ impl<'de> de::Deserialize<'de> for TsdbValue {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                v.trim()
-                    .parse::<f64>()
+                parse_f64(v.trim())
                     .map(TsdbValue)
                     .map_err(|_| E::custom("invalid OpenTSDB string value"))
             }
@@ -494,6 +493,7 @@ fn normalize_tsdb_ts(ts: i64, default_ts_ms: i64) -> i64 {
 #[inline]
 fn parse_opentsdb_telnet_line_into_flat(
     line: &str,
+    ascii: bool,
     lazy_default_ts_ms: &mut Option<i64>,
     name_key_span: (u32, u32),
     flat: &mut FlatBatch,
@@ -502,7 +502,7 @@ fn parse_opentsdb_telnet_line_into_flat(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("version") {
         return Ok(false);
     }
-    let mut parts = trimmed.split_whitespace();
+    let mut parts = ws_tokens(trimmed, ascii);
     let cmd = parts.next().unwrap_or("");
     ensure!(
         cmd.eq_ignore_ascii_case("put"),
@@ -513,17 +513,15 @@ fn parse_opentsdb_telnet_line_into_flat(
     let val_str = parts.next().context("missing OpenTSDB value")?;
 
     ensure!(!metric.is_empty(), "empty OpenTSDB metric");
-    let ts_raw: i64 = ts_str
-        .parse()
-        .with_context(|| format!("invalid OpenTSDB timestamp {ts_str:?}"))?;
+    let ts_raw: i64 =
+        parse_i64(ts_str).with_context(|| format!("invalid OpenTSDB timestamp {ts_str:?}"))?;
     let ts_ms = if ts_raw <= 0 {
         *lazy_default_ts_ms.get_or_insert_with(now_ms)
     } else {
         normalize_tsdb_ts(ts_raw, 0)
     };
-    let value: f64 = val_str
-        .parse()
-        .with_context(|| format!("invalid OpenTSDB float {val_str:?}"))?;
+    let value: f64 =
+        parse_f64(val_str).with_context(|| format!("invalid OpenTSDB float {val_str:?}"))?;
 
     let (mvo, mvl) = flat
         .push_bytes(metric.as_bytes())
@@ -568,7 +566,7 @@ pub fn parse_opentsdb_telnet_line(line: &str, default_ts_ms: i64) -> Result<Opti
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("version") {
         return Ok(None);
     }
-    let mut parts = trimmed.split_whitespace();
+    let mut parts = ws_tokens(trimmed, is_ascii(trimmed));
     let cmd = parts.next().unwrap_or("");
     ensure!(
         cmd.eq_ignore_ascii_case("put"),
@@ -579,13 +577,11 @@ pub fn parse_opentsdb_telnet_line(line: &str, default_ts_ms: i64) -> Result<Opti
     let val_str = parts.next().context("missing OpenTSDB value")?;
 
     ensure!(!metric.is_empty(), "empty OpenTSDB metric");
-    let ts_raw: i64 = ts_str
-        .parse()
-        .with_context(|| format!("invalid OpenTSDB timestamp {ts_str:?}"))?;
+    let ts_raw: i64 =
+        parse_i64(ts_str).with_context(|| format!("invalid OpenTSDB timestamp {ts_str:?}"))?;
     let ts_ms = normalize_tsdb_ts(ts_raw, default_ts_ms);
-    let value: f64 = val_str
-        .parse()
-        .with_context(|| format!("invalid OpenTSDB float {val_str:?}"))?;
+    let value: f64 =
+        parse_f64(val_str).with_context(|| format!("invalid OpenTSDB float {val_str:?}"))?;
 
     let mut labels = vec![Label::new("__name__", metric)];
     for tag in parts {
@@ -696,7 +692,7 @@ async fn handle_opentsdb_connection(
         let mut slice = &read_buf[..n];
 
         while !slice.is_empty() {
-            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            if let Some(nl_pos) = find_newline(slice) {
                 let line_bytes: &[u8] = if carry.is_empty() {
                     &slice[..nl_pos]
                 } else {
@@ -717,10 +713,11 @@ async fn handle_opentsdb_connection(
                     }
                     return;
                 }
-                match std::str::from_utf8(line_bytes) {
-                    Ok(line_str) => {
+                match validate_utf8_ascii(line_bytes) {
+                    Ok((line_str, ascii)) => {
                         match parse_opentsdb_telnet_line_into_flat(
                             line_str,
+                            ascii,
                             &mut chunk_default_ts,
                             name_key_span,
                             &mut batch.flat,
@@ -754,10 +751,11 @@ async fn handle_opentsdb_connection(
     }
 
     if !carry.is_empty() && carry.len() <= MAX_TCP_LINE_BYTES {
-        if let Ok(line_str) = std::str::from_utf8(&carry) {
+        if let Ok((line_str, ascii)) = validate_utf8_ascii(&carry) {
             let mut ts = None;
             if parse_opentsdb_telnet_line_into_flat(
                 line_str,
+                ascii,
                 &mut ts,
                 name_key_span,
                 &mut batch.flat,
@@ -817,6 +815,82 @@ mod tests {
         assert_eq!(metric_name(&s.labels), Some("net.rx"));
         assert_eq!(get_label(&s.labels, "iface"), Some("eth0"));
         assert_eq!(s.value, 1024.0);
+    }
+
+    #[test]
+    fn opentsdb_telnet_and_json_edge_cases_bit_exact() {
+        // Long metric/tags spanning >= 16 bytes (SIMD token & digit paths), >15-digit integer
+        // rounding (2^53 + 1), -0.0, NaN, ±Inf, negative/ms/s timestamps, and UTF-8 tags.
+        let s = parse_opentsdb_telnet_line(
+            "put system.network.interface.rx_bytes 1700000005123 9007199254740993 host=prod-node-01 city=北京 emoji=😀",
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            metric_name(&s.labels),
+            Some("system.network.interface.rx_bytes")
+        );
+        assert_eq!(s.ts_ms, 1_700_000_005_123);
+        assert_eq!(
+            s.value.to_bits(),
+            "9007199254740993".parse::<f64>().unwrap().to_bits()
+        );
+        assert_eq!(get_label(&s.labels, "city"), Some("北京"));
+        assert_eq!(get_label(&s.labels, "emoji"), Some("😀"));
+
+        let s_neg_zero = parse_opentsdb_telnet_line("put metric.zero -5 -0.0 k=v", 4242)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_neg_zero.ts_ms, 4242);
+        assert_eq!(s_neg_zero.value.to_bits(), (-0.0f64).to_bits());
+
+        let s_exact_int =
+            parse_opentsdb_telnet_line("put metric.exact 1700000000 999999999999999 k=v", 0)
+                .unwrap()
+                .unwrap();
+        assert_eq!(s_exact_int.ts_ms, 1_700_000_000_000);
+        assert_eq!(
+            s_exact_int.value.to_bits(),
+            999_999_999_999_999f64.to_bits()
+        );
+
+        let s_inf = parse_opentsdb_telnet_line("put metric.inf 1700000000 -inf k=v", 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_inf.value.to_bits(), f64::NEG_INFINITY.to_bits());
+
+        let s_nan = parse_opentsdb_telnet_line("put metric.nan 1700000000 NaN k=v", 0)
+            .unwrap()
+            .unwrap();
+        assert!(s_nan.value.is_nan());
+
+        // Also test flat path directly and JSON string timestamp/value visitors.
+        let mut flat = FlatBatch::default();
+        let name_span = flat.push_bytes(b"__name__").unwrap();
+        let mut lazy = Some(999);
+        assert!(
+            parse_opentsdb_telnet_line_into_flat(
+                "put long.metric.flat.path 1700000000 -0 host=web-01 region=eu-west-1",
+                true,
+                &mut lazy,
+                name_span,
+                &mut flat,
+            )
+            .unwrap()
+        );
+        assert_eq!(flat.samples[0].value.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(flat.samples[0].ts_ms, 1_700_000_000_000);
+
+        let json = r#"{"metric":"m.str","timestamp":"1700000001234","value":"9007199254740993","tags":{"city":"北京"}}"#.as_bytes();
+        let b = parse_opentsdb_json(json, 0).unwrap();
+        let ss = b.all_samples_cloned();
+        assert_eq!(ss[0].ts_ms, 1_700_000_001_234);
+        assert_eq!(
+            ss[0].value.to_bits(),
+            "9007199254740993".parse::<f64>().unwrap().to_bits()
+        );
+        assert_eq!(get_label(&ss[0].labels, "city"), Some("北京"));
     }
 
     #[tokio::test]

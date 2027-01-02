@@ -14,6 +14,7 @@ use crate::model::{
     canonicalize_flat_slice, normalize_labels,
 };
 use crate::remotewrite::{PassthroughBlock, WireComp, WireProto};
+use crate::scan::validate_utf8;
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -222,8 +223,8 @@ fn decode_wire_label_borrowed(mut data: &[u8]) -> Result<(&[u8], &[u8])> {
             if val_start + vlen == data.len() {
                 let name = &data[2..val_tag_pos];
                 let value = &data[val_start..];
-                let _ = std::str::from_utf8(name).context("non-UTF-8 label name in RW v1")?;
-                let _ = std::str::from_utf8(value).context("non-UTF-8 label value in RW v1")?;
+                let _ = validate_utf8(name).context("non-UTF-8 label name in RW v1")?;
+                let _ = validate_utf8(value).context("non-UTF-8 label value in RW v1")?;
                 return Ok((name, value));
             }
         }
@@ -248,8 +249,8 @@ fn decode_wire_label_borrowed(mut data: &[u8]) -> Result<(&[u8], &[u8])> {
             }
         }
     }
-    let _ = std::str::from_utf8(name).context("non-UTF-8 label name in RW v1")?;
-    let _ = std::str::from_utf8(value).context("non-UTF-8 label value in RW v1")?;
+    let _ = validate_utf8(name).context("non-UTF-8 label name in RW v1")?;
+    let _ = validate_utf8(value).context("non-UTF-8 label value in RW v1")?;
     Ok((name, value))
 }
 
@@ -462,7 +463,7 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
         match (tag, wire_type) {
             (4, WireType::LengthDelimited) => {
                 let s_bytes = read_len_delimited(&mut cursor)?;
-                let s = std::str::from_utf8(s_bytes).context("non-UTF-8 symbol in RW v2")?;
+                let s = validate_utf8(s_bytes).context("non-UTF-8 symbol in RW v2")?;
                 symbols.push(s);
             }
             (5, WireType::LengthDelimited) => {
@@ -839,7 +840,7 @@ pub fn decode_rw_v2_proto(raw: &[u8]) -> Result<AgentBatch> {
         match (tag, wire_type) {
             (4, WireType::LengthDelimited) => {
                 let s_bytes = read_len_delimited(&mut cursor)?;
-                let s = std::str::from_utf8(s_bytes).context("non-UTF-8 symbol in RW v2")?;
+                let s = validate_utf8(s_bytes).context("non-UTF-8 symbol in RW v2")?;
                 sym_bytes_total = sym_bytes_total.saturating_add(s.len());
                 symbols.push(s);
             }

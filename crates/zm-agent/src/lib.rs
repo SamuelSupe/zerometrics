@@ -13,6 +13,7 @@ pub mod model;
 pub mod relabel;
 pub mod reload;
 pub mod remotewrite;
+pub(crate) mod scan;
 pub mod scrape;
 pub mod sd;
 pub mod server;
