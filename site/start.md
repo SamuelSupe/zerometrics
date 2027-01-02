@@ -1,19 +1,19 @@
 ---
-description: 通过一键脚本、.deb/.rpm、Docker 或便携发行包快速安装并启动 ZeroMetrics 0.8.1 + ZeroAgent 0.8.1，体验内置 Web UI、热重载与第一条 PromQL 查询。
+description: Install and launch ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 via one-line script, .deb/.rpm, Docker Compose, or portable tarball, explore the built-in Web UI, test hot reload, and run your first PromQL query.
 ---
 
-# 快速开始
+# Quick Start
 
-在几分钟内启动 **ZeroMetrics 0.8.1** 单机实例，用租户 `101` 执行第一条 PromQL 查询，打开内置零 CDN Web UI，并可选联动 **ZeroAgent 0.8.1** 边缘采集代理。
+Start a **ZeroMetrics 0.8.1** standalone instance in minutes, execute your first PromQL query under tenant `101`, explore the embedded zero-CDN Web UI, and optionally pair it with **ZeroAgent 0.8.1**.
 
-## 选择安装方式
+## Choose an Installation Method
 
-面向生产服务器或容器环境，可直接选用以下开箱即用的分发形态（完整 systemd、Helm v3 Chart 与 Kubernetes Operator 指南见[部署、打包与 K8s Operator](./deploy.md)）：
+For production hosts or containers, pick one of the ready-to-run options below (see [Deploy, Packaging & K8s Operator](./deploy.md) for systemd units, Helm v3 Charts, and the `zm-operator` Kubernetes Operator):
 
 ::: code-group
 
-```bash [一键脚本（推荐）]
-# 下载 v0.8.1、自动校验 SHA-256 并安装到 /usr/local/bin（追加 --systemd 可自动托管服务）
+```bash [One-Line Script (Recommended)]
+# Download v0.8.1, verify SHA-256 automatically, and install to /usr/local/bin (append --systemd for service setup)
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh \
   | sudo sh -s -- --version v0.8.1
 ```
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts
 ARCH=$(dpkg --print-architecture)
 curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zerometrics_0.8.1_${ARCH}.deb"
 sudo dpkg -i "zerometrics_0.8.1_${ARCH}.deb"
-# 如需独立部署轻量 ZeroAgent 采集节点（11.52 MiB）：
+# Optional standalone ZeroAgent collector package (11.52 MiB):
 curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zeroagent_0.8.1_${ARCH}.deb"
 sudo dpkg -i "zeroagent_0.8.1_${ARCH}.deb"
 ```
@@ -34,20 +34,20 @@ sudo dnf install -y "./zerometrics-0.8.1-1.${ARCH}.rpm"
 ```
 
 ```bash [Docker Compose]
-# 单机 ZeroMetrics 0.8.1 + 预置数据源的 Grafana
+# Standalone ZeroMetrics 0.8.1 + pre-provisioned Grafana datasource
 docker compose -f deploy/docker/docker-compose.yml up -d
 
-# 或一键启动 ZeroMetrics 0.8.1 + ZeroAgent 0.8.1（RW v2 Zstd + ZMSPOOL1 持久化缓冲）
+# Or launch ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 (RW v2 Zstd + persistent ZMSPOOL1 volume)
 docker compose -f deploy/docker/docker-compose.agent.yml up -d
 ```
 
 :::
 
-下文以**便携 `.tar.gz` 发行包**（无需 root 权限）为例，完整演示本地单机演练流程。
+The walkthrough below uses the **portable `.tar.gz` release archive** (no root required) for a complete local standalone exercise.
 
-## 1. 下载并校验 v0.8.1 发行包
+## 1. Download and Verify the v0.8.1 Release Archive
 
-在 Linux（或 **OrbStack Linux**）中打开一个空目录，准备好 `curl`、`tar`、`sha256sum` 和 Python 3。以下命令根据 `uname -m` 自动选择 [v0.8.1 发行包](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1)，支持 `aarch64` 和 `x86_64`，包内含 `zerometrics`、`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`、`zeroagent` 与 `zmmigrate`。
+Open an empty directory on Linux (or **OrbStack Linux**) with `curl`, `tar`, `sha256sum`, and Python 3 available. The commands below pick the matching [v0.8.1 release bundle](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1) via `uname -m` (`aarch64` or `x86_64`), containing `zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, `zm-ops`, `zeroagent`, and `zmmigrate`.
 
 ```bash
 pkg="zerometrics-0.8.1-linux-$(uname -m)"
@@ -61,10 +61,10 @@ sha256sum --check --quiet SHA256SUMS &&
 bin=./zerometrics
 ```
 
-确认压缩包校验输出 `OK`，且包内 `SHA256SUMS` 校验没有报错，再继续操作。保留这个终端，后面会用到 `$bin`。
+Confirm that the archive checksum prints `OK` and the internal `SHA256SUMS` check exits cleanly before continuing. Keep this terminal open so `$bin` remains set.
 
-::: details 可选 · 从源码构建（需在 Linux / OrbStack Linux 中执行）
-如果要修改源码或本地打包，可跳过下载步骤。准备 Git、Rust 1.95+（含 Cargo）、GNU Make、C 编译工具链、`protoc`、Python 3.11+ 和 `curl`。
+::: details Optional · Build from Source (Run on Linux / OrbStack Linux)
+Skip the download step if you want to modify the source or build packages locally. Make sure Git, Rust 1.95+ (with Cargo), GNU Make, a C toolchain, `protoc`, Python 3.11+, and `curl` are installed.
 
 ```bash
 git clone https://github.com/SamuelSupe/zerometrics.git
@@ -76,45 +76,45 @@ make build-all
 bin="$CARGO_TARGET_DIR/release/zerometrics"
 ```
 
-构建完成后，终端会打印 `zerometrics 0.8.1`（以及独立的 `zeroagent` 二进制）。后续命令的工作目录改为仓库根目录。
+Once built, the terminal prints `zerometrics 0.8.1` alongside the standalone `zeroagent` binary. Run the remaining commands from the repository root.
 :::
 
-## 2. 签发本地凭据
+## 2. Issue Local Credentials
 
-[单机配置](https://github.com/SamuelSupe/zerometrics/blob/main/examples/standalone.yaml) 在新卷中创建两个租户。运行以下命令，先为默认租户 `101` 创建签发密钥和凭据，再用同一密钥为 `202` 签发凭据。生产环境还可直接切换为 **OIDC/JWKS + 标签级 RBAC**，详见[多云无密 IAM 与 OIDC RBAC](./docs/tenancy.md)。
+The [standalone configuration](https://github.com/SamuelSupe/zerometrics/blob/main/examples/standalone.yaml) provisions two tenants on a fresh volume. Generate a signing key and credentials for default tenant `101`, then issue credentials for tenant `202` with the same key. For production identity providers, you can switch directly to **OIDC/JWKS + Label-Level RBAC** (see [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md)).
 
 ```bash
 python3 scripts/tenant_dev.py --init
 python3 scripts/tenant_dev.py --tenant 202
 ```
 
-脚本在 `run/local/auth/` 下按权限分别生成文件。`.headers` 包含租户编号和完整授权请求头，供 `curl` 使用；`.token` 只包含令牌原文，供采集器、内置 Web UI 或 Grafana 数据源使用。
+The script writes per-role credential files under `run/local/auth/`. `.headers` files carry both tenant and authorization headers for `curl`; `.token` files hold the raw bearer token for collectors, the built-in Web UI, or Grafana datasources.
 
-::: tip 续签已有凭据
-演练令牌一小时后过期。再次运行 `python3 scripts/tenant_dev.py --tenant 101` 即可续签并保留已有 `issuer.key`。如果修改过授权代次，还需通过 `--epoch` 指定当前代次。签发密钥只留在本地，客户端只取所需权限的令牌。
+::: tip Renewing Local Credentials
+Demo tokens expire after one hour. Re-run `python3 scripts/tenant_dev.py --tenant 101` to refresh them while keeping the existing `issuer.key`. If you rotated the auth epoch, pass `--epoch` with the current value. Keep the signing key local and distribute only the narrowest token each client needs.
 :::
 
-## 3. 校验配置并启动
+## 3. Validate Configuration and Start
 
-首次启动请使用空目录（若从 **v0.7.0+** 升级，直接指向原有 `data_dir` 即可透明双读并由后台压实无感升级至 `MIN2` 格式，详见[存储升级兼容](./docs/upgrade.md)）。单机的 HTTP（含内置 Web UI）和 OTLP/gRPC 分别监听本机的 `8428` 和 `4317` 端口。
+Use an empty directory on first boot (when upgrading from **v0.7.0+**, point directly at your existing `data_dir` for seamless dual-read compatibility and transparent background `MINI -> MIN2` compaction upgrades—see [v0.7.0+ Upgrade Compat](./docs/upgrade.md)). HTTP (including the embedded Web UI) and OTLP/gRPC listen on `127.0.0.1:8428` and `127.0.0.1:4317`.
 
 ```bash
 "$bin" --config examples/standalone.yaml --check-config
 "$bin" --config examples/standalone.yaml
 ```
 
-保持进程在前台运行。配置检查通过后，服务会在启动时校验端口、I/O 引擎（默认 `--io-engine auto` 自动探测原生 Linux `io_uring`）和数据目录。
+Keep the process running in the foreground. Once configuration validation passes, the server verifies ports, the I/O engine (default `--io-engine auto` probes native Linux `io_uring`), and the data directory.
 
-## 4. 验证第一条查询、内置 Web UI 与热重载
+## 4. Verify Your First Query, Built-In Web UI & Hot Reload
 
-另开一个终端，进入与服务进程相同的目录。先检查服务就绪状态：
+Open a second terminal in the same working directory and check readiness first:
 
 ```bash
 base=http://127.0.0.1:8428
 curl -fsS "$base/-/ready"
 ```
 
-看到 `ready` 后，用只读凭据执行 `vector(1)`：
+Once `ready` is returned, run `vector(1)` with read-only credentials:
 
 ```bash
 curl -fsSG -H @run/local/auth/101.read.headers \
@@ -122,30 +122,30 @@ curl -fsSG -H @run/local/auth/101.read.headers \
   | python3 -m json.tool
 ```
 
-响应中 `status` 应为 `success`，`data.resultType` 为 `vector`，`data.result[0].value` 第二项为字符串 `"1"`。接着可以体验 v0.8.1 的核心运维入口：
+Verify that `status` is `success`, `data.resultType` is `vector`, and `data.result[0].value[1]` is `"1"`. Then try v0.8.1's operational workflows:
 
-- **内置零 CDN Web UI**：浏览器打开 `http://127.0.0.1:8428/`（或 `/ui/`），填入租户 `101` 与对应 Token，即可直接执行 PromQL 即时/范围查询、查看 Exemplars、检查 TSDB 基数分布（`/api/v1/status/tsdb`、`/api/v1/status/cardinality`）与集群健康状态。
-- **验证 `io_uring` 与 Zerolang 内核**：
+- **Embedded zero-CDN Web UI**: Open `http://127.0.0.1:8428/` (or `/ui/`) in your browser, enter tenant `101` and your token, and interactively run PromQL instant/range queries, inspect Exemplars, check TSDB cardinality (`/api/v1/status/tsdb`, `/api/v1/status/cardinality`), and monitor cluster health.
+- **Verify `io_uring` and Zerolang kernels**:
 
 ```bash
 curl -fsS -H @run/local/auth/101.platform.headers "$base/metrics" \
   | grep -E '^zerometrics_(io_uring_enabled|zerolang_enabled)'
 ```
 
-- **验证零停机配置热重载**：修改日志级别、基数上限、Exemplars 策略或 OIDC/RBAC 规则后，发送 `SIGHUP` 或调用 `POST /-/reload`（先全量校验，错误配置自动拒绝且不中断服务）：
+- **Test zero-downtime live hot reload**: After adjusting `log_level`, cardinality limits, exemplars settings, or OIDC/RBAC rules, send `SIGHUP` or invoke `POST /-/reload` (strict validate-before-swap keeps the running state untouched on invalid config):
 
 ```bash
 curl -fsS -X POST -H @run/local/auth/101.platform.headers "$base/-/reload"
 ```
 
-接下来可以部署 [ZeroAgent 0.8.1](./zeroagent.md) 或按[接入指标与看板](./connect.md)写入 Prometheus / OpenTelemetry 真实样本，或前往[部署、打包与 K8s Operator](./deploy.md)迁移至生产环境。
+Next, deploy [ZeroAgent 0.8.1](./zeroagent.md), follow [Connect & Grafana](./connect.md) to ingest live Prometheus or OpenTelemetry samples, or visit [Deploy, Packaging & K8s Operator](./deploy.md) for production orchestration.
 
-## 停止与重启
+## Stop and Restart
 
-在服务终端按 `Ctrl+C`，等待进程优雅退出。下次回到解压目录，用相同配置和数据目录重启，按需续签凭据：
+Press `Ctrl+C` in the server terminal and wait for graceful shutdown. Restart later with the same config and data directory, renewing local credentials if expired:
 
 ```bash
 ./zerometrics --config examples/standalone.yaml
 ```
 
-租户 `101` 的示例策略默认不自动删除历史数据。长期运行前，请在[多云无密 IAM、OIDC RBAC 与分层](./docs/tenancy.md)中设置保留期、配额、基数限流与备份策略。启动异常、I/O 调优或存储恢复请查阅[单机运维手册](./docs/operations.md)。
+The demo policy for tenant `101` disables automatic retention expiry by default. Before production workloads, configure retention, quotas, cardinality limits, and backups in [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md). For startup errors, I/O tuning, or recovery, consult [Standalone Ops, Web UI & Reload](./docs/operations.md).

@@ -1,39 +1,39 @@
 ---
-description: ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 文档索引，覆盖快速安装、内置 Web UI、Exemplars、基数防爆、多云无密 IAM、OIDC+RBAC、K8s Operator 在线扩缩容、13 类对抗压测与裸机性能基准对比。
+description: Documentation index for ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 covering quick installation, built-in Web UI, Exemplars, Cardinality Limiter, multi-cloud Ambient IAM, OIDC/JWKS Label RBAC, K8s Operator auto-resharding, 13 adversarial workloads, and bare-metal benchmarks.
 ---
 
-# 文档导览
+# Documentation Guide
 
-**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** 以统一的纯 Rust 多租户架构覆盖边缘采集、单机部署与 Shared Nothing 分布式集群，并基于 [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE) 协议开源。
+**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** deliver an end-to-end pure-Rust observability stack—covering edge collection, standalone TSDB nodes, and Shared Nothing distributed clusters—released under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE).
 
-0.8.1 在原生 `io_uring`、自适应 64 点字节预算 `MIN2` 列存与 **ZeroAgent 0.8.1** 之上完成 13 类极端负载深度加速与稳定性加固（TSDB 迟到写 `+26.2×`、`W2 limit=100` `+17.0×`、`stats=all` `+46.7×`、`W3` RSS `-80.3%`、100k–500k 高基数流式查询 0 误 OOM、ZeroAgent RW v1 `34.58M` / RW v2 `37.90M s/s`、Pull CPU 较 `vmagent` 低 `2.5–3.4×`、100 租户 RSS `-24.3×`），并持续提供完整企业级能力：**内置零 CDN Web UI**（`/` 与 `/ui/`）、**原生持久化 Exemplars**（`ZMEX0001`）、**细粒度基数限流器**、**多云无密 Ambient IAM**（S3/GCS/Azure/OSS/COS）、**OIDC/JWKS + AST 零绕过标签级 RBAC**、**RF3 最小迁移在线弹性扩缩容与纯 Go Kubernetes Operator**、**`SIGHUP`/`POST /-/reload` 原子热重载**，以及 **v0.7.0+ 永久磁盘向后升级兼容保证**。
+Building on native Linux `io_uring`, adaptive 64-point byte-budgeted `MIN2` columnar storage, and **ZeroAgent 0.8.1**, v0.8.1 delivers 13-workload adversarial performance & stability breakthroughs (TSDB `W6` late writes `+26.2×`, `W2 limit=100` `+17.0×`, `stats=all` `+46.7×`, `W3` RSS `-80.3%`, 0 false OOMs on 100k–500k streaming queries, ZeroAgent RW v1 `34.58M` / RW v2 `37.90M s/s`, Pull CPU `2.5–3.4×` lower than `vmagent`, 100-tenant RSS `-24.3×`) alongside full enterprise capabilities: **embedded zero-CDN Web UI** (`/` & `/ui/`), **native persistent Exemplars** (`ZMEX0001`), **per-metric Cardinality Limiter**, **multi-cloud Ambient IAM** (S3/GCS/Azure/OSS/COS), **OIDC/JWKS + zero-bypass AST Label RBAC**, **minimal-movement RF3 online auto-resharding & pure-Go Kubernetes Operator**, **atomic `SIGHUP`/`POST /-/reload` hot reload**, and **permanent v0.7.0+ storage upgrade compatibility**.
 
-## 跑通第一条指标
+## Run Your First Metric
 
-1. [快速开始](./start.md) · 通过一键脚本、`.deb`/`.rpm`、Docker Compose 或便携 `.tar.gz` 启动 ZeroMetrics 0.8.1 单机，访问内置 Web UI（`/`），执行第一条 PromQL 查询并验证热重载。
-2. [ZeroAgent 0.8.1 产品概览](./zeroagent.md) · 部署 11.52 MiB 纯 Rust 边缘采集代理，体验 `34.58M–37.90M s/s` RW 转发、比 `vmagent` 低 `2.5–3.4×` 的 Pull CPU、RW v2 + Zstd 带宽节省与 `ZMSPOOL1` 断网零丢失缓冲。
-3. [接入指标与看板](./connect.md) · 接入 ZeroAgent、Prometheus Remote Write v1/v2（Zstd/Snappy + Exemplars）、OpenTelemetry OTLP/gRPC（`:4317`），并在内置 Web UI 或 Grafana 中查看曲线。
-4. [PromQL、Exemplars 与兼容性](./promql.md) · 体验 160/160 Prometheus 3.17.0 0-ULP 语义一致、高基数 0 OOM 流式聚合、`/api/v1/query_exemplars` 链路关联、TSDB 基数诊断与标签级 RBAC 隔离。
+1. [Quick Start](./start.md) — Launch standalone ZeroMetrics 0.8.1 via the one-line installer, `.deb`/`.rpm`, Docker Compose, or portable `.tar.gz`, open the built-in Web UI (`/`), run `vector(1)`, and test hot reload.
+2. [ZeroAgent 0.8.1 Overview](./zeroagent.md) — Deploy the 11.52 MiB pure-Rust collector with `34.58M–37.90M s/s` RW forwarding, `2.5–3.4×` lower Pull CPU than `vmagent`, RW v2 + Zstd wire savings, and `ZMSPOOL1` zero-loss disk buffering.
+3. [Connect & Grafana](./connect.md) — Ingest live samples from ZeroAgent, Prometheus Remote Write v1/v2 (Zstd/Snappy + Exemplars), or OpenTelemetry OTLP/gRPC (`:4317`), and explore them in the built-in Web UI or Grafana.
+4. [PromQL, Exemplars & Parity](./promql.md) — Query with 160/160 Prometheus 3.17.0 0-ULP semantic parity, 0-OOM high-cardinality streaming, trace-linked `/api/v1/query_exemplars`, TSDB cardinality status, and label-level RBAC isolation.
 
-## 选择部署组件与形态
+## Choose Components & Deployment Modes
 
-| 关注点 | [单机 TSDB](./docs/operations.md) | [Shared Nothing 集群](./docs/cluster.md) | [ZeroAgent 0.8.1 采集代理](./zeroagent.md) |
+| Dimension | [Standalone TSDB](./docs/operations.md) | [Shared Nothing Cluster](./docs/cluster.md) | [ZeroAgent 0.8.1 Collector](./zeroagent.md) |
 | --- | --- | --- | --- |
-| 常驻进程 | 单个 `zerometrics` | `zm-insert`、`zm-select`、`zm-storage` | 单个 `zeroagent`（11.52 MiB，仅依赖 `zm-core`） |
-| 默认端口 | HTTP `8428`（含 Web UI）· OTLP/gRPC `4317` | 写入 `8428` / `4317` · 查询 `8429`（含 Web UI） | HTTP `8429`（含 UI / `/relabel-debug`）· 可选 OTLP `4317` |
-| 可靠性机制 | 同步 WAL（支持 `io_uring` 链式同步）与 `v0.7.0+` 双读升级 | 默认 `quorum` / `all` RF3，支持最小迁移在线弹性扩缩容 | Per-URL 隔离 `ZMSPOOL1` 磁盘缓冲（CRC32 + `io_uring`） |
-| 分发与编排 | 一键脚本 / `.deb` / `.rpm` / Docker / Helm | 角色 systemd / Cluster Compose / Helm / **`zm-operator` CRD** | 独立 `.deb` / `.rpm` / Docker / Helm `zeroagent` / Operator `spec.agent` |
-| 热加载与治理 | `SIGHUP` / `POST /-/reload`、Exemplars、基数防爆 | Operator 自动下发 `/-/reload` 与安全先疏散后缩容 | `SIGHUP` / `POST /-/reload`、6 种 SD、StreamAggr、边缘基数防爆 |
+| Processes | Single `zerometrics` binary | `zm-insert`, `zm-select`, `zm-storage` | Single `zeroagent` (11.52 MiB, pure `zm-core`) |
+| Default ports | HTTP `8428` (with Web UI) · OTLP/gRPC `4317` | Write `8428` / `4317` · Query `8429` (with Web UI) | HTTP `8429` (UI + `/relabel-debug`) · optional OTLP `4317` |
+| Durability | Sync WAL (`io_uring` chained sync) + `v0.7.0+` dual-read | `quorum` / `all` RF3 + minimal-movement online resharding | Per-URL isolated `ZMSPOOL1` disk spool (CRC32 + `io_uring`) |
+| Distribution | Install script / `.deb` / `.rpm` / Docker / Helm | Role systemd / Cluster Compose / Helm / **`zm-operator` CRD** | Standalone `.deb` / `.rpm` / Docker / Helm `zeroagent` / Operator `spec.agent` |
+| Hot reload & controls | `SIGHUP` / `POST /-/reload`, Exemplars, Cardinality Limiter | Operator `/-/reload` + drain-before-shrink safety | `SIGHUP` / `POST /-/reload`, 6 SDs, StreamAggr, edge cardinality guard |
 
-## 处理日常运维任务
+## Day-2 Operational Tasks
 
-- **生产安装、Operator 与零停机升级**。按平台查阅[部署、打包与 K8s Operator](./deploy.md)；单机 Web UI、Exemplars、基数限流与热重载见[单机配置与运维](./docs/operations.md)；从 `v0.7.0+` 原地平滑升级与集群滚动升级见[v0.7.0+ 存储兼容与滚动升级](./docs/upgrade.md)。
-- **多云对象存储与零信任权限**。在[多云无密 IAM、OIDC RBAC 与分层](./docs/tenancy.md)中配置 S3/GCS/Azure/OSS/COS `credential_mode: ambient`、OIDC/JWKS 非对称验签与 AST 零绕过标签级 RBAC，并按需配置冷热分层与单租户备份。
-- **采集与边缘治理**。阅读[ZeroAgent 0.8.1 使用与运维手册](./docs/zeroagent.md)配置 6 种服务发现、一致性哈希抓取分片、6 类 Push 协议、15 种 Relabel 动作、流式聚合与 `zeroagent_*` 告警规则。
-- **查询诊断与弹性扩缩容**。通过 `/api/v1/status/tsdb`、`/api/v1/status/cardinality` 与[慢查询与资源治理](./docs/queries.md)排查大查询和高基数源头；通过 `POST /api/v1/admin/cluster/scale`、Operator 或[隔离故障与在线变更](./docs/cluster-publication.md)执行在线扩缩容，跨大版本数据迁移见[导入与导出数据](./docs/migration.md)。
+- **Production installs, Operator & zero-downtime upgrades**: Select your deployment method in [Deploy, Packaging & K8s Operator](./deploy.md); configure built-in Web UI, Exemplars, cardinality limits, and hot reload in [Standalone Ops, Web UI & Reload](./docs/operations.md); review permanent `v0.7.0+` on-disk compatibility and rolling upgrades in [v0.7.0+ Upgrade Compat & Rollback](./docs/upgrade.md).
+- **Multi-cloud object storage & zero-trust access**: Configure secretless S3/GCS/Azure/OSS/COS archival (`credential_mode: ambient`), OIDC/JWKS verification, and zero-bypass AST label-level RBAC in [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
+- **Edge collection & governance**: Follow the [ZeroAgent 0.8.1 Operations Guide](./docs/zeroagent.md) for all 6 service discoveries, consistent-hash scrape sharding, 6 push protocols, 15 relabel actions, stream aggregation, and `zeroagent_*` alerting rules.
+- **Query diagnostics & elastic scaling**: Inspect `/api/v1/status/tsdb`, `/api/v1/status/cardinality`, and [Slow Queries & Resource Governance](./docs/queries.md); scale clusters online with `POST /api/v1/admin/cluster/scale`, `zm-operator`, or [Fault Isolation & Online Scaling](./docs/cluster-publication.md); migrate across legacy versions with [Import & Export Data](./docs/migration.md).
 
-## 理解架构、性能与验证
+## Architecture, Benchmarks & Verification
 
-- **存储与集群架构**：从[数据路径与存储内核](./docs/architecture.md)了解 Rust 引擎、`ZMSEG007`（`MINI`/`MIN2`）列存与 61 个双架构 Zerolang 原生内核的分工；集群一致性与 RF3 路由见[集群路由与一致性](./docs/cluster-design.md)。
-- **TSDB + ZeroAgent 全量基准**：查看 [ZeroMetrics & ZeroAgent vs VictoriaMetrics + vmagent 裸机对比](./benchmarks.md)（含交互式三套件对比面板与完整 PDF 报告）及 [v0.8.1 架构演进与工程验证](./docs/vs-victoriametrics.md)。
-- **构建与回归验证**：[构建与验证](./docs/testing.md)提供全部单元测试、属性测试、黄金二进制升级兼容测试、Prometheus 3.17.0 兼容性、双引擎（`uring`/`posix`）崩溃恢复与双架构内核复验命令。
+- **Storage & cluster architecture**: Read [Data Path & Storage Engine](./docs/architecture.md) for the Rust engine, `ZMSEG007` (`MINI`/`MIN2`) columnar layout, and 61 dual-architecture Zerolang kernels; review RF3 routing and visibility guarantees in [Cluster Routing & Consistency](./docs/cluster-design.md).
+- **TSDB + ZeroAgent benchmarks**: Explore [ZeroMetrics & ZeroAgent vs VictoriaMetrics + vmagent](./benchmarks.md) (with interactive three-suite charts and downloadable PDF reports) and [v0.8.1 Architecture & Verification](./docs/vs-victoriametrics.md).
+- **Build & testing**: Follow [Build & Verification](./docs/testing.md) for reproducible commands covering unit, property, golden upgrade compatibility, Prometheus 3.17.0 parity, dual-engine (`uring`/`posix`) crash recovery, and dual-architecture kernel tests.

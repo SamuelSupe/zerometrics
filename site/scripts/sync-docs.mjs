@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Sync repository docs/*.md, docs/en/*.md, and docs/*.pdf into site/ for VitePress builds.
+ * Sync repository docs/en/*.md, docs/*.md, and docs/*.pdf into site/ for VitePress builds.
  *
  * CRITICAL PACKAGING CONSTRAINT:
  * - Never mutate ../docs/** or write any artifacts into ../docs/.
- * - Clean stale previously synced outputs in site/docs/, site/en/docs/, and site/public/reports/.
- * - Copy the 12 active ../docs/*.md -> site/docs/ (gitignored) with link & Vue-template sanitization.
- * - Copy the 12 active ../docs/en/*.md -> site/en/docs/ (gitignored) with link & Vue-template sanitization.
+ * - Clean stale previously synced outputs in site/docs/, site/zh/docs/, legacy site/en/docs/, and site/public/reports/.
+ * - Copy the 12 active ../docs/en/*.md -> site/docs/ (default English root, gitignored) with link & Vue-template sanitization.
+ * - Copy the 12 active ../docs/*.md -> site/zh/docs/ (Simplified Chinese locale, gitignored) with link & Vue-template sanitization.
  * - Copy ../docs/*.pdf -> site/public/reports/ (gitignored), covering both zh and -en.pdf reports.
  */
 
@@ -22,10 +22,13 @@ const REPO_ROOT = path.resolve(SITE_DIR, '..');
 const SRC_DOCS_DIR = path.join(REPO_ROOT, 'docs');
 const SRC_EN_DOCS_DIR = path.join(SRC_DOCS_DIR, 'en');
 const DEST_DOCS_DIR = path.join(SITE_DIR, 'docs');
-const DEST_EN_DOCS_DIR = path.join(SITE_DIR, 'en', 'docs');
+const DEST_ZH_DOCS_DIR = path.join(SITE_DIR, 'zh', 'docs');
+const LEGACY_EN_DIR = path.join(SITE_DIR, 'en');
+const LEGACY_EN_DOCS_DIR = path.join(LEGACY_EN_DIR, 'docs');
 const DEST_REPORTS_DIR = path.join(SITE_DIR, 'public', 'reports');
 
 const GITHUB_BLOB_BASE = 'https://github.com/SamuelSupe/zerometrics/blob/main';
+const KNOWN_README_TARGETS = new Set(['README.md', 'README.zh-CN.md']);
 
 // Standard HTML5 & SVG tag names that Vue 3 template compiler handles safely.
 const ALLOWED_HTML_TAGS = new Set([
@@ -104,9 +107,9 @@ function transformOutsideInlineCode(line, transformFn) {
 /**
  * Rewrite a single Markdown link `[label](rawHref)` for VitePress site paths:
  * 1. Links to PDF reports (*.pdf) -> `/reports/<filename>.pdf`.
- * 2. Cross-locale links (`en/<doc>.md` from `docs/`, or `../<doc>.md` from `docs/en/`).
- * 3. Repo-relative links outside `docs/` (`../...` or `../../...`) -> GitHub blob URL if present.
- * 4. Sibling `.md` links stay relative (`/docs/<doc>` or `/en/docs/<doc>`).
+ * 2. Cross-locale links (`en/<doc>.md` from `docs/` -> `/docs/<doc>.md`, or `../<doc>.md` from `docs/en/` -> `/zh/docs/<doc>.md`).
+ * 3. Repo-relative links outside `docs/` (`../...` or `../../...`) -> GitHub blob URL if present (or known README target).
+ * 4. Sibling `.md` links stay relative (`/docs/<doc>` or `/zh/docs/<doc>`).
  */
 function rewriteSingleLink(label, rawHref, { isEn, srcDir, fileName }) {
   if (
@@ -130,11 +133,11 @@ function rewriteSingleLink(label, rawHref, { isEn, srcDir, fileName }) {
     return `[${label}](/reports/${pdfName}${hash})`;
   }
 
-  // 2. Cross-locale link from docs/<file>.md to docs/en/<doc>.md (e.g. en/vs-victoriametrics.md)
+  // 2. Cross-locale link from docs/<file>.md (/zh/docs/) to docs/en/<doc>.md (/docs/)
   if (!isEn && cleanTarget.startsWith('en/') && cleanTarget.toLowerCase().endsWith('.md')) {
     const docName = path.basename(cleanTarget);
     if (fs.existsSync(path.join(SRC_EN_DOCS_DIR, docName))) {
-      return `[${label}](/en/docs/${docName}${hash})`;
+      return `[${label}](/docs/${docName}${hash})`;
     }
   }
 
@@ -142,32 +145,40 @@ function rewriteSingleLink(label, rawHref, { isEn, srcDir, fileName }) {
   if (targetPath.startsWith('../')) {
     const absFromSrc = path.resolve(srcDir, targetPath);
 
-    // From docs/en/, a single-level ../<file>.md refers to a Chinese doc in docs/
+    // From docs/en/ (/docs/), a single-level ../<file>.md refers to a Chinese doc in docs/ (/zh/docs/)
     if (isEn && path.dirname(absFromSrc) === SRC_DOCS_DIR && cleanTarget.toLowerCase().endsWith('.md')) {
       const docName = path.basename(cleanTarget);
       if (docName === fileName || /中文/.test(label)) {
         if (fs.existsSync(absFromSrc)) {
-          return `[${label}](/docs/${docName}${hash})`;
+          return `[${label}](/zh/docs/${docName}${hash})`;
         }
       }
       if (fs.existsSync(path.join(SRC_EN_DOCS_DIR, docName))) {
         return `[${label}](${docName}${hash})`;
       }
       if (fs.existsSync(absFromSrc)) {
-        return `[${label}](/docs/${docName}${hash})`;
+        return `[${label}](/zh/docs/${docName}${hash})`;
       }
     }
 
     // Repo-relative target (../<repoRel> from docs/, or ../../<repoRel> from docs/en/)
     const repoRelFromSrc = path.relative(REPO_ROOT, absFromSrc).split(path.sep).join('/');
-    if (!repoRelFromSrc.startsWith('..') && fs.existsSync(absFromSrc)) {
-      return `[${label}](${GITHUB_BLOB_BASE}/${repoRelFromSrc}${hash})`;
+    if (!repoRelFromSrc.startsWith('..')) {
+      if (repoRelFromSrc === 'README.en.md' && !fs.existsSync(absFromSrc)) {
+        return `[${label}](${GITHUB_BLOB_BASE}/README.md${hash})`;
+      }
+      if (fs.existsSync(absFromSrc) || KNOWN_README_TARGETS.has(repoRelFromSrc)) {
+        return `[${label}](${GITHUB_BLOB_BASE}/${repoRelFromSrc}${hash})`;
+      }
     }
 
     // Fallback: strip leading ../ prefixes and check against REPO_ROOT
     const repoRel = targetPath.replace(/^(\.\.\/)+/, '');
     const absFromRoot = path.resolve(REPO_ROOT, repoRel);
-    if (fs.existsSync(absFromRoot)) {
+    if (repoRel === 'README.en.md' && !fs.existsSync(absFromRoot)) {
+      return `[${label}](${GITHUB_BLOB_BASE}/README.md${hash})`;
+    }
+    if (fs.existsSync(absFromRoot) || KNOWN_README_TARGETS.has(repoRel)) {
       return `[${label}](${GITHUB_BLOB_BASE}/${repoRel}${hash})`;
     }
 
@@ -368,11 +379,15 @@ function main() {
 
   // Always clear stale previously synced Markdown and PDF artifacts before syncing
   fs.rmSync(DEST_DOCS_DIR, { recursive: true, force: true });
-  fs.rmSync(DEST_EN_DOCS_DIR, { recursive: true, force: true });
+  fs.rmSync(DEST_ZH_DOCS_DIR, { recursive: true, force: true });
+  fs.rmSync(LEGACY_EN_DOCS_DIR, { recursive: true, force: true });
+  if (fs.existsSync(LEGACY_EN_DIR) && fs.readdirSync(LEGACY_EN_DIR).length === 0) {
+    fs.rmdirSync(LEGACY_EN_DIR);
+  }
   clearAndEnsureDir(DEST_REPORTS_DIR);
 
-  const zhMdCount = syncMarkdownDir(SRC_DOCS_DIR, DEST_DOCS_DIR, false);
-  const enMdCount = syncMarkdownDir(SRC_EN_DOCS_DIR, DEST_EN_DOCS_DIR, true);
+  const enMdCount = syncMarkdownDir(SRC_EN_DOCS_DIR, DEST_DOCS_DIR, true);
+  const zhMdCount = syncMarkdownDir(SRC_DOCS_DIR, DEST_ZH_DOCS_DIR, false);
 
   let pdfCount = 0;
   for (const entry of fs.readdirSync(SRC_DOCS_DIR, { withFileTypes: true })) {
@@ -382,7 +397,7 @@ function main() {
   }
 
   console.log(
-    `[sync-docs] Synced ${zhMdCount} zh docs -> site/docs/, ${enMdCount} en docs -> site/en/docs/, and ${pdfCount} PDF reports -> site/public/reports/`
+    `[sync-docs] Synced ${enMdCount} en docs -> site/docs/, ${zhMdCount} zh docs -> site/zh/docs/, and ${pdfCount} PDF reports -> site/public/reports/`
   );
 }
 

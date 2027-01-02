@@ -10,5 +10,5 @@ site/node_modules/
 site/.vitepress/cache/
 site/.vitepress/dist/
 site/docs/
-site/en/docs/
+site/zh/docs/
 site/public/reports/

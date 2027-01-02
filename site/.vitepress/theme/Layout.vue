@@ -17,7 +17,7 @@ const section = computed(() => {
   <DefaultTheme.Layout>
     <template #doc-before>
       <nav v-if="section" class="doc-trail" :aria-label="isEn ? 'Breadcrumb' : '当前位置'">
-        <a :href="withBase(isEn ? '/en/guide.html' : '/guide.html')">{{ isEn ? 'Docs' : '文档中心' }}</a>
+        <a :href="withBase(isEn ? '/guide.html' : '/zh/guide.html')">{{ isEn ? 'Docs' : '文档中心' }}</a>
         <span aria-hidden="true" class="vpi-chevron-right" /> {{ section }}
       </nav>
     </template>

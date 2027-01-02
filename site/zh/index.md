@@ -4,7 +4,7 @@ pageClass: home-page
 sidebar: false
 footer: false
 title: ZeroMetrics
-titleTemplate: High-Performance Multi-Tenant TSDB & ZeroAgent Suite
+titleTemplate: 高性能多租户时序数据库与 ZeroAgent 采集套件
 ---
 
 <script setup>

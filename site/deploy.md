@@ -1,88 +1,88 @@
 ---
-description: ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 生产部署与打包方案：一键脚本、.deb/.rpm、Docker Compose、Helm v3 Chart、Kubernetes Operator（在线弹性扩缩容 + spec.agent）、多云无密 IAM、OIDC+RBAC 与热重载。
+description: Production deployment and packaging guide for ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 covering install script, .deb/.rpm, Docker Compose, Helm v3 Charts, Kubernetes Operator (auto-resharding + spec.agent), multi-cloud Ambient IAM, OIDC RBAC, and hot reload.
 ---
 
-# 部署、打包与 Kubernetes Operator
+# Deploy, Packaging & Kubernetes Operator
 
-**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1**（采用 [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE) 开源协议）提供覆盖裸机、Linux 软件包、容器编排与 Kubernetes 原生 Operator 的完整生产分发体系，所有发行产物附带 `SHA256SUMS` 校验。
+**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** (released under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE)) ship complete distribution artifacts for bare-metal hosts, Linux packages, containers, Helm v3 Charts, and a zero-dependency Kubernetes Operator—every release bundle verified with `SHA256SUMS`.
 
-| 方案 | 适用场景 | 产物 / 源码路径 | 自动托管 / 编排亮点 |
+| Distribution | Best For | Artifact / Source Path | Managed Ops & Orchestration |
 | --- | --- | --- | --- |
-| [一键脚本安装](#install-script) | 裸机、虚机、离线内网快速部署 | `scripts/install.sh` | 支持 `--systemd` 与 `--from-tar` 离线安装 |
-| [Debian / Ubuntu `.deb`](#deb) | Ubuntu / Debian 生产主机 | `zerometrics_0.8.1_{amd64,arm64}.deb`<br>`zeroagent_0.8.1_{amd64,arm64}.deb` | 内置加固 systemd + `conffiles` 升级保配置 |
-| [RHEL / Rocky / Fedora `.rpm`](#rpm) | RHEL 8/9、Rocky、Alma、Fedora | `zerometrics-0.8.1-1.{x86_64,aarch64}.rpm`<br>`zeroagent-0.8.1-1.{x86_64,aarch64}.rpm` | 内置加固 systemd + `config(noreplace)` |
-| [便携二进制包 `.tar.gz`](#tarball) | 任意 Linux 发行版、多版本并存 | `zerometrics-0.8.1-linux-{x86_64,aarch64}.tar.gz` | 含全部 7 组件 + 单元模板 + 示例配置 |
-| [Docker & Docker Compose](#docker) | 本地联动 Grafana / ZeroAgent / 3 节点 HA | `deploy/docker/` | 单机含 Grafana、ZeroAgent 全栈、3 节点集群 |
-| [Kubernetes Helm v3 Charts](#helm) | K8s 单机 / 集群 / 独立 ZeroAgent 采集层 | `deploy/helm/zerometrics`<br>`deploy/helm/zeroagent` | StatefulSet / DaemonSet / Deployment / RBAC / PDB / ServiceMonitor |
-| [**Kubernetes Operator (`zm-operator`)**](#operator) | K8s 自动化集群、安全在线弹性扩缩容、零重启热更新 | `deploy/operator/`（`ZeroMetricsCluster` CRD） | 纯 Go 零外部依赖；先疏散后缩容 RF3 重分片 + `spec.agent` |
-| [Homebrew & 本地多架构打包](#homebrew) | Linuxbrew 与离线自建发行包 | `packaging/homebrew/zerometrics.rb` / `Makefile` | `make pkg-all` / `make pkg-helm` / `nfpm-zeroagent.yaml` |
+| [One-Line Install Script](#install-script) | Bare-metal, VMs, air-gapped hosts | `scripts/install.sh` | Supports `--systemd` & offline `--from-tar` |
+| [Debian / Ubuntu `.deb`](#deb) | Ubuntu / Debian production servers | `zerometrics_0.8.1_{amd64,arm64}.deb`<br>`zeroagent_0.8.1_{amd64,arm64}.deb` | Hardened systemd + `conffiles` preservation |
+| [RHEL / Rocky / Fedora `.rpm`](#rpm) | RHEL 8/9, Rocky, Alma, Fedora | `zerometrics-0.8.1-1.{x86_64,aarch64}.rpm`<br>`zeroagent-0.8.1-1.{x86_64,aarch64}.rpm` | Hardened systemd + `config(noreplace)` |
+| [Portable Archive `.tar.gz`](#tarball) | Any Linux distro, side-by-side installs | `zerometrics-0.8.1-linux-{x86_64,aarch64}.tar.gz` | All 7 binaries + unit templates + examples |
+| [Docker & Docker Compose](#docker) | Grafana stack, ZeroAgent stack, 3-node HA | `deploy/docker/` | Standalone + Grafana, Agent stack, 3-node cluster |
+| [Kubernetes Helm v3 Charts](#helm) | K8s standalone, cluster & standalone ZeroAgent | `deploy/helm/zerometrics`<br>`deploy/helm/zeroagent` | StatefulSet / DaemonSet / Deployment / RBAC / PDB / ServiceMonitor |
+| [**Kubernetes Operator (`zm-operator`)**](#operator) | Automated K8s clusters, safe auto-resharding, zero-restart reload | `deploy/operator/` (`ZeroMetricsCluster` CRD) | Pure-Go zero external deps; drain-before-shrink RF3 + `spec.agent` |
+| [Homebrew & Local Multi-Arch Builds](#homebrew) | Linuxbrew & offline package pipelines | `packaging/homebrew/zerometrics.rb` / `Makefile` | `make pkg-all` / `make pkg-helm` / `nfpm-zeroagent.yaml` |
 
-标准发行包内置全部 **7 个组件**：`zerometrics`、`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`、`zmmigrate` 以及轻量独立采集代理 **`zeroagent`**（`11.52 MiB`，亦可单独安装独立 `zeroagent` `.deb`/`.rpm` 或容器镜像）。
+Standard release bundles include all **7 binaries**: `zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, `zm-ops`, `zmmigrate`, and the lightweight **`zeroagent`** edge collector (`11.52 MiB`, also shipped as dedicated standalone `zeroagent` `.deb`/`.rpm` packages and container image).
 
-## 1. 一键脚本安装 {#install-script}
+## 1. One-Line Install Script {#install-script}
 
-POSIX `sh` 脚本 `scripts/install.sh` 自动探测主机架构（`x86_64` / `aarch64`）、下载指定版本并强制校验 SHA-256 摘要后再安装：
+The POSIX `sh` installer `scripts/install.sh` auto-detects host architecture (`x86_64` / `aarch64`), downloads the target release, and verifies SHA-256 digests before installing:
 
 ```bash
-# 安装最新版本到 /usr/local/bin
+# Install the latest release into /usr/local/bin
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
 
-# 安装固定版本 v0.8.1 并自动配置 systemd 服务、默认配置与 zerometrics 系统用户
+# Pin v0.8.1 and provision systemd unit, default config, and zerometrics system user
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh \
   | sudo sh -s -- --version v0.8.1 --systemd
 ```
 
-常用参数：`--version <v0.8.1|latest>`、`--dir <install_dir>`、`--systemd`、`--role <standalone|storage|insert|select>`、`--from-tar <local.tar.gz>`（离线空气隔离安装）、`--dry-run`、`--uninstall`。
+Key flags: `--version <v0.8.1|latest>`, `--dir <install_dir>`, `--systemd`, `--role <standalone|storage|insert|select>`, `--from-tar <local.tar.gz>` (air-gapped offline install), `--dry-run`, and `--uninstall`.
 
 ```bash
-# 离线内网安装
+# Air-gapped offline install
 sudo sh scripts/install.sh --from-tar ./zerometrics-0.8.1-linux-$(uname -m).tar.gz --systemd
 
-# 仅安装集群存储角色
+# Install only the cluster storage role
 sudo sh scripts/install.sh --version v0.8.1 --systemd --role storage
 ```
 
-## 2. Debian / Ubuntu `.deb` 安装（TSDB 与独立 ZeroAgent） {#deb}
+## 2. Debian / Ubuntu `.deb` Packages (TSDB & Standalone ZeroAgent) {#deb}
 
-从 [GitHub Releases v0.8.1](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1) 下载对应架构的 `.deb` 包（`amd64` 或 `arm64`）：
+Download matching `.deb` packages (`amd64` or `arm64`) from [GitHub Releases v0.8.1](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1):
 
 ```bash
 ARCH=$(dpkg --print-architecture)
 URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
 
-# 1. ZeroMetrics 0.8.1 完整套包
+# 1. Full ZeroMetrics 0.8.1 package
 curl -fLsS -O "$URL/zerometrics_0.8.1_${ARCH}.deb"
 curl -fLsS -O "$URL/zerometrics_0.8.1_${ARCH}.deb.sha256"
 sha256sum --check "zerometrics_0.8.1_${ARCH}.deb.sha256"
 sudo dpkg -i "zerometrics_0.8.1_${ARCH}.deb"
 
-# 2. 轻量独立 ZeroAgent 0.8.1 采集代理包（边缘/业务主机按需单独安装）
+# 2. Standalone lightweight ZeroAgent 0.8.1 package (for edge / workload hosts)
 curl -fLsS -O "$URL/zeroagent_0.8.1_${ARCH}.deb"
 curl -fLsS -O "$URL/zeroagent_0.8.1_${ARCH}.deb.sha256"
 sha256sum --check "zeroagent_0.8.1_${ARCH}.deb.sha256"
 sudo dpkg -i "zeroagent_0.8.1_${ARCH}.deb"
 ```
 
-### 包内标准路径与 systemd 托管
+### Standard Package Paths & systemd Integration
 
-- **ZeroMetrics 路径**：`/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zmmigrate}`、`/etc/zerometrics/zerometrics.yaml`（`conffiles`）、`/etc/default/zerometrics`、`/lib/systemd/system/zerometrics{,-storage,-insert,-select}.service`、`/var/lib/zerometrics`。
-- **ZeroAgent 路径**：`/usr/bin/zeroagent`、`/etc/zeroagent/zeroagent.yaml`（`conffiles`）、`/etc/default/zeroagent`、`/lib/systemd/system/zeroagent.service`、`/var/lib/zeroagent/spool`。
-- 全部 systemd 单元默认以非 root `User=zerometrics` 运行，内置 `LimitNOFILE=1048576`、`LimitMEMLOCK=infinity`、`ProtectSystem=strict` 与 `ExecReload=/bin/kill -HUP $MAINPID`（支持零停机热重载）。
+- **ZeroMetrics layout**: `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zmmigrate}`, `/etc/zerometrics/zerometrics.yaml` (`conffiles`), `/etc/default/zerometrics`, `/lib/systemd/system/zerometrics{,-storage,-insert,-select}.service`, `/var/lib/zerometrics`.
+- **ZeroAgent layout**: `/usr/bin/zeroagent`, `/etc/zeroagent/zeroagent.yaml` (`conffiles`), `/etc/default/zeroagent`, `/lib/systemd/system/zeroagent.service`, `/var/lib/zeroagent/spool`.
+- All systemd units run as non-root `User=zerometrics` with `LimitNOFILE=1048576`, `LimitMEMLOCK=infinity`, `ProtectSystem=strict`, and `ExecReload=/bin/kill -HUP $MAINPID` for zero-downtime hot reload.
 
 ```bash
 sudo -u zerometrics /usr/bin/zerometrics --config /etc/zerometrics/zerometrics.yaml --check-config
 sudo systemctl enable --now zerometrics
-sudo systemctl reload zerometrics        # 触发 SIGHUP 原子配置热重载
+sudo systemctl reload zerometrics        # Atomic SIGHUP live config reload
 
-# 管理 ZeroAgent
+# Manage ZeroAgent
 sudo -u zerometrics /usr/bin/zeroagent --config /etc/zeroagent/zeroagent.yaml --check-config
 sudo systemctl enable --now zeroagent
 sudo systemctl reload zeroagent
 ```
 
-## 3. RHEL / Rocky / Alma / Fedora `.rpm` 安装 {#rpm}
+## 3. RHEL / Rocky / Alma / Fedora `.rpm` Packages {#rpm}
 
-提供标准 RPM v4 包（`x86_64` 与 `aarch64`），同时维护 `packaging/rpm/zerometrics.spec`、`packaging/nfpm.yaml` 与 `packaging/nfpm-zeroagent.yaml`：
+Standard RPM v4 packages are published for `x86_64` and `aarch64` alongside `packaging/rpm/zerometrics.spec`, `packaging/nfpm.yaml`, and `packaging/nfpm-zeroagent.yaml`:
 
 ```bash
 ARCH=$(uname -m)
@@ -93,12 +93,12 @@ curl -fLsS -O "$URL/zerometrics-0.8.1-1.${ARCH}.rpm.sha256"
 sha256sum --check "zerometrics-0.8.1-1.${ARCH}.rpm.sha256"
 sudo dnf install -y "./zerometrics-0.8.1-1.${ARCH}.rpm"
 
-# 独立 ZeroAgent RPM 包
+# Standalone ZeroAgent RPM package
 curl -fLsS -O "$URL/zeroagent-0.8.1-1.${ARCH}.rpm"
 sudo dnf install -y "./zeroagent-0.8.1-1.${ARCH}.rpm"
 ```
 
-## 4. 通用便携二进制包 `.tar.gz` + `SHA256SUMS` {#tarball}
+## 4. Portable Binary Archive `.tar.gz` + `SHA256SUMS` {#tarball}
 
 ```bash
 PKG="zerometrics-0.8.1-linux-$(uname -m)"
@@ -111,46 +111,46 @@ cd "$PKG"
 sha256sum --check --quiet SHA256SUMS
 ```
 
-解压目录包含全部 7 个可执行文件（`zerometrics`、`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`、`zeroagent`、`zmmigrate`）、`packaging/systemd/` 模板、`examples/`、`scripts/` 与 `docs/`。
+Contains all 7 binaries (`zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, `zm-ops`, `zeroagent`, `zmmigrate`), `packaging/systemd/` templates, `examples/`, `scripts/`, and `docs/`.
 
-## 5. Docker 与 Docker Compose {#docker}
+## 5. Docker & Docker Compose {#docker}
 
-仓库 `deploy/docker/` 提供覆盖单机、采集全栈与 3 节点高可用集群的容器文件（全部声明 `Apache-2.0` OCI License Label，非 root 用户运行）：
+`deploy/docker/` ships production Dockerfiles (all labeled `org.opencontainers.image.licenses="Apache-2.0"`, non-root runtime) and Compose stacks:
 
-- **`deploy/docker/Dockerfile` & `Dockerfile.release`**：ZeroMetrics 生产镜像（`EXPOSE 8428 4317`，`HEALTHCHECK /-/healthy`）。
-- **`deploy/docker/Dockerfile.zeroagent`**：精简独立 ZeroAgent 镜像（仅编译 `--bin zeroagent`，非 root UID `10001`）。
-- **`deploy/docker/docker-compose.yml`**：单机 ZeroMetrics + 预置数据源的 Grafana。
-- **`deploy/docker/docker-compose.agent.yml`**：ZeroMetrics 0.8.1 + ZeroAgent 0.8.1（RW v2 Zstd + 持久化 `ZMSPOOL1` 卷）端到端验证栈。
-- **`deploy/docker/docker-compose.cluster.yml`**：3 存储节点 + `zm-insert` + `zm-select` 的 Shared Nothing 高可用本地集群。
+- **`deploy/docker/Dockerfile` & `Dockerfile.release`**: Production ZeroMetrics image (`EXPOSE 8428 4317`, `HEALTHCHECK /-/healthy`).
+- **`deploy/docker/Dockerfile.zeroagent`**: Minimal standalone ZeroAgent image (compiles only `--bin zeroagent`, non-root UID `10001`).
+- **`deploy/docker/docker-compose.yml`**: Standalone ZeroMetrics + pre-provisioned Grafana.
+- **`deploy/docker/docker-compose.agent.yml`**: End-to-end ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 stack (RW v2 Zstd + persistent `ZMSPOOL1` volume).
+- **`deploy/docker/docker-compose.cluster.yml`**: 3-storage + `zm-insert` + `zm-select` Shared Nothing high-availability cluster.
 
 ```bash
-# 单机 ZeroMetrics + Grafana
+# Standalone ZeroMetrics + Grafana
 docker compose -f deploy/docker/docker-compose.yml up -d
 
-# ZeroMetrics + ZeroAgent 采集栈（Web UI :8428，ZeroAgent :8429）
+# ZeroMetrics + ZeroAgent stack (TSDB Web UI :8428, ZeroAgent UI :8429)
 docker compose -f deploy/docker/docker-compose.agent.yml up -d
 
-# 3 节点 HA 集群
+# 3-node HA cluster
 docker compose -f deploy/docker/docker-compose.cluster.yml up -d
 ```
 
-::: tip 容器中启用原生 Linux `io_uring`
-Compose 模板已配置 `ulimits.memlock: -1` 与 `nofile: 1048576`。若宿主机默认 Docker seccomp 策略屏蔽 `io_uring_*` 系统调用，可通过自定义 seccomp profile 放行；未放行时，默认 `io_engine: auto` 会自动无损回退至 POSIX I/O 路径。
+::: tip Enabling Native Linux `io_uring` in Containers
+The Compose templates pre-configure `ulimits.memlock: -1` and `nofile: 1048576`. If your host Docker seccomp profile blocks `io_uring_*` syscalls, supply a custom seccomp profile allowing them; otherwise `io_engine: auto` detects the restriction cleanly and falls back to POSIX I/O with zero data loss.
 :::
 
-## 6. Kubernetes Helm v3 Charts（`zerometrics` 与 `zeroagent`） {#helm}
+## 6. Kubernetes Helm v3 Charts (`zerometrics` & `zeroagent`) {#helm}
 
-### A. ZeroMetrics TSDB Chart（`deploy/helm/zerometrics`）
+### A. ZeroMetrics TSDB Chart (`deploy/helm/zerometrics`)
 
 ```bash
-# 单机模式（持久化 PVC + io_engine=auto + 内置 Web UI）
+# Standalone install (persistent PVC + io_engine=auto + built-in Web UI)
 helm upgrade --install zm deploy/helm/zerometrics \
   --namespace monitoring --create-namespace \
   --set mode=standalone \
   --set persistence.size=100Gi \
   --set serviceMonitor.enabled=true
 
-# 3 节点 Shared Nothing 集群 + PDB + NetworkPolicy
+# 3-node Shared Nothing cluster + PDB + NetworkPolicy
 helm upgrade --install zm-cluster deploy/helm/zerometrics \
   --namespace monitoring --create-namespace \
   --set mode=cluster \
@@ -159,12 +159,12 @@ helm upgrade --install zm-cluster deploy/helm/zerometrics \
   --set networkPolicy.enabled=true
 ```
 
-### B. ZeroAgent 0.8.1 Chart（`deploy/helm/zeroagent`）
+### B. ZeroAgent 0.8.1 Chart (`deploy/helm/zeroagent`)
 
-原生支持 **3 种部署模式**（`statefulset` / `daemonset` / `deployment`）、最小权限只读 Kubernetes SD `ClusterRole`、自动注入 `POD_NAME` 实现零配置一致性哈希分片，以及可选 OTLP/gRPC `:4317`：
+Supports **3 workload modes** (`statefulset`, `daemonset`, `deployment`), least-privilege read-only Kubernetes SD `ClusterRole`, automatic `POD_NAME` injection for zero-config consistent-hash sharding, and optional OTLP/gRPC `:4317`:
 
 ```bash
-# 模式 1：StatefulSet 一致性哈希抓取分片 + PVC 持久化 ZMSPOOL1（推荐大规模抓取）
+# Mode 1: StatefulSet consistent-hash scrape sharding + PVC disk spool (recommended for large clusters)
 helm upgrade --install zeroagent deploy/helm/zeroagent \
   --namespace observability --create-namespace \
   --set mode=statefulset \
@@ -172,71 +172,71 @@ helm upgrade --install zeroagent deploy/helm/zeroagent \
   --set otlpGrpc.enabled=true \
   --set persistence.size=20Gi
 
-# 模式 2：DaemonSet 每节点本地采集（自动注入 NODE_NAME）
+# Mode 2: DaemonSet node-local scraper (auto-injects NODE_NAME)
 helm upgrade --install zeroagent-node deploy/helm/zeroagent \
   --namespace observability --set mode=daemonset
 
-# 模式 3：Deployment 无状态多协议 Push 汇聚网关
+# Mode 3: Deployment stateless multi-protocol push gateway
 helm upgrade --install zeroagent-push deploy/helm/zeroagent \
   --namespace observability --set mode=deployment --set replicas=2 --set otlpGrpc.enabled=true
 ```
 
-## 7. Kubernetes Operator（`zm-operator`）与在线自动重分片 {#operator}
+## 7. Kubernetes Operator (`zm-operator`) & Online Auto-Resharding {#operator}
 
-`deploy/operator/` 提供零第三方 Go 依赖的生产级 Kubernetes Operator（CRD `ZeroMetricsCluster`，`zerometrics.io/v1alpha1`，简称 `zmc`），统一编排 TSDB 集群与 `spec.agent` 采集层：
+`deploy/operator/` provides a pure-Go Kubernetes Operator with zero third-party module dependencies managing `ZeroMetricsCluster` (`zerometrics.io/v1alpha1`, short name `zmc`) along with integrated `spec.agent` collectors:
 
 ```bash
-# 1. 安装 CRD、最小权限 RBAC 与 Operator 控制器
+# 1. Install CRD, least-privilege RBAC, and the operator controller
 kubectl apply -f deploy/operator/config/crd/zerometrics.io_zerometricsclusters.yaml
 kubectl apply -f deploy/operator/config/rbac/rbac.yaml
 kubectl apply -f deploy/operator/config/manager/deployment.yaml
 
-# 2. 部署一体化 ZeroMetricsCluster（含 3 节点存储 + insert/select + spec.agent）
+# 2. Deploy a full ZeroMetricsCluster (3 storage nodes + insert/select + spec.agent)
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f deploy/operator/config/samples/zerometrics_v1alpha1_cluster.yaml
 kubectl -n observability get zmc
 ```
 
-### Operator 核心自动化保障
+### Operator Automation Guarantees
 
-- **安全在线扩缩容门控（RF3 最小迁移重分片）**：
-  - **扩容（Scale-Out）**：先扩展 `<name>-storage` StatefulSet 并等待新 Pod `Ready`，随后调用 `POST /api/v1/admin/cluster/scale`（`{"action":"add","nodes":[...]}`）执行加权 Rendezvous 哈希最小迁移重平衡（`N → N+1` 仅迁移约 `1/(N+1)` 副本），轮询 `GET /api/v1/status/cluster` 直到 `reshard.phase == "completed"`。
-  - **缩容（Scale-In，默认 `drainBeforeShrink: true`）**：绝不在数据疏散前缩减 StatefulSet——先调用 `POST /api/v1/admin/cluster/scale`（`{"action":"remove","nodes":[...]}`）并全程轮询迁移阶段（`planning → staging_overlap → migrating → verifying → cutting_over → cleaning_up → completed`），确认完成无损疏散后才安全缩容 Pod，失败时自动保持副本数并标记 `Degraded`。
-- **原生托管 `spec.agent`**：声明 `spec.agent.enabled: true` 即可自动创建 `<cluster>-agent` StatefulSet、PVC 磁盘缓冲与 ConfigMap，自动绑定 `http://<cluster>-insert:8428/api/v1/write`（RW v2 + Zstd）并注入 `POD_NAME` 自动分片。
-- **零重启配置热更新**：默认开启 `spec.hotReload.enabled: true` 时，修改基数限流、Exemplars、OIDC/RBAC、对象存储或 `spec.agent` 规则不会触发 Pod 滚动重启，而是由 Operator 直接向就绪 Pod 发送 `POST /-/reload`。
+- **Safe Online Scale-Out & Drain-Before-Shrink Scale-In (RF3 Minimal-Movement Resharding)**:
+  - **Scale-Out**: Expands `<name>-storage` StatefulSet, waits until new pods report `Ready`, then invokes `POST /api/v1/admin/cluster/scale` (`{"action":"add","nodes":[...]}`) using weighted Rendezvous hashing (`N → N+1` moves only `~1/(N+1)` replicas), polling `GET /api/v1/status/cluster` until `reshard.phase == "completed"`.
+  - **Scale-In (`drainBeforeShrink: true` by default)**: Never shrinks the StatefulSet before evacuating data—invokes `POST /api/v1/admin/cluster/scale` (`{"action":"remove","nodes":[...]}`), polls every reshard phase (`planning → staging_overlap → migrating → verifying → cutting_over → cleaning_up → completed`), and only scales down pods after lossless evacuation succeeds (marking `Degraded` without shrinking on failure).
+- **Native `spec.agent` Provisioning**: Enabling `spec.agent.enabled: true` automatically provisions `<cluster>-agent` StatefulSet, PVC-backed `ZMSPOOL1` volumes, and ConfigMaps auto-wired to `http://<cluster>-insert:8428/api/v1/write` (RW v2 + Zstd) with automatic `POD_NAME` sharding.
+- **Zero-Restart Live Hot Reload**: With `spec.hotReload.enabled: true` (default), runtime changes to cardinality limits, exemplars, OIDC/RBAC, object stores, or `spec.agent` update ConfigMaps and trigger `POST /-/reload` across ready pods instead of rolling restarts.
 
-## 8. v0.8.1 企业级生产运维特性 {#enterprise-ops}
+## 8. v0.8.1 Enterprise Operational Capabilities {#enterprise-ops}
 
-### 内置零 CDN Web UI 与零停机热重载（`SIGHUP` / `/-/reload`）
-- 单机（`:8428`）与 `zm-select`（`:8429`）原生嵌入零外部依赖 Web UI（`/`、`/ui/`），覆盖 PromQL 探索、Exemplars 检索、TSDB/基数排行与配置脱敏检查。
-- 向进程发送 `SIGHUP` 或调用 `POST /-/reload`（空请求体从磁盘重载，或携带局部 JSON/YAML 补丁）严格执行**先全量校验、后原子切换**，可无中断热更新 `log_level`、`cardinality`、`exemplars`、OIDC/JWKS/RBAC 与慢查询阈值。
+### Embedded Zero-CDN Web UI & Atomic Hot Reload (`SIGHUP` / `/-/reload`)
+- Standalone (`:8428`) and `zm-select` (`:8429`) embed a single-binary zero-CDN Web UI (`/`, `/ui/`) for PromQL exploration, Exemplars, TSDB/cardinality diagnostics, and redacted configuration inspection.
+- Both Unix `SIGHUP` and authenticated `POST /-/reload` (full disk reload or inline JSON/YAML patch) enforce **validate-before-swap**, live-updating `log_level`, `cardinality`, `exemplars`, OIDC/JWKS/RBAC validators, and slow-query thresholds without dropping connections.
 
-### Exemplars 与细粒度基数限流器
-- 支持在 RW v1/v2 与 OTLP 中持久化 Exemplars（`exemplars.bin`，`ZMEX0001`），受 `exemplars.mode: store|drop|reject` 控制。
-- `cardinality` 支持 `max_series_per_metric`、`max_values_per_label`、`max_label_names_per_series`、`max_label_value_len` 及按指标/标签精细覆写，超限序列独立拒绝绝不波及健康指标。
+### Native Exemplars & Per-Metric Cardinality Limiter
+- Persists RW v1/v2 and OTLP exemplars atomically in `exemplars.bin` (`ZMEX0001`), controlled by `exemplars.mode: store|drop|reject`.
+- Enforces `max_series_per_metric`, `max_values_per_label`, `max_label_names_per_series`, `max_label_value_len`, and per-metric/per-label overrides—isolating runaway series without rejecting healthy metrics in the same batch.
 
-### 多云无密 Ambient IAM 与 OIDC/JWKS 标签级 RBAC
-- `object_stores.<name>.service` 统一支持 `fs`、`s3`（`minio`）、`gcs`、`azblob`（`azure`）、`oss`（阿里云）与 `cos`（腾讯云），配合 `credential_mode: ambient` 原生使用 AWS IRSA/IMDSv2、GCP Workload Identity、Azure Managed Identity、阿里云 RRSA 与腾讯云 CAM 角色，零静态密钥挂载。
-- `auth.mode: oidc` 支持企业 IdP 非对称 JWKS（`RS/ES/EdDSA`）与 AST 零绕过标签级 RBAC，详见[多云无密 IAM 与 OIDC RBAC](./docs/tenancy.md)。
+### Multi-Cloud Ambient IAM & OIDC/JWKS Label-Level RBAC
+- `object_stores.<name>.service` supports `fs`, `s3` (`minio`), `gcs`, `azblob` (`azure`), `oss` (Alibaba Cloud), and `cos` (Tencent Cloud) with `credential_mode: ambient` for zero-secret AWS IRSA/IMDSv2, GCP Workload Identity, Azure Managed Identity, Alibaba RRSA, and Tencent CAM authentication.
+- `auth.mode: oidc` validates asymmetric IdP JWKS (`RS/ES/EdDSA`) and enforces zero-bypass AST label-level RBAC. See [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
 
-### 永久存储向后兼容（v0.7.0+ 起）
-- ZeroMetrics 0.8.1 对所有 `>= v0.7.0` 持久化存储产物（`ZMSEG007` `MINI` & `MIN2`、`ZMPS0003`、`MANIFEST`、`wal-*.log`、`latest-*.idx`、`exemplars.bin`）提供 0-ULP 双读兼容与后台压实无感升级。详见[v0.7.0+ 存储兼容与滚动升级](./docs/upgrade.md)。
+### Permanent v0.7.0+ On-Disk Upgrade Compatibility
+- ZeroMetrics 0.8.1 preserves 0-ULP dual-read compatibility for all persisted storage written by `>= v0.7.0` (`ZMSEG007` `MINI` & `MIN2`, `ZMPS0003`, `MANIFEST`, `wal-*.log`, `latest-*.idx`, `exemplars.bin`) with transparent background compaction upgrades. See [v0.7.0+ Upgrade Compat & Rollback](./docs/upgrade.md).
 
-## 9. Homebrew、本地多架构打包与 Linux `io_uring` 调优 {#homebrew}
+## 9. Homebrew, Local Multi-Arch Builds & Linux `io_uring` Tuning {#homebrew}
 
 ```bash
-# Homebrew（Linux ARM64 / AMD64）
+# Homebrew (Linux ARM64 / AMD64)
 brew install --formula packaging/homebrew/zerometrics.rb
 
-# 从源码本地打包（需在 Linux / OrbStack Linux 内执行）
+# Build all release artifacts from source (inside Linux / OrbStack Linux)
 make tools
 make build-all
-make pkg-all          # 生成 .tar.gz / .deb / .rpm + .sha256
-make pkg-helm         # 打包 zerometrics-0.8.1.tgz
+make pkg-all          # Build .tar.gz / .deb / .rpm + .sha256
+make pkg-helm         # Package zerometrics-0.8.1.tgz
 ```
 
-### Linux `io_uring` 引擎优先级与监控
+### Linux `io_uring` Precedence & Monitoring
 
-ZeroMetrics 与 ZeroAgent 均按 CLI（`--io-engine auto|uring|posix`）> 环境变量（`ZM_IO_ENGINE`）> 配置文件（`io_engine: auto`）的优先级探测原生 Linux `io_uring`。生产环境建议保持 systemd 的 `LimitMEMLOCK=infinity`、`LimitNOFILE=1048576`、`--verify-segments footer_and_index` 与 `--segment-compression auto`，并重点告警 `zerometrics_io_uring_fallbacks_total`（健康环境应恒为 `0`）。
+Both ZeroMetrics and ZeroAgent resolve their I/O engine in order: CLI (`--io-engine auto|uring|posix`) > environment variable (`ZM_IO_ENGINE`) > config file (`io_engine: auto`). In production, keep systemd `LimitMEMLOCK=infinity`, `LimitNOFILE=1048576`, `--verify-segments footer_and_index`, and `--segment-compression auto`, and alert on any non-zero `zerometrics_io_uring_fallbacks_total`.
 
-更多细节见[单机配置与运维](./docs/operations.md)、[集群部署与恢复](./docs/cluster.md)与 [ZeroAgent 运维手册](./docs/zeroagent.md)。
+See [Standalone Ops, Web UI & Reload](./docs/operations.md), [Cluster Ops, Resharding & Recovery](./docs/cluster.md), and the [ZeroAgent Operations Guide](./docs/zeroagent.md) for deep configuration references.

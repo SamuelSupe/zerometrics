@@ -19,15 +19,15 @@
   --vp-code-color: var(--vp-c-brand-1);
   --vp-code-bg: var(--vp-c-bg-soft);
   --vp-code-block-bg: var(--vp-c-bg-alt);
-  --vp-code-copy-copied-text-content: '已复制';
+  --vp-code-copy-copied-text-content: 'Copied';
   --vp-sidebar-bg-color: var(--vp-c-bg);
   --zm-tint: #f5f8ff;
   --zm-grid: #bdcef2;
   --zm-bar: #a8b6cd;
   --zm-content: 1220px;
 }
-:root:lang(en) {
-  --vp-code-copy-copied-text-content: 'Copied';
+:root:lang(zh) {
+  --vp-code-copy-copied-text-content: '已复制';
 }
 .dark {
   --vp-c-bg: #0b1220;
