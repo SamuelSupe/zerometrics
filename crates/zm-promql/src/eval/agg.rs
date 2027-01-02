@@ -2,8 +2,8 @@
 use super::{
     EvalError, Evaluator,
     batch::{
-        EvalBatchOut, KeyInterner, RowAcc, SeriesBatch, group_storage_ids, hist_map_of,
-        sorted_by_cols, warn_quantile_source,
+        EvalBatchOut, KeyInterner, RowAcc, SeriesBatch, check_sample_limit, group_storage_ids,
+        hist_overlay_samples, sorted_by_cols, warn_quantile_source,
     },
     map_select_error,
     scan::{
@@ -18,26 +18,56 @@ use crate::{
     histogram::{FloatHistogram, HistAccumulator},
     matcher::CompiledSelector,
     value::{
-        Annotations, BatchValues, HPoint, KeyArena, MorselEval, MorselSource, NORMAL_NAN_BITS,
-        ScalarSource, SeriesKey, StepGrid, canonical_label, canonical_set_label, cmp_prom_float,
-        go_quote_bytes,
+        Annotations, BatchValues, HPoint, HistOverlay, KeyArena, MorselEval, MorselSource,
+        NORMAL_NAN_BITS, ScalarSource, SeriesKey, StepGrid, canonical_label, canonical_set_label,
+        cmp_prom_float, go_quote_bytes,
     },
 };
 use hashbrown::HashMap;
 use rayon::prelude::*;
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::cmp::Ordering;
 use zm_core::kernel::steps::Slot;
 
 const WAVE_MEM_CAP_BYTES: usize = 64 << 20;
 const WAVE_BYTES_PER_POINT: usize = 12;
 const WAVE_MIN_PARALLEL_CHUNK: usize = 512;
-const WAVE_MAX_PER_SUPER: usize = 256;
+
+struct ScopedMorsel<'a> {
+    source: &'a dyn MorselSource,
+    eval: Option<MorselEval>,
+}
+impl<'a> ScopedMorsel<'a> {
+    fn new(source: &'a dyn MorselSource, eval: MorselEval) -> Self {
+        Self {
+            source,
+            eval: Some(eval),
+        }
+    }
+    #[inline]
+    fn get(&self) -> &MorselEval {
+        self.eval.as_ref().unwrap()
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut MorselEval {
+        self.eval.as_mut().unwrap()
+    }
+}
+impl Drop for ScopedMorsel<'_> {
+    fn drop(&mut self) {
+        if let Some(eval) = self.eval.take() {
+            let bytes = eval.charged_bytes;
+            drop(eval);
+            self.source.release_morsel_bytes(bytes);
+        }
+    }
+}
 
 /// Compute `(chunk_size, per_super)` for fused morsel aggregation:
 /// - Derives a safe wave point budget from `query_memory_bytes / 4` (capped at 64 MiB).
 /// - When `parallel`, ensures `per_super >= threads` by smoothly shrinking `chunk_size`
 ///   (down to `WAVE_MIN_PARALLEL_CHUNK = 512`) if `threads * base_chunk * steps` exceeds
-///   the wave point budget.
+///   the wave point budget, while capping each wave at `threads` morsels so wave working-set
+///   memory stays bounded and releases promptly between waves.
 /// - Under tight memory budgets where even `threads * 512 * steps` exceeds the wave budget,
 ///   strictly honors the wave memory budget so peak wave memory stays bounded.
 pub(super) fn fused_morsel_wave_plan(
@@ -75,11 +105,8 @@ pub(super) fn fused_morsel_wave_plan(
     let morsel_pts = chunk.saturating_mul(steps).max(1);
     let fit = (wave_pts / morsel_pts).max(1);
     let total_morsels = total.div_ceil(chunk);
-    let max_super = WAVE_MAX_PER_SUPER.max(t);
     let per_super = if fit >= t {
-        let capped = fit.min(max_super);
-        let mult = (capped / t).max(1) * t;
-        mult.min(total_morsels.max(t))
+        t.min(total_morsels.max(t))
     } else {
         fit.min(total_morsels).max(1)
     };
@@ -150,7 +177,7 @@ impl StepAcc {
         &mut self,
         op: AggOp,
         h: &FloatHistogram,
-        mname: &str,
+        mname: impl FnOnce() -> String,
         pos: usize,
         annos: &mut Annotations,
     ) {
@@ -177,7 +204,8 @@ impl StepAcc {
         if self.hist_schema_custom.is_some_and(|p| p != is_custom)
             || (!self.has_float && self.hist.as_mut().is_some_and(|acc| acc.add(h).is_err()))
         {
-            let qn = go_quote_bytes(mname.as_bytes());
+            let name = mname();
+            let qn = go_quote_bytes(name.as_bytes());
             let msg = format!(
                 "PromQL warning: vector contains a mix of histograms with exponential and custom buckets schemas for metric name {qn}"
             );
@@ -373,6 +401,31 @@ impl AggState {
             *self = Self::Gen(fg.drain(..).map(|g| g.into_step_accs(op)).collect());
         }
     }
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Fast(fg) => fg
+                .iter()
+                .map(|g| {
+                    size_of::<FastFloatGroup>()
+                        + g.slots.len() * size_of::<Slot>()
+                        + g.counts.len() * size_of::<u32>()
+                })
+                .sum(),
+            Self::Gen(gg) => gg
+                .iter()
+                .map(|gs| {
+                    size_of::<Vec<StepAcc>>()
+                        + gs.iter()
+                            .map(|a| {
+                                size_of::<StepAcc>()
+                                    + a.vals.len() * size_of::<f64>()
+                                    + a.hist.as_ref().map_or(0, HistAccumulator::retained_bytes)
+                            })
+                            .sum::<usize>()
+                })
+                .sum(),
+        }
+    }
     fn fold_pure_float(
         &mut self,
         op: AggOp,
@@ -411,6 +464,81 @@ impl AggState {
             }
             return;
         }
+        // Global ungrouped (`ng == 1`) multi-step range aggregations: parallelize across `steps`
+        // when all slices are dense (exact deterministic SeriesId order per step!).
+        if parallel && ng == 1 && steps >= 8 && total_rows.saturating_mul(steps) >= 8_192 {
+            let all_dense = slices
+                .iter()
+                .all(|&(v, _, _)| matches!(v, BatchValues::Dense { .. }));
+            if all_dense {
+                match self {
+                    Self::Gen(gg) => {
+                        let gs = &mut gg[0];
+                        gs.par_iter_mut().enumerate().for_each(|(s, acc)| {
+                            if op == AggOp::Quantile {
+                                acc.vals.reserve(total_rows);
+                            }
+                            for &(vals, gm, _) in slices {
+                                if let BatchValues::Dense {
+                                    vals: v,
+                                    present,
+                                    steps: st,
+                                } = vals
+                                {
+                                    if present.is_empty() {
+                                        for si in 0..gm.len() {
+                                            acc.push_float(op, v[si * st + s]);
+                                        }
+                                    } else {
+                                        for si in 0..gm.len() {
+                                            let idx = si * st + s;
+                                            if ((present[idx >> 6] >> (idx & 63)) & 1) != 0 {
+                                                acc.push_float(op, v[idx]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    Self::Fast(fg) => {
+                        let all_full = fg[0].counts.is_empty()
+                            && slices.iter().all(|&(v, _, _)| {
+                                matches!(v, BatchValues::Dense { present, .. } if present.is_empty())
+                            });
+                        if all_full && total_rows.saturating_mul(steps) >= 16_384 {
+                            let prev = fg[0].uniform;
+                            fg[0].uniform += total_rows as u32;
+                            if !matches!(op, AggOp::Count | AggOp::Group) {
+                                fg[0].slots.par_chunks_mut(8).enumerate().for_each(
+                                    |(ci, chunk)| {
+                                        let s0 = ci * 8;
+                                        for (off, sl) in chunk.iter_mut().enumerate() {
+                                            let s = s0 + off;
+                                            let mut c = prev;
+                                            for &(vals, gm, _) in slices {
+                                                if let BatchValues::Dense {
+                                                    vals: v,
+                                                    steps: st,
+                                                    ..
+                                                } = vals
+                                                {
+                                                    for si in 0..gm.len() {
+                                                        fold_slot(op, sl, &mut c, v[si * st + s]);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         for &(vals, gm, _) in slices {
             for (si, &gi) in gm.iter().enumerate() {
                 match self {
@@ -423,27 +551,119 @@ impl AggState {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn fold_mixed(
+    fn fold_mixed_slices(
         &mut self,
         op: AggOp,
-        values: &BatchValues,
-        hists: &Option<crate::value::HistOverlay>,
-        sg: &[usize],
+        steps: usize,
+        parallel: bool,
+        slices: &[(&BatchValues, Option<&HistOverlay>, &[usize])],
         pos: usize,
         annos: &mut Annotations,
-        mut name_of: impl FnMut(usize) -> String,
+        name_of: impl Fn(usize, usize) -> String + Sync,
     ) {
         let Self::Gen(gg) = self else { return };
-        let hm = hist_map_of(hists);
-        for (si, &gi) in sg.iter().enumerate() {
-            values.for_each_present(si, |s, v| gg[gi][s as usize].push_float(op, v));
-            if let Some(&hi) = hm.get(&si)
-                && let Some(ov) = hists
-            {
-                let mname = name_of(si);
-                ov[hi].1.iter().for_each(|&(s, ref hp)| {
-                    gg[gi][s as usize].push_hist(op, &hp.hist, &mname, pos, annos)
-                });
+        let ng = gg.len();
+        // Flat O(1) lookup from local `si` to `HistOverlay` entry index (`u32::MAX` if none).
+        let mut h_idx: Vec<Vec<u32>> = Vec::with_capacity(slices.len());
+        let mut total_hists = 0usize;
+        let mut total_rows = 0usize;
+        for &(_, hists, gm) in slices {
+            total_rows += gm.len();
+            let mut map = vec![u32::MAX; gm.len()];
+            if let Some(ov) = hists {
+                for (hi, &(si, ref pts)) in ov.iter().enumerate() {
+                    if si < map.len() {
+                        map[si] = hi as u32;
+                    }
+                    total_hists += pts.len();
+                }
+            }
+            h_idx.push(map);
+        }
+        if parallel && ng >= 2 && (total_hists >= 32 || total_rows.saturating_mul(steps) >= 2_048) {
+            let mut by_g: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ng];
+            for (mi, &(_, _, gm)) in slices.iter().enumerate() {
+                gm.iter()
+                    .enumerate()
+                    .for_each(|(si, &gi)| by_g[gi].push((mi as u32, si as u32)));
+            }
+            let local_annos: Vec<Annotations> = gg
+                .par_iter_mut()
+                .zip(&by_g)
+                .map(|(gs, es)| {
+                    let mut a = Annotations::default();
+                    for &(mi_u, si_u) in es {
+                        let (mi, si) = (mi_u as usize, si_u as usize);
+                        let (values, hists, _) = slices[mi];
+                        values.for_each_present(si, |s, v| gs[s as usize].push_float(op, v));
+                        let hi = h_idx[mi][si];
+                        if hi != u32::MAX
+                            && let Some(ov) = hists
+                        {
+                            for &(s, ref hp) in &ov[hi as usize].1 {
+                                gs[s as usize].push_hist(
+                                    op,
+                                    &hp.hist,
+                                    || name_of(mi, si),
+                                    pos,
+                                    &mut a,
+                                );
+                            }
+                        }
+                    }
+                    a
+                })
+                .collect();
+            for a in local_annos {
+                annos.merge(a);
+            }
+            return;
+        }
+        if parallel && ng == 1 && steps >= 4 && total_hists >= 64 {
+            let mut floats_by_s: Vec<Vec<f64>> = vec![Vec::new(); steps];
+            let mut hists_by_s: Vec<Vec<(usize, usize, &FloatHistogram)>> = vec![Vec::new(); steps];
+            for (mi, &(values, hists, gm)) in slices.iter().enumerate() {
+                for (si, &hi) in h_idx[mi].iter().enumerate().take(gm.len()) {
+                    values.for_each_present(si, |s, v| floats_by_s[s as usize].push(v));
+                    if hi != u32::MAX
+                        && let Some(ov) = hists
+                    {
+                        for &(s, ref hp) in &ov[hi as usize].1 {
+                            hists_by_s[s as usize].push((mi, si, &hp.hist));
+                        }
+                    }
+                }
+            }
+            let local_annos: Vec<Annotations> = gg[0]
+                .par_iter_mut()
+                .enumerate()
+                .map(|(s, acc)| {
+                    let mut a = Annotations::default();
+                    for &v in &floats_by_s[s] {
+                        acc.push_float(op, v);
+                    }
+                    for &(mi, si, h) in &hists_by_s[s] {
+                        acc.push_hist(op, h, || name_of(mi, si), pos, &mut a);
+                    }
+                    a
+                })
+                .collect();
+            for a in local_annos {
+                annos.merge(a);
+            }
+            return;
+        }
+        for (mi, &(values, hists, gm)) in slices.iter().enumerate() {
+            for (si, &gi) in gm.iter().enumerate() {
+                values.for_each_present(si, |s, v| gg[gi][s as usize].push_float(op, v));
+                let hi = h_idx[mi][si];
+                if hi != u32::MAX
+                    && let Some(ov) = hists
+                {
+                    for &(s, ref hp) in &ov[hi as usize].1 {
+                        gg[gi][s as usize].push_hist(op, &hp.hist, || name_of(mi, si), pos, annos);
+                    }
+                }
             }
         }
     }
@@ -465,23 +685,73 @@ impl AggState {
             }
             Self::Gen(mut gg) => {
                 let ng = gg.len();
-                let fin = |(gi, gs): (usize, &mut Vec<StepAcc>)| {
-                    let mut a = Annotations::default();
+                if ng == 1 && steps >= 8 {
+                    let step_done: Vec<(Option<FinishedVal>, Annotations)> = gg[0]
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(s, acc)| {
+                            let mut a = Annotations::default();
+                            let v = acc.finish(op, agg.q.at(s), agg.pos, &mut a);
+                            (v, a)
+                        })
+                        .collect();
                     let mut fr = Vec::new();
                     let mut hr = Vec::new();
-                    for (s, acc) in gs.iter_mut().enumerate() {
-                        match acc.finish(op, agg.q.at(s), agg.pos, &mut a) {
-                            Some(FinishedVal::Float(v)) => fr.push((s as u32, v)),
+                    for (s, (v, a)) in step_done.into_iter().enumerate() {
+                        out_annos.merge(a);
+                        match v {
+                            Some(FinishedVal::Float(fv)) => fr.push((s as u32, fv)),
                             Some(FinishedVal::Hist(hist)) => {
                                 hr.push((s as u32, HPoint::at(grid.ts(s), hist)))
                             }
                             None => {}
                         }
                     }
+                    let mut acc = RowAcc::with_cap(1);
+                    acc.push(SeriesKey::Derived(0), fr, hr);
+                    return acc.finish(grid, arena, true);
+                }
+                let par_steps_inside = ng < 8 && steps >= 8 && op == AggOp::Quantile;
+                let fin = |(gi, gs): (usize, &mut Vec<StepAcc>)| {
+                    let mut a = Annotations::default();
+                    let mut fr = Vec::new();
+                    let mut hr = Vec::new();
+                    if par_steps_inside {
+                        let step_done: Vec<(Option<FinishedVal>, Annotations)> = gs
+                            .par_iter_mut()
+                            .enumerate()
+                            .map(|(s, acc)| {
+                                let mut la = Annotations::default();
+                                let v = acc.finish(op, agg.q.at(s), agg.pos, &mut la);
+                                (v, la)
+                            })
+                            .collect();
+                        for (s, (v, la)) in step_done.into_iter().enumerate() {
+                            a.merge(la);
+                            match v {
+                                Some(FinishedVal::Float(fv)) => fr.push((s as u32, fv)),
+                                Some(FinishedVal::Hist(hist)) => {
+                                    hr.push((s as u32, HPoint::at(grid.ts(s), hist)))
+                                }
+                                None => {}
+                            }
+                        }
+                    } else {
+                        for (s, acc) in gs.iter_mut().enumerate() {
+                            match acc.finish(op, agg.q.at(s), agg.pos, &mut a) {
+                                Some(FinishedVal::Float(v)) => fr.push((s as u32, v)),
+                                Some(FinishedVal::Hist(hist)) => {
+                                    hr.push((s as u32, HPoint::at(grid.ts(s), hist)))
+                                }
+                                None => {}
+                            }
+                        }
+                    }
                     (gi, fr, hr, a)
                 };
                 let par = (op == AggOp::Quantile && ng >= 2 && ng * steps >= 256)
-                    || (ng >= 4 && ng * steps >= 1_024);
+                    || (ng >= 4 && ng * steps >= 1_024)
+                    || (ng >= 2 && gg[0].first().is_some_and(|a| a.has_hist));
                 let done: Vec<_> = if par {
                     gg.par_iter_mut().enumerate().map(fin).collect()
                 } else {
@@ -498,35 +768,103 @@ impl AggState {
     }
 }
 
+#[inline]
+fn topk_cmp(
+    a: (f64, u32),
+    b: (f64, u32),
+    desc: bool,
+    key_of: &mut impl FnMut(u32, &mut Vec<u8>),
+    ka: &mut Vec<u8>,
+    kb: &mut Vec<u8>,
+) -> Ordering {
+    cmp_prom_float(a.0, b.0, desc).then_with(|| {
+        if a.1 == b.1 {
+            return Ordering::Equal;
+        }
+        ka.clear();
+        kb.clear();
+        key_of(a.1, ka);
+        key_of(b.1, kb);
+        compare_canonical_keys(ka, kb)
+    })
+}
+
+/// Push `(val, id)` into a bounded binary max-heap where `heap[0]` is the worst retained element.
+/// Canonical keys are resolved ONLY on exact float value ties.
+#[inline]
+fn topk_heap_push(
+    heap: &mut Vec<(f64, u32)>,
+    k: usize,
+    cand: (f64, u32),
+    desc: bool,
+    key_of: &mut impl FnMut(u32, &mut Vec<u8>),
+    ka: &mut Vec<u8>,
+    kb: &mut Vec<u8>,
+) {
+    if k == 0 {
+        return;
+    }
+    if heap.len() < k {
+        let mut i = heap.len();
+        heap.push(cand);
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if topk_cmp(heap[i], heap[p], desc, key_of, ka, kb) == Ordering::Greater {
+                heap.swap(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+    let worst = heap[0];
+    let better = match cmp_prom_float(cand.0, worst.0, desc) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => {
+            if cand.1 == worst.1 {
+                false
+            } else {
+                ka.clear();
+                kb.clear();
+                key_of(cand.1, ka);
+                key_of(worst.1, kb);
+                compare_canonical_keys(ka, kb) == Ordering::Less
+            }
+        }
+    };
+    if !better {
+        return;
+    }
+    heap[0] = cand;
+    let mut i = 0;
+    let n = heap.len();
+    loop {
+        let l = (i << 1) + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut worse = l;
+        if r < n && topk_cmp(heap[r], heap[l], desc, key_of, ka, kb) == Ordering::Greater {
+            worse = r;
+        }
+        if topk_cmp(heap[worse], heap[i], desc, key_of, ka, kb) == Ordering::Greater {
+            heap.swap(i, worse);
+            i = worse;
+        } else {
+            break;
+        }
+    }
+}
+
 struct AggSpec<'a> {
     op: AggOp,
     q: ScalarSource<'a>,
     grouping: &'a [String],
     without: bool,
     pos: usize,
-}
-
-struct HeapCand {
-    val: f64,
-    key: Vec<u8>,
-    desc: bool,
-}
-impl PartialEq for HeapCand {
-    fn eq(&self, o: &Self) -> bool {
-        self.val.to_bits() == o.val.to_bits() && self.key == o.key
-    }
-}
-impl Eq for HeapCand {}
-impl PartialOrd for HeapCand {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for HeapCand {
-    fn cmp(&self, o: &Self) -> Ordering {
-        cmp_prom_float(self.val, o.val, self.desc)
-            .then_with(|| compare_canonical_keys(&self.key, &o.key))
-    }
 }
 
 impl<'a> Evaluator<'a> {
@@ -570,7 +908,20 @@ impl<'a> Evaluator<'a> {
             pos: inner.pos(),
         };
 
-        if !matches!(op, AggOp::CountValues | AggOp::Topk | AggOp::Bottomk)
+        // B6: Only fuse `topk`/`bottomk` when `ks` are valid and at least one step has `k > 0`;
+        // `topk(0, <err>)`, `bottomk(-1, <err>)`, and `topk(NaN, <err>)` fall through to evaluate `inner` first.
+        let topk_ks: Option<Vec<usize>> = if matches!(op, AggOp::Topk | AggOp::Bottomk) {
+            let k_src = scalar_src.unwrap_or(ScalarSource::Const(0.0));
+            (0..grid.count)
+                .map(|s| validate_k_param(k_src.at(s)).ok().map(|o| o.unwrap_or(0)))
+                .collect::<Option<Vec<_>>>()
+                .filter(|ks| ks.iter().any(|&k| k > 0))
+        } else {
+            None
+        };
+
+        if (op != AggOp::CountValues
+            && (!matches!(op, AggOp::Topk | AggOp::Bottomk) || topk_ks.is_some()))
             && let Some(spec) = extract_scan_spec(inner, self.lookback_ms)?
             && !spec.is_absent_over_time
         {
@@ -581,12 +932,26 @@ impl<'a> Evaluator<'a> {
                 .map_err(|e| EvalError::BadData(e.to_string()))?;
             if let Some(src_res) = self.db.open_morsel_source(&sel, lo, hi) {
                 let source = src_res.map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
-                let can_fuse = !self.collect_stats
-                    && !source.has_derived()
+                let can_fuse = !source.has_derived()
                     && (scan_op.keeps_name()
                         || (source.exact_single_metric_name().is_some()
                             && !source.catalog().catalog_has_metadata_labels()));
                 if can_fuse {
+                    if let Some(ks) = topk_ks {
+                        return self
+                            .eval_fused_morsel_topk(
+                                &*source,
+                                &spec,
+                                &req,
+                                op == AggOp::Topk,
+                                &ks,
+                                grouping,
+                                without,
+                                agg_pos,
+                                hi,
+                            )
+                            .map(EvalBatchOut::Batch);
+                    }
                     return self
                         .eval_fused_morsel_agg(&*source, &spec, &req, &agg, hi)
                         .map(EvalBatchOut::Batch);
@@ -636,15 +1001,15 @@ impl<'a> Evaluator<'a> {
                 &[(&child.values, &sg, child.all_safe_finite)],
             );
         } else {
-            let mut kbuf = Vec::new();
-            state.fold_mixed(
+            state.fold_mixed_slices(
                 op,
-                &child.values,
-                &child.histograms,
-                &sg,
+                grid.count,
+                true,
+                &[(&child.values, child.histograms.as_ref(), &sg)],
                 agg.pos,
                 &mut self.annos,
-                |si| {
+                |_, si| {
+                    let mut kbuf = Vec::new();
                     canonical_label(child.key_bytes(si, catalog, &mut kbuf), "__name__").to_owned()
                 },
             );
@@ -666,35 +1031,45 @@ impl<'a> Evaluator<'a> {
         hi: i64,
     ) -> Result<SeriesBatch, EvalError> {
         let (grid, steps, total) = (req.grid, req.grid.count, source.total_series());
-        self.counts.series_touched += total;
         if total == 0 {
             self.db.record_columnar_scan(0, hi, true, false);
             return Ok(SeriesBatch::empty(grid));
         }
+        let threads = rayon::current_num_threads();
         let (base_chunk, parallel) =
             morsel_schedule(total, steps, req.op, self.db.active_concurrency());
-        let (chunk_size, per_super) = fused_morsel_wave_plan(
+        let (mut cur_chunk, mut cur_per_super) = fused_morsel_wave_plan(
             total,
             steps,
             base_chunk,
             parallel,
-            rayon::current_num_threads(),
+            threads,
             self.db.query_memory_bytes(),
         );
         let catalog = source.catalog();
+        let exact_name = source.exact_single_metric_name();
         let sorted_by = sorted_by_cols(agg.grouping, agg.without, !req.op.keeps_name());
-        let all_ranges: Vec<_> = (0..total)
-            .step_by(chunk_size)
-            .map(|s| s..(s + chunk_size).min(total))
-            .collect();
-        let prep = |r: &std::ops::Range<usize>| -> Result<(MorselEval, KeyArena, Vec<u32>, Vec<String>), EvalError> {
-            let m = source.eval_window_morsel(r.clone(), req).map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
-            let nc = if spec.op.is_counter_rate() && m.stats.used_float_spans && !m.active_ids.is_empty() && source.exact_single_metric_name().is_none() {
-                catalog.collect_non_counter_names(&m.active_ids)
+        let prep = |r: &std::ops::Range<usize>| -> Result<(ScopedMorsel<'_>, KeyArena, Vec<u32>, Vec<String>), EvalError> {
+            let ev = source
+                .eval_window_morsel(r.clone(), req)
+                .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
+            let m = ScopedMorsel::new(source, ev);
+            let nc = if spec.op.is_counter_rate()
+                && m.get().stats.used_float_spans
+                && !m.get().active_ids.is_empty()
+                && exact_name.is_none()
+            {
+                catalog.collect_non_counter_names(&m.get().active_ids)
             } else {
                 Vec::new()
             };
-            let (ga, sg) = group_storage_ids(&m.active_ids, agg.grouping, &sorted_by, agg.without, catalog)?;
+            let (ga, sg) = group_storage_ids(
+                &m.get().active_ids,
+                agg.grouping,
+                &sorted_by,
+                agg.without,
+                catalog,
+            )?;
             Ok((m, ga, sg, nc))
         };
 
@@ -703,75 +1078,410 @@ impl<'a> Evaluator<'a> {
         let (mut total_active, mut any_spans, mut any_fb, mut warned) =
             (0usize, false, false, false);
         let base_samples = self.counts.samples_used;
+        let mut charged_retained = 0usize;
+        let mut cursor = 0usize;
+        let mut first_wave = true;
 
-        for super_slice in all_ranges.chunks(per_super) {
+        while cursor < total {
             self.check()?;
-            let mut prepared: Vec<_> = if parallel {
-                super_slice.par_iter().map(prep).collect::<Result<_, _>>()?
+            let wave_chunk = if first_wave
+                && parallel
+                && total > cur_per_super.saturating_mul(256)
+                && cur_chunk > 64
+            {
+                64
             } else {
-                super_slice.iter().map(prep).collect::<Result<_, _>>()?
+                cur_chunk
             };
-            let (mut super_active, mut any_hist) = (0usize, false);
-            let mut global_sgs = Vec::with_capacity(prepared.len());
-            for (m, ga, sg, nc) in &mut prepared {
-                total_active += m.active_ids.len();
-                super_active += m.active_ids.len();
-                any_spans |= m.stats.used_float_spans;
-                any_fb |= m.stats.fell_back;
-                self.counts.total_queryable += m.stats.total_queryable;
-                self.counts.samples_read += m.stats.samples_read;
-                self.counts.peak_samples = self
-                    .counts
-                    .peak_samples
-                    .max(base_samples.saturating_add(m.stats.max_win_samples));
-                self.annos.merge(std::mem::take(&mut m.annotations));
-                warn_morsel_non_counters(
-                    source,
-                    spec.op,
-                    spec.arg_pos,
-                    m.stats.used_float_spans,
-                    &m.active_ids,
-                    Some(nc),
-                    &mut warned,
-                    &mut self.annos,
-                );
-                any_hist |= m.histograms.as_ref().is_some_and(|h| !h.is_empty());
-                let l2g: Vec<_> = (0..ga.len())
-                    .map(|g| gm.get_or_insert(ga.get(g as u32)))
-                    .collect();
-                global_sgs.push(sg.iter().map(|&lg| l2g[lg as usize]).collect::<Vec<_>>());
-            }
-            if super_active == 0 {
-                continue;
-            }
-            if any_hist {
-                state.promote_to_gen(agg.op);
-            }
-            state.ensure_len(gm.arena.len(), steps);
-            if !any_hist {
-                let slices: Vec<_> = prepared
-                    .iter()
-                    .zip(&global_sgs)
-                    .map(|((m, _, _, _), gs)| (&m.values, gs.as_slice(), m.all_safe_finite))
-                    .collect();
-                state.fold_pure_float(agg.op, steps, parallel, &slices);
-            } else {
-                for ((m, _, _, _), gs) in prepared.iter().zip(&global_sgs) {
-                    state.fold_mixed(
-                        agg.op,
-                        &m.values,
-                        &m.histograms,
-                        gs,
-                        agg.pos,
-                        &mut self.annos,
-                        |si| catalog.label_of(m.active_ids[si], "__name__"),
+            let wave_end = cursor
+                .saturating_add(wave_chunk.saturating_mul(cur_per_super))
+                .min(total);
+            let wave_ranges: Vec<_> = (cursor..wave_end)
+                .step_by(wave_chunk)
+                .map(|s| s..(s + wave_chunk).min(wave_end))
+                .collect();
+            let wave_series = wave_end - cursor;
+            cursor = wave_end;
+
+            let wave_bytes = {
+                let mut prepared: Vec<_> = if parallel && wave_ranges.len() > 1 {
+                    wave_ranges.par_iter().map(prep).collect::<Result<_, _>>()?
+                } else {
+                    wave_ranges.iter().map(prep).collect::<Result<_, _>>()?
+                };
+                let (mut super_active, mut any_hist, mut wave_charged) = (0usize, false, 0usize);
+                let mut wave_live = base_samples;
+                let mut global_sgs = Vec::with_capacity(prepared.len());
+                for (sm, ga, sg, nc) in &mut prepared {
+                    let m = sm.get_mut();
+                    total_active += m.active_ids.len();
+                    super_active += m.active_ids.len();
+                    wave_charged = wave_charged.saturating_add(m.charged_bytes);
+                    any_spans |= m.stats.used_float_spans;
+                    any_fb |= m.stats.fell_back;
+                    self.counts.series_touched += m.stats.series_touched;
+                    self.counts.total_queryable += m.stats.total_queryable;
+                    self.counts.samples_read += m.stats.samples_read;
+                    let cur_peak =
+                        wave_live.saturating_add(m.stats.peak_samples.max(m.stats.max_win_samples));
+                    self.counts.peak_samples = self.counts.peak_samples.max(cur_peak);
+                    check_sample_limit(cur_peak)?;
+                    wave_live = wave_live.saturating_add(
+                        m.values
+                            .total_points()
+                            .saturating_add(hist_overlay_samples(&m.histograms)),
                     );
+                    self.annos.merge(std::mem::take(&mut m.annotations));
+                    warn_morsel_non_counters(
+                        source,
+                        spec.op,
+                        spec.arg_pos,
+                        m.stats.used_float_spans,
+                        &m.active_ids,
+                        Some(nc),
+                        &mut warned,
+                        &mut self.annos,
+                    );
+                    any_hist |= m.histograms.as_ref().is_some_and(|h| !h.is_empty());
+                    let l2g: Vec<_> = (0..ga.len())
+                        .map(|g| gm.get_or_insert(ga.get(g as u32)))
+                        .collect();
+                    global_sgs.push(sg.iter().map(|&lg| l2g[lg as usize]).collect::<Vec<_>>());
+                }
+                if super_active > 0 {
+                    if any_hist {
+                        state.promote_to_gen(agg.op);
+                    }
+                    state.ensure_len(gm.arena.len(), steps);
+                    let ret_before = state.retained_bytes().saturating_add(gm.retained_bytes());
+                    if ret_before > charged_retained {
+                        source
+                            .charge_extra_bytes(ret_before - charged_retained)
+                            .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
+                        charged_retained = ret_before;
+                    }
+                    if !any_hist {
+                        let slices: Vec<_> = prepared
+                            .iter()
+                            .zip(&global_sgs)
+                            .map(|((sm, _, _, _), gs)| {
+                                let m = sm.get();
+                                (&m.values, gs.as_slice(), m.all_safe_finite)
+                            })
+                            .collect();
+                        state.fold_pure_float(agg.op, steps, parallel, &slices);
+                    } else {
+                        let slices: Vec<_> = prepared
+                            .iter()
+                            .zip(&global_sgs)
+                            .map(|((sm, _, _, _), gs)| {
+                                let m = sm.get();
+                                (&m.values, m.histograms.as_ref(), gs.as_slice())
+                            })
+                            .collect();
+                        state.fold_mixed_slices(
+                            agg.op,
+                            steps,
+                            parallel,
+                            &slices,
+                            agg.pos,
+                            &mut self.annos,
+                            |mi, si| {
+                                exact_name.map(str::to_owned).unwrap_or_else(|| {
+                                    catalog
+                                        .label_of(prepared[mi].0.get().active_ids[si], "__name__")
+                                })
+                            },
+                        );
+                    }
+                    let ret_after = state.retained_bytes().saturating_add(gm.retained_bytes());
+                    if ret_after > charged_retained {
+                        source
+                            .charge_extra_bytes(ret_after - charged_retained)
+                            .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
+                        charged_retained = ret_after;
+                    }
+                }
+                wave_charged
+            };
+
+            // Adapt subsequent wave sizes to the empirically observed per-series byte footprint
+            // (e.g. wide native histograms vs compact float spans) after the wave has been released.
+            if first_wave || wave_bytes > WAVE_MEM_CAP_BYTES {
+                first_wave = false;
+                if wave_bytes > 0 && wave_series > 0 {
+                    let rem_mem = self.db.query_memory_bytes();
+                    let target_wave = (rem_mem / 3).clamp(64 << 10, WAVE_MEM_CAP_BYTES);
+                    let bps = (wave_bytes / wave_series)
+                        .max(steps.saturating_mul(8))
+                        .max(1);
+                    let max_series_wave = (target_wave / bps).max(1);
+                    if parallel {
+                        let t = threads.max(2);
+                        if max_series_wave >= t * 64 {
+                            cur_chunk = (max_series_wave / t).clamp(64, base_chunk);
+                            cur_per_super = t;
+                        } else {
+                            cur_chunk = max_series_wave.min(base_chunk).max(1);
+                            cur_per_super = (max_series_wave / cur_chunk).clamp(1, t);
+                        }
+                    } else {
+                        cur_chunk = max_series_wave.min(base_chunk).max(1);
+                        cur_per_super = 1;
+                    }
                 }
             }
         }
         self.db
             .record_columnar_scan(total_active, hi, any_spans && !any_fb, any_fb);
         Ok(state.finish(grid, agg, gm.arena, &mut self.annos))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_fused_morsel_topk(
+        &mut self,
+        source: &dyn MorselSource,
+        spec: &ScanSpec<'_>,
+        req: &crate::value::WindowMorselReq,
+        desc: bool,
+        ks: &[usize],
+        grouping: &[String],
+        without: bool,
+        agg_pos: usize,
+        hi: i64,
+    ) -> Result<SeriesBatch, EvalError> {
+        let (grid, steps, total) = (req.grid, req.grid.count, source.total_series());
+        if total == 0 {
+            self.db.record_columnar_scan(0, hi, true, false);
+            return Ok(SeriesBatch::empty(grid));
+        }
+        let threads = rayon::current_num_threads();
+        let (base_chunk, parallel) =
+            morsel_schedule(total, steps, req.op, self.db.active_concurrency());
+        let (chunk_size, per_super) = fused_morsel_wave_plan(
+            total,
+            steps,
+            base_chunk,
+            parallel,
+            threads,
+            self.db.query_memory_bytes(),
+        );
+        let catalog = source.catalog();
+        let exact_name = source.exact_single_metric_name();
+        let drop_name = !req.op.keeps_name();
+        let sorted_by = sorted_by_cols(grouping, without, drop_name);
+        let all_ranges: Vec<_> = (0..total)
+            .step_by(chunk_size)
+            .map(|s| s..(s + chunk_size).min(total))
+            .collect();
+
+        struct MorselTopK {
+            ga: KeyArena,
+            heaps: Vec<Vec<Vec<(f64, u32)>>>,
+            active_len: usize,
+            active_ids_for_warn: Vec<u32>,
+            nc: Vec<String>,
+            stats: crate::value::MorselStats,
+            annos: Annotations,
+            has_hist: bool,
+        }
+        let prep = |r: &std::ops::Range<usize>| -> Result<MorselTopK, EvalError> {
+            let ev = source
+                .eval_window_morsel(r.clone(), req)
+                .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
+            let mut sm = ScopedMorsel::new(source, ev);
+            let m = sm.get_mut();
+            let has_hist = m.histograms.as_ref().is_some_and(|h| !h.is_empty());
+            let nc = if spec.op.is_counter_rate()
+                && m.stats.used_float_spans
+                && !m.active_ids.is_empty()
+                && exact_name.is_none()
+            {
+                catalog.collect_non_counter_names(&m.active_ids)
+            } else {
+                Vec::new()
+            };
+            let (ga, sg) =
+                group_storage_ids(&m.active_ids, grouping, &sorted_by, without, catalog)?;
+            let mut heaps: Vec<Vec<Vec<(f64, u32)>>> = (0..ga.len())
+                .map(|_| {
+                    (0..steps)
+                        .map(|s| Vec::with_capacity(ks[s].min(64)))
+                        .collect()
+                })
+                .collect();
+            let mut ka = Vec::with_capacity(128);
+            let mut kb = Vec::with_capacity(128);
+            let mut key_of = |id: u32, buf: &mut Vec<u8>| catalog.canonical_key(id, drop_name, buf);
+            for (si, &lgi) in sg.iter().enumerate() {
+                let id = m.active_ids[si];
+                let g_heaps = &mut heaps[lgi as usize];
+                m.values.for_each_present(si, |sidx, val| {
+                    let s = sidx as usize;
+                    let k = ks[s];
+                    if k > 0 {
+                        topk_heap_push(
+                            &mut g_heaps[s],
+                            k,
+                            (val, id),
+                            desc,
+                            &mut key_of,
+                            &mut ka,
+                            &mut kb,
+                        );
+                    }
+                });
+            }
+            let active_len = m.active_ids.len();
+            let active_ids_for_warn = if spec.op.is_counter_rate()
+                && m.stats.used_float_spans
+                && exact_name.is_some()
+                && !m.active_ids.is_empty()
+            {
+                vec![m.active_ids[0]]
+            } else {
+                Vec::new()
+            };
+            let stats = m.stats.clone();
+            let annos = std::mem::take(&mut m.annotations);
+            drop(sm);
+            Ok(MorselTopK {
+                ga,
+                heaps,
+                active_len,
+                active_ids_for_warn,
+                nc,
+                stats,
+                annos,
+                has_hist,
+            })
+        };
+
+        let mut gm = KeyInterner::with_capacity(32, 1024);
+        let mut global_heaps: Vec<Vec<Vec<(f64, u32)>>> = Vec::new();
+        let (mut total_active, mut any_spans, mut any_fb, mut any_hist, mut warned) =
+            (0usize, false, false, false, false);
+        let base_samples = self.counts.samples_used;
+        let mut charged_retained = 0usize;
+        let mut ka = Vec::with_capacity(128);
+        let mut kb = Vec::with_capacity(128);
+        let mut key_of = |id: u32, buf: &mut Vec<u8>| catalog.canonical_key(id, drop_name, buf);
+
+        for super_slice in all_ranges.chunks(per_super) {
+            self.check()?;
+            let prepared: Vec<MorselTopK> = if parallel && super_slice.len() > 1 {
+                super_slice.par_iter().map(prep).collect::<Result<_, _>>()?
+            } else {
+                super_slice.iter().map(prep).collect::<Result<_, _>>()?
+            };
+            for part in prepared {
+                total_active += part.active_len;
+                any_spans |= part.stats.used_float_spans;
+                any_fb |= part.stats.fell_back;
+                any_hist |= part.has_hist;
+                self.counts.series_touched += part.stats.series_touched;
+                self.counts.total_queryable += part.stats.total_queryable;
+                self.counts.samples_read += part.stats.samples_read;
+                let cur_peak = base_samples
+                    .saturating_add(part.stats.peak_samples.max(part.stats.max_win_samples));
+                self.counts.peak_samples = self.counts.peak_samples.max(cur_peak);
+                check_sample_limit(cur_peak)?;
+                self.annos.merge(part.annos);
+                warn_morsel_non_counters(
+                    source,
+                    spec.op,
+                    spec.arg_pos,
+                    part.stats.used_float_spans,
+                    &part.active_ids_for_warn,
+                    Some(&part.nc),
+                    &mut warned,
+                    &mut self.annos,
+                );
+                let l2g: Vec<usize> = (0..part.ga.len())
+                    .map(|g| gm.get_or_insert(part.ga.get(g as u32)))
+                    .collect();
+                if global_heaps.len() < gm.arena.len() {
+                    global_heaps.resize_with(gm.arena.len(), || {
+                        (0..steps)
+                            .map(|s| Vec::with_capacity(ks[s].min(64)))
+                            .collect()
+                    });
+                }
+                for (lgi, g_heaps) in part.heaps.into_iter().enumerate() {
+                    let dst_g = &mut global_heaps[l2g[lgi]];
+                    for (s, lheap) in g_heaps.into_iter().enumerate() {
+                        let k = ks[s];
+                        if k == 0 || lheap.is_empty() {
+                            continue;
+                        }
+                        let dst = &mut dst_g[s];
+                        for cand in lheap {
+                            topk_heap_push(dst, k, cand, desc, &mut key_of, &mut ka, &mut kb);
+                        }
+                    }
+                }
+            }
+            let heap_bytes: usize = global_heaps
+                .iter()
+                .map(|g| {
+                    size_of::<Vec<Vec<(f64, u32)>>>()
+                        + g.iter()
+                            .map(|h| {
+                                size_of::<Vec<(f64, u32)>>() + h.len() * size_of::<(f64, u32)>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum();
+            let ret = heap_bytes.saturating_add(gm.retained_bytes());
+            if ret > charged_retained {
+                source
+                    .charge_extra_bytes(ret - charged_retained)
+                    .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
+                charged_retained = ret;
+            }
+        }
+        if any_hist {
+            let name = if desc { "topk" } else { "bottomk" };
+            self.annos.info_at(
+                format!("PromQL info: ignored histogram in {name} aggregation"),
+                agg_pos,
+            );
+        }
+        self.db
+            .record_columnar_scan(total_active, hi, any_spans && !any_fb, any_fb);
+
+        let mut id_to_row = HashMap::<u32, usize>::with_capacity(64);
+        let mut out_keys = Vec::<SeriesKey>::with_capacity(64);
+        let mut out_rows = Vec::<Vec<(u32, f64)>>::with_capacity(64);
+        for g_heaps in global_heaps {
+            for (step, mut ws) in g_heaps.into_iter().enumerate() {
+                if steps == 1 {
+                    ws.sort_by(|&a, &b| topk_cmp(a, b, desc, &mut key_of, &mut ka, &mut kb));
+                }
+                for (val, id) in ws {
+                    let row_i = *id_to_row.entry(id).or_insert_with(|| {
+                        let idx = out_rows.len();
+                        out_keys.push(SeriesKey::Storage { id, drop_name });
+                        out_rows.push(Vec::with_capacity(steps.min(64)));
+                        idx
+                    });
+                    out_rows[row_i].push((step as u32, val));
+                }
+            }
+        }
+        if steps > 1 {
+            out_rows
+                .iter_mut()
+                .for_each(|r| r.sort_unstable_by_key(|&(s, _)| s));
+        }
+        Ok(SeriesBatch::from_rows(
+            grid,
+            out_keys,
+            KeyArena::default(),
+            &out_rows,
+            Vec::new(),
+            true,
+        ))
     }
 
     fn eval_batch_topk(
@@ -792,60 +1502,160 @@ impl<'a> Evaluator<'a> {
             );
         }
         let (gm, sg) = child.project_keys(grouping, without, catalog)?;
-        let mut heaps: Vec<Vec<BinaryHeap<HeapCand>>> = (0..gm.arena.len())
-            .map(|_| {
-                (0..steps)
-                    .map(|s| BinaryHeap::with_capacity(ks[s].min(64) + 1))
-                    .collect()
-            })
-            .collect();
-        let mut scratch = Vec::with_capacity(128);
-        for (si, &gi) in sg.iter().enumerate() {
-            child.values.for_each_present(si, |sidx, val| {
-                let (s, k) = (sidx as usize, ks[sidx as usize]);
-                if k == 0 {
-                    return;
-                }
-                let heap = &mut heaps[gi][s];
-                let replace = heap.len() < k || {
-                    let w = heap.peek().unwrap();
-                    match cmp_prom_float(val, w.val, desc) {
-                        Ordering::Less => true,
-                        Ordering::Equal => {
-                            compare_canonical_keys(
-                                child.key_bytes(si, catalog, &mut scratch),
-                                &w.key,
-                            ) == Ordering::Less
+        let ng = gm.arena.len();
+        let heaps: Vec<Vec<Vec<(f64, u32)>>> = if ng >= 2
+            && child.len().saturating_mul(steps) >= 4_096
+        {
+            let mut by_g: Vec<Vec<u32>> = vec![Vec::new(); ng];
+            sg.iter()
+                .enumerate()
+                .for_each(|(si, &gi)| by_g[gi].push(si as u32));
+            by_g.par_iter()
+                .map(|es| {
+                    let mut g_heaps: Vec<Vec<(f64, u32)>> = (0..steps)
+                        .map(|s| Vec::with_capacity(ks[s].min(64)))
+                        .collect();
+                    let mut ka = Vec::with_capacity(128);
+                    let mut kb = Vec::with_capacity(128);
+                    let mut key_of = |si: u32, buf: &mut Vec<u8>| match child.keys[si as usize] {
+                        SeriesKey::Derived(idx) => buf.extend_from_slice(child.arena.get(idx)),
+                        SeriesKey::Storage { id, drop_name } => {
+                            if let Some(cat) = catalog {
+                                cat.canonical_key(id, drop_name, buf);
+                            }
                         }
-                        Ordering::Greater => false,
+                    };
+                    for &si_u in es {
+                        child.values.for_each_present(si_u as usize, |sidx, val| {
+                            let s = sidx as usize;
+                            let k = ks[s];
+                            if k > 0 {
+                                topk_heap_push(
+                                    &mut g_heaps[s],
+                                    k,
+                                    (val, si_u),
+                                    desc,
+                                    &mut key_of,
+                                    &mut ka,
+                                    &mut kb,
+                                );
+                            }
+                        });
                     }
-                };
-                if replace {
-                    if heap.len() >= k {
-                        heap.pop();
+                    g_heaps
+                })
+                .collect()
+        } else if ng == 1
+            && steps >= 4
+            && child.len() >= 1_024
+            && matches!(child.values, BatchValues::Dense { .. })
+        {
+            let g_heaps: Vec<Vec<(f64, u32)>> = (0..steps)
+                .into_par_iter()
+                .map(|s| {
+                    let k = ks[s];
+                    let mut h = Vec::with_capacity(k.min(64));
+                    if k == 0 {
+                        return h;
                     }
-                    heap.push(HeapCand {
-                        val,
-                        key: child.key_bytes(si, catalog, &mut scratch).to_vec(),
-                        desc,
-                    });
+                    let mut ka = Vec::with_capacity(128);
+                    let mut kb = Vec::with_capacity(128);
+                    let mut key_of = |si: u32, buf: &mut Vec<u8>| match child.keys[si as usize] {
+                        SeriesKey::Derived(idx) => buf.extend_from_slice(child.arena.get(idx)),
+                        SeriesKey::Storage { id, drop_name } => {
+                            if let Some(cat) = catalog {
+                                cat.canonical_key(id, drop_name, buf);
+                            }
+                        }
+                    };
+                    if let BatchValues::Dense {
+                        vals,
+                        present,
+                        steps: st,
+                    } = &child.values
+                    {
+                        for si in 0..child.len() {
+                            let idx = si * st + s;
+                            if present.is_empty() || ((present[idx >> 6] >> (idx & 63)) & 1) != 0 {
+                                topk_heap_push(
+                                    &mut h,
+                                    k,
+                                    (vals[idx], si as u32),
+                                    desc,
+                                    &mut key_of,
+                                    &mut ka,
+                                    &mut kb,
+                                );
+                            }
+                        }
+                    }
+                    h
+                })
+                .collect();
+            vec![g_heaps]
+        } else {
+            let mut heaps: Vec<Vec<Vec<(f64, u32)>>> = (0..ng)
+                .map(|_| {
+                    (0..steps)
+                        .map(|s| Vec::with_capacity(ks[s].min(64)))
+                        .collect()
+                })
+                .collect();
+            let mut ka = Vec::with_capacity(128);
+            let mut kb = Vec::with_capacity(128);
+            let mut key_of = |si: u32, buf: &mut Vec<u8>| match child.keys[si as usize] {
+                SeriesKey::Derived(idx) => buf.extend_from_slice(child.arena.get(idx)),
+                SeriesKey::Storage { id, drop_name } => {
+                    if let Some(cat) = catalog {
+                        cat.canonical_key(id, drop_name, buf);
+                    }
                 }
-            });
-        }
+            };
+            for (si, &gi) in sg.iter().enumerate() {
+                child.values.for_each_present(si, |sidx, val| {
+                    let s = sidx as usize;
+                    let k = ks[s];
+                    if k > 0 {
+                        topk_heap_push(
+                            &mut heaps[gi][s],
+                            k,
+                            (val, si as u32),
+                            desc,
+                            &mut key_of,
+                            &mut ka,
+                            &mut kb,
+                        );
+                    }
+                });
+            }
+            heaps
+        };
+
         let mut out_map = KeyInterner::with_capacity(32, 1024);
         let mut out_rows = Vec::<Vec<(u32, f64)>>::new();
-        for g_heaps in heaps {
-            for (step, heap) in g_heaps.into_iter().enumerate() {
-                let mut ws = heap.into_vec();
-                if steps == 1 {
-                    ws.sort();
+        let mut ka = Vec::with_capacity(128);
+        let mut kb = Vec::with_capacity(128);
+        let mut key_of = |si: u32, buf: &mut Vec<u8>| match child.keys[si as usize] {
+            SeriesKey::Derived(idx) => buf.extend_from_slice(child.arena.get(idx)),
+            SeriesKey::Storage { id, drop_name } => {
+                if let Some(cat) = catalog {
+                    cat.canonical_key(id, drop_name, buf);
                 }
-                for w in ws {
-                    let (si, is_new) = out_map.intern(&w.key);
+            }
+        };
+        for g_heaps in heaps {
+            for (step, mut ws) in g_heaps.into_iter().enumerate() {
+                if steps == 1 {
+                    ws.sort_by(|&a, &b| topk_cmp(a, b, desc, &mut key_of, &mut ka, &mut kb));
+                }
+                for (val, si_u) in ws {
+                    ka.clear();
+                    let kbytes = child.key_bytes(si_u as usize, catalog, &mut ka);
+                    let (si, is_new) = out_map.intern(kbytes);
                     if is_new {
                         out_rows.push(Vec::with_capacity(steps.min(64)));
                     }
-                    out_rows[si].push((step as u32, w.val));
+                    out_rows[si].push((step as u32, val));
                 }
             }
         }

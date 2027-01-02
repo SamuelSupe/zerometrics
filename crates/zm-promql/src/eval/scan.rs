@@ -429,9 +429,7 @@ impl<'a> Evaluator<'a> {
         let (lo, hi) = req.time_bounds();
         let sel = CompiledSelector::from_matchers(spec.vs.matchers.clone())
             .map_err(|e| EvalError::BadData(e.to_string()))?;
-        let batch = if !self.collect_stats
-            && let Some(src_res) = self.db.open_morsel_source(&sel, lo, hi)
-        {
+        let batch = if let Some(src_res) = self.db.open_morsel_source(&sel, lo, hi) {
             let source = src_res.map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
             self.eval_morsel_source_to_batch(&*source, spec, &req, lo, hi)?
         } else {
@@ -461,7 +459,6 @@ impl<'a> Evaluator<'a> {
         hi: i64,
     ) -> Result<SeriesBatch, EvalError> {
         let (grid, total) = (req.grid, source.total_series());
-        self.counts.series_touched += total;
         let (chunk_size, parallel) =
             morsel_schedule(total, grid.count, req.op, self.db.active_concurrency());
         let ranges: Vec<_> = (0..total)
@@ -511,16 +508,17 @@ impl<'a> Evaluator<'a> {
         for m in &morsels {
             total_active += m.active_ids.len();
             total_pts += m.values.total_points();
-            live = live.saturating_add(morsel_sample_count(m));
             any_spans |= m.stats.used_float_spans;
             any_fb |= m.stats.fell_back;
             all_safe &= m.all_safe_finite;
             any_hists |= m.histograms.as_ref().is_some_and(|h| !h.is_empty());
+            self.counts.series_touched += m.stats.series_touched;
             self.counts.total_queryable += m.stats.total_queryable;
             self.counts.samples_read += m.stats.samples_read;
-            let cur_peak = live.saturating_add(m.stats.max_win_samples);
+            let cur_peak = live.saturating_add(m.stats.peak_samples.max(m.stats.max_win_samples));
             self.counts.peak_samples = self.counts.peak_samples.max(cur_peak);
             check_sample_limit(cur_peak)?;
+            live = live.saturating_add(morsel_sample_count(m));
             warn_morsel_non_counters(
                 source,
                 req.op,

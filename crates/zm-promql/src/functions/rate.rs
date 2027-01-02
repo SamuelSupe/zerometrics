@@ -409,10 +409,7 @@ impl WinCtx<'_> {
                 warn_hist_schema_mix(self.metric_name, self.arg_pos, annos);
                 return None;
             }
-            let mut res = last.hist.clone();
-            if !rst0 && !self.hist_op(&mut res, &first.hist, true, annos) {
-                return None;
-            }
+            let mut any_reset = rst0;
             if is_cnt {
                 let mut overlap = false;
                 for i in 0..gaps {
@@ -420,8 +417,34 @@ impl WinCtx<'_> {
                         annos.add_start_time_overlap(self.metric_name, self.arg_pos);
                         overlap = true;
                     }
-                    if i >= usize::from(rst0)
-                        && hist_reset_at(&h[i], &h[i + 1], self.use_st)
+                    if i >= usize::from(rst0) && hist_reset_at(&h[i], &h[i + 1], self.use_st) {
+                        any_reset = true;
+                    }
+                }
+            }
+            if !any_reset && !st_anc {
+                let diff_count = last.hist.count + (-first.hist.count);
+                let factor = self.extrap(
+                    first.ts,
+                    last.ts,
+                    first.st,
+                    gaps,
+                    is_cnt,
+                    is_rate,
+                    first.hist.count,
+                    diff_count,
+                );
+                if let Some(fast) = FloatHistogram::scaled_diff(&last.hist, &first.hist, factor) {
+                    return Some(fast);
+                }
+            }
+            let mut res = last.hist.clone();
+            if !rst0 && !self.hist_op(&mut res, &first.hist, true, annos) {
+                return None;
+            }
+            if is_cnt && any_reset {
+                for i in usize::from(rst0)..gaps {
+                    if hist_reset_at(&h[i], &h[i + 1], self.use_st)
                         && !self.hist_op(&mut res, &h[i].hist, false, annos)
                     {
                         return None;

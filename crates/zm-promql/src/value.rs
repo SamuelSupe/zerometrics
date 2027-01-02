@@ -294,6 +294,17 @@ impl KeyArena {
         let i = idx as usize;
         &self.bytes[self.offsets[i]..self.offsets[i + 1]]
     }
+    pub fn append_arena(&mut self, other: &KeyArena) {
+        if other.is_empty() {
+            return;
+        }
+        let base = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.offsets.reserve(other.len());
+        for &off in &other.offsets[1..] {
+            self.offsets.push(base + off);
+        }
+    }
 }
 fn is_meta_label(k: &[u8]) -> bool {
     matches!(k, b"__name__" | b"__type__" | b"__unit__")
@@ -368,6 +379,26 @@ pub fn canonical_set_label(key: &[u8], dst: &str, val: &str, out: &mut Vec<u8>) 
     }
     if !ins {
         push_canonical_entry(out, db, vb);
+    }
+}
+/// Single-pass merge of `key` with strictly sorted, deduplicated `(label_name, label_value)` updates.
+pub fn canonical_set_labels_sorted(key: &[u8], updates: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
+    let mut ui = 0usize;
+    for (k, _, e) in canonical_iter(key) {
+        while ui < updates.len() && updates[ui].0 < k {
+            push_canonical_entry(out, updates[ui].0, updates[ui].1);
+            ui += 1;
+        }
+        if ui < updates.len() && updates[ui].0 == k {
+            push_canonical_entry(out, updates[ui].0, updates[ui].1);
+            ui += 1;
+            continue;
+        }
+        out.extend_from_slice(e);
+    }
+    while ui < updates.len() {
+        push_canonical_entry(out, updates[ui].0, updates[ui].1);
+        ui += 1;
     }
 }
 #[inline]
@@ -757,6 +788,8 @@ pub struct MorselStats {
     pub total_queryable: usize,
     pub samples_read: usize,
     pub max_win_samples: usize,
+    pub series_touched: usize,
+    pub peak_samples: usize,
     pub used_float_spans: bool,
     pub fell_back: bool,
 }
@@ -767,6 +800,7 @@ pub struct MorselEval {
     pub all_safe_finite: bool,
     pub annotations: Annotations,
     pub stats: MorselStats,
+    pub charged_bytes: usize,
 }
 pub trait MorselSource: Sync {
     fn total_series(&self) -> usize;
@@ -775,6 +809,10 @@ pub trait MorselSource: Sync {
     fn eval_window_morsel(&self, r: Range<usize>, req: &WindowMorselReq) -> Result<MorselEval>;
     fn catalog(&self) -> &dyn CatalogView;
     fn derived_series(&self, lo_ms: i64, hi_ms: i64) -> Result<Vec<SelectedSeries>>;
+    fn charge_extra_bytes(&self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+    fn release_morsel_bytes(&self, _bytes: usize) {}
 }
 pub trait Queryable: Sync {
     fn select(&self, lo: i64, hi: i64, sel: &Sel) -> Result<Vec<SelectedSeries>>;

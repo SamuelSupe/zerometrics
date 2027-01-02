@@ -175,6 +175,24 @@ fn check_same_kind(a: &FH, b: &FH) -> Result<()> {
     }
     Ok(())
 }
+#[inline]
+fn spans_are_canonical(spans: &[BucketSpan], blen: usize) -> bool {
+    if spans.len() == 1 {
+        let s = spans[0];
+        return s.length > 0 && s.length as usize == blen;
+    }
+    let mut total = 0usize;
+    for (i, s) in spans.iter().enumerate() {
+        if s.length == 0 || (i > 0 && s.offset <= 0) {
+            return false;
+        }
+        let Some(next) = total.checked_add(s.length as usize) else {
+            return false;
+        };
+        total = next;
+    }
+    total == blen
+}
 fn check_spans(spans: &[BucketSpan], blen: usize, canon: bool, custom: bool) -> Result<()> {
     let (mut total, mut idx) = (0u64, 0i64);
     let (lo, hi) = (i64::from(i32::MIN), i64::from(i32::MAX) + 1);
@@ -325,22 +343,108 @@ fn widen_with(h: &mut FH, mut comp: OC<'_>, target: f64) {
     }
     h.zero_threshold = target;
 }
-fn combine_side(a: &mut FH, mut c: Option<&mut Vec<f64>>, b: &FH, pos: bool, f: f64, div: bool) {
+fn combine_side(
+    a: &mut FH,
+    mut c: Option<&mut Vec<f64>>,
+    b: &FH,
+    pos: bool,
+    f: f64,
+    div: bool,
+    compact_zeros: bool,
+) {
     let sc = |x| scale_val(x, f, div);
     let (bs, bb) = b.side(pos);
     let (as_, ab) = a.side_mut(pos);
+    if bb.is_empty() && (!compact_zeros || ab.is_empty()) {
+        return;
+    }
     let same = as_.as_slice() == bs && ab.len() == bb.len();
     if same && c.as_ref().is_none_or(|v| v.len() == ab.len()) {
-        let mut hz = false;
-        for (i, &r) in bb.iter().enumerate() {
-            acc_add(&mut ab[i], c.as_deref_mut().map(|v| &mut v[i]), sc(r), 0.0);
-            hz |= ab[i] == 0.0 && c.as_deref().is_none_or(|v| v[i] == 0.0);
+        if !compact_zeros {
+            if let Some(comp) = c.as_deref_mut() {
+                for ((dst, cv), &r) in ab.iter_mut().zip(comp.iter_mut()).zip(bb) {
+                    kahan_add(dst, cv, sc(r));
+                }
+            } else {
+                for (dst, &r) in ab.iter_mut().zip(bb) {
+                    *dst += sc(r);
+                }
+            }
+            return;
         }
-        if !hz && check_spans(as_, ab.len(), true, false).is_ok() {
+        let mut hz = false;
+        if let Some(comp) = c.as_deref_mut() {
+            for ((dst, cv), &r) in ab.iter_mut().zip(comp.iter_mut()).zip(bb) {
+                kahan_add(dst, cv, sc(r));
+                hz |= *dst == 0.0 && *cv == 0.0;
+            }
+        } else {
+            for (dst, &r) in ab.iter_mut().zip(bb) {
+                *dst += sc(r);
+                hz |= *dst == 0.0;
+            }
+        }
+        if !hz && spans_are_canonical(as_, ab.len()) {
             return;
         }
         let exp = expand_with_comp(as_, ab, c.as_deref().map(Vec::as_slice));
         return write_side(a, c, pos, &exp);
+    }
+    // Single-span superset fast path: if `a` covers a single contiguous index range containing all
+    // buckets of `b`, accumulate directly in-place with zero intermediate allocations.
+    if as_.len() == 1
+        && as_[0].length as usize == ab.len()
+        && c.as_ref().is_none_or(|v| v.len() == ab.len())
+    {
+        let a_lo = i64::from(as_[0].offset);
+        let a_hi = a_lo + i64::from(as_[0].length);
+        let mut fits = true;
+        let mut cur = 0i64;
+        let mut b_total = 0usize;
+        for s in bs {
+            cur += i64::from(s.offset);
+            let end = cur + i64::from(s.length);
+            if s.length > 0 && (cur < a_lo || end > a_hi) {
+                fits = false;
+                break;
+            }
+            b_total = b_total.saturating_add(s.length as usize);
+            cur = end;
+        }
+        if fits && b_total == bb.len() {
+            let mut bpos = 0usize;
+            let mut idx = 0i64;
+            let mut hz = false;
+            for s in bs {
+                idx += i64::from(s.offset);
+                let len = s.length as usize;
+                let dst_start = (idx - a_lo) as usize;
+                if let Some(comp) = c.as_deref_mut() {
+                    for k in 0..len {
+                        let di = dst_start + k;
+                        kahan_add(&mut ab[di], &mut comp[di], sc(bb[bpos + k]));
+                        if compact_zeros {
+                            hz |= ab[di] == 0.0 && comp[di] == 0.0;
+                        }
+                    }
+                } else {
+                    for k in 0..len {
+                        let di = dst_start + k;
+                        ab[di] += sc(bb[bpos + k]);
+                        if compact_zeros {
+                            hz |= ab[di] == 0.0;
+                        }
+                    }
+                }
+                bpos += len;
+                idx += len as i64;
+            }
+            if !compact_zeros || (!hz && ab.iter().all(|&v| v != 0.0)) {
+                return;
+            }
+            let exp = expand_with_comp(as_, ab, c.as_deref().map(Vec::as_slice));
+            return write_side(a, c, pos, &exp);
+        }
     }
     let pa = expand_with_comp(as_, ab, c.as_deref().map(Vec::as_slice));
     let pb = expand_spans(bs, bb);
@@ -368,7 +472,7 @@ fn combine_side(a: &mut FH, mut c: Option<&mut Vec<f64>>, b: &FH, pos: bool, f: 
     write_side(a, c, pos, &out);
 }
 type OC<'a> = Option<&'a mut HistComp>;
-fn combine_into(a: &mut FH, mut c: OC<'_>, b: &FH, f: f64, div: bool) {
+fn combine_into(a: &mut FH, mut c: OC<'_>, b: &FH, f: f64, div: bool, compact_zeros: bool) {
     let mut add = |dst: &mut f64, get: fn(&mut HistComp) -> &mut f64, src| {
         acc_add(dst, c.as_deref_mut().map(get), scale_val(src, f, div), 0.0);
     };
@@ -378,7 +482,7 @@ fn combine_into(a: &mut FH, mut c: OC<'_>, b: &FH, f: f64, div: bool) {
     for pos in [true, false] {
         if pos || !a.is_custom() {
             let cs = c.as_deref_mut().map(|h| h.side_mut(pos));
-            combine_side(a, cs, b, pos, f, div);
+            combine_side(a, cs, b, pos, f, div, compact_zeros);
         }
     }
 }
@@ -394,6 +498,9 @@ fn project_custom_into(h: &mut FH, c: Option<&mut Vec<f64>>, inter: &[f64]) {
     h.custom_values = inter.to_vec();
 }
 fn reconcile<'a>(a: &mut FH, mut c: OC<'_>, b: &'a FH, o: &'a mut Option<FH>) -> (&'a FH, bool) {
+    if !a.is_custom() && a.schema == b.schema && a.zero_threshold == b.zero_threshold {
+        return (b, false);
+    }
     if a.is_custom() {
         if a.custom_values == b.custom_values {
             return (b, false);
@@ -651,12 +758,78 @@ impl FloatHistogram {
         }
         for pos in [true, false] {
             let (s, b) = self.side_mut(pos);
-            let bad = zm_core::kernel::promql::hist_scale(b, f, div)
-                || check_spans(s, b.len(), true, false).is_err();
+            let bad =
+                zm_core::kernel::promql::hist_scale(b, f, div) || !spans_are_canonical(s, b.len());
             if bad {
                 (*s, *b) = pairs_to_spans(&expand_spans(s, b));
             }
         }
+    }
+    /// Fast fused `(lhs - rhs) * factor` for matching layouts, producing bit-exact parity with
+    /// `let mut r = lhs.clone(); r.sub(rhs)?; r.mul(factor);` without cloning or double compaction.
+    pub(crate) fn scaled_diff(lhs: &Self, rhs: &Self, factor: f64) -> Option<Self> {
+        if !factor.is_finite() || factor == 0.0 || lhs.schema != rhs.schema {
+            return None;
+        }
+        if lhs.is_custom() {
+            if lhs.custom_values != rhs.custom_values {
+                return None;
+            }
+        } else if lhs.zero_threshold != rhs.zero_threshold {
+            return None;
+        }
+        if lhs.positive_spans != rhs.positive_spans
+            || lhs.positive_buckets.len() != rhs.positive_buckets.len()
+            || lhs.negative_spans != rhs.negative_spans
+            || lhs.negative_buckets.len() != rhs.negative_buckets.len()
+        {
+            return None;
+        }
+        let build_side =
+            |sp: &[BucketSpan], lb: &[f64], rb: &[f64]| -> (Vec<BucketSpan>, Vec<f64>) {
+                if lb.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let mut out = Vec::with_capacity(lb.len());
+                let mut has_zero = false;
+                for (&l, &r) in lb.iter().zip(rb) {
+                    let d = l + (-r);
+                    let v = if d == 0.0 { 0.0 } else { d * factor };
+                    has_zero |= v == 0.0;
+                    out.push(v);
+                }
+                if !has_zero && spans_are_canonical(sp, out.len()) {
+                    return (sp.to_vec(), out);
+                }
+                pairs_to_spans(&expand_spans(sp, &out))
+            };
+        let (positive_spans, positive_buckets) = build_side(
+            &lhs.positive_spans,
+            &lhs.positive_buckets,
+            &rhs.positive_buckets,
+        );
+        let (negative_spans, negative_buckets) = if lhs.is_custom() {
+            (Vec::new(), Vec::new())
+        } else {
+            build_side(
+                &lhs.negative_spans,
+                &lhs.negative_buckets,
+                &rhs.negative_buckets,
+            )
+        };
+        Some(Self {
+            counter_reset_hint: CounterResetHint::GaugeType,
+            schema: lhs.schema,
+            zero_threshold: lhs.zero_threshold,
+            zero_count: (lhs.zero_count + (-rhs.zero_count)) * factor,
+            count: (lhs.count + (-rhs.count)) * factor,
+            sum: (lhs.sum + (-rhs.sum)) * factor,
+            positive_spans,
+            positive_buckets,
+            negative_spans,
+            negative_buckets,
+            custom_values: lhs.custom_values.clone(),
+        })
     }
     pub fn mul(&mut self, f: f64) {
         self.scale(f, false);
@@ -689,7 +862,7 @@ impl FloatHistogram {
         let col = self.adjust_counter_reset(other);
         let mut owned = None;
         let (rhs, rec) = reconcile(self, None, other, &mut owned);
-        combine_into(self, None, rhs, sign, false);
+        combine_into(self, None, rhs, sign, false, true);
         Ok((rec, col))
     }
     pub fn trim_buckets(&mut self, rhs: f64, is_upper: bool) {
@@ -937,6 +1110,14 @@ impl HistAccumulator {
     pub fn reconciled(&self) -> bool {
         self.reconciled
     }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.acc.positive_buckets.len() + self.acc.negative_buckets.len()) * 16
+            + (self.acc.positive_spans.len()
+                + self.acc.negative_spans.len()
+                + self.acc.custom_values.len())
+                * 8
+    }
     fn for_each_pair(&mut self, mut f: impl FnMut(&mut f64, &mut f64)) {
         let (a, c) = (&mut self.acc, &mut self.comp);
         f(&mut a.count, &mut c.cnt);
@@ -975,7 +1156,14 @@ impl HistAccumulator {
         } else {
             1.0
         };
-        combine_into(&mut self.acc, Some(&mut self.comp), rhs, rhs_div, true);
+        combine_into(
+            &mut self.acc,
+            Some(&mut self.comp),
+            rhs,
+            rhs_div,
+            true,
+            false,
+        );
         Ok(rec)
     }
     pub fn finish(mut self) -> FloatHistogram {
@@ -1214,4 +1402,245 @@ pub fn classic_bucket_quantile(q: f64, bs: &mut Vec<(f64, f64)>) -> (f64, Option
     let (hi, cnt) = (bs[b].0, bs[b].1 - prev);
     let f = (rank - prev) / cnt;
     (if cnt == 0.0 { lo } else { lo + (hi - lo) * f }, fix)
+}
+
+#[cfg(test)]
+mod p1_5_tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_exp(
+        schema: i32,
+        zt: f64,
+        zc: f64,
+        cnt: f64,
+        sum: f64,
+        ps: Vec<(i32, u32)>,
+        pb: Vec<f64>,
+        ns: Vec<(i32, u32)>,
+        nb: Vec<f64>,
+    ) -> FloatHistogram {
+        FloatHistogram {
+            counter_reset_hint: CounterResetHint::NotCounterReset,
+            schema,
+            zero_threshold: zt,
+            zero_count: zc,
+            count: cnt,
+            sum,
+            positive_spans: ps.into_iter().map(|(o, l)| span(o, l)).collect(),
+            positive_buckets: pb,
+            negative_spans: ns.into_iter().map(|(o, l)| span(o, l)).collect(),
+            negative_buckets: nb,
+            custom_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scaled_diff_matches_sub_then_mul_bit_for_bit() {
+        let cases = [
+            // Normal positive + negative diff with zero bucket in the middle
+            (
+                make_exp(
+                    3,
+                    1e-6,
+                    10.0,
+                    100.0,
+                    250.5,
+                    vec![(0, 4)],
+                    vec![5.0, 12.0, 20.0, 30.0],
+                    vec![(1, 2)],
+                    vec![3.0, 7.0],
+                ),
+                make_exp(
+                    3,
+                    1e-6,
+                    4.0,
+                    40.0,
+                    90.25,
+                    vec![(0, 4)],
+                    vec![5.0, 8.0, 20.0, 10.0],
+                    vec![(1, 2)],
+                    vec![3.0, 2.0],
+                ),
+                1.0 / 300.0,
+            ),
+            // Negative zero and NaN sum preservation
+            (
+                make_exp(
+                    2,
+                    1e-9,
+                    -0.0,
+                    15.0,
+                    f64::NAN,
+                    vec![(-2, 3)],
+                    vec![4.0, 6.0, 5.0],
+                    vec![],
+                    vec![],
+                ),
+                make_exp(
+                    2,
+                    1e-9,
+                    0.0,
+                    5.0,
+                    1.0,
+                    vec![(-2, 3)],
+                    vec![1.0, 6.0, 2.0],
+                    vec![],
+                    vec![],
+                ),
+                0.25,
+            ),
+            // Custom buckets with exact matching bounds
+            (
+                FloatHistogram {
+                    counter_reset_hint: CounterResetHint::NotCounterReset,
+                    schema: CUSTOM_BUCKETS_SCHEMA,
+                    zero_threshold: 0.0,
+                    zero_count: 0.0,
+                    count: 50.0,
+                    sum: 120.0,
+                    positive_spans: vec![span(0, 3)],
+                    positive_buckets: vec![10.0, 20.0, 20.0],
+                    negative_spans: vec![],
+                    negative_buckets: vec![],
+                    custom_values: vec![0.1, 0.5],
+                },
+                FloatHistogram {
+                    counter_reset_hint: CounterResetHint::NotCounterReset,
+                    schema: CUSTOM_BUCKETS_SCHEMA,
+                    zero_threshold: 0.0,
+                    zero_count: 0.0,
+                    count: 20.0,
+                    sum: 45.0,
+                    positive_spans: vec![span(0, 3)],
+                    positive_buckets: vec![10.0, 5.0, 5.0],
+                    negative_spans: vec![],
+                    negative_buckets: vec![],
+                    custom_values: vec![0.1, 0.5],
+                },
+                1.2,
+            ),
+        ];
+        for (lhs, rhs, factor) in cases {
+            let fast = FloatHistogram::scaled_diff(&lhs, &rhs, factor).expect("fast path");
+            let mut slow = lhs.clone();
+            slow.sub(&rhs).unwrap();
+            slow.mul(factor);
+            slow.counter_reset_hint = CounterResetHint::GaugeType;
+            assert_eq!(fast.schema, slow.schema);
+            assert_eq!(fast.count.to_bits(), slow.count.to_bits());
+            assert_eq!(fast.sum.to_bits(), slow.sum.to_bits());
+            assert_eq!(fast.zero_count.to_bits(), slow.zero_count.to_bits());
+            assert_eq!(fast.positive_spans, slow.positive_spans);
+            assert_eq!(fast.negative_spans, slow.negative_spans);
+            assert_eq!(
+                fast.positive_buckets
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                slow.positive_buckets
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fast.negative_buckets
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                slow.negative_buckets
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn hist_accumulator_subset_and_uncompacted_fast_paths_match_reference() {
+        // First histogram has full contiguous span [0..6), subsequent ones have strict subsets
+        // with gaps (simulating rate() dropping empty buckets), plus cancellation to zero.
+        let h0 = make_exp(
+            3,
+            1e-6,
+            1.0,
+            21.0,
+            42.0,
+            vec![(0, 6)],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![],
+            vec![],
+        );
+        let h1 = make_exp(
+            3,
+            1e-6,
+            2.0,
+            9.0,
+            18.0,
+            vec![(0, 2), (2, 2)],
+            vec![0.5, 1.5, 3.5, 3.5],
+            vec![],
+            vec![],
+        );
+        let h2 = make_exp(
+            3,
+            1e-6,
+            0.0,
+            -2.0,
+            -4.0,
+            vec![(1, 1)],
+            vec![-3.5], // cancels bucket 1 back to 0.0!
+            vec![],
+            vec![],
+        );
+        let h3 = make_exp(
+            3,
+            1e-6,
+            0.5,
+            10.0,
+            20.0,
+            vec![(0, 6)],
+            vec![0.25, 0.0, 1.25, 2.25, 3.25, 3.0],
+            vec![],
+            vec![],
+        );
+
+        let mut acc = HistAccumulator::new(h0.clone(), false);
+        acc.add(&h1).unwrap();
+        acc.add(&h2).unwrap();
+        acc.add(&h3).unwrap();
+        let got = acc.finish();
+
+        // Compare against expanded per-bucket reference with exact Kahan summation.
+        let mut ref_buckets = [0.0f64; 6];
+        let mut ref_comp = [0.0f64; 6];
+        for h in [&h0, &h1, &h2, &h3] {
+            for (idx, v) in expand_spans(&h.positive_spans, &h.positive_buckets) {
+                kahan_add(
+                    &mut ref_buckets[idx as usize],
+                    &mut ref_comp[idx as usize],
+                    v,
+                );
+            }
+        }
+        let expected: Vec<(i32, f64)> = ref_buckets
+            .iter()
+            .zip(&ref_comp)
+            .enumerate()
+            .map(|(i, (&s, &c))| (i as i32, s + c))
+            .filter(|&(_, v)| v != 0.0)
+            .collect();
+        let (exp_sp, exp_bk) = pairs_to_spans(&expected);
+        assert_eq!(got.positive_spans, exp_sp);
+        assert_eq!(
+            got.positive_buckets
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            exp_bk.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(got.count, 38.0);
+        assert_eq!(got.sum, 76.0);
+        assert_eq!(got.zero_count, 3.5);
+    }
 }

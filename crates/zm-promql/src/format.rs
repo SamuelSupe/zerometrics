@@ -284,8 +284,7 @@ fn write_result_envelope<T: Sync>(
     meta: EnvelopeMeta<'_>,
     encode: impl Fn(&mut Vec<u8>, &T) -> Result<()> + Sync,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(b"{\"status\":\"success\",\"data\":{\"result\":[");
+    const PFX: &[u8] = b"{\"status\":\"success\",\"data\":{\"result\":[";
     let push_sl = |dst: &mut Vec<u8>, sl: &[T]| -> Result<()> {
         for (i, item) in sl.iter().enumerate() {
             if i > 0 {
@@ -295,24 +294,57 @@ fn write_result_envelope<T: Sync>(
         }
         Ok(())
     };
-    if (is_range && items.len() >= 64 && pts >= 16_384) || (!is_range && items.len() >= 4_096) {
-        let chunks: Result<Vec<_>> = items
-            .par_chunks(if is_range { 64 } else { 512 })
+    let mut out = if (is_range && items.len() >= 64 && pts >= 16_384)
+        || (!is_range && items.len() >= 4_096)
+    {
+        let chunk_sz = if is_range { 64 } else { 512 };
+        let avg_item = (cap / items.len().max(1)).max(96);
+        let chunks: Vec<Vec<u8>> = items
+            .par_chunks(chunk_sz)
             .map(|ch| {
-                let mut local = Vec::with_capacity(ch.len() * 96);
+                let mut local = Vec::with_capacity(ch.len().saturating_mul(avg_item));
                 push_sl(&mut local, ch)?;
                 Ok(local)
             })
-            .collect();
-        for (i, ch) in chunks?.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+            .collect::<Result<Vec<_>>>()?;
+        let body_len: usize =
+            chunks.iter().map(Vec::len).sum::<usize>() + chunks.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(PFX.len() + body_len + 512);
+        out.extend_from_slice(PFX);
+        if body_len >= (4 << 20) && chunks.len() >= 4 {
+            let start = out.len();
+            out.resize(start + body_len, 0);
+            let mut rest = &mut out[start..];
+            let mut dests = Vec::with_capacity(chunks.len());
+            for (i, ch) in chunks.iter().enumerate() {
+                if i > 0 {
+                    let (comma, tail) = rest.split_at_mut(1);
+                    comma[0] = b',';
+                    rest = tail;
+                }
+                let (slot, tail) = rest.split_at_mut(ch.len());
+                dests.push(slot);
+                rest = tail;
             }
-            out.extend_from_slice(ch);
+            dests
+                .into_par_iter()
+                .zip(chunks.into_par_iter())
+                .for_each(|(dst, src)| dst.copy_from_slice(&src));
+        } else {
+            for (i, ch) in chunks.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(ch);
+            }
         }
+        out
     } else {
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(PFX);
         push_sl(&mut out, items)?;
-    }
+        out
+    };
     let rt = if is_range { "matrix" } else { "vector" };
     let _ = write!(out, "],\"resultType\":\"{rt}\"");
     push_stats_and_annos(&mut out, meta);
@@ -401,8 +433,13 @@ pub(crate) fn encode_series_batch_json(
         .filter(|&si| has_f(si) || hm.get(&si).is_some_and(|p| !p.is_empty()))
         .collect();
     if is_range && active.len() > 1 {
-        active
-            .sort_unstable_by(|&a, &b| compare_canonical_keys(res.get(kmap[a]), res.get(kmap[b])));
+        let cmp =
+            |&a: &usize, &b: &usize| compare_canonical_keys(res.get(kmap[a]), res.get(kmap[b]));
+        if active.len() >= 2_048 {
+            active.par_sort_unstable_by(cmp);
+        } else {
+            active.sort_unstable_by(cmp);
+        }
     }
     if limit > 0 && active.len() > limit {
         active.truncate(limit);
@@ -411,7 +448,14 @@ pub(crate) fn encode_series_batch_json(
     let (grid, pts) = (batch.grid, batch.values.total_points());
     let ts_tbl = (is_range && active.len() >= 4)
         .then(|| TsPrefixTable::build((0..grid.count).map(|s| grid.ts(s))));
-    let cap = 128 + active.len() * 64 + if is_range { pts } else { active.len() } * 28;
+    let cap = 128
+        + res.byte_len()
+        + active.len() * 48
+        + if is_range {
+            pts * 34
+        } else {
+            active.len() * 32
+        };
     let meta = (Some(&*annos), expr_text, stats);
     write_result_envelope(&active, (cap, is_range, pts), meta, |buf, &si| {
         buf.extend_from_slice(b"{\"metric\":");
@@ -443,8 +487,15 @@ pub(crate) fn encode_series_batch_json(
     })
 }
 pub fn encode_batch_floats_json(r: &mut [(Vec<u8>, Vec<[u64; 2]>)], mat: bool) -> Result<Vec<u8>> {
-    if mat {
-        r.sort_by(|a, b| compare_canonical_keys(&a.0, &b.0));
+    if mat && r.len() > 1 {
+        let cmp = |a: &(Vec<u8>, Vec<[u64; 2]>), b: &(Vec<u8>, Vec<[u64; 2]>)| {
+            compare_canonical_keys(&a.0, &b.0)
+        };
+        if r.len() >= 2_048 {
+            r.par_sort_unstable_by(cmp);
+        } else {
+            r.sort_by(cmp);
+        }
     }
     let total_pts: usize = r.iter().map(|(_, p)| p.len()).sum();
     let ts_tbl = (mat && r.len() >= 4)

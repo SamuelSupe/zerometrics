@@ -19,6 +19,7 @@ use crate::{
     },
 };
 use hashbrown::HashMap;
+use rayon::prelude::*;
 use regex::Regex;
 
 fn lookup_unary_math(func: &str) -> Option<fn(f64) -> f64> {
@@ -242,7 +243,7 @@ impl<'a> Evaluator<'a> {
                 args.get(1),
                 "destination label name in label_replace()",
             )?;
-            repl_cfg = Some((re, repl, src, HashMap::<String, Option<String>>::new()));
+            repl_cfg = Some((re, repl, src));
         } else {
             let sep = const_str(&args[2])?;
             let srcs: Vec<&str> = args[3..].iter().map(const_str).collect::<Result<_, _>>()?;
@@ -250,43 +251,94 @@ impl<'a> Evaluator<'a> {
                 check_label(s, args.get(3 + i), "source label name in label_join()")?;
             }
             check_label(dst, args.get(1), "destination label name in label_join()")?;
-            join_cfg = Some((sep, srcs, String::new()));
+            join_cfg = Some((sep, srcs));
         }
         if batch.is_empty() {
             return Ok(EvalBatchOut::Batch(batch));
         }
         let catalog = self.db.catalog_view();
         let (resolved, key_map) = batch.resolve_all_canonical_keys(catalog);
-        let mut na = KeyArena::with_capacity(batch.len(), resolved.byte_len());
-        let mut scratch = Vec::with_capacity(128);
-        for si in 0..batch.len() {
-            let orig = resolved.get(key_map[si]);
-            let kb = if let Some((re, repl, src, cache)) = &mut repl_cfg {
-                let sv = canonical_label(orig, src);
-                let exp = cache
-                    .entry(sv.to_owned())
-                    .or_insert_with(|| re.captures(sv).map(|c| expand_go_replacement(repl, &c)));
-                if let Some(nv) = exp {
-                    scratch.clear();
-                    canonical_set_label(orig, dst, nv, &mut scratch);
-                    scratch.as_slice()
-                } else {
-                    orig
+        let run_chunk = |kslice: &[u32]| -> KeyArena {
+            let mut local = KeyArena::with_capacity(kslice.len(), kslice.len() * 64);
+            let mut scratch = Vec::with_capacity(128);
+            if let Some((re, repl, src)) = &repl_cfg {
+                let mut cache = HashMap::<String, Option<String>>::new();
+                let (mut use_cache, mut probed, mut hits) = (true, 0usize, 0usize);
+                for &kidx in kslice {
+                    let orig = resolved.get(kidx);
+                    let sv = canonical_label(orig, src);
+                    let kb = if use_cache {
+                        probed += 1;
+                        if let Some(exp) = cache.get(sv) {
+                            hits += 1;
+                            if let Some(nv) = exp {
+                                scratch.clear();
+                                canonical_set_label(orig, dst, nv, &mut scratch);
+                                scratch.as_slice()
+                            } else {
+                                orig
+                            }
+                        } else {
+                            let res = re.captures(sv).map(|c| expand_go_replacement(repl, &c));
+                            let slice = if let Some(ref nv) = res {
+                                scratch.clear();
+                                canonical_set_label(orig, dst, nv, &mut scratch);
+                                scratch.as_slice()
+                            } else {
+                                orig
+                            };
+                            if probed == 256 && hits.saturating_mul(5) < probed {
+                                use_cache = false;
+                                cache.clear();
+                                cache.shrink_to_fit();
+                            } else {
+                                cache.insert(sv.to_owned(), res);
+                            }
+                            slice
+                        }
+                    } else if let Some(c) = re.captures(sv) {
+                        let nv = expand_go_replacement(repl, &c);
+                        scratch.clear();
+                        canonical_set_label(orig, dst, &nv, &mut scratch);
+                        scratch.as_slice()
+                    } else {
+                        orig
+                    };
+                    local.push(kb);
                 }
             } else {
-                let (sep, srcs, joined) = join_cfg.as_mut().unwrap();
-                joined.clear();
-                for (i, src) in srcs.iter().enumerate() {
-                    if i > 0 {
-                        joined.push_str(sep);
+                let (sep, srcs) = join_cfg.as_ref().unwrap();
+                let mut joined = String::with_capacity(64);
+                for &kidx in kslice {
+                    let orig = resolved.get(kidx);
+                    joined.clear();
+                    for (i, src) in srcs.iter().enumerate() {
+                        if i > 0 {
+                            joined.push_str(sep);
+                        }
+                        joined.push_str(canonical_label(orig, src));
                     }
-                    joined.push_str(canonical_label(orig, src));
+                    scratch.clear();
+                    canonical_set_label(orig, dst, &joined, &mut scratch);
+                    local.push(&scratch);
                 }
-                scratch.clear();
-                canonical_set_label(orig, dst, joined, &mut scratch);
-                scratch.as_slice()
-            };
-            batch.keys[si] = SeriesKey::Derived(na.push(kb));
+            }
+            local
+        };
+        let na = if batch.len() >= 2_048 {
+            let chunk_sz = (batch.len() / rayon::current_num_threads().max(1)).clamp(512, 4_096);
+            let arenas: Vec<KeyArena> = key_map.par_chunks(chunk_sz).map(run_chunk).collect();
+            let total_bytes: usize = arenas.iter().map(KeyArena::byte_len).sum();
+            let mut merged = KeyArena::with_capacity(batch.len(), total_bytes);
+            for a in &arenas {
+                merged.append_arena(a);
+            }
+            merged
+        } else {
+            run_chunk(&key_map)
+        };
+        for (si, k) in batch.keys.iter_mut().enumerate() {
+            *k = SeriesKey::Derived(si as u32);
         }
         batch.arena = na;
         batch.keys_guaranteed_unique = false;

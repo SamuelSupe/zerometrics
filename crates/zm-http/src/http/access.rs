@@ -14,7 +14,7 @@ use axum::extract::{MatchedPath, Request, State as AxState};
 use axum::middleware::{Next, from_fn_with_state};
 
 type Reports = Vec<(String, Option<Value>)>;
-type RunCtx<'a> = Option<(&'a queries::Running, TInstant)>;
+type RunCtx<'a> = Option<(&'a queries::Running, TInstant, bool)>;
 type WriteRes = Result<(Outcome, usize), WriteError>;
 type PqlRes = Result<(Request, Duration), Response>;
 type RespRes = Result<Response, Denied>;
@@ -30,7 +30,9 @@ pub struct Access {
     pub(super) reload: Arc<reload::ReloadState>,
     lanes: Mutex<BTreeMap<TenantId, Arc<Lane>>>,
     pending: Semaphore,
-    queries: Arc<Semaphore>,
+    meta_pending: Semaphore,
+    pub(super) queries: Arc<Semaphore>,
+    pub(super) meta_queries: Arc<Semaphore>,
     pub(super) started: Instant,
 }
 impl crate::cluster::LocalQueries for Access {
@@ -95,6 +97,7 @@ impl Access {
             h => (h.deployment().verifier()?, h.config.query_concurrency, h.platform().node_resources.clone())
         );
         let q = nr.query_queue_capacity;
+        let meta_conc = conc.max(8).saturating_mul(2);
         Ok(Arc::new(Self {
             backend,
             verifier: parking_lot::RwLock::new(Arc::new(verifier)),
@@ -102,7 +105,9 @@ impl Access {
             reload: Arc::new(reload::ReloadState::new(config_path)),
             lanes: Default::default(),
             pending: Semaphore::new(q.saturating_add(conc)),
+            meta_pending: Semaphore::new(q.saturating_add(meta_conc)),
             queries: Arc::new(Semaphore::new(conc)),
+            meta_queries: Arc::new(Semaphore::new(meta_conc)),
             started: Instant::now(),
         }))
     }
@@ -537,6 +542,13 @@ async fn parse_promql(i: &Inlet, req: Request, rng: bool, live: &queries::Runnin
     Ok((req, cap))
 }
 
+fn is_meta_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "series" | "labels" | "label_values" | "metadata" | "exemplars"
+    )
+}
+
 async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
     let kind = match matched_path(&req) {
         "/api/v1/query" => "instant",
@@ -549,6 +561,7 @@ async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
         p if p.starts_with("/api/v1/label/") && p.ends_with("/values") => "label_values",
         _ => return serve(&inlet, req, next, None).await,
     };
+    let is_meta = is_meta_kind(kind);
     let (c, lim) = (inlet.context(), inlet.limits());
     let q = &c.record.tenant.quotas;
     let tr = inlet.lane.tracker.clone();
@@ -559,7 +572,11 @@ async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
     let cancel = live.stop.clone();
     let work = async {
         let _t = try_sem(&inlet.lane.pending)?;
-        let _n = try_sem(&inlet.access.pending)?;
+        let _n = try_sem(if is_meta {
+            &inlet.access.meta_pending
+        } else {
+            &inlet.access.pending
+        })?;
         let (mut req, mut until) = (req, deadline);
         if matches!(kind, "instant" | "range") {
             let (r, cap) = match parse_promql(&inlet, req, kind == "range", &live).await {
@@ -568,7 +585,12 @@ async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
             };
             (req, until) = (r, until.min(TInstant::from_std(live.start + cap)));
         }
-        match timeout_at(until, serve(&inlet, req, next, Some((&live, until)))).await {
+        match timeout_at(
+            until,
+            serve(&inlet, req, next, Some((&live, until, is_meta))),
+        )
+        .await
+        {
             Ok(res) => res.map(|r| (r, false)),
             Err(_) => Ok((unavail("timeout", "query timed out"), true)),
         }
@@ -646,12 +668,17 @@ async fn serve(i: &Inlet, mut req: Request, next: Next, run: RunCtx<'_>) -> Resp
         lane.c[3].fetch_add(start.elapsed().as_millis() as u64, Relaxed);
     }
     let ext = req.extensions_mut();
-    if let Some((live, until)) = run {
+    if let Some((live, until, is_meta)) = run {
         let rem = until.saturating_duration_since(TInstant::now());
         let lim = q.query_queue_timeout_ms.map_or(rem, |v| {
             Duration::from_millis(v).saturating_sub(live.start.elapsed())
         });
-        let gp = acq(&i.access.queries, lim).await?;
+        let sem = if is_meta {
+            &i.access.meta_queries
+        } else {
+            &i.access.queries
+        };
+        let gp = acq(sem, lim).await?;
         let ver = either!(Target &i.target; b => b.db.snapshot().version(); gw => gw.version());
         live.execute(ver);
         let ex = queries::Execution(live.profile(), live.stop.flag.clone(), until, Arc::new(gp));

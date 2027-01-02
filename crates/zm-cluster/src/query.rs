@@ -583,7 +583,12 @@ fn run(src: Source, q: Query, cancel: Arc<AtomicBool>) -> Result<Evaluation> {
     ctx.check_result()?;
     let (series, sample_limit) = (ctx.plain_series.load(Relaxed), out.slide_limit);
     let ok = sample_limit > 0 && series > 0 && ctx.selections.load(Relaxed) == 1;
-    let scan = ok.then_some(cache::Scan(ctx.bytes.load(Relaxed), series, sample_limit));
+    let scan_bytes = ctx
+        .profile
+        .selected_bytes
+        .load(Relaxed)
+        .max(ctx.bytes.load(Relaxed));
+    let scan = ok.then_some(cache::Scan(scan_bytes, series, sample_limit));
     let (status, body, through) = (out.status, out.body, ctx.read_through.load(Relaxed));
     Ok(Evaluation {
         status,
@@ -1511,7 +1516,7 @@ mod tests {
             "last_over_time(m[5m])",
             "avg_over_time(m[5m])",
             "rate(m[5m])",
-            "sum by (g) (m)",
+            "sum by (s) (m)",
         ];
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1646,8 +1651,507 @@ mod tests {
                         }
                     }
                 }
+                // P0-2 invariant: low-cardinality streaming aggregation (`sum by (g) (m)`, 8 groups)
+                // fits cleanly inside 1 MiB once transient wave bytes are refunded, and matches
+                // bit-for-bit across `batch_spans` and `detailed_rows` with peak `selected_bytes <= 1 MiB`.
+                let q_ok_b = Query::from_http("sum by (g) (m)", &opts, true, now_ms, "")
+                    .map_err(|e| e.to_string())?;
+                let prof_b = q_ok_b.profile.clone();
+                let (sb, bb) =
+                    evaluate(db_b.snapshot(), q_ok_b, Arc::default()).map_err(|e| e.to_string())?;
+                let q_ok_r = Query::from_http("sum by (g) (m)", &opts, true, now_ms, "")
+                    .map_err(|e| e.to_string())?;
+                let prof_r = q_ok_r.profile.clone();
+                let (sr, br) =
+                    evaluate(db_r.snapshot(), q_ok_r, Arc::default()).map_err(|e| e.to_string())?;
+                if sb != 200 || sr != 200 {
+                    return Err(format!(
+                        "streaming low-card `sum by (g) (m)` failed: batch={sb} raw={sr}"
+                    ));
+                }
+                if prof_b.selected_bytes.load(Relaxed) > (1 << 20)
+                    || prof_r.selected_bytes.load(Relaxed) > (1 << 20)
+                {
+                    return Err(format!(
+                        "streaming `sum by (g) (m)` exceeded 1 MiB cap: batch={} raw={}",
+                        prof_b.selected_bytes.load(Relaxed),
+                        prof_r.selected_bytes.load(Relaxed)
+                    ));
+                }
+                let vb: serde_json::Value =
+                    serde_json::from_slice(&bb).map_err(|e| e.to_string())?;
+                let vr: serde_json::Value =
+                    serde_json::from_slice(&br).map_err(|e| e.to_string())?;
+                if vb != vr {
+                    return Err(format!(
+                        "streaming `sum by (g) (m)` 0-ULP mismatch:\n batch={vb}\n raw={vr}"
+                    ));
+                }
                 Ok(())
             },
         );
+    }
+
+    #[tokio::test]
+    async fn p0_2_streaming_fused_agg_long_horizon_and_native_hist_tight_budget() {
+        use prost::Message;
+        #[derive(Clone, PartialEq, Message)]
+        struct PbSpan {
+            #[prost(sint32, tag = "1")]
+            offset: i32,
+            #[prost(uint32, tag = "2")]
+            length: u32,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct PbHist {
+            #[prost(double, tag = "2")]
+            count_float: f64,
+            #[prost(double, tag = "3")]
+            sum: f64,
+            #[prost(sint32, tag = "4")]
+            schema: i32,
+            #[prost(double, tag = "5")]
+            zero_threshold: f64,
+            #[prost(double, tag = "7")]
+            zero_count_float: f64,
+            #[prost(message, repeated, tag = "11")]
+            positive_spans: Vec<PbSpan>,
+            #[prost(double, repeated, tag = "13")]
+            positive_counts: Vec<f64>,
+            #[prost(int32, tag = "14")]
+            reset_hint: i32,
+        }
+
+        let dir_tight = tempfile::tempdir().unwrap();
+        let dir_ref = tempfile::tempdir().unwrap();
+        // 4 MiB tight budget vs 256 MiB reference: cumulative unrefunded bytes > 16 MiB!
+        let db_tight = Database::open(Config {
+            data_dir: dir_tight.path().into(),
+            expected_series: 2_500,
+            query_memory_mib: 4,
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_ref = Database::open(Config {
+            data_dir: dir_ref.path().into(),
+            expected_series: 2_500,
+            query_memory_mib: 256,
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let base = 1_704_067_200_000i64;
+        let step_ms = 60_000i64;
+        let seed_float = |db: &Database| {
+            let mut b = Batch::default();
+            for i in 0..1_200usize {
+                let pod = format!("pod-{i:04}");
+                let svc = format!("svc-{:02}", i % 10);
+                let k = b
+                    .key(&mut [(NAME, "long_req_total"), ("pod", &pod), ("service", &svc)])
+                    .unwrap();
+                for s in 0..220i64 {
+                    let v = (s as f64) * ((i % 7 + 1) as f64) * 3.0 + (i as f64) * 0.5;
+                    b.push(k, SampleRef::float(base + s * step_ms, v)).unwrap();
+                }
+            }
+            let _ = db;
+            b
+        };
+        let seed_hist = || {
+            let mut b = Batch::default();
+            for i in 0..400usize {
+                let pod = format!("hpod-{i:04}");
+                let svc = format!("svc-{:02}", i % 8);
+                let k = b
+                    .key(&mut [(NAME, "nh_dur_seconds"), ("pod", &pod), ("service", &svc)])
+                    .unwrap();
+                for s in 0..24i64 {
+                    let mult = (s + 1) as f64;
+                    let buckets: Vec<f64> = (0..32)
+                        .map(|bi| mult * ((bi + (i % 5) + 1) as f64))
+                        .collect();
+                    let count: f64 = buckets.iter().sum::<f64>() + mult;
+                    let h = PbHist {
+                        count_float: count,
+                        sum: count * 0.25,
+                        schema: 3,
+                        zero_threshold: 1e-6,
+                        zero_count_float: mult,
+                        positive_spans: vec![PbSpan {
+                            offset: -4,
+                            length: 32,
+                        }],
+                        positive_counts: buckets,
+                        reset_hint: 0,
+                    };
+                    let hb = h.encode_to_vec();
+                    b.push_timed(
+                        k,
+                        base + s * step_ms,
+                        h.sum,
+                        0,
+                        0,
+                        crate::model::HISTOGRAM,
+                        &hb,
+                    )
+                    .unwrap();
+                }
+            }
+            b
+        };
+        let now_ms = base + 230 * step_ms;
+        db_tight
+            .write_at(seed_float(&db_tight), now_ms)
+            .await
+            .unwrap();
+        db_ref.write_at(seed_float(&db_ref), now_ms).await.unwrap();
+        db_tight.write_at(seed_hist(), now_ms).await.unwrap();
+        db_ref.write_at(seed_hist(), now_ms).await.unwrap();
+        db_tight.checkpoint().await.unwrap();
+        db_ref.checkpoint().await.unwrap();
+
+        // 1. Long-horizon 200-step float streaming agg (1,200 series x 200 steps -> 10 services)
+        //    succeeds cleanly under 4 MiB tight budget and matches reference 0-ULP!
+        let s_f = ((base + 10 * step_ms) / 1000).to_string();
+        let e_f = ((base + 209 * step_ms) / 1000).to_string();
+        let opts_f = [
+            ("start", s_f.as_str()),
+            ("end", e_f.as_str()),
+            ("step", "60"),
+        ]
+        .into();
+        let q_f = Query::from_http(
+            "sum by (service) (rate(long_req_total[5m]))",
+            &opts_f,
+            true,
+            now_ms,
+            "",
+        )
+        .unwrap();
+        let pf = q_f.profile.clone();
+        let (st_t, body_t) = evaluate(db_tight.snapshot(), q_f.clone(), Arc::default()).unwrap();
+        let (st_r, body_r) = evaluate(db_ref.snapshot(), q_f, Arc::default()).unwrap();
+        assert_eq!(st_t, 200, "{}", String::from_utf8_lossy(&body_t));
+        assert_eq!(st_r, 200);
+        assert!(
+            pf.selected_bytes.load(Relaxed) <= (4 << 20),
+            "exceeded 4 MiB: {}",
+            pf.selected_bytes.load(Relaxed)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body_t).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&body_r).unwrap()
+        );
+
+        // 2. High-cardinality retained output (`sum by (pod)` -> 1,200 groups x 200 steps ~4.8 MiB)
+        //    MUST STILL strictly fail with 422 Memory under 4 MiB budget!
+        let q_oom = Query::from_http(
+            "sum by (pod) (rate(long_req_total[5m]))",
+            &opts_f,
+            true,
+            now_ms,
+            "",
+        )
+        .unwrap();
+        let p_oom = q_oom.profile.clone();
+        let (st_oom, body_oom) = evaluate(db_tight.snapshot(), q_oom, Arc::default()).unwrap();
+        assert_eq!(st_oom, 422, "{}", String::from_utf8_lossy(&body_oom));
+        assert!(
+            String::from_utf8_lossy(&body_oom)
+                .to_ascii_lowercase()
+                .contains("memory")
+        );
+        assert!(p_oom.selected_bytes.load(Relaxed) <= (4 << 20));
+
+        // 3. Multi-step native histogram streaming agg (`histogram_quantile`, `histogram_avg`,
+        //    `histogram_fraction`) succeeds under tight 4 MiB budget and matches reference 0-ULP!
+        let s_h = ((base + 5 * step_ms) / 1000).to_string();
+        let e_h = ((base + 23 * step_ms) / 1000).to_string();
+        let opts_h = [
+            ("start", s_h.as_str()),
+            ("end", e_h.as_str()),
+            ("step", "60"),
+        ]
+        .into();
+        for expr in [
+            "histogram_quantile(0.99, sum by (service) (rate(nh_dur_seconds[5m])))",
+            "histogram_avg(sum by (service) (rate(nh_dur_seconds[5m])))",
+            "histogram_fraction(0.0, 0.5, sum by (service) (rate(nh_dur_seconds[5m])))",
+            "histogram_quantile(0.95, sum(rate(nh_dur_seconds[5m])))",
+        ] {
+            let q = Query::from_http(expr, &opts_h, true, now_ms, "").unwrap();
+            let ph = q.profile.clone();
+            let (st1, b1) = evaluate(db_tight.snapshot(), q.clone(), Arc::default()).unwrap();
+            let (st2, b2) = evaluate(db_ref.snapshot(), q, Arc::default()).unwrap();
+            assert_eq!(st1, 200, "{expr}: {}", String::from_utf8_lossy(&b1));
+            assert_eq!(st2, 200);
+            assert!(
+                ph.selected_bytes.load(Relaxed) <= (4 << 20),
+                "{expr} exceeded 4 MiB: {}",
+                ph.selected_bytes.load(Relaxed)
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&b1).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(&b2).unwrap(),
+                "native histogram 0-ULP mismatch on `{expr}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_7_stats_all_uses_float_spans_and_matches_exact_sample_stats() {
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_r = tempfile::tempdir().unwrap();
+        let db_b = Database::open(Config {
+            data_dir: dir_b.path().into(),
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_r = Database::open(Config {
+            data_dir: dir_r.path().into(),
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let base = 1_704_067_200_000i64;
+        let step_ms = 15_000i64;
+        let seed = || {
+            let mut b = Batch::default();
+            // 100 live series + 50 dead (older) series to verify exact `seriesTouched` parity!
+            for i in 0..150usize {
+                let pod = format!("p-{i:03}");
+                let svc = format!("s-{}", i % 5);
+                let k = b
+                    .key(&mut [(NAME, "st_req_total"), ("pod", &pod), ("service", &svc)])
+                    .unwrap();
+                if i < 100 {
+                    for s in 0..20i64 {
+                        b.push(
+                            k,
+                            SampleRef::float(base + s * step_ms, ((s + 1) * (i as i64 + 1)) as f64),
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    // Dead series strictly before the query window
+                    b.push(k, SampleRef::float(base - 3_600_000, 1.0)).unwrap();
+                }
+            }
+            b
+        };
+        let now_ms = base + 25 * step_ms;
+        db_b.write_at(seed(), now_ms).await.unwrap();
+        db_r.write_at(seed(), now_ms).await.unwrap();
+        db_b.checkpoint().await.unwrap();
+        db_r.checkpoint().await.unwrap();
+
+        let start_s = ((base + 5 * step_ms) / 1000).to_string();
+        let end_s = ((base + 19 * step_ms) / 1000).to_string();
+        let opts = [
+            ("start", start_s.as_str()),
+            ("end", end_s.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+
+        let strip_timings = |v: &mut serde_json::Value| {
+            if let Some(t) = v
+                .get_mut("data")
+                .and_then(|d| d.get_mut("stats"))
+                .and_then(|s| s.get_mut("timings"))
+                .and_then(|t| t.as_object_mut())
+            {
+                for val in t.values_mut() {
+                    *val = serde_json::json!(0);
+                }
+            }
+        };
+
+        for (expr, range, exact_peak) in [
+            ("st_req_total", false, true),
+            ("st_req_total", true, true),
+            ("rate(st_req_total[1m])", false, true),
+            ("rate(st_req_total[1m])", true, true),
+            ("avg_over_time(st_req_total[2m])", true, true),
+            ("sum by (service) (rate(st_req_total[1m]))", false, false),
+            ("sum by (service) (rate(st_req_total[1m]))", true, false),
+            ("topk(5, rate(st_req_total[1m]))", true, false),
+        ] {
+            let before = db_b.snapshot().query_stats().batch_queries.load(Relaxed);
+            let q = if range {
+                Query::from_http(expr, &opts, true, now_ms, "all").unwrap()
+            } else {
+                let ts_s = ((base + 19 * step_ms) / 1000).to_string();
+                let iopts = [("time", ts_s.as_str())].into();
+                Query::from_http(expr, &iopts, false, now_ms, "all").unwrap()
+            };
+            let (sb, bb) = evaluate(db_b.snapshot(), q.clone(), Arc::default()).unwrap();
+            let after = db_b.snapshot().query_stats().batch_queries.load(Relaxed);
+            let (sr, br) = evaluate(db_r.snapshot(), q, Arc::default()).unwrap();
+            assert_eq!(sb, 200);
+            assert_eq!(sr, 200);
+            assert!(
+                after > before,
+                "stats=all MUST hit float_spans on `{expr}` (range={range}): {before}->{after}"
+            );
+            let mut vb: serde_json::Value = serde_json::from_slice(&bb).unwrap();
+            let mut vr: serde_json::Value = serde_json::from_slice(&br).unwrap();
+            strip_timings(&mut vb);
+            strip_timings(&mut vr);
+            assert_eq!(
+                vb["data"]["result"], vr["data"]["result"],
+                "result mismatch under stats=all on `{expr}`"
+            );
+            let sb_samples = &vb["data"]["stats"]["samples"];
+            let sr_samples = &vr["data"]["stats"]["samples"];
+            assert_eq!(
+                sb_samples["totalQueryableSamples"], sr_samples["totalQueryableSamples"],
+                "totalQueryableSamples mismatch on `{expr}` (range={range})"
+            );
+            assert_eq!(
+                sb_samples["samplesRead"], sr_samples["samplesRead"],
+                "samplesRead mismatch on `{expr}` (range={range})"
+            );
+            assert_eq!(
+                sb_samples["seriesTouched"], sr_samples["seriesTouched"],
+                "seriesTouched mismatch on `{expr}` (range={range})"
+            );
+            assert_eq!(sb_samples["seriesTouched"], 100);
+            if exact_peak {
+                assert_eq!(
+                    sb_samples["peakSamples"], sr_samples["peakSamples"],
+                    "peakSamples mismatch on `{expr}` (range={range})"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_8_parallel_operators_fused_topk_and_large_json_sort_parity() {
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_r = tempfile::tempdir().unwrap();
+        let db_b = Database::open(Config {
+            data_dir: dir_b.path().into(),
+            expected_series: 6_000,
+            batch_queries: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let db_r = Database::open(Config {
+            data_dir: dir_r.path().into(),
+            expected_series: 6_000,
+            batch_queries: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let base = 1_704_067_200_000i64;
+        let step_ms = 15_000i64;
+        // 2,500 series (>= 2,048 parallel thresholds across label_replace, join, par_sort, topk, quantile)
+        let seed = || {
+            let mut b = Batch::default();
+            for i in 0..2_500usize {
+                let pod = format!("pod-app-{i:04}");
+                let grp = format!("g-{:02}", i % 10);
+                let zone = format!("z-{}", i % 3);
+                let k = b
+                    .key(&mut [
+                        (NAME, "p18_cpu_total"),
+                        ("grp", &grp),
+                        ("pod", &pod),
+                        ("zone", &zone),
+                    ])
+                    .unwrap();
+                let team = format!("team-{}", i % 7);
+                let owner = format!("owner-{}", i % 11);
+                let ki = b
+                    .key(&mut [
+                        (NAME, "p18_pod_info"),
+                        ("owner", &owner),
+                        ("pod", &pod),
+                        ("team", &team),
+                    ])
+                    .unwrap();
+                for s in 0..16i64 {
+                    // Intentional value ties (`i % 50`) to exercise canonical-key tie-breaking in topk/bottomk!
+                    let v = (s as f64) * (((i % 50) + 1) as f64) * 2.5 + (i % 13) as f64;
+                    b.push(k, SampleRef::float(base + s * step_ms, v)).unwrap();
+                    b.push(ki, SampleRef::float(base + s * step_ms, 1.0))
+                        .unwrap();
+                }
+            }
+            b
+        };
+        let now_ms = base + 20 * step_ms;
+        db_b.write_at(seed(), now_ms).await.unwrap();
+        db_r.write_at(seed(), now_ms).await.unwrap();
+        db_b.checkpoint().await.unwrap();
+        db_r.checkpoint().await.unwrap();
+
+        let start_s = ((base + 4 * step_ms) / 1000).to_string();
+        let end_s = ((base + 15 * step_ms) / 1000).to_string();
+        let opts = [
+            ("start", start_s.as_str()),
+            ("end", end_s.as_str()),
+            ("step", "15"),
+        ]
+        .into();
+
+        let queries = [
+            // Fused streaming topk/bottomk (instant + 12-step range, with ties & grouped)
+            ("topk(10, rate(p18_cpu_total[1m]))", false),
+            ("topk(10, rate(p18_cpu_total[1m]))", true),
+            ("bottomk(10, p18_cpu_total)", false),
+            ("bottomk(10, p18_cpu_total)", true),
+            ("topk by (zone) (5, rate(p18_cpu_total[1m]))", false),
+            ("topk by (zone) (5, rate(p18_cpu_total[1m]))", true),
+            // B6 invariant: topk(0, ...) still evaluates cleanly
+            ("topk(0, rate(p18_cpu_total[1m]))", true),
+            // Ungrouped global quantile/stddev/sum (ng == 1, 12 steps >= 8)
+            ("quantile(0.95, rate(p18_cpu_total[1m]))", true),
+            ("stddev(rate(p18_cpu_total[1m]))", true),
+            ("sum(rate(p18_cpu_total[1m]))", true),
+            // Parallel label_replace (unique pod -> adaptive cache skip; low-card grp -> cache hit) + label_join
+            (
+                r#"sum by (short) (label_replace(p18_cpu_total, "short", "$1", "pod", "pod-app-(.*)"))"#,
+                false,
+            ),
+            (
+                r#"sum by (g2) (label_replace(p18_cpu_total, "g2", "grp_$1", "grp", "g-(.*)"))"#,
+                true,
+            ),
+            (
+                r#"sum by (gz) (label_join(p18_cpu_total, "gz", ":", "grp", "zone"))"#,
+                true,
+            ),
+            // Parallel join group_left with multiple included labels + large-output parallel JSON sort
+            (
+                "rate(p18_cpu_total[1m]) * on(pod) group_left(team, owner) p18_pod_info",
+                true,
+            ),
+            // Large 2,500-series range output exercising par_sort_unstable_by in format.rs
+            ("rate(p18_cpu_total[1m])", true),
+        ];
+
+        for (expr, is_range) in queries {
+            let q = if is_range {
+                Query::from_http(expr, &opts, true, now_ms, "").unwrap()
+            } else {
+                Query::instant(expr, base + 15 * step_ms)
+            };
+            let (sb, bb) = evaluate(db_b.snapshot(), q.clone(), Arc::default()).unwrap();
+            let (sr, br) = evaluate(db_r.snapshot(), q, Arc::default()).unwrap();
+            assert_eq!(sb, sr, "status mismatch on `{expr}` (range={is_range})");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bb).unwrap(),
+                serde_json::from_slice::<serde_json::Value>(&br).unwrap(),
+                "0-ULP mismatch on `{expr}` (range={is_range})"
+            );
+        }
     }
 }

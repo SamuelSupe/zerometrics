@@ -2993,3 +2993,144 @@ async fn remote_write_zstd_v1_v2_exemplars_bomb_and_unsupported_encoding() {
         .unwrap();
     assert_eq!(r_stacked.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
+
+#[tokio::test]
+async fn p1_9_dedicated_metadata_and_exemplar_lane_never_stalls_behind_saturated_promql() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let mut cfg_json = base_hs256_config(&key_dir.path().join("jwt.key"));
+    cfg_json["query_concurrency"] = json!(1);
+    let (_dir, _path, access, app) = build_app_from_config(cfg_json);
+
+    let tok_w = make_hs256_jwt("101", "write", &[], 1);
+    let tok_r = make_hs256_jwt("101", "read", &[], 1);
+    let ts = now_ms() - 5_000;
+
+    // Seed one series with an exemplar so every metadata & exemplar endpoint returns non-empty data.
+    let rw1 = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "lane_test_requests_total".into(),
+                },
+                Label {
+                    name: "service".into(),
+                    value: "checkout".into(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 42.0,
+                timestamp: ts,
+                ..Default::default()
+            }],
+            exemplars: vec![Exemplar {
+                labels: vec![Label {
+                    name: "trace_id".into(),
+                    value: "lane1234".into(),
+                }],
+                value: 42.0,
+                timestamp: ts,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let wr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&rw1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wr.status(), StatusCode::NO_CONTENT);
+
+    // 1. Saturate ALL PromQL query permits (`access.queries` has capacity 1).
+    let _saturated_promql = access
+        .queries
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("acquire sole query permit");
+    assert_eq!(access.queries.available_permits(), 0);
+    assert_eq!(access.meta_queries.available_permits(), 16);
+
+    // 2. Confirm PromQL range query blocks & times out while `access.queries` is saturated.
+    let start_s = (ts - 10_000) / 1000;
+    let end_s = (ts + 10_000) / 1000;
+    let (st_blocked, _) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                &format!(
+                    "/api/v1/query_range?query=lane_test_requests_total&start={start_s}&end={end_s}&step=10&timeout=50ms"
+                ),
+                &tok_r,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            st_blocked,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "PromQL range query must block/reject (429/503) when PromQL semaphore is saturated, got {st_blocked}"
+    );
+
+    // 3. Meanwhile ALL 5 lightweight metadata & exemplar routes MUST complete immediately on `meta_queries`!
+    for uri in [
+        format!("/api/v1/series?match[]=lane_test_requests_total&start={start_s}&end={end_s}"),
+        format!("/api/v1/labels?start={start_s}&end={end_s}"),
+        format!("/api/v1/label/service/values?start={start_s}&end={end_s}"),
+        "/api/v1/metadata".to_string(),
+        format!(
+            "/api/v1/query_exemplars?query=lane_test_requests_total&start={start_s}&end={end_s}"
+        ),
+    ] {
+        let fut = app
+            .clone()
+            .oneshot(bearer_req(Method::GET, &uri, &tok_r, "101", Body::empty()));
+        let resp = tokio::time::timeout(Duration::from_millis(500), fut)
+            .await
+            .unwrap_or_else(|_| panic!("metadata route stalled behind saturated PromQL: {uri}"))
+            .unwrap();
+        let (st, doc) = resp_json(resp).await;
+        assert_eq!(st, StatusCode::OK, "uri={uri} doc={doc}");
+        assert_eq!(doc["status"], "success", "uri={uri} doc={doc}");
+    }
+
+    // 4. Verify the metadata lane itself IS bounded (acquiring all 16 permits stalls excess requests).
+    let _saturated_meta = access
+        .meta_queries
+        .clone()
+        .acquire_many_owned(16)
+        .await
+        .expect("acquire all meta permits");
+    assert_eq!(access.meta_queries.available_permits(), 0);
+    let stalled = tokio::time::timeout(
+        Duration::from_millis(40),
+        app.clone().oneshot(bearer_req(
+            Method::GET,
+            &format!("/api/v1/labels?start={start_s}&end={end_s}"),
+            &tok_r,
+            "101",
+            Body::empty(),
+        )),
+    )
+    .await;
+    assert!(
+        stalled.is_err(),
+        "metadata lane must remain bounded when all meta_queries permits are held"
+    );
+}

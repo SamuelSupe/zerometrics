@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use hashbrown::{HashMap, HashTable};
+use rayon::prelude::*;
 use std::hash::BuildHasher;
 
 pub(super) struct KeyInterner {
@@ -47,6 +48,10 @@ impl KeyInterner {
         self.table
             .find(h, |&i| self.arena.get(i as u32) == kb)
             .copied()
+    }
+    #[inline]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.arena.byte_len() + self.arena.len() * (size_of::<usize>() + 16)
     }
 }
 
@@ -307,11 +312,31 @@ pub(super) fn resolve_storage_keys_batched(
             }
         }
         if !ids.is_empty() {
-            let base = out.len() as u32;
-            cat.materialize_keys(&ids, drop_name, out);
-            pos.into_iter()
-                .enumerate()
-                .for_each(|(i, slot)| map_idx[slot] = base + i as u32);
+            if ids.len() >= 4_096 {
+                let chunk_sz =
+                    (ids.len() / rayon::current_num_threads().max(1)).clamp(1_024, 8_192);
+                let arenas: Vec<KeyArena> = ids
+                    .par_chunks(chunk_sz)
+                    .map(|ch| {
+                        let mut local = KeyArena::with_capacity(ch.len(), ch.len() * 64);
+                        cat.materialize_keys(ch, drop_name, &mut local);
+                        local
+                    })
+                    .collect();
+                let base = out.len() as u32;
+                for local in &arenas {
+                    out.append_arena(local);
+                }
+                pos.into_iter()
+                    .enumerate()
+                    .for_each(|(i, slot)| map_idx[slot] = base + i as u32);
+            } else {
+                let base = out.len() as u32;
+                cat.materialize_keys(&ids, drop_name, out);
+                pos.into_iter()
+                    .enumerate()
+                    .for_each(|(i, slot)| map_idx[slot] = base + i as u32);
+            }
         }
     }
 }
@@ -452,18 +477,14 @@ impl SeriesBatch {
             sg.fill(gm.get_or_insert(&[]));
             return Ok((gm, sg));
         }
+        let mut derived = Vec::new();
         let mut kp = Vec::new();
         let mut ki = Vec::new();
         let mut dp = Vec::new();
         let mut di = Vec::new();
-        let mut buf = Vec::with_capacity(128);
         for (si, &sk) in self.keys.iter().enumerate() {
             match sk {
-                SeriesKey::Derived(idx) => {
-                    buf.clear();
-                    canonical_project(self.arena.get(idx), grouping, without, without, &mut buf);
-                    sg[si] = gm.get_or_insert(&buf);
-                }
+                SeriesKey::Derived(idx) => derived.push((si, idx)),
                 SeriesKey::Storage { id, drop_name } => {
                     let (p, i) = if drop_name {
                         (&mut dp, &mut di)
@@ -475,20 +496,76 @@ impl SeriesBatch {
                 }
             }
         }
+        if derived.len() >= 2_048 {
+            let chunk_sz = (derived.len() / rayon::current_num_threads().max(1)).clamp(512, 4_096);
+            let parts: Vec<(KeyArena, Vec<u32>)> = derived
+                .par_chunks(chunk_sz)
+                .map(|ch| {
+                    let mut lm = KeyInterner::with_capacity(64, 2048);
+                    let mut lsg = Vec::with_capacity(ch.len());
+                    let mut buf = Vec::with_capacity(128);
+                    for &(_, idx) in ch {
+                        buf.clear();
+                        canonical_project(
+                            self.arena.get(idx),
+                            grouping,
+                            without,
+                            without,
+                            &mut buf,
+                        );
+                        lsg.push(lm.get_or_insert(&buf) as u32);
+                    }
+                    (lm.arena, lsg)
+                })
+                .collect();
+            for (ch, (la, lsg)) in derived.chunks(chunk_sz).zip(parts) {
+                let l2g: Vec<_> = (0..la.len())
+                    .map(|g| gm.get_or_insert(la.get(g as u32)))
+                    .collect();
+                ch.iter()
+                    .zip(&lsg)
+                    .for_each(|(&(si, _), &lg)| sg[si] = l2g[lg as usize]);
+            }
+        } else if !derived.is_empty() {
+            let mut buf = Vec::with_capacity(128);
+            for &(si, idx) in &derived {
+                buf.clear();
+                canonical_project(self.arena.get(idx), grouping, without, without, &mut buf);
+                sg[si] = gm.get_or_insert(&buf);
+            }
+        }
         if let Some(cat) = catalog {
             for (ids, positions, dn) in [(&ki, &kp, false), (&di, &dp, true)] {
                 if ids.is_empty() {
                     continue;
                 }
                 let by_cols = sorted_by_cols(grouping, without, dn);
-                let (la, lsg) = group_storage_ids(ids, grouping, &by_cols, without, cat)?;
-                let l2g: Vec<_> = (0..la.len())
-                    .map(|g| gm.get_or_insert(la.get(g as u32)))
-                    .collect();
-                positions
-                    .iter()
-                    .zip(&lsg)
-                    .for_each(|(&si, &lg)| sg[si] = l2g[lg as usize]);
+                if ids.len() >= 4_096 {
+                    let chunk_sz =
+                        (ids.len() / rayon::current_num_threads().max(1)).clamp(1_024, 8_192);
+                    let parts: Vec<(KeyArena, Vec<u32>)> = ids
+                        .par_chunks(chunk_sz)
+                        .map(|ch| group_storage_ids(ch, grouping, &by_cols, without, cat))
+                        .collect::<Result<_, _>>()?;
+                    for (pos_ch, (la, lsg)) in positions.chunks(chunk_sz).zip(parts) {
+                        let l2g: Vec<_> = (0..la.len())
+                            .map(|g| gm.get_or_insert(la.get(g as u32)))
+                            .collect();
+                        pos_ch
+                            .iter()
+                            .zip(&lsg)
+                            .for_each(|(&si, &lg)| sg[si] = l2g[lg as usize]);
+                    }
+                } else {
+                    let (la, lsg) = group_storage_ids(ids, grouping, &by_cols, without, cat)?;
+                    let l2g: Vec<_> = (0..la.len())
+                        .map(|g| gm.get_or_insert(la.get(g as u32)))
+                        .collect();
+                    positions
+                        .iter()
+                        .zip(&lsg)
+                        .for_each(|(&si, &lg)| sg[si] = l2g[lg as usize]);
+                }
             }
         }
         Ok((gm, sg))
@@ -586,22 +663,60 @@ impl SeriesBatch {
             return Ok(());
         }
         let n = self.len();
-        let (resolved, key_map) = self.resolve_all_canonical_keys(catalog);
+        let all_derived = self.keys.iter().all(|k| matches!(k, SeriesKey::Derived(_)));
+        let owned_resolved;
+        let (resolved, key_map): (&KeyArena, Vec<u32>) = if all_derived {
+            let map = self
+                .keys
+                .iter()
+                .map(|k| match *k {
+                    SeriesKey::Derived(idx) => idx,
+                    SeriesKey::Storage { .. } => unreachable!(),
+                })
+                .collect();
+            (&self.arena, map)
+        } else {
+            let (r, m) = self.resolve_all_canonical_keys(catalog);
+            owned_resolved = r;
+            (&owned_resolved, m)
+        };
+        let hasher = foldhash::fast::RandomState::default();
+        let hashes: Vec<u64> = if n >= 2_048 {
+            key_map
+                .par_iter()
+                .map(|&kidx| hasher.hash_one(resolved.get(kidx)))
+                .collect()
+        } else {
+            key_map
+                .iter()
+                .map(|&kidx| hasher.hash_one(resolved.get(kidx)))
+                .collect()
+        };
+        let mut tbl = HashTable::<usize>::with_capacity(n);
+        let mut has_dup = false;
+        for si in 0..n {
+            let h = hashes[si];
+            let kb = resolved.get(key_map[si]);
+            if tbl.find(h, |&p| resolved.get(key_map[p]) == kb).is_some() {
+                has_dup = true;
+                break;
+            }
+            tbl.insert_unique(h, si, |&p| hashes[p]);
+        }
+        if !has_dup {
+            self.keys_guaranteed_unique = true;
+            return Ok(());
+        }
+        drop(tbl);
         let mut int = KeyInterner::with_capacity(n, resolved.byte_len());
         let mut groups = Vec::<Vec<usize>>::with_capacity(n);
-        let mut has_dup = false;
         for (si, &kidx) in key_map.iter().enumerate().take(n) {
             let (gi, is_new) = int.intern(resolved.get(kidx));
             if is_new {
                 groups.push(vec![si]);
             } else {
                 groups[gi].push(si);
-                has_dup = true;
             }
-        }
-        if !has_dup {
-            self.keys_guaranteed_unique = true;
-            return Ok(());
         }
         let hm = hist_map_of(&self.histograms);
         let mut packer = BatchPacker::new(
