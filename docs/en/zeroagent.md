@@ -1,6 +1,6 @@
-# ZeroAgent 0.8.0 Metric Collector & Operations Guide
+# ZeroAgent 0.8.1 Metric Collector & Operations Guide
 
-`zeroagent` is the lightweight, high-throughput metric collection and forwarding agent for **ZeroMetrics 0.8.0** (matching and advancing beyond `vmagent`). It is engineered for large-scale Prometheus scraping, multi-protocol push ingestion, edge stream aggregation, and zero-loss buffered Remote Write delivery.
+`zeroagent` is the lightweight, high-throughput metric collection and forwarding agent for **ZeroMetrics 0.8.1** (matching and advancing beyond `vmagent`). It is engineered for large-scale Prometheus scraping, multi-protocol push ingestion, edge stream aggregation, and zero-loss buffered Remote Write delivery.
 
 `zeroagent` depends strictly on the leaf crate `zm-core`—with **zero** dependency on `zm-storage`, `zm-promql`, `zm-cluster`, or `zm-http`—producing a compact standalone binary (`/usr/bin/zeroagent`, **11.52 MiB** stripped, 45% smaller than `vmagent-prod`) with minimal RSS overhead and deterministic tail latency on both edge nodes and high-cardinality clusters.
 
@@ -44,7 +44,7 @@
 
 ## 2. Feature Parity & Bare-Metal Comparison vs `vmagent`
 
-| Capability | `zeroagent` (ZeroMetrics 0.8.0) | `vmagent` (VictoriaMetrics v1.159.0) |
+| Capability | `zeroagent` (ZeroMetrics 0.8.1) | `vmagent` (VictoriaMetrics v1.159.0) |
 | --- | --- | --- |
 | **Runtime & Memory Profile** | Pure Rust + `zm-core` (**11.52 MiB** stripped, no GC pauses, predictable latency) | Go (**20.93 MiB** stripped, garbage-collected) |
 | **Prometheus Remote Write v2** | **First-class native support** (`symbols` deduplication + Zstd/Snappy + `start_timestamp` + Native Histograms + Exemplars + metadata, with zero-loss HTTP 415 `Zstd → Snappy` auto-downgrade) | Primarily RW v1 and VM-proprietary extensions |
@@ -58,17 +58,28 @@
 | **Edge Cardinality Guard** | Native `cardinality` limits isolating runaway metrics/labels without impacting healthy series | Cardinality limiter |
 | **Kubernetes Operator Integration** | Native `ZeroMetricsCluster` `spec.agent` provisioning auto-wired to `http://<cluster>-insert:8428/api/v1/write` with zero-restart hot reload | Separate `VMAgent` CRD |
 
-### Bare-Metal Benchmark Summary (`ZeroAgent 0.8.0` vs `vmagent-prod v1.159.0`)
+### Bare-Metal Benchmark Summary (`ZeroAgent 0.8.1` vs `vmagent-prod v1.159.0`)
 
-Measured back-to-back on OrbStack Linux `aarch64` (pinned to 4 threads, `queues=8`, `max_block_samples=10000`; full methodology and objective boundaries in the [Full-Stack Comparison Guide](vs-victoriametrics.md)):
+Measured back-to-back on OrbStack Linux `aarch64` (pinned to 4 threads, `queues=8`, `max_block_samples=10000`; full 6-workload matrix and objective boundaries in the [Full-Stack Comparison Guide](vs-victoriametrics.md)):
 
-| Benchmark / Metric | `vmagent-prod v1.159.0` (RW v1 Snappy) | `ZeroAgent 0.8.0` (RW v1 Snappy) | `ZeroAgent 0.8.0` (RW v2 Zstd) |
+| Benchmark / Metric | `vmagent-prod v1.159.0` | `ZeroAgent 0.8.0` (`197ae34`) | `ZeroAgent 0.8.1` (`2263390`+) |
 | --- | ---: | ---: | ---: |
 | **Stripped Binary Size** | 20.93 MiB | **11.52 MiB (-45%)** | **11.52 MiB (-45%)** |
-| **Bench 1 (50k @ 1s Pull): Rate / Peak RSS / Wire** | 50,686 s/s · 86.68 MiB · 17.27 B/s | **50,712 s/s** · **46.35 MiB (-47%)** · **5.77 B/s (3.0×)** | **50,493 s/s** · **52.96 MiB (-39%)** · **0.87 B/s (19.7× less)** |
-| **Bench 1: `WaitReady` / 15s CPU** | 44.3 ms · **1.10s** | **13.6 ms** · 2.23s | **26.7 ms** · 2.28s |
-| **Bench 2 (16c×2k Push): Rate / Peak RSS / Wire** | **10.04M s/s** · 123.93 MiB · 19.36 B/s | 5.81M s/s · **33.25 MiB (3.7× less)** · 19.43 B/s | 5.69M s/s · **28.00 MiB (4.4× less)** · **7.05 B/s (2.75× less)** |
-| **Bench 3 (200k/s, 4s Outage): RSS / Spool / Drain** | 89.53 MiB · 17.30 MiB · 3.13s (0 lost) | **21.61 MiB (4.1×)** · **16.28 MiB** · **1.000s (`<1 ms` net drain)** | **19.77 MiB (4.5×)** · **5.85 MiB (3.0×)** · **1.000s (3.1× faster)** |
+| **A1a 50k@1s Raw Pull · CPU / RSS** | 0.81s · 69.7 MiB | 0.50s · 67.5 MiB | **0.32s (2.53× less CPU)** · **52.8 MiB** |
+| **A1b 400k@2s Pull (RW v2 Zstd) · CPU / Wire** | 2.63s · 20.74 B/s (RW v1) | 2.04s · 1.85 B/s | **0.78s (3.37× less CPU)** · **1.85 B/s (11.2× less wire)** |
+| **A2 Push RW v1→v1 · Rate / CPU / RSS / p99** | **39.74M s/s** · 21.2s · 35.6M · 4.0ms | 9.09M · 26.5s · 24.5M · 8.7ms | **34.58M s/s (3.80×)** · **12.9s (1.64× less CPU)** · **29.4M** · **5.3ms** |
+| **A2 Push RW v2→v2 Zstd · Rate / CPU / RSS / p99** | — | 7.57M · 27.9s · 22.8M · 9.4ms | **37.90M s/s (5.01×)** · **14.2s** · **19.7M** · **4.2ms** |
+| **A2 OTLP HTTP / Influx / OpenTSDB Push** | 9.15M / 11.46M / 7.14M s/s | 2.75M / 3.40M / 3.02M s/s | **11.72M (+28%) / 11.80M (+3%) / 10.94M (+53%) s/s** (**2.25×–2.75×** less RSS) |
+| **A3 100-Tenant Split · Rate / Peak RSS / p99** | — | 1.95M s/s · 1,500 MiB · 319ms | **6.61M s/s (3.40×)** · **61.8 MiB (-24.3× RSS)** · **16.8ms** |
+| **A5 1→4 Fanout (1 target 503-spooled, `uring`)** | — | 4.10M s/s · p99 28.1ms | **8.52M s/s (0 HOL loss)** · **p99 19.4ms** |
+| **A6 20k `file_sd` Active After Reload / `/targets`** | — | `active=0` (`STALE_NAN` storm) · 76.3ms | **`active=2,523` (0 storm)** · **14.8ms (5.14×)** |
+
+### v0.8.1 Engine Optimizations & Reliability Highlights (`26556f0`, `d698e14`)
+
+- **Flat Byte-Arena `FlatBatch` & Zero-`prost` Streaming Codecs**: Reduces hot-path per-sample heap allocations to **0** (RW v1 decode `128.5 → 18.9 ns`, RW v2 decode allocs `13.25 → 0.00/sample`), encodes Exemplars and Native Histograms inline on the fast path, and accelerates OTLP/InfluxDB/OpenTSDB/Graphite ingestion.
+- **Validated RW v1/v2 Pass-Through with Exact Parity (`d698e14`)**: Validates and forwards matching compressed payloads without re-encoding when no edge transforms are active; enforces `obs >= direct_encode_threshold` to preserve micro-batch coalescing and transparently falls back to canonical decode/encode for RW v1 custom-bucket histograms (`schema == -53`), unsorted/duplicate labels, and over-limit exemplars.
+- **32-Shard StreamAggr/Dedup & SplitMix64 Reservoir RNG (`d698e14`)**: Eliminates global mutex contention with 32 fingerprint shards, zero-alloc streaming `Xxh3` group keys, O(1) window swaps, and an unbiased **SplitMix64** quantile reservoir RNG free of power-of-two low-bit modulo bias.
+- **Bounded Multi-Tenant Fanout, Shared Encoding & Zero-`STALE_NAN` Hot Reload**: Lock-free tenant partitioning with a global uncompressed buffered-bytes cap slashes 100-tenant RSS **-24.3×**; identical-spec multi-URL destinations share O(1) `Bytes::clone()` payloads with async spool offload (`ZMSPOOL1` 256 KiB read-ahead + single durable cursor fsync); hot reload preserves dynamic SD snapshots until the fresh poll completes, eliminating the 20k-target `STALE_NAN` storm and speeding up `/api/v1/targets` **5.1×**.
 
 ---
 
@@ -135,7 +146,7 @@ zeroagent --check-config --config /etc/zeroagent/zeroagent.yaml
 
 1. **Directly Reusable Sections**: `global` (`scrape_interval`, `scrape_timeout`, `external_labels`), `scrape_configs` (`job_name`, `metrics_path`, `scheme`, `honor_labels`, `honor_timestamps`, `sample_limit`, `target_limit`, `label_limit`, `basic_auth`, `bearer_token`/`bearer_token_file`, `tls_config`, all 6 `*_sd_configs`, `relabel_configs`, `metric_relabel_configs`), and `remote_write` (`url`, `write_relabel_configs`, `basic_auth`, `bearer_token`/`bearer_token_file`, `tls_config`, `send_exemplars`, `send_native_histograms`).
 2. **Recommended `zeroagent` Upgrades**:
-   - Set `remote_write[].protocol: v2` and `compression: zstd` when pushing to ZeroMetrics 0.8.0 for maximum compression and full Native Histogram / Exemplar / Start Timestamp fidelity (if a legacy downstream returns HTTP 415 for Zstd, `zeroagent` automatically downgrades to Snappy without losing batches).
+   - Set `remote_write[].protocol: v2` and `compression: zstd` when pushing to ZeroMetrics 0.8.1 for maximum compression and full Native Histogram / Exemplar / Start Timestamp fidelity (if a legacy downstream returns HTTP 415 for Zstd, `zeroagent` automatically downgrades to Snappy without losing batches).
    - Configure `spool_dir` and `remote_write[].max_disk_usage` (e.g., `1073741824` = 1 GiB) to absorb downstream maintenance windows cleanly.
    - Enable `cardinality` guardrails and optional `stream_aggr` rules to protect downstream TSDB capacity at the edge.
 3. **Verify Before Cutover**: Run `zeroagent --check-config --config prometheus.yml`, then inspect `/targets` and `/relabel-debug` to confirm target discovery and relabel parity.
@@ -376,7 +387,7 @@ ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm-zeroagent
 ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm-zeroagent.yaml -p rpm -t out/
 
 # Install & manage (runs as non-root `zerometrics`, ProtectSystem=strict, LimitNOFILE=1048576)
-sudo dpkg -i out/zeroagent_0.8.0_amd64.deb
+sudo dpkg -i out/zeroagent_0.8.1_amd64.deb
 sudo systemctl enable --now zeroagent
 sudo systemctl reload zeroagent
 ```
@@ -391,7 +402,7 @@ Standard package paths:
 
 ```bash
 # Build minimal standalone zeroagent image (compiles ONLY --bin zeroagent, non-root UID 10001)
-docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.8.0 .
+docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.8.1 .
 
 # Launch ready-to-run ZeroMetrics + ZeroAgent stack (RW v2 + Zstd + persistent spool volume)
 cd deploy/docker

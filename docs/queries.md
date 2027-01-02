@@ -1,6 +1,13 @@
 # 查询分析、取消与资源治理
 
-单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、Exemplars 查询（`/api/v1/query_exemplars`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。v0.8.0 支持企业级 OIDC/JWKS 与零绕过标签级 RBAC（在 `RangeCache` 查表前自动向 AST 注入标签约束，统一覆盖查询、序列、标签、元数据、Exemplars 与 Remote Read，详见[租户运维](tenancy.md)）。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`（标签受限角色禁止访问不可过滤的租户级诊断端点）。集群可以在另一台 `zm-select` 上查看和取消。
+单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、Exemplars 查询（`/api/v1/query_exemplars`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。自 v0.8.0 起支持企业级 OIDC/JWKS 与零绕过标签级 RBAC（在 `RangeCache` 查表前自动向 AST 注入标签约束，统一覆盖查询、序列、标签、元数据、Exemplars 与 Remote Read，详见[租户运维](tenancy.md)）。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`（标签受限角色禁止访问不可过滤的租户级诊断端点）。集群可以在另一台 `zm-select` 上查看和取消。
+
+## v0.8.1 查询引擎与并发治理强化
+
+- **流式波次内存退还与 Wave-1 自适应调度（消除高基数 422 误报 OOM）**：`eval_fused_morsel_agg` 与 `eval_fused_morsel_topk`（`050e27c`）在每波折叠释放瞬态输入/输出后立即退还 `query_memory_mib` 瞬态配额，并基于首波实测单序列开销动态调整后续波次大小。在默认 `256 MiB` 配额下彻底消除 100k–500k 高基数 `sum`/`avg`/`quantile`/`topk`、W1 33.3h 稠密范围查询及 W4 全部原生直方图 60 步查询的 HTTP 422 误报 OOM（W1–W4 查询峰值 RSS 下降 **-42.4% ~ -80.3%**）。
+- **无退化 `stats=all` 与流式 `limit` 标签扫描**：带 `stats=all` 的诊断查询继续沿用列存与 Morsel 融合快路径（W3 `neg_ns` 提速 **46.7×**：`406.9 → 8.7 ms`，W2 提速 **21.5×**）；`/api/v1/label/<名称>/values?limit=N` 改为流式提前截断（W2 `limit=100` 温查提速 **17.0×**：`6.11 → 0.36 ms`）。
+- **重型算子与序列化并行化**：并行化原生直方图 `fold_mixed` 折叠、波次局部堆归并 `topk`/`bottomk`、`join` 键拼装、`label_replace` 以及 JSON 大结果集并行排序。
+- **独立元数据并发泳道（`meta_queries`）与无死锁单飞冷读**：HTTP 层为 `/api/v1/labels`、`/api/v1/label/*/values`、`/api/v1/series`、`/api/v1/metadata` 及 `/api/v1/query_exemplars` 分配独立有界并发泳道 `meta_queries`，避免重型 PromQL 饿死仪表盘下拉与 Exemplar 检索（W7 混合负载下元数据吞吐 **3.81×**、`label/pod/values` p50 降 **10.5×**、`query_exemplars` p50 降 **2.68×**）。同时 `Blocks` 页缓存消除跨波次 AB-BA 与 Rayon 工作窃取死锁（`2263390`，冷查精确 `17× → 1×` 单飞去重），并在 `>8` 核宿主机上自适应扩展纯叶解压池 `decode_pool()`（最高 32 线程，`050e27c`）。
 
 ## 找出慢查询
 
@@ -36,7 +43,7 @@ curl -fsS -X POST -H @"$auth" "$base/api/v1/admin/queries/$id/cancel"
 
 ## 配置限额
 
-以下是配置片段。合入已有节点配置，集群通过签名配置发布分配新的入口份额，单机通过租户管理接口更新配额；`slow_query_ms`、`query_timeout_ms` 与 `query_history` 还支持在 v0.8.0 中通过 `POST /-/reload` 或 `SIGHUP` 零中断热重载（见[单机运维](operations.md)）。除 `node_resources` 所列默认值外，其余数字为配置示例。
+以下是配置片段。合入已有节点配置，集群通过签名配置发布分配新的入口份额，单机通过租户管理接口更新配额；`slow_query_ms`、`query_timeout_ms` 与 `query_history` 还支持通过 `POST /-/reload` 或 `SIGHUP` 零中断热重载（见[单机运维](operations.md)）。除 `node_resources` 所列默认值外，其余数字为配置示例。
 
 ```yaml
 node_resources:

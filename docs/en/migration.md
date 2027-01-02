@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.0 Data Import, Export, and Recovery
+# ZeroMetrics 0.8.1 Data Import, Export, and Recovery
 
 ZeroMetrics `>= v0.7.0` standalone instances and v6 clusters guarantee permanent in-place on-disk upgrade compatibility (`MINI`/`MIN2` dual-read and transparent compaction upgrade; see [Storage Upgrade Compatibility](upgrade.md) and [AGENTS.md](../../AGENTS.md)). When migrating from v0.5 or earlier releases, re-placing across cluster topologies, or moving historical samples across systems, initialize fresh identities and empty volumes using the channels below and keep the source system intact until independent verification succeeds.
 

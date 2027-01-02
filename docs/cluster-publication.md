@@ -1,8 +1,8 @@
-# ZeroMetrics 0.8.0 故障隔离与在线变更
+# ZeroMetrics 0.8.1 故障隔离与在线变更
 
 **要在任意一台存储故障后仍然同步落盘三份，使用 `all` 并确认 `w3_single_failure_slots == virtual_slots`。** 下面的[四节点示例](../examples/cluster.yaml)适用于本地演练。生产机的地址、磁盘和故障域必须真实独立。正常发布、隔离或扩缩容都不会下调写入确认数。
 
-> **提示（v0.8.0 自动扩缩容协调器）**：除下方手工两阶段双写发布流程外，v0.8.0 还提供了自动化最小迁移 RF3 扩缩容接口（`zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status`、`POST /api/v1/admin/cluster/scale` 与 Kubernetes Operator 安全缩容门控），底层严格复用同一套双写 → 历史验证 → 切流 → 退役状态机并由 RAII 互斥锁保护，详见[集群运维手册](cluster.md#v080-动态节点发现在线弹性扩缩容与-kubernetes-operator)。
+> **提示（自动扩缩容协调器）**：除下方手工两阶段双写发布流程外，自 v0.8.0 起内置自动化最小迁移 RF3 扩缩容接口（`zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status`、`POST /api/v1/admin/cluster/scale` 与 Kubernetes Operator 安全缩容门控），底层严格复用同一套双写 → 历史验证 → 切流 → 退役状态机并由 RAII 互斥锁保护，详见[集群运维手册](cluster.md#动态节点发现在线弹性扩缩容与-kubernetes-operator)。
 
 | 情况 | 应做的事 | 仍须满足的条件 |
 | --- | --- | --- |

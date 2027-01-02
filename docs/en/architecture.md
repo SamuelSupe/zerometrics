@@ -2,7 +2,7 @@
 
 ## Strictly Acyclic Workspace and Process Responsibilities
 
-ZeroMetrics 0.8.0 organizes its TSDB core as a strictly acyclic 6-crate Cargo workspace (see [AGENTS.md](../../AGENTS.md)) compiling both into the unified `zerometrics` binary and dedicated role binaries (`zm-storage`, `zm-insert`, `zm-select`, `zm-ops`), alongside the sibling edge collector crate `crates/zm-agent` depending solely on `zm-core` (producing the **11.52 MiB** stripped `zeroagent` binary with zero TSDB/PromQL dependencies):
+ZeroMetrics 0.8.1 organizes its TSDB core as a strictly acyclic 6-crate Cargo workspace (see [AGENTS.md](../../AGENTS.md)) compiling both into the unified `zerometrics` binary and dedicated role binaries (`zm-storage`, `zm-insert`, `zm-select`, `zm-ops`), alongside the sibling edge collector crate `crates/zm-agent` depending solely on `zm-core` (producing the **11.52 MiB** stripped `zeroagent` binary with zero TSDB/PromQL dependencies):
 
 | Crate / Module | Dependency Boundary | Scope & Responsibilities |
 | --- | --- | --- |

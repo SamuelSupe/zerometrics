@@ -1,22 +1,22 @@
 [English](README.en.md) | [简体中文](README.md)
 
-# ZeroMetrics 0.8.0 + ZeroAgent 0.8.0
+# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1
 
-[![Release v0.8.0](https://img.shields.io/badge/release-v0.8.0-2356eb.svg)](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.0)
+[![Release v0.8.1](https://img.shields.io/badge/release-v0.8.1-2356eb.svg)](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![ZeroAgent v0.8.0](https://img.shields.io/badge/ZeroAgent-11.52%20MiB%20Rust-0f766e.svg)](docs/en/zeroagent.md)
+[![ZeroAgent v0.8.1](https://img.shields.io/badge/ZeroAgent-11.52%20MiB%20Rust-0f766e.svg)](docs/en/zeroagent.md)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Zerolang-0f172a.svg)](docs/en/architecture.md)
 [![PromQL](https://img.shields.io/badge/PromQL-Prometheus%203.17.0%200--ULP-059669.svg)](https://samuelsupe.github.io/zerometrics/en/promql.html)
 [![Linux io_uring](https://img.shields.io/badge/Linux-native%20io__uring-1e3a8a.svg)](https://samuelsupe.github.io/zerometrics/en/deploy.html#io-uring-ops)
 [![Docs](https://img.shields.io/badge/docs-samuelsupe.github.io%2Fzerometrics%2Fen-2356eb.svg)](https://samuelsupe.github.io/zerometrics/en/)
 
-> **[Official Site & Docs](https://samuelsupe.github.io/zerometrics/en/)** · **[Full Comparison vs VictoriaMetrics + vmagent](docs/en/vs-victoriametrics.md)** · **[ZeroAgent 0.8.0 Collector Guide](docs/en/zeroagent.md)** · **[9-Page Benchmark Report (PDF)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)** · **[Packaging & Deployment](https://samuelsupe.github.io/zerometrics/en/deploy.html)** · **[Engineering Mandates (`AGENTS.md`)](AGENTS.md)**
+> **[Official Site & Docs](https://samuelsupe.github.io/zerometrics/en/)** · **[Full Comparison vs VictoriaMetrics + vmagent](docs/en/vs-victoriametrics.md)** · **[ZeroAgent 0.8.1 Collector Guide](docs/en/zeroagent.md)** · **[9-Page Benchmark Report (PDF)](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)** · **[Packaging & Deployment](https://samuelsupe.github.io/zerometrics/en/deploy.html)** · **[Engineering Mandates (`AGENTS.md`)](AGENTS.md)**
 
-ZeroMetrics is a high-performance, multi-tenant time-series database built in **Rust** (zero Go / zero CGO), featuring pure-`libc` native Linux **`io_uring`** asynchronous I/O, **61×2** statically verified dual-architecture [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels, and a unified SoA vectorized PromQL engine (**0-ULP compatible with Prometheus 3.17.0**)—paired with **ZeroAgent 0.8.0**, a standalone 11.52 MiB pure-Rust metric collector with zero TSDB/PromQL dependencies. Both standalone instances and Shared Nothing clusters ship built-in Exemplars, a single-binary zero-CDN Web UI, granular cardinality limits, OIDC/JWKS zero-bypass label-scoped RBAC, 6 cloud object storage backends with Ambient IAM, online minimal-movement auto-resharding, a pure-Go Kubernetes Operator, `SIGHUP`/`/-/reload` live hot reload, and a permanent **`>= v0.7.0` on-disk storage upgrade compatibility guarantee**.
+ZeroMetrics is a high-performance, multi-tenant time-series database built in **Rust** (zero Go / zero CGO), featuring pure-`libc` native Linux **`io_uring`** asynchronous I/O, **61×2** statically verified dual-architecture [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels, and a unified SoA vectorized PromQL engine (**0-ULP compatible with Prometheus 3.17.0**)—paired with **ZeroAgent 0.8.1**, a standalone 11.52 MiB pure-Rust metric collector with zero TSDB/PromQL dependencies. Both standalone instances and Shared Nothing clusters ship built-in Exemplars, a single-binary zero-CDN Web UI, granular cardinality limits, OIDC/JWKS zero-bypass label-scoped RBAC, 6 cloud object storage backends with Ambient IAM, online minimal-movement auto-resharding, a pure-Go Kubernetes Operator, `SIGHUP`/`/-/reload` live hot reload, and a permanent **`>= v0.7.0` on-disk storage upgrade compatibility guarantee**.
 
-## ZeroMetrics 0.8.0 vs VictoriaMetrics v1.159.0 Bare-Metal Benchmark
+## ZeroMetrics 0.8.1 vs VictoriaMetrics v1.159.0 Bare-Metal Benchmark
 
-Evaluated with the unmodified bare-metal **`ninedb-bench`** suite (OrbStack Linux `7.2.12-orbstack` aarch64, 17 vCPU / 31.36 GiB RAM, full process restart and genuine `sync && echo 3 > /proc/sys/vm/drop_caches` before every cold-query category). Four v0.8.0 heuristic generalizations (`490faf7`) further cut Cold Total latency by **-16.3%** on `medium` and **-15.9%** on `highcard-1.14m` while slashing million-series query peak RSS by **-117.4 MiB**. See the **[Full-Stack Comparison Guide](docs/en/vs-victoriametrics.md)** and the **[9-Page Baseline PDF Report](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)**.
+Evaluated with the unmodified bare-metal **`ninedb-bench`** suite (OrbStack Linux `7.2.12-orbstack` aarch64, 17 vCPU / 31.36 GiB RAM, full process restart and genuine `sync && echo 3 > /proc/sys/vm/drop_caches` before every cold-query category). Building on the four v0.8.0 heuristic generalizations (`490faf7`, cutting Cold Total by **-16.3%** on `medium` and **-15.9%** on `highcard-1.14m` with **-117.4 MiB** peak RSS), **v0.8.1** eliminates false HTTP 422 OOMs and singleflight deadlocks across 7 challenging multi-workload TSDB probes (W1–W7), accelerating 15%-late out-of-order writes **+26.2×**, `stats=all` up to **+46.7×**, and cutting 300k-series query peak RSS by **-80.3%**. See the **[Full-Stack Comparison Guide](docs/en/vs-victoriametrics.md)** and the **[9-Page Baseline PDF Report](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)**.
 
 | Metric | `medium` (78.6k series / 58.8M pts / 68q) | `highcard-500k` (541k series / 57.4M pts / 92q) | `highcard-1.14m` (1.14M series / 42.9M pts / 92q) |
 | --- | --- | --- | --- |
@@ -29,42 +29,50 @@ Evaluated with the unmodified bare-metal **`ninedb-bench`** suite (OrbStack Linu
 | **Cold `syscr` Read Syscalls** | **54** vs 2,232 (**-97.6%**) | **134** vs 3,340 (**-96.0%**) | **131** vs 3,007 (**-95.6%**) |
 | **Prometheus 3.17.0 Oracle** | **68/68** vs 48/68 (VM 19 diffs) | **88/92 exact · 92/92 semantic** vs 53/92 (VM 35 diffs) | 160 queries total: **ZM 0 real diffs** vs **VM 54 diffs** |
 
-## ZeroAgent 0.8.0 vs `vmagent-prod v1.159.0` Bare-Metal Benchmark
+## ZeroAgent 0.8.1 vs `vmagent-prod v1.159.0` Bare-Metal Benchmark (A1–A6 Multi-Workload)
 
-Measured on the identical OrbStack Linux `aarch64` host (4 agent threads, `queues=8`, `max_block_samples=10000`; full tables in the [Full-Stack Comparison Guide](docs/en/vs-victoriametrics.md) and [ZeroAgent Guide](docs/en/zeroagent.md)):
+Measured on the identical OrbStack Linux `aarch64` host (4 agent threads `TOKIO_WORKER_THREADS=4` / `GOMAXPROCS=4`, `queues=8`, `max_block_samples=10000`; full tables in the [Full-Stack Comparison Guide](docs/en/vs-victoriametrics.md) and [ZeroAgent Guide](docs/en/zeroagent.md)):
 
-| Scenario / Metric | `vmagent-prod v1.159.0` (RW v1 Snappy) | `ZeroAgent 0.8.0` (RW v1 Snappy) | `ZeroAgent 0.8.0` (RW v2 Zstd) |
+| Scenario / Metric | `vmagent-prod v1.159.0` | `ZeroAgent 0.8.0` (`197ae34`) | `ZeroAgent 0.8.1` (`2263390`+) |
 | --- | ---: | ---: | ---: |
 | **Stripped Binary Size** | 20.93 MiB | **11.52 MiB (-45%)** | **11.52 MiB (-45%)** |
-| **B1 50k Pull · Peak RSS / Outbound Wire** | 86.68 MiB · 17.27 B/s | **46.35 MiB (-47%)** · **5.77 B/s (3.0×)** | **52.96 MiB (-39%)** · **0.87 B/s (19.7× less)** |
-| **B2 Push Relay · Rate / Peak RSS / Wire** | **10.04M s/s** · 123.93 MiB · 19.36 B/s | 5.81M s/s · **33.25 MiB (3.7× less)** · 19.43 B/s | 5.69M s/s · **28.00 MiB (4.4× less)** · **7.05 B/s (2.75× less)** |
-| **B3 4s Outage · RSS / Spool / Drain** | 89.53 MiB · 17.30 MiB · 3.13s (0 lost) | **21.61 MiB (4.1×)** · 16.28 MiB · **1.000s (instant)** | **19.77 MiB (4.5×)** · **5.85 MiB (3.0×)** · **1.000s (3.1× faster)** |
+| **A1a 50k@1s Raw Pull · CPU / RSS** | 0.81s · 69.7 MiB | 0.50s · 67.5 MiB | **0.32s (2.53× less CPU)** · **52.8 MiB** |
+| **A1b 400k@2s Pull (RW v2 Zstd) · CPU / Wire** | 2.63s · 20.74 B/s (RW v1) | 2.04s · 1.85 B/s | **0.78s (3.37× less CPU)** · **1.85 B/s (11.2× less wire)** |
+| **A2 Push RW v1→v1 · Rate / CPU / RSS** | **39.74M s/s** · 21.2s · 35.6 MiB | 9.09M s/s · 26.5s · 24.5 MiB | **34.58M s/s (3.80×)** · **12.9s (1.64× less CPU)** · **29.4 MiB** |
+| **A2 Push RW v2→v2 Zstd · Rate / CPU / RSS / p99** | — | 7.57M s/s · 27.9s · 22.8 MiB · 9.4ms | **37.90M s/s (5.01×)** · **14.2s** · **19.7 MiB** · **4.2ms** |
+| **A2 Multi-Proto Push (OTLP HTTP / Influx / OpenTSDB)** | 9.15M / 11.46M / 7.14M s/s | 2.75M / 3.40M / 3.02M s/s | **11.72M (+28%) / 11.80M (+3%) / 10.94M (+53%) s/s** (**2.25×–2.75×** less RSS) |
+| **A3 100-Tenant Split · Rate / Peak RSS / p99** | — | 1.95M s/s · 1,500 MiB · 319ms | **6.61M s/s (3.40×)** · **61.8 MiB (-24.3× RSS)** · **16.8ms (19×)** |
+| **A6 20k Target `file_sd` Hot Reload / `/targets`** | — | `active=0` on reload · 76.3ms | **`active=2,523` (0 `STALE_NAN` storm)** · **14.8ms (5.14×)** |
 
-> **Objective Notes**: VictoriaMetrics v1.159.0 leads on `medium` static disk footprint (`1.725` vs `1.9204 B/sample`), `medium` and `500k` query peak RSS, `500k` Flush+Compact, and `1.14m` cold-restart P50. `vmagent` leads on 4-thread pull-scrape CPU (`1.10s` vs `2.23–2.28s`), 4-thread RW v1 push relay throughput (`10.04M` vs `5.81M s/s`), and proprietary cloud SD breadth.
+> **Objective Notes**: VictoriaMetrics v1.159.0 leads on `medium` static disk footprint (`1.725` vs `1.9204 B/sample`), `medium`/`500k` query peak RSS, `500k` Flush+Compact, and `1.14m` cold-restart P50. `ZeroAgent 0.8.1` now decisively outperforms `vmagent v1.159.0` on pull-scrape CPU (**2.5×–3.4× less CPU**), OTLP/HTTP (+28%), InfluxDB (+3%), and OpenTSDB (+53%) push throughput, memory footprint, and outbound bandwidth; `vmagent` still leads on peak 4-thread RW v1→v1 push RPS (`39.74M` vs `34.58M s/s`, though ZeroAgent uses `1.64×` less CPU), Graphite TCP push throughput (`11.24M` vs `5.01M s/s`, ZeroAgent uses `3.56×` less RSS), and vendor-specific cloud SD breadth.
 
-## v0.8.0 Highlights & Engineering Hardening
+## v0.8.1 Performance & Stability Highlights
 
-- **ZeroAgent 0.8.0 Edge Collector**: Standalone 11.52 MiB pure-Rust binary depending solely on `zm-core`, shipping 6 SDs (Static/File/HTTP/DNS/Kubernetes 6 roles/Consul), Pull Scraper (Text 0.0.4/OpenMetrics/Native Histograms/Exemplars/consistent-hash sharding), 6 Push protocols (RW v1/v2, OTLP HTTP+gRPC `:4317`, InfluxDB, Graphite, OpenTSDB), all 15 Relabel actions + `/relabel-debug`, edge stream aggregation/dedup/cardinality protection, `ZMSPOOL1` `io_uring` disk spooling, and default RW v2 + Zstd outbound compression.
-- **Four Generalized Engine Optimizations & Permanent Storage Compatibility**: Core-aware memory-bounded Morsel waves, continuous-write L0 age compaction, 64-pt byte-budgeted `MIN2` MiniPages, and arrival-order-robust coarse-tiered clustering—backed by permanent `>= v0.7.0` on-disk compatibility (`MINI`/`MIN2` dual-read, transparent compaction upgrade, and golden binary upgrade tests per [AGENTS.md](AGENTS.md)).
-- **Cloud-Native & Enterprise Governance**: Built-in Exemplars (`ZMEX0001`), single-binary zero-CDN Web UI (strict SHA-256 CSP) + Cardinality Analyzer (`/api/v1/status/tsdb` & `/cardinality`), per-series isolated cardinality limiter, OIDC/JWKS + zero-bypass label-scoped RBAC, 6 cloud object stores (`fs`/`s3`/`gcs`/`azblob`/`oss`/`cos`) + Ambient IAM, dynamic discovery + minimal-movement RF3 online auto-resharding, pure-Go Kubernetes Operator (`deploy/operator` with native `spec.agent` orchestration), `SIGHUP`/`POST /-/reload` atomic hot reload, and bounded streaming Zstd Remote Write ingestion.
-- **Red-Team Security Hardening & Verification**: 492 Rust unit tests (incl. `zm-agent` 68/68), 490 `--no-default-features` pure-Rust tests, 1,191 seeded property/fuzz runs, 36 Operator `-race` tests (86 cases), `2,977 + 660 + 681` PromQL 3.17.0 compatibility checks, 13/13 crash-fault stages, and live zero-loss `ZeroAgent → ZeroMetrics` E2E recovery.
+- **TSDB Engine Breakthroughs (W1–W7) & Concurrency Hardening (`a5e6c8d`, `29f4d87`, `2263390`, `050e27c`)**:
+  - **Zero False 422 OOM & Adaptive Wave Sizing**: Streaming wave memory refund + Wave-1 empirical adaptive sizing across both `eval_fused_morsel_agg` and `eval_fused_morsel_topk` eliminates false HTTP 422 OOM rejections under default `256 MiB` budgets on 100k–500k high-cardinality `sum`/`avg`/`quantile`/`topk`, W1 33.3h dense history, and all 3 W4 60-step Native Histogram range queries (cutting W1–W4 query peak RSS by **-42.4% to -80.3%**).
+  - **Broad Multi-Workload Speedups**: W6 15%-late out-of-order ingest **+26.2×** (`0.13 → 3.41 M/s`, **13.2× less CPU**, late-sample rate `0.02 → 1.65 M/s`, overlapping segments consolidated `10 → 2`); W2 `/label/pod/values?limit=100` warm **+17.0×** (`6.11 → 0.36 ms`, cold **2.9×**); `stats=all` preserves fused columnar fast paths, accelerating W3 `neg_ns` **+46.7×** (`406.9 → 8.7 ms`) and W2 **21.5×**; W3 300k-series query peak RSS **-80.3%** (`1,113.4 → 219.0 MiB` with exact `17× → 1×` singleflight dedup); parallelized native histogram folding, `topk`, `join`, `label_replace`, and JSON result sorting; isolated HTTP metadata & exemplar lane `meta_queries` (W7 meta QPS **3.81×**, `label/pod/values` p50 **10.5×**).
+  - **Deadlock-Free Singleflight & Multi-Core Scaling**: Eliminated cross-wave `Blocks` singleflight AB-BA and Rayon work-stealing deadlocks (`2263390`, verified by 16-thread Rayon + external-thread multi-wave stress over 327 pages × 10 cold rounds under both `io_uring` and `posix`) and scaled `Blocks::decode_pool()` cleanly above 8 cores (`(n/2).clamp(8, 32)`, `050e27c`).
+- **ZeroAgent 0.8.1 Zero-Alloc Rewrite & Parity Hardening (A1–A6, `26556f0`, `d698e14`)**:
+  - Flat byte-arena SoA `FlatBatch` (**0 heap allocs/sample** on hot path), zero-`prost` streaming RW v2/OTLP codecs, validated zero-reencode RW v1/v2 pass-through with micro-batch coalescing (`direct_encode_threshold`) and exact RW v1/v2 fallback parity (custom-bucket histogram `schema=-53`, unsorted/duplicate labels, `MAX_PUSH_EXEMPLARS` in `d698e14`), and 32-shard `StreamAggregator`/`Deduplicator` with SplitMix64 quantile reservoir RNG (`d698e14`).
+  - Lock-free tenant partitioning with global uncompressed memory cap (**-24.3×** 100-tenant RSS: `1,500 → 61.8 MiB`), shared `EncodeSpec` multi-URL fanout (`O(1)` `Bytes::clone()`) + async disk spool offload (0 HOL loss with 1 of 4 targets down), 256 KiB `ZMSPOOL1` sequential read-ahead + single durable cursor fsync, and dynamic SD target preservation across reload (**0 `STALE_NAN` storm** on 20k targets).
+- **Cloud-Native Governance, Permanent Compatibility & Full Verification**: Builds on v0.8.0's Exemplars (`ZMEX0001`), zero-CDN SHA-256 CSP Web UI, per-series isolated cardinality limiter, OIDC/JWKS + zero-bypass label-scoped RBAC, 6-cloud OpenDAL + Ambient IAM, minimal-movement RF3 online resharding, pure-Go Kubernetes Operator (`spec.agent`), `SIGHUP`/`/-/reload` atomic hot reload, and permanent **`>= v0.7.0` on-disk compatibility** ([AGENTS.md](AGENTS.md)). Verified in OrbStack Linux with **526/526** workspace lib tests (`d698e14`), 0 clippy warnings, `upgrade_compat` 2/2, 1,479 seeded property runs, `blocks_singleflight_rayon_multiwave_stress`, `2,977 + 660 + 681` PromQL 3.17.0 parity, 13/13 crash stages, and Operator `-race` tests.
 
 ## Quick Installation & Production Deployment
 
-ZeroMetrics 0.8.0 ships production packages bundling `zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, `zm-ops`, `zeroagent`, and `zmmigrate` (see the [Packaging & Deployment Guide](https://samuelsupe.github.io/zerometrics/en/deploy.html) for full configuration and `io_uring` tuning):
+ZeroMetrics 0.8.1 ships production packages bundling `zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, `zm-ops`, `zeroagent`, and `zmmigrate` (see the [Packaging & Deployment Guide](https://samuelsupe.github.io/zerometrics/en/deploy.html) for full configuration and `io_uring` tuning):
 
 ```bash
-# 1. One-line installer (automatic SHA-256 verification; supports --version v0.8.0 / --systemd / --from-tar / --uninstall)
+# 1. One-line installer (automatic SHA-256 verification; supports --version v0.8.1 / --systemd / --from-tar / --uninstall)
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh \
-  | sudo sh -s -- --version v0.8.0 --systemd
+  | sudo sh -s -- --version v0.8.1 --systemd
 
 # 2. Debian / Ubuntu (.deb) including standalone ZeroAgent package
-sudo dpkg -i "zerometrics_0.8.0_$(dpkg --print-architecture).deb"
-sudo dpkg -i "zeroagent_0.8.0_$(dpkg --print-architecture).deb"
+sudo dpkg -i "zerometrics_0.8.1_$(dpkg --print-architecture).deb"
+sudo dpkg -i "zeroagent_0.8.1_$(dpkg --print-architecture).deb"
 sudo systemctl enable --now zerometrics zeroagent
 
 # 3. RHEL / Rocky / Alma / Fedora (.rpm)
-sudo dnf install -y "./zerometrics-0.8.0-1.$(uname -m).rpm" "./zeroagent-0.8.0-1.$(uname -m).rpm"
+sudo dnf install -y "./zerometrics-0.8.1-1.$(uname -m).rpm" "./zeroagent-0.8.1-1.$(uname -m).rpm"
 
 # 4. Docker Compose (standalone + Grafana / ZeroMetrics + ZeroAgent E2E stack / 3-node HA cluster)
 docker compose -f deploy/docker/docker-compose.yml up -d
@@ -84,8 +92,8 @@ make pkg-all && make pkg-helm
 
 | Task | Guides & Examples |
 | --- | --- |
-| Full-stack comparison & verification | [ZeroMetrics + ZeroAgent 0.8.0 vs VictoriaMetrics + vmagent v1.159.0](docs/en/vs-victoriametrics.md) · [9-Page PDF Report](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf) · [Engineering Mandates (`AGENTS.md`)](AGENTS.md) |
-| ZeroAgent 0.8.0 collector | [ZeroAgent 0.8.0 Operations Guide](docs/en/zeroagent.md) · [Docker Compose Stack](deploy/docker/docker-compose.agent.yml) · [Helm Chart](deploy/helm/zeroagent/values.yaml) |
+| Full-stack comparison & verification | [ZeroMetrics + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent v1.159.0](docs/en/vs-victoriametrics.md) · [9-Page PDF Report](docs/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf) · [Engineering Mandates (`AGENTS.md`)](AGENTS.md) |
+| ZeroAgent 0.8.1 collector | [ZeroAgent 0.8.1 Operations Guide](docs/en/zeroagent.md) · [Docker Compose Stack](deploy/docker/docker-compose.agent.yml) · [Helm Chart](deploy/helm/zeroagent/values.yaml) |
 | Packaging, Web UI, hot reload & `io_uring` | [Packaging & Deployment](https://samuelsupe.github.io/zerometrics/en/deploy.html) · [Standalone Operations](docs/en/operations.md) · [Basic Config](examples/standalone.yaml) · [Local Tiering](examples/tiers.yaml) |
 | Multi-tenancy, OIDC/RBAC, multi-cloud IAM & tiering | [Multi-Tenancy & Tiered Storage Operations](docs/en/tenancy.md) · [S3 / MinIO Config](examples/object-storage.yaml) |
 | Cluster deployment, auto-resharding & K8s Operator | [Cluster Architecture & Consistency](docs/en/cluster-design.md) · [Cluster Operations & Operator](docs/en/cluster.md) · [Fault Isolation & Online Changes](docs/en/cluster-publication.md) · [Operator Sample CR](deploy/operator/config/samples/zerometrics_v1alpha1_cluster.yaml) |
@@ -97,8 +105,8 @@ make pkg-all && make pkg-helm
 Run all commands below inside Linux (or local OrbStack Linux). When using the portable release tarball, download and verify the archive for your architecture:
 
 ```bash
-pkg="zerometrics-0.8.0-linux-$(uname -m)"
-url="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0"
+pkg="zerometrics-0.8.1-linux-$(uname -m)"
+url="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
 curl -fLsS -O "$url/$pkg.tar.gz" && curl -fLsS -O "$url/$pkg.tar.gz.sha256"
 sha256sum --check "$pkg.tar.gz.sha256"
 tar xzf "$pkg.tar.gz"
@@ -126,7 +134,7 @@ python3 scripts/tenant_dev.py --tenant 202
 "$bin" --config examples/standalone.yaml
 ```
 
-In another terminal, verify readiness, PromQL, TSDB/cardinality status, runtime telemetry, and ZeroAgent 0.8.0 config validation:
+In another terminal, verify readiness, PromQL, TSDB/cardinality status, runtime telemetry, and ZeroAgent 0.8.1 config validation:
 
 ```bash
 base=http://127.0.0.1:8428
@@ -139,7 +147,7 @@ curl -fsS -H @run/local/auth/101.platform.headers "$base/metrics" | grep -E '^ze
 
 ## Running a Shared Nothing Cluster
 
-**The 0.8.0 cluster continues using v6 signed configurations (`zerometrics/v6`), ShardGroup segmented WAL, and CAS Blob Pool lightweight manifest snapshots (`ROUTING_VERSION = 5`), while adding dynamic peer discovery, minimal-movement RF3 online auto-resharding (`POST /api/v1/admin/cluster/scale`), and the pure-Go Kubernetes Operator.** Only three resident roles—`zm-insert`, `zm-select`, and `zm-storage`—are required, supporting `quorum` (default), `all`, `fast`, and `async` acknowledgment modes.
+**The 0.8.1 cluster continues using v6 signed configurations (`zerometrics/v6`), ShardGroup segmented WAL, and CAS Blob Pool lightweight manifest snapshots (`ROUTING_VERSION = 5`), with built-in dynamic peer discovery, minimal-movement RF3 online auto-resharding (`POST /api/v1/admin/cluster/scale`), and the pure-Go Kubernetes Operator.** Only three resident roles—`zm-insert`, `zm-select`, and `zm-storage`—are required, supporting `quorum` (default), `all`, `fast`, and `async` acknowledgment modes.
 
 ```bash
 export ZM_BIN="$bin"
@@ -154,7 +162,7 @@ The HTTP ingest gateway listens on `8428`, OTLP/gRPC on `4317`, and the query ga
 
 | Client | Endpoints & Examples |
 | --- | --- |
-| **ZeroAgent 0.8.0** | 11.52 MiB pure-Rust edge collector with RW v2 + Zstd outbound, 6 SDs + 6 Push protocols, `ZMSPOOL1` `io_uring` spool, and `/relabel-debug`—see the [ZeroAgent Guide](docs/en/zeroagent.md) |
+| **ZeroAgent 0.8.1** | 11.52 MiB pure-Rust edge collector with zero-alloc `FlatBatch` + RW v2 Zstd outbound (37.90M s/s), 6 SDs + 6 Push protocols, `ZMSPOOL1` `io_uring` spool, and `/relabel-debug`—see the [ZeroAgent Guide](docs/en/zeroagent.md) |
 | Prometheus Remote Write | `POST /api/v1/write`, supporting v1/v2 with **Snappy or bounded Zstd** (`Content-Encoding: snappy \| zstd`), Native Histograms, and Exemplars (`store`/`drop`/`reject`). [Sample config](examples/prometheus.yaml) |
 | OTLP Metrics | HTTP `POST /v1/metrics` or gRPC `MetricsService/Export`, binary Protobuf, supporting gzip, Delta/Cumulative temporality, Exemplars, and unified HA deduplication. [Collector config](examples/collector.yaml) |
 | Prometheus Remote Read | `POST /api/v1/read`, supporting Snappy `SAMPLES` and CRC32C-framed `STREAMED_XOR_CHUNKS` (enforcing label-scoped RBAC) |

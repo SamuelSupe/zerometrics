@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.0 Build and Verification
+# ZeroMetrics 0.8.1 Build and Verification
 
 Run all builds, binaries, tests, and drills inside local OrbStack Linux. Keep `ZMBASE` and `CARGO_TARGET_DIR` on Linux-local storage so heavy build artifacts are not written back across the host mount, and use consistent paths for building and verification.
 
@@ -17,9 +17,9 @@ Prerequisites include Rust, Go, GNU C, Make, `curl`, Python 3.11+, OpenSSL, `flo
 | Command | Coverage |
 | --- | --- |
 | `make lint` | Formatting (`cargo fmt`), warning-gated Clippy (`bench,fault-injection,profile-kernels`), `gofmt`, and `bench/` `go vet` |
-| `make unit` | Full workspace Rust unit tests (492 tests, incl. `zm-agent` 68/68, native kernels + Rust fallbacks, storage recovery, codecs, tenancy, `zm-promql` evaluator, HTTP v1 API) plus Go and Python utilities |
+| `make unit` | Full workspace Rust unit tests (`d698e14`: 526 lib tests incl. `zm-agent` pass-through parity/coalescing/SplitMix64, `Blocks` singleflight stress, `eval_fused_morsel_topk`, `decode_pool_threads`, native kernels + Rust fallbacks, storage recovery, codecs, tenancy, `zm-promql` evaluator, HTTP v1 API) plus Go and Python utilities |
 | `make zeroagent` | Builds release `zeroagent` and validates `packaging/systemd/zeroagent.yaml` via `--check-config` |
-| `make test-zeroagent` | Runs `cargo test --locked -p zm-agent --lib` (68 tests covering 6 SDs, Pull/Push protocols, 15 Relabel actions, stream aggr, dedup, cardinality guard, `ZMSPOOL1`, and RW v2+Zstd downgrade) |
+| `make test-zeroagent` | Runs `cargo test --locked -p zm-agent --lib` (6 SDs & zero-`STALE_NAN` hot reload, Pull/Push protocols, `FlatBatch`, RW v1/v2 pass-through parity & micro-batch coalescing, 15 Relabel actions, 32-shard stream aggr + SplitMix64 reservoir RNG, dedup, 100-tenant bounded RSS, 1→4 shared fanout, `ZMSPOOL1`, and RW v2+Zstd downgrade) |
 | `make leaves` | 61 Zerolang kernels each for ARM64 and x86_64 (122 total)—verified, linted, and packed. 7×2 standalone C harnesses (`leaves.c`, `runs.c`, `replicas.c`, `leaves_v6.c`, `leaves_v7_promql.c`, `leaves_v7_codec.c`, `leaves_v7_index.c`) check dual-arch ABI with guard pages, unaligned inputs, edge values, and scalar/0-ULP oracles |
 | `make linked` | Parses the release ELF read-only executable section, byte-verifies all 61/61 validated kernels, and writes `$ZMBASE/reports/linked.json` |
 | `make api faults` | Standalone Prometheus, SDK, OTLP Collector, column compression, batch evaluation, crash recovery, short writes, and fault injection |
@@ -43,28 +43,36 @@ cargo test --workspace --locked --lib --no-default-features --features bench
 cargo build --locked --bins --no-default-features
 ```
 
-## v0.8.0 Golden Upgrade Compatibility, Property/Fuzz Stress, Operator, and Helm Gates
+## v0.8.1 Golden Upgrade Compatibility, Singleflight Stress, Property/Fuzz, Operator, and Helm Gates
 
-In addition to the core verification targets above, v0.8.0 enforces these release gates (see [AGENTS.md](../../AGENTS.md)):
+In addition to the core verification targets above, v0.8.1 enforces these release gates (see [AGENTS.md](../../AGENTS.md)):
 
 ```bash
 # 1. Permanent >= v0.7.0 on-disk golden binary upgrade test (MINI -> MIN2 dual-read, compaction upgrade, restart parity)
 cargo test --locked -p zm-storage --lib upgrade_compat
 
-# 2. Deterministic multi-seed property & untrusted-input fuzz stress (1,191 crate-test runs across 3 seeds)
+# 2. Blocks singleflight cross-wave AB-BA & Rayon multi-wave stress (327 pages x 10 cold rounds, io_uring & posix)
+ZM_IO_ENGINE=uring cargo test --locked -p zm-storage --lib blocks_singleflight_rayon_multiwave_stress
+ZM_IO_ENGINE=posix cargo test --locked -p zm-storage --lib blocks_singleflight_rayon_multiwave_stress
+
+# 3. Adaptive Wave-1 fused topk tight-memory & multi-core decode_pool scaling tests (050e27c)
+cargo test --locked -p zm-promql --lib eval_fused_morsel_topk
+cargo test --locked -p zm-storage --lib decode_pool_threads
+
+# 4. Deterministic multi-seed property & untrusted-input fuzz stress (5 crates, 1,479 crate-test runs across 3 seeds)
 for seed in 1 2 3; do
   ZM_PROP_SEED="$seed" ZM_PROP_CASES=256 \
-    cargo test --locked -p zm-core -p zm-storage -p zm-promql -p zm-cluster --lib
+    cargo test --locked -p zm-core -p zm-storage -p zm-promql -p zm-cluster -p zm-agent --lib
 done
 
-# 3. Standalone ZeroAgent 0.8.0 build & unit suite (68/68)
+# 5. Standalone ZeroAgent 0.8.1 build & regression suite (RW pass-through coalescing/schema=-53/label parity, SplitMix64 RNG, 20k zero-STALE_NAN reload)
 make zeroagent
 make test-zeroagent
 
-# 4. Pure-Go Kubernetes Operator lint, race detector (36 tests / 86 cases), and binary build
+# 6. Pure-Go Kubernetes Operator lint, race detector (36 tests / 86 cases), and binary build
 (cd deploy/operator && test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -v -race ./... && go build ./cmd/zm-operator)
 
-# 5. Helm v3 Charts lint & template checks (ZeroMetrics + ZeroAgent)
+# 7. Helm v3 Charts lint & template checks (ZeroMetrics + ZeroAgent)
 helm lint deploy/helm/zerometrics
 helm lint deploy/helm/zeroagent
 helm template zeroagent deploy/helm/zeroagent > /dev/null
@@ -128,10 +136,10 @@ ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 "$py" tests/cluster/checkpoint.py --binary "$t
 
 ```bash
 make package
-bash tests/package.sh "out/zerometrics-0.8.0-linux-$(uname -m).tar.gz"
+bash tests/package.sh "out/zerometrics-0.8.1-linux-$(uname -m).tar.gz"
 make cross-package TARGET=x86_64-unknown-linux-gnu
 python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zerometrics" > "$ZMBASE/reports/linked-x86_64.json"
-bash tests/package.sh out/zerometrics-0.8.0-linux-x86_64.tar.gz
+bash tests/package.sh out/zerometrics-0.8.1-linux-x86_64.tar.gz
 ```
 
 Cross-builds require the target Rust stdlib, GNU C cross-toolchain, and libc. Running x86_64 binaries inside ARM64 OrbStack relies on emulation and the target dynamic loader—validating behavior and ABI, not native x86_64 performance. Package checks validate both binaries, dependency declarations, role configs, and bootstrap scripts. Release archives contain release builds only. Run the `--smoke` walkthrough from [README.en.md](../../README.en.md) to verify unpackaged startup and restart.
@@ -153,4 +161,4 @@ done
 
 ## Preserving and Auditing Evidence
 
-Record build version, binary digests, target architecture, native vs. emulated execution, configuration, passing/failing suites, and post-fix re-verification results. Scrub test tokens and private keys before archiving raw reports. For the 61×2 kernel performance-gating evaluation and 3-way end-to-end benchmarks, see the [Zerolang Optimization & Benchmark Report (PDF)](../zerolang-optimization-report-en.pdf); for the v0.8.0 full-stack benchmarks and complete verification ledger, see the [ZeroMetrics + ZeroAgent 0.8.0 Comparison & Verification Summary](vs-victoriametrics.md).
+Record build version, binary digests, target architecture, native vs. emulated execution, configuration, passing/failing suites, and post-fix re-verification results. Scrub test tokens and private keys before archiving raw reports. For the 61×2 kernel performance-gating evaluation and 3-way end-to-end benchmarks, see the [Zerolang Optimization & Benchmark Report (PDF)](../zerolang-optimization-report-en.pdf); for the v0.8.1 full-stack benchmarks and complete verification ledger, see the [ZeroMetrics + ZeroAgent 0.8.1 Comparison & Verification Summary](vs-victoriametrics.md).

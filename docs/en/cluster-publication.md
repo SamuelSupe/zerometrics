@@ -1,8 +1,8 @@
-# ZeroMetrics 0.8.0 Fault Isolation and Online Changes
+# ZeroMetrics 0.8.1 Fault Isolation and Online Changes
 
 **To maintain 3-way synchronous durability even when any single storage node fails, use `all` and verify `w3_single_failure_slots == virtual_slots`.** The [four-node example](../../examples/cluster.yaml) below is for local walkthroughs; production hosts must have genuinely independent addresses, disks, and failure domains. Normal publication, isolation, and scaling never downgrade write acknowledgment guarantees.
 
-> **Tip (v0.8.0 Online Autoscale Coordinator)**: In addition to the manual two-step dual-write procedure below, v0.8.0 provides an automated minimal-movement RF3 resharding control plane (`zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status`, `POST /api/v1/admin/cluster/scale`, and Kubernetes Operator scale-in gating) built directly atop the same dual-write → verify → cutover → retire state machine with RAII execution-lock protection; see [Cluster Operations](cluster.md#v080-dynamic-discovery-online-autoscale-resharding-and-kubernetes-operator).
+> **Tip (Online Autoscale Coordinator)**: In addition to the manual two-step dual-write procedure below, ZeroMetrics (since v0.8.0) provides an automated minimal-movement RF3 resharding control plane (`zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status`, `POST /api/v1/admin/cluster/scale`, and Kubernetes Operator scale-in gating) built directly atop the same dual-write → verify → cutover → retire state machine with RAII execution-lock protection; see [Cluster Operations](cluster.md#dynamic-discovery-online-autoscale-resharding-and-kubernetes-operator).
 
 | Scenario | Action | Required Invariants |
 | --- | --- | --- |

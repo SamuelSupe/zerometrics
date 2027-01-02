@@ -2,7 +2,7 @@
 
 ## 严格无环 Workspace 与进程职责
 
-ZeroMetrics 0.8.0 的 TSDB 核心采用严格无环 6-crate Cargo Workspace（详见 [AGENTS.md](../AGENTS.md)），既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`），并配套独立依赖 `zm-core` 的边缘采集代理 crate `crates/zm-agent`（产出 **11.52 MiB** stripped 单二进制 `zeroagent`，零 TSDB/PromQL 依赖）：
+ZeroMetrics 0.8.1 的 TSDB 核心采用严格无环 6-crate Cargo Workspace（详见 [AGENTS.md](../AGENTS.md)），既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`），并配套独立依赖 `zm-core` 的边缘采集代理 crate `crates/zm-agent`（产出 **11.52 MiB** stripped 单二进制 `zeroagent`，零 TSDB/PromQL 依赖）：
 
 | Crate / 模块 | 依赖边界 | 状态与职责 |
 | --- | --- | --- |

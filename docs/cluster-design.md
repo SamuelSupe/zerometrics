@@ -1,6 +1,6 @@
-# ZeroMetrics 0.8.0 集群架构
+# ZeroMetrics 0.8.1 集群架构
 
-ZeroMetrics 0.8.0 集群沿用 `zerometrics/v6` 配置协议、控制/数据分离的分段 WAL、多核 `ShardGroup` 并行管线与 CAS Blob Pool 轻量清单快照（路由哈希保持 `ROUTING_VERSION = 5` 不变），并在其上集成动态节点发现（`static`/`seeds`/`dns_srv`）、最小迁移 RF3 在线自动扩缩容协调器（`ReshardCoordinator`）以及 RBAC 作用域隔离的集群 `RangeCache`。运行集群只需三类常驻进程（支持统一二进制 `zerometrics --role ...` 或专用角色二进制 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。每台 `zm-insert` 自行鉴权、分槽和向目标节点复制，每台 `zm-select` 独立获取读视图和执行纯 Rust PromQL，每台 `zm-storage` 只写自己的 WAL、CAS 镜像和对象空间。存储之间没有连接、心跳、选举或转发。运维工具和业务进程之间使用同一套签名配置和不同的 mTLS 身份。
+ZeroMetrics 0.8.1 集群沿用 `zerometrics/v6` 配置协议、控制/数据分离的分段 WAL、多核 `ShardGroup` 并行管线与 CAS Blob Pool 轻量清单快照（路由哈希保持 `ROUTING_VERSION = 5` 不变），并在其上集成动态节点发现（`static`/`seeds`/`dns_srv`）、最小迁移 RF3 在线自动扩缩容协调器（`ReshardCoordinator`）以及 RBAC 作用域隔离的集群 `RangeCache`。运行集群只需三类常驻进程（支持统一二进制 `zerometrics --role ...` 或专用角色二进制 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。每台 `zm-insert` 自行鉴权、分槽和向目标节点复制，每台 `zm-select` 独立获取读视图和执行纯 Rust PromQL，每台 `zm-storage` 只写自己的 WAL、CAS 镜像和对象空间。存储之间没有连接、心跳、选举或转发。运维工具和业务进程之间使用同一套签名配置和不同的 mTLS 身份。
 
 ```text
  Remote Write / OTLP              PromQL / Remote Read

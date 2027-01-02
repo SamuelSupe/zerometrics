@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.0 集群运维
+# ZeroMetrics 0.8.1 集群运维
 
 **新建 v6 集群（`zerometrics/v6`，路由域保持 `ROUTING_VERSION = 5`）需使用新身份、签名配置和空卷。** 默认的[四节点配置](../examples/cluster.yaml)演示三份同步落盘、动态替补和双入口。要直接操作隔离、续发、扩缩容或故障成员追赶，见[在线变更手册](cluster-publication.md)。读写保证和可见性边界见[架构说明](cluster-design.md)。
 
@@ -116,7 +116,7 @@ digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256
 
 写入 503 时先查配置有效期、时钟、见证、每环 W、主机和故障域约束、可用空间及同步落盘错误。失败的请求可能已局部落盘，按原样本幂等重试。查询 503 时查各槽 R、固定视图、冷层对象和冲突，见[查询治理](queries.md)。长期未清理的冷层或临时数据要核对全量修复、保留等待、活跃视图和 GC 进度。升级及回退见[升级手册](upgrade.md)。
 
-## v0.8.0 动态节点发现、在线弹性扩缩容与 Kubernetes Operator
+## 动态节点发现、在线弹性扩缩容与 Kubernetes Operator
 
 ### 动态节点发现（`static` / `seeds` / `dns_srv`）
 
@@ -131,6 +131,6 @@ digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256
 
 `deploy/operator` 提供零外部 Go 依赖的 Kubernetes Operator 与 `ZeroMetricsCluster` CRD（`zerometrics.io/v1alpha1`）：
 
-- 自动协调 Storage `StatefulSet`、Headless `Service`（用于 `dns_srv` 发现）、`zm-insert` / `zm-select` `Deployment`、确定性哈希 `ConfigMap`，以及通过 `spec.agent` 原生托管的 `zeroagent` 采集分片 `StatefulSet`（自动绑定 `http://<cluster>-insert:8428/api/v1/write` 并默认启用 RW v2 + Zstd，详见 [ZeroAgent 0.8.0 手册](zeroagent.md)）。
+- 自动协调 Storage `StatefulSet`、Headless `Service`（用于 `dns_srv` 发现）、`zm-insert` / `zm-select` `Deployment`、确定性哈希 `ConfigMap`，以及通过 `spec.agent` 原生托管的 `zeroagent` 采集分片 `StatefulSet`（自动绑定 `http://<cluster>-insert:8428/api/v1/write` 并默认启用 RW v2 + Zstd，详见 [ZeroAgent 0.8.1 手册](zeroagent.md)）。
 - **安全扩缩容门控**：扩容先等待新 Pod `Ready` 再触发 `POST /api/v1/admin/cluster/scale`；缩容先触发疏散并轮询 `GET /api/v1/status/cluster` 直到对应 `operation_id` 的 `reshard.phase == "completed"` 后才缩减 `StatefulSet`，瞬时 HTTP 错误或陈旧状态绝不误缩容。
 - **零重启配置热更新**：当 `ConfigMap` 哈希变更且启用 `spec.hotReload.enabled: true` 时，自动向就绪 Pod（含托管的 `zeroagent` Pod）发起 `POST /-/reload` 而非滚动重启。
