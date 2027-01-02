@@ -1,0 +1,181 @@
+{
+  "schema": "zerolang-contract-v2",
+  "version": "0.8.0",
+  "verification_mode": "self_verified",
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "id": "zerometrics/scaled_dod_reconstruct",
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "abi": {
+    "params": [
+      {
+        "name": "deltas",
+        "reg": "rdi",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "param",
+          "reg": "rsi"
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "bytes",
+        "reg": "rsi",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 4096
+      },
+      {
+        "name": "state",
+        "reg": "rdx",
+        "kind": "ptr",
+        "access": "readwrite",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 16
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "scale_ptr",
+        "reg": "rcx",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "const",
+          "value": 8
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "name": "order2",
+        "reg": "r8",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1
+      },
+      {
+        "name": "out_words",
+        "reg": "r9",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "arena",
+          "scratch",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "param",
+          "reg": "rsi"
+        },
+        "align": 1,
+        "nullable": false
+      }
+    ],
+    "returns": [],
+    "clobbers": [
+      "rax",
+      "rcx",
+      "rsi",
+      "r8",
+      "r10",
+      "r11",
+      "xmm0",
+      "xmm1",
+      "xmm2",
+      "xmm3",
+      "xmm4",
+      "flags"
+    ],
+    "preserves": [
+      "rbx",
+      "rdx",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r9",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "xmm13",
+      "xmm14",
+      "xmm15"
+    ],
+    "stack_bytes": 0,
+    "stack_align": 16
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdi",
+        "rdx"
+      ],
+      [
+        "rdi",
+        "r9"
+      ],
+      [
+        "rdx",
+        "rcx"
+      ],
+      [
+        "rdx",
+        "r9"
+      ],
+      [
+        "rcx",
+        "r9"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "rsi"
+    }
+  },
+  "code_sha256": "sha256:41b0c6ca8a2d35c498b69ead0d42b17b81190159d1009c0803ea1fd62e5c99f9",
+  "code_bytes": 627
+}
