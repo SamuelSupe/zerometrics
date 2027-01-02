@@ -2677,6 +2677,7 @@ impl RemoteWriteFanout {
                 || (block.histograms > 0 && !s.cfg.send_native_histograms)
                 || (block.exemplars > 0 && !s.cfg.send_exemplars)
                 || (block.has_metadata && !s.cfg.send_metadata)
+                || obs < direct_encode_threshold(&s.cfg)
                 || obs > s.cfg.max_block_samples
                 || (block.raw_bytes as u64) > s.cfg.max_block_bytes
             {

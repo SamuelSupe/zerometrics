@@ -305,12 +305,14 @@ impl AggrGroupState {
         if self.quantile_samples.len() < MAX_QUANTILE_SAMPLES_PER_GROUP {
             self.quantile_samples.push(value);
         } else {
-            // Deterministic Algorithm R bounded reservoir sampling (<= 2048 f64s = 16 KiB/group).
-            self.rng_state = self
-                .rng_state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let idx = (self.rng_state % self.quantile_seen) as usize;
+            // Deterministic Algorithm R bounded reservoir sampling (<= 2048 f64s = 16 KiB/group)
+            // using SplitMix64 mixing so low bits remain unbiased modulo powers of two.
+            self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let idx = (z % self.quantile_seen) as usize;
             if idx < self.quantile_samples.len() {
                 self.quantile_samples[idx] = value;
             }
@@ -2167,5 +2169,107 @@ mod tests {
         assert_eq!(rej_l, 1);
         assert_eq!(b.samples.len(), 4);
         assert_eq!(guard.stats().tracked_series, 3);
+    }
+
+    #[test]
+    fn quantile_reservoir_splitmix64_unbiased_on_power_of_two_stream() {
+        const N: usize = 16_384; // 2^14 linearly spaced samples 0..16384
+
+        // 1. Direct reservoir check across multiple seeds verifying unbiased even/odd parity
+        //    and tight p50/p90/p99 accuracy (raw LCG low-bit modulo exhibits strong parity bias).
+        for seed in [0u64, 1, 42, 0xDEAD_BEEF_CAFE_BABE] {
+            let mut state = AggrGroupState::new(vec![Label::new("__name__", "lat")], seed, 1_000);
+            for v in 0..N {
+                state.push_quantile_sample(v as f64);
+            }
+            assert_eq!(state.quantile_samples.len(), MAX_QUANTILE_SAMPLES_PER_GROUP);
+
+            let even_count = state
+                .quantile_samples
+                .iter()
+                .filter(|&&v| (v as u64).is_multiple_of(2))
+                .count();
+            let odd_count = state.quantile_samples.len() - even_count;
+            let parity_diff = even_count.abs_diff(odd_count);
+            assert!(
+                parity_diff <= 140,
+                "seed={seed:#x}: reservoir parity biased (even={even_count}, odd={odd_count})"
+            );
+
+            let mut sorted = state.quantile_samples;
+            sorted.sort_by(f64::total_cmp);
+            let p50 = compute_quantile(&sorted, 0.50);
+            let p90 = compute_quantile(&sorted, 0.90);
+            let p99 = compute_quantile(&sorted, 0.99);
+
+            let exp_p50 = 0.50 * ((N - 1) as f64);
+            let exp_p90 = 0.90 * ((N - 1) as f64);
+            let exp_p99 = 0.99 * ((N - 1) as f64);
+            assert!(
+                (p50 - exp_p50).abs() <= 450.0,
+                "seed={seed:#x}: p50={p50} drifted from expected {exp_p50}"
+            );
+            assert!(
+                (p90 - exp_p90).abs() <= 400.0,
+                "seed={seed:#x}: p90={p90} drifted from expected {exp_p90}"
+            );
+            assert!(
+                (p99 - exp_p99).abs() <= 250.0,
+                "seed={seed:#x}: p99={p99} drifted from expected {exp_p99}"
+            );
+        }
+
+        // 2. End-to-end StreamAggregator check over the 2^14 linearly spaced stream.
+        let cfg = StreamAggrConfig {
+            match_expr: "req_lat_ms".into(),
+            interval: Duration::from_secs(10),
+            by: vec!["svc".into()],
+            without: vec![],
+            outputs: vec![StreamAggrOutput::Quantiles(vec![0.5, 0.9, 0.99])],
+            drop_input: true,
+            keep_metric_names: false,
+        };
+        let aggr = StreamAggregator::new(&[cfg]).unwrap();
+        let mut batch = AgentBatch::new();
+        for i in 0..N {
+            let s = mk_sample(
+                "req_lat_ms",
+                &[("svc", "edge")],
+                i as f64,
+                1_000 + (i as i64) % 5_000,
+            );
+            batch.flat.push_legacy_sample(&s);
+        }
+        let (pass, stats) = aggr.ingest(batch);
+        assert!(pass.is_empty());
+        assert_eq!(stats.matched_samples, N as u64);
+
+        let flushed = aggr.flush_due(10_000);
+        let find_q = |q: &str| {
+            flushed
+                .samples
+                .iter()
+                .find(|s| {
+                    metric_name(&s.labels) == Some("req_lat_ms:quantiles")
+                        && get_label(&s.labels, "quantile") == Some(q)
+                })
+                .map(|s| s.value)
+                .unwrap()
+        };
+        let p50 = find_q("0.5");
+        let p90 = find_q("0.9");
+        let p99 = find_q("0.99");
+        assert!(
+            (p50 - 0.50 * ((N - 1) as f64)).abs() <= 450.0,
+            "stream_aggr p50={p50}"
+        );
+        assert!(
+            (p90 - 0.90 * ((N - 1) as f64)).abs() <= 400.0,
+            "stream_aggr p90={p90}"
+        );
+        assert!(
+            (p99 - 0.99 * ((N - 1) as f64)).abs() <= 250.0,
+            "stream_aggr p99={p99}"
+        );
     }
 }

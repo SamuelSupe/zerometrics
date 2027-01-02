@@ -306,12 +306,25 @@ fn decode_wire_sample(mut data: &[u8]) -> Result<(f64, i64, i64)> {
     Ok((value, ts_ms, start_ts_ms))
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct ValidatedRwCounts {
     samples: usize,
     histograms: usize,
     exemplars: usize,
     has_metadata: bool,
+    passthrough_eligible: bool,
+}
+
+impl Default for ValidatedRwCounts {
+    fn default() -> Self {
+        Self {
+            samples: 0,
+            histograms: 0,
+            exemplars: 0,
+            has_metadata: false,
+            passthrough_eligible: true,
+        }
+    }
 }
 
 /// Zero-allocation RW v1 protobuf wire validator and sample counter for pass-through forwarding.
@@ -319,6 +332,8 @@ struct ValidatedRwCounts {
 /// exemplar/histogram framing, and `MAX_PUSH_SAMPLES` bounds.
 fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
     let mut counts = ValidatedRwCounts::default();
+    let mut uncapped_exemplars = 0usize;
+    let mut raw_exemplars = 0usize;
     let mut cursor = raw;
     let ctx = DecodeContext::default();
 
@@ -329,9 +344,11 @@ fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
             (1, WireType::LengthDelimited) => {
                 let mut ts_data = read_len_delimited(&mut cursor)?;
                 let mut has_non_empty_label = false;
+                let mut prev_label_name: Option<&[u8]> = None;
                 let mut ts_samples = 0usize;
                 let mut ts_hists = 0usize;
                 let mut ts_exs = 0usize;
+                let mut ts_raw_exs = 0usize;
 
                 while !ts_data.is_empty() {
                     let (ts_tag, ts_wt) =
@@ -340,7 +357,15 @@ fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                         (1, WireType::LengthDelimited) => {
                             let l_slice = read_len_delimited(&mut ts_data)?;
                             let (n, v) = decode_wire_label_borrowed(l_slice)?;
-                            if !n.is_empty() && !v.is_empty() {
+                            if n.is_empty() || v.is_empty() {
+                                counts.passthrough_eligible = false;
+                            } else {
+                                if let Some(prev) = prev_label_name
+                                    && prev >= n
+                                {
+                                    counts.passthrough_eligible = false;
+                                }
+                                prev_label_name = Some(n);
                                 has_non_empty_label = true;
                             }
                         }
@@ -353,18 +378,24 @@ fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                             let ex_slice = read_len_delimited(&mut ts_data)?;
                             let ex = zm_core::wire::Exemplar::decode(ex_slice)
                                 .context("invalid RW v1 Exemplar")?;
+                            ts_raw_exs += 1;
                             if ex
                                 .labels
                                 .iter()
                                 .any(|l| !l.name.is_empty() && !l.value.is_empty())
                             {
                                 ts_exs += 1;
+                            } else {
+                                counts.passthrough_eligible = false;
                             }
                         }
                         (4, WireType::LengthDelimited) => {
                             let h_slice = read_len_delimited(&mut ts_data)?;
-                            let _ = zm_core::wire::Histogram::decode(h_slice)
+                            let h = zm_core::wire::Histogram::decode(h_slice)
                                 .context("invalid RW v1 Histogram")?;
+                            if h.schema == -53 {
+                                counts.passthrough_eligible = false;
+                            }
                             ts_hists += 1;
                         }
                         (1..=4, _) => bail!("unexpected wire type in RW v1 TimeSeries"),
@@ -374,14 +405,24 @@ fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                         }
                     }
                 }
+                raw_exemplars = raw_exemplars.saturating_add(ts_raw_exs);
+                if raw_exemplars > MAX_PUSH_EXEMPLARS {
+                    counts.passthrough_eligible = false;
+                }
                 if has_non_empty_label {
                     counts.samples += ts_samples;
                     counts.histograms += ts_hists;
-                    counts.exemplars = (counts.exemplars + ts_exs).min(MAX_PUSH_EXEMPLARS);
+                    uncapped_exemplars = uncapped_exemplars.saturating_add(ts_exs);
+                    if uncapped_exemplars > MAX_PUSH_EXEMPLARS {
+                        counts.passthrough_eligible = false;
+                    }
+                    counts.exemplars = uncapped_exemplars.min(MAX_PUSH_EXEMPLARS);
                     ensure!(
                         counts.samples + counts.histograms <= MAX_PUSH_SAMPLES,
                         "remote write v1 exceeds maximum {MAX_PUSH_SAMPLES} samples"
                     );
+                } else if ts_samples > 0 || ts_hists > 0 || ts_raw_exs > 0 {
+                    counts.passthrough_eligible = false;
                 }
             }
             (3, WireType::LengthDelimited) => {
@@ -408,6 +449,8 @@ fn validate_rw_v1_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
 /// sample/histogram/exemplar/metadata framing, and `MAX_PUSH_SAMPLES`.
 fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
     let mut counts = ValidatedRwCounts::default();
+    let mut uncapped_exemplars = 0usize;
+    let mut raw_exemplars = 0usize;
     let mut symbols: Vec<&str> = Vec::new();
     let mut ts_slices: Vec<&[u8]> = Vec::new();
     let mut cursor = raw;
@@ -445,10 +488,12 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
     for mut ts_data in ts_slices {
         let mut refs_count = 0usize;
         let mut has_non_empty_label = false;
-        let mut pending_key_non_empty = false;
+        let mut pending_key: &str = "";
+        let mut prev_label_name: Option<&str> = None;
         let mut ts_samples = 0usize;
         let mut ts_hists = 0usize;
         let mut ts_exs = 0usize;
+        let mut ts_raw_exs = 0usize;
         let mut has_md = false;
 
         while !ts_data.is_empty() {
@@ -464,8 +509,16 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                             format!("RW v2 symbol ref {idx} out of bounds (len {sym_len})")
                         })?;
                         if refs_count.is_multiple_of(2) {
-                            pending_key_non_empty = !s.is_empty();
-                        } else if pending_key_non_empty && !s.is_empty() {
+                            pending_key = s;
+                        } else if pending_key.is_empty() || s.is_empty() {
+                            counts.passthrough_eligible = false;
+                        } else {
+                            if let Some(prev) = prev_label_name
+                                && prev >= pending_key
+                            {
+                                counts.passthrough_eligible = false;
+                            }
+                            prev_label_name = Some(pending_key);
                             has_non_empty_label = true;
                         }
                         refs_count += 1;
@@ -478,8 +531,16 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                         format!("RW v2 symbol ref {idx} out of bounds (len {sym_len})")
                     })?;
                     if refs_count.is_multiple_of(2) {
-                        pending_key_non_empty = !s.is_empty();
-                    } else if pending_key_non_empty && !s.is_empty() {
+                        pending_key = s;
+                    } else if pending_key.is_empty() || s.is_empty() {
+                        counts.passthrough_eligible = false;
+                    } else {
+                        if let Some(prev) = prev_label_name
+                            && prev >= pending_key
+                        {
+                            counts.passthrough_eligible = false;
+                        }
+                        prev_label_name = Some(pending_key);
                         has_non_empty_label = true;
                     }
                     refs_count += 1;
@@ -503,6 +564,7 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                         ex.labels_refs.len().is_multiple_of(2),
                         "RW v2 exemplar labels_refs length must be even"
                     );
+                    ts_raw_exs += 1;
                     let mut ex_non_empty = false;
                     for pair in ex.labels_refs.as_chunks::<2>().0 {
                         let k = symbols.get(pair[0] as usize).with_context(|| {
@@ -517,6 +579,8 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                     }
                     if ex_non_empty {
                         ts_exs += 1;
+                    } else {
+                        counts.passthrough_eligible = false;
                     }
                 }
                 (5, WireType::LengthDelimited) => {
@@ -540,10 +604,18 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
             refs_count.is_multiple_of(2),
             "RW v2 labels_refs length must be even"
         );
+        raw_exemplars = raw_exemplars.saturating_add(ts_raw_exs);
+        if raw_exemplars > MAX_PUSH_EXEMPLARS {
+            counts.passthrough_eligible = false;
+        }
         if has_non_empty_label {
             counts.samples += ts_samples;
             counts.histograms += ts_hists;
-            counts.exemplars = (counts.exemplars + ts_exs).min(MAX_PUSH_EXEMPLARS);
+            uncapped_exemplars = uncapped_exemplars.saturating_add(ts_exs);
+            if uncapped_exemplars > MAX_PUSH_EXEMPLARS {
+                counts.passthrough_eligible = false;
+            }
+            counts.exemplars = uncapped_exemplars.min(MAX_PUSH_EXEMPLARS);
             if has_md {
                 counts.has_metadata = true;
             }
@@ -551,6 +623,8 @@ fn validate_rw_v2_proto(raw: &[u8]) -> Result<ValidatedRwCounts> {
                 counts.samples + counts.histograms <= MAX_PUSH_SAMPLES,
                 "remote write v2 exceeds maximum {MAX_PUSH_SAMPLES} samples"
             );
+        } else if ts_samples > 0 || ts_hists > 0 || ts_raw_exs > 0 || has_md {
+            counts.passthrough_eligible = false;
         }
     }
 
@@ -1090,23 +1164,25 @@ pub async fn handle_remote_write(
                 return FastAttempt::Passthrough(counts);
             }
 
-            let pb = PassthroughBlock {
-                proto: wire_proto,
-                comp,
-                samples: validated.samples.min(u32::MAX as usize) as u32,
-                histograms: validated.histograms.min(u32::MAX as usize) as u32,
-                exemplars: validated.exemplars.min(u32::MAX as usize) as u32,
-                has_metadata: validated.has_metadata,
-                raw_bytes: raw_len,
-                payload: body.clone(), // O(1) refcount bump!
-            };
-            if let Some(counts) = sink.try_submit_passthrough(&pb) {
-                scratch.trim();
-                return FastAttempt::Passthrough(counts);
+            if validated.passthrough_eligible {
+                let pb = PassthroughBlock {
+                    proto: wire_proto,
+                    comp,
+                    samples: validated.samples.min(u32::MAX as usize) as u32,
+                    histograms: validated.histograms.min(u32::MAX as usize) as u32,
+                    exemplars: validated.exemplars.min(u32::MAX as usize) as u32,
+                    has_metadata: validated.has_metadata,
+                    raw_bytes: raw_len,
+                    payload: body.clone(), // O(1) refcount bump!
+                };
+                if let Some(counts) = sink.try_submit_passthrough(&pb) {
+                    scratch.trim();
+                    return FastAttempt::Passthrough(counts);
+                }
             }
 
-            // Target needed splitting/filtering (e.g. > max_block_samples): decode directly from
-            // the already-decompressed scratch buffer without decompressing twice!
+            // Target needed coalescing/splitting/filtering or payload requires canonicalization:
+            // decode directly from the already-decompressed scratch buffer without decompressing twice!
             let decoded = decode_proto_by_version(raw, is_v2);
             scratch.trim();
             match decoded {
@@ -1448,6 +1524,7 @@ mod tests {
                     protocol: proto,
                     compression: Some(comp),
                     flush_interval: Duration::from_millis(20),
+                    max_block_samples: 64,
                     queues: 1,
                     ..Default::default()
                 }],
@@ -1487,17 +1564,21 @@ mod tests {
                 handle_remote_write(sink.clone(), mk_headers(), Bytes::from(bad_proto_wire)).await;
             assert_eq!(r_bad_proto.status(), StatusCode::BAD_REQUEST);
 
-            // 3. Valid compressed payload -> forwarded byte-identically with 204 & exact header!
+            // 3. Valid compressed payload (>= direct_encode_threshold = 64) -> forwarded
+            //    byte-identically with 204 & exact header!
             let mut batch = AgentBatch::new();
-            batch.samples.push(SeriesSample {
-                labels: vec![
-                    Label::new("__name__", "pt_metric"),
-                    Label::new("env", "prod"),
-                ],
-                value: -0.0,
-                ts_ms: 1_700_000_000_000,
-                start_ts_ms: 1_699_000_000_000,
-            });
+            for i in 0..64 {
+                batch.samples.push(SeriesSample {
+                    labels: vec![
+                        Label::new("__name__", "pt_metric"),
+                        Label::new("env", "prod"),
+                        Label::new("idx", format!("{i:02}")),
+                    ],
+                    value: if i == 0 { -0.0 } else { i as f64 },
+                    ts_ms: 1_700_000_000_000 + i * 1_000,
+                    start_ts_ms: 1_699_000_000_000,
+                });
+            }
             let raw = match proto {
                 RemoteWriteProtocol::V1 => encode_rw_v1(&batch, true, true, true),
                 _ => encode_rw_v2(&batch, true, true, true),
@@ -1511,7 +1592,7 @@ mod tests {
                 resp.headers()
                     .get(RW_SAMPLES_HDR)
                     .and_then(|v| v.to_str().ok()),
-                Some("1")
+                Some("64")
             );
 
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1524,6 +1605,754 @@ mod tests {
 
             // Exact byte-for-byte identity proves ZERO re-encoding occurred!
             assert_eq!(received.lock()[0], valid_wire);
+
+            pipe.shutdown().await;
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn passthrough_micro_batch_coalesces_into_single_downstream_request() {
+        for (proto, comp, ct, ce, ver) in [
+            (
+                RemoteWriteProtocol::V1,
+                Compression::Snappy,
+                "application/x-protobuf",
+                "snappy",
+                "0.1.0",
+            ),
+            (
+                RemoteWriteProtocol::V2,
+                Compression::Zstd,
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                "zstd",
+                "2.0.0",
+            ),
+        ] {
+            let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let rx_c = Arc::clone(&received);
+            let app = Router::new().route(
+                "/api/v1/write",
+                post(move |body: Bytes| {
+                    let rx = Arc::clone(&rx_c);
+                    async move {
+                        rx.lock().push(body.to_vec());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = AgentConfig {
+                spool_dir: dir.path().join("spool"),
+                remote_write: vec![RemoteWriteConfig {
+                    url: format!("http://{addr}/api/v1/write"),
+                    protocol: proto,
+                    compression: Some(comp),
+                    // Long flush interval so micro-batches stay in `buffers` until we flush.
+                    flush_interval: Duration::from_secs(60),
+                    // direct_encode_threshold(256) == 64; 4-sample pushes must coalesce!
+                    max_block_samples: 256,
+                    queues: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let stats = Arc::new(crate::stats::AgentStats::new());
+            let pipe =
+                Arc::new(crate::AgentPipeline::from_config(&cfg, Arc::clone(&stats)).unwrap());
+            let sink = PushIngestHandle::new(
+                Arc::new(parking_lot::RwLock::new(Arc::clone(&pipe))),
+                Arc::clone(&stats),
+            );
+
+            // Allow `flush_task`'s immediate `t = 0` `tokio::time::interval` tick to fire while
+            // buffers are still empty so the next periodic tick is 60s away.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let mk_headers = || {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+                h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+                h.insert(
+                    HeaderName::from_static("x-prometheus-remote-write-version"),
+                    HeaderValue::from_static(ver),
+                );
+                h
+            };
+
+            // Send 5 tiny 4-sample pushes (each < direct_encode_threshold = 64).
+            for push_idx in 0..5 {
+                let mut batch = AgentBatch::new();
+                for s_idx in 0..4 {
+                    batch.samples.push(SeriesSample {
+                        labels: vec![
+                            Label::new("__name__", "micro_metric"),
+                            Label::new("push", format!("{push_idx}")),
+                            Label::new("s", format!("{s_idx}")),
+                        ],
+                        value: (push_idx * 4 + s_idx) as f64,
+                        ts_ms: 1_700_000_000_000 + (push_idx * 1000 + s_idx * 10),
+                        start_ts_ms: 0,
+                    });
+                }
+                let raw = match proto {
+                    RemoteWriteProtocol::V1 => encode_rw_v1(&batch, true, true, true),
+                    _ => encode_rw_v2(&batch, true, true, true),
+                };
+                let wire = compress_payload(&raw, comp).unwrap();
+                let resp = handle_remote_write(sink.clone(), mk_headers(), Bytes::from(wire)).await;
+                assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    resp.headers()
+                        .get(RW_SAMPLES_HDR)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("4")
+                );
+            }
+
+            // Confirm none of the 5 micro-batches bypassed `buffers` coalescing.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let premature_reqs = received.lock().len();
+
+            // Flush buffered micro-batches -> MUST coalesce into exactly 1 downstream request!
+            pipe.flush_fanout();
+            let arrived = tokio::time::timeout(Duration::from_secs(3), async {
+                while received.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let reqs = received.lock().clone();
+            pipe.shutdown().await;
+            srv.abort();
+
+            assert_eq!(
+                premature_reqs, 0,
+                "micro-batches must stay buffered until flush rather than bypassing coalescing"
+            );
+            arrived.expect("coalesced batch did not arrive downstream");
+            assert_eq!(
+                reqs.len(),
+                1,
+                "5 micro-batches should coalesce into 1 downstream request, got {}",
+                reqs.len()
+            );
+            let decoded = decode_remote_write(&reqs[0], Some(ct), Some(ce), Some(ver)).unwrap();
+            assert_eq!(decoded.sample_count(), 20);
+        }
+    }
+
+    #[tokio::test]
+    async fn passthrough_rw_v1_custom_bucket_histogram_falls_back_and_skips_downstream() {
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let rx_c = Arc::clone(&received);
+        let app = Router::new().route(
+            "/api/v1/write",
+            post(move |body: Bytes| {
+                let rx = Arc::clone(&rx_c);
+                async move {
+                    rx.lock().push(body.to_vec());
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            spool_dir: dir.path().join("spool"),
+            remote_write: vec![RemoteWriteConfig {
+                url: format!("http://{addr}/api/v1/write"),
+                protocol: RemoteWriteProtocol::V1,
+                compression: Some(Compression::Snappy),
+                flush_interval: Duration::from_millis(20),
+                max_block_samples: 256,
+                send_native_histograms: true,
+                queues: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stats = Arc::new(crate::stats::AgentStats::new());
+        let pipe = Arc::new(crate::AgentPipeline::from_config(&cfg, Arc::clone(&stats)).unwrap());
+        let sink = PushIngestHandle::new(
+            Arc::new(parking_lot::RwLock::new(Arc::clone(&pipe))),
+            Arc::clone(&stats),
+        );
+
+        // Build RW v1 request with 64 scalar samples (>= direct_encode_threshold = 64 so
+        // pass-through WOULD trigger if eligible), 1 regular native histogram (schema = 2),
+        // and 1 custom-bucket histogram (schema = -53, which normal RW v1 encoding skips).
+        let mut req = zm_core::wire::WriteRequest::default();
+        for i in 0..64 {
+            req.timeseries.push(zm_core::wire::TimeSeries {
+                labels: vec![
+                    zm_core::wire::Label {
+                        name: "__name__".into(),
+                        value: "scalar_m".into(),
+                    },
+                    zm_core::wire::Label {
+                        name: "idx".into(),
+                        value: format!("{i:02}"),
+                    },
+                ],
+                samples: vec![zm_core::wire::Sample {
+                    value: i as f64,
+                    timestamp: 1_700_000_000_000,
+                    start_timestamp: 0,
+                }],
+                exemplars: vec![],
+                histograms: vec![],
+            });
+        }
+        req.timeseries.push(zm_core::wire::TimeSeries {
+            labels: vec![zm_core::wire::Label {
+                name: "__name__".into(),
+                value: "std_hist".into(),
+            }],
+            samples: vec![],
+            exemplars: vec![],
+            histograms: vec![zm_core::wire::Histogram {
+                count: Some(zm_core::wire::Count::Int(5)),
+                sum: 2.5,
+                schema: 2,
+                timestamp: 1_700_000_000_000,
+                ..Default::default()
+            }],
+        });
+        req.timeseries.push(zm_core::wire::TimeSeries {
+            labels: vec![zm_core::wire::Label {
+                name: "__name__".into(),
+                value: "custom_bucket_hist".into(),
+            }],
+            samples: vec![],
+            exemplars: vec![],
+            histograms: vec![zm_core::wire::Histogram {
+                count: Some(zm_core::wire::Count::Int(3)),
+                sum: 1.5,
+                schema: -53,
+                timestamp: 1_700_000_000_000,
+                ..Default::default()
+            }],
+        });
+
+        let raw = req.encode_to_vec();
+        let validated = validate_rw_v1_proto(&raw).unwrap();
+        assert!(!validated.passthrough_eligible);
+
+        let wire = compress_payload(&raw, Compression::Snappy).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("snappy"));
+        h.insert(
+            HeaderName::from_static("x-prometheus-remote-write-version"),
+            HeaderValue::from_static("0.1.0"),
+        );
+
+        let resp = handle_remote_write(sink, h, Bytes::from(wire.clone())).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(RW_SAMPLES_HDR)
+                .and_then(|v| v.to_str().ok()),
+            Some("64")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(RW_HISTOGRAMS_HDR)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("fallback payload did not arrive downstream");
+
+        let downstream_wire = received.lock()[0].clone();
+        assert_ne!(
+            downstream_wire, wire,
+            "custom-bucket RW v1 payload must re-encode instead of passing through raw bytes"
+        );
+        let decoded = decode_remote_write(
+            &downstream_wire,
+            Some("application/x-protobuf"),
+            Some("snappy"),
+            Some("0.1.0"),
+        )
+        .unwrap();
+        assert_eq!(decoded.sample_count(), 64);
+        assert_eq!(decoded.histograms.len(), 1);
+        assert_eq!(decoded.histograms[0].histogram.schema, 2);
+        assert!(decoded.histograms.iter().all(|h| h.histogram.schema != -53));
+
+        pipe.shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn passthrough_unsorted_duplicate_empty_labels_fall_back_and_canonicalize() {
+        for (proto, comp, ct, ce, ver) in [
+            (
+                RemoteWriteProtocol::V1,
+                Compression::Snappy,
+                "application/x-protobuf",
+                "snappy",
+                "0.1.0",
+            ),
+            (
+                RemoteWriteProtocol::V2,
+                Compression::Zstd,
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                "zstd",
+                "2.0.0",
+            ),
+        ] {
+            let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let rx_c = Arc::clone(&received);
+            let app = Router::new().route(
+                "/api/v1/write",
+                post(move |body: Bytes| {
+                    let rx = Arc::clone(&rx_c);
+                    async move {
+                        rx.lock().push(body.to_vec());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = AgentConfig {
+                spool_dir: dir.path().join("spool"),
+                remote_write: vec![RemoteWriteConfig {
+                    url: format!("http://{addr}/api/v1/write"),
+                    protocol: proto,
+                    compression: Some(comp),
+                    flush_interval: Duration::from_millis(20),
+                    max_block_samples: 256,
+                    queues: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let stats = Arc::new(crate::stats::AgentStats::new());
+            let pipe =
+                Arc::new(crate::AgentPipeline::from_config(&cfg, Arc::clone(&stats)).unwrap());
+            let sink = PushIngestHandle::new(
+                Arc::new(parking_lot::RwLock::new(Arc::clone(&pipe))),
+                Arc::clone(&stats),
+            );
+
+            // Build >= 64 samples with unsorted, duplicate, and empty labels, PLUS a series with
+            // 0 non-empty labels carrying a sample (which normal decode drops).
+            let raw = match proto {
+                RemoteWriteProtocol::V1 => {
+                    let mut req = zm_core::wire::WriteRequest::default();
+                    let samples = (0..64)
+                        .map(|i| zm_core::wire::Sample {
+                            value: i as f64,
+                            timestamp: 1_700_000_000_000 + i * 1_000,
+                            start_timestamp: 0,
+                        })
+                        .collect();
+                    req.timeseries.push(zm_core::wire::TimeSeries {
+                        labels: vec![
+                            zm_core::wire::Label {
+                                name: "z".into(),
+                                value: "last".into(),
+                            },
+                            zm_core::wire::Label {
+                                name: "__name__".into(),
+                                value: "canon_metric".into(),
+                            },
+                            zm_core::wire::Label {
+                                name: "dup".into(),
+                                value: "old".into(),
+                            },
+                            zm_core::wire::Label {
+                                name: "dup".into(),
+                                value: "new".into(),
+                            },
+                            zm_core::wire::Label {
+                                name: "drop_empty".into(),
+                                value: String::new(),
+                            },
+                        ],
+                        samples,
+                        exemplars: vec![],
+                        histograms: vec![],
+                    });
+                    req.timeseries.push(zm_core::wire::TimeSeries {
+                        labels: vec![zm_core::wire::Label {
+                            name: String::new(),
+                            value: "orphan".into(),
+                        }],
+                        samples: vec![zm_core::wire::Sample {
+                            value: 999.0,
+                            timestamp: 1_700_000_000_000,
+                            start_timestamp: 0,
+                        }],
+                        exemplars: vec![],
+                        histograms: vec![],
+                    });
+                    let bytes = req.encode_to_vec();
+                    assert!(!validate_rw_v1_proto(&bytes).unwrap().passthrough_eligible);
+                    bytes
+                }
+                _ => {
+                    let symbols = vec![
+                        String::new(),         // 0
+                        "z".into(),            // 1
+                        "last".into(),         // 2
+                        "__name__".into(),     // 3
+                        "canon_metric".into(), // 4
+                        "dup".into(),          // 5
+                        "old".into(),          // 6
+                        "new".into(),          // 7
+                        "drop_empty".into(),   // 8
+                        "orphan".into(),       // 9
+                    ];
+                    let samples = (0..64)
+                        .map(|i| zm_core::wire::Sample {
+                            value: i as f64,
+                            timestamp: 1_700_000_000_000 + i * 1_000,
+                            start_timestamp: 0,
+                        })
+                        .collect();
+                    let req = zm_core::wire::WriteRequestV2 {
+                        symbols,
+                        timeseries: vec![
+                            zm_core::wire::TimeSeriesV2 {
+                                labels_refs: vec![1, 2, 3, 4, 5, 6, 5, 7, 8, 0],
+                                samples,
+                                ..Default::default()
+                            },
+                            zm_core::wire::TimeSeriesV2 {
+                                labels_refs: vec![0, 9],
+                                samples: vec![zm_core::wire::Sample {
+                                    value: 999.0,
+                                    timestamp: 1_700_000_000_000,
+                                    start_timestamp: 0,
+                                }],
+                                ..Default::default()
+                            },
+                        ],
+                    };
+                    let bytes = req.encode_to_vec();
+                    assert!(!validate_rw_v2_proto(&bytes).unwrap().passthrough_eligible);
+                    bytes
+                }
+            };
+
+            let wire = compress_payload(&raw, comp).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+            h.insert(
+                HeaderName::from_static("x-prometheus-remote-write-version"),
+                HeaderValue::from_static(ver),
+            );
+
+            let resp = handle_remote_write(sink, h, Bytes::from(wire.clone())).await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                resp.headers()
+                    .get(RW_SAMPLES_HDR)
+                    .and_then(|v| v.to_str().ok()),
+                Some("64")
+            );
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while received.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("canonicalized fallback payload did not arrive downstream");
+
+            let downstream_wire = received.lock()[0].clone();
+            assert_ne!(downstream_wire, wire);
+
+            let mut decompressed = Vec::new();
+            decompress_bounded_into(
+                &downstream_wire,
+                Some(ce),
+                MAX_PUSH_BODY_BYTES,
+                &mut decompressed,
+            )
+            .unwrap();
+            match proto {
+                RemoteWriteProtocol::V1 => {
+                    let dec = zm_core::wire::WriteRequest::decode(decompressed.as_slice()).unwrap();
+                    assert_eq!(dec.timeseries.len(), 1);
+                    let pairs: Vec<(&str, &str)> = dec.timeseries[0]
+                        .labels
+                        .iter()
+                        .map(|l| (l.name.as_str(), l.value.as_str()))
+                        .collect();
+                    assert_eq!(
+                        pairs,
+                        vec![("__name__", "canon_metric"), ("dup", "new"), ("z", "last")]
+                    );
+                    assert_eq!(dec.timeseries[0].samples.len(), 64);
+                }
+                _ => {
+                    let dec =
+                        zm_core::wire::WriteRequestV2::decode(decompressed.as_slice()).unwrap();
+                    assert_eq!(dec.timeseries.len(), 1);
+                    let pairs: Vec<(&str, &str)> = dec.timeseries[0]
+                        .labels_refs
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| {
+                            (
+                                dec.symbols[p[0] as usize].as_str(),
+                                dec.symbols[p[1] as usize].as_str(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        pairs,
+                        vec![("__name__", "canon_metric"), ("dup", "new"), ("z", "last")]
+                    );
+                    assert_eq!(dec.timeseries[0].samples.len(), 64);
+                }
+            }
+
+            pipe.shutdown().await;
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn passthrough_over_limit_exemplars_fall_back_and_truncate_identically() {
+        for (proto, comp, ct, ce, ver) in [
+            (
+                RemoteWriteProtocol::V1,
+                Compression::Snappy,
+                "application/x-protobuf",
+                "snappy",
+                "0.1.0",
+            ),
+            (
+                RemoteWriteProtocol::V2,
+                Compression::Zstd,
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                "zstd",
+                "2.0.0",
+            ),
+        ] {
+            let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let rx_c = Arc::clone(&received);
+            let app = Router::new().route(
+                "/api/v1/write",
+                post(move |body: Bytes| {
+                    let rx = Arc::clone(&rx_c);
+                    async move {
+                        rx.lock().push(body.to_vec());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = AgentConfig {
+                spool_dir: dir.path().join("spool"),
+                remote_write: vec![RemoteWriteConfig {
+                    url: format!("http://{addr}/api/v1/write"),
+                    protocol: proto,
+                    compression: Some(comp),
+                    flush_interval: Duration::from_millis(20),
+                    // Large enough that 1024 samples + 10_007 exemplars WOULD pass through
+                    // without the `passthrough_eligible` check (`direct_encode_threshold = 1024`).
+                    max_block_samples: 20_000,
+                    max_block_bytes: 32 * 1024 * 1024,
+                    send_exemplars: true,
+                    queues: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let stats = Arc::new(crate::stats::AgentStats::new());
+            let pipe =
+                Arc::new(crate::AgentPipeline::from_config(&cfg, Arc::clone(&stats)).unwrap());
+            let sink = PushIngestHandle::new(
+                Arc::new(parking_lot::RwLock::new(Arc::clone(&pipe))),
+                Arc::clone(&stats),
+            );
+
+            let extra_exemplars = 7usize;
+            let total_input_exemplars = MAX_PUSH_EXEMPLARS + extra_exemplars;
+            let sample_count = 1_024usize;
+            let raw = match proto {
+                RemoteWriteProtocol::V1 => {
+                    let mut req = zm_core::wire::WriteRequest::default();
+                    req.timeseries.push(zm_core::wire::TimeSeries {
+                        labels: vec![
+                            zm_core::wire::Label {
+                                name: "__name__".into(),
+                                value: "ex_overflow".into(),
+                            },
+                            zm_core::wire::Label {
+                                name: "env".into(),
+                                value: "prod".into(),
+                            },
+                        ],
+                        samples: (0..sample_count)
+                            .map(|i| zm_core::wire::Sample {
+                                value: i as f64,
+                                timestamp: 1_700_000_000_000 + (i as i64) * 10,
+                                start_timestamp: 0,
+                            })
+                            .collect(),
+                        exemplars: (0..total_input_exemplars)
+                            .map(|i| zm_core::wire::Exemplar {
+                                labels: vec![zm_core::wire::Label {
+                                    name: "trace_id".into(),
+                                    value: "t1".into(),
+                                }],
+                                value: i as f64,
+                                timestamp: 1_700_000_000_000 + (i as i64),
+                            })
+                            .collect(),
+                        histograms: vec![],
+                    });
+                    let bytes = req.encode_to_vec();
+                    let val = validate_rw_v1_proto(&bytes).unwrap();
+                    assert!(!val.passthrough_eligible);
+                    assert_eq!(val.exemplars, MAX_PUSH_EXEMPLARS);
+                    bytes
+                }
+                _ => {
+                    let req = zm_core::wire::WriteRequestV2 {
+                        symbols: vec![
+                            String::new(),        // 0
+                            "__name__".into(),    // 1
+                            "ex_overflow".into(), // 2
+                            "env".into(),         // 3
+                            "prod".into(),        // 4
+                            "trace_id".into(),    // 5
+                            "t1".into(),          // 6
+                        ],
+                        timeseries: vec![zm_core::wire::TimeSeriesV2 {
+                            labels_refs: vec![1, 2, 3, 4],
+                            samples: (0..sample_count)
+                                .map(|i| zm_core::wire::Sample {
+                                    value: i as f64,
+                                    timestamp: 1_700_000_000_000 + (i as i64) * 10,
+                                    start_timestamp: 0,
+                                })
+                                .collect(),
+                            exemplars: (0..total_input_exemplars)
+                                .map(|i| zm_core::wire::ExemplarV2 {
+                                    labels_refs: vec![5, 6],
+                                    value: i as f64,
+                                    timestamp: 1_700_000_000_000 + (i as i64),
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }],
+                    };
+                    let bytes = req.encode_to_vec();
+                    let val = validate_rw_v2_proto(&bytes).unwrap();
+                    assert!(!val.passthrough_eligible);
+                    assert_eq!(val.exemplars, MAX_PUSH_EXEMPLARS);
+                    bytes
+                }
+            };
+
+            let wire = compress_payload(&raw, comp).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+            h.insert(
+                HeaderName::from_static("x-prometheus-remote-write-version"),
+                HeaderValue::from_static(ver),
+            );
+
+            let resp = handle_remote_write(sink, h, Bytes::from(wire.clone())).await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                resp.headers()
+                    .get(RW_SAMPLES_HDR)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1024")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(RW_EXEMPLARS_HDR)
+                    .and_then(|v| v.to_str().ok()),
+                Some(MAX_PUSH_EXEMPLARS.to_string().as_str())
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while received.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("truncated exemplar fallback payload did not arrive downstream");
+            pipe.flush_fanout();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let reqs = received.lock().clone();
+            assert_ne!(reqs[0], wire);
+            let mut got_samples = 0usize;
+            let mut got_exemplars = 0usize;
+            for body in &reqs {
+                let mut decompressed = Vec::new();
+                decompress_bounded_into(body, Some(ce), MAX_PUSH_BODY_BYTES, &mut decompressed)
+                    .unwrap();
+                match proto {
+                    RemoteWriteProtocol::V1 => {
+                        let dec =
+                            zm_core::wire::WriteRequest::decode(decompressed.as_slice()).unwrap();
+                        for ts in &dec.timeseries {
+                            got_samples += ts.samples.len();
+                            got_exemplars += ts.exemplars.len();
+                        }
+                    }
+                    _ => {
+                        let dec =
+                            zm_core::wire::WriteRequestV2::decode(decompressed.as_slice()).unwrap();
+                        for ts in &dec.timeseries {
+                            got_samples += ts.samples.len();
+                            got_exemplars += ts.exemplars.len();
+                        }
+                    }
+                }
+            }
+            assert_eq!(got_samples, sample_count);
+            assert_eq!(got_exemplars, MAX_PUSH_EXEMPLARS);
 
             pipe.shutdown().await;
             srv.abort();
