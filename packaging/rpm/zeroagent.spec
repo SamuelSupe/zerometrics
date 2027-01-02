@@ -1,5 +1,5 @@
 Name:           zeroagent
-Version:        0.8.1
+Version:        0.8.2
 Release:        1%{?dist}
 Summary:        Lightweight high-performance Prometheus & OTLP metric collector for ZeroMetrics
 License:        Apache-2.0
@@ -98,6 +98,9 @@ exit 0
 %doc %{_docdir}/%{name}
 
 %changelog
+* Sat Jan 02 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.8.2-1
+- Release ZeroAgent 0.8.2 wiring verified Zerolang ASCII, find_delim4, and parse_u64_digits SIMD leaves across ingestion parsers with short-token FFI fast paths.
+
 * Sat Jan 02 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.8.1-1
 - Release ZeroAgent 0.8.1 with P0-A1..P2-A9 performance and memory optimizations, tighter Remote Write pass-through parity/coalescing, and SplitMix64 quantile reservoir RNG.
 

@@ -2,8 +2,8 @@
 # ZeroMetrics & ZeroAgent POSIX ops installer
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
-#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --version v0.8.1 --systemd
-#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --component zeroagent --version v0.8.1 --systemd
+#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --version v0.8.2 --systemd
+#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --component zeroagent --version v0.8.2 --systemd
 set -eu
 
 REPO="SamuelSupe/zerometrics"
@@ -63,14 +63,14 @@ Examples:
   # Install latest release binaries (ZeroMetrics + ZeroAgent) to /usr/local/bin
   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
 
-  # Install v0.8.1 with hardened standalone ZeroMetrics systemd service
-  install.sh --version v0.8.1 --systemd
+  # Install v0.8.2 with hardened standalone ZeroMetrics systemd service
+  install.sh --version v0.8.2 --systemd
 
-  # Install standalone lightweight ZeroAgent v0.8.1 with hardened systemd service
-  install.sh --component zeroagent --version v0.8.1 --systemd
+  # Install standalone lightweight ZeroAgent v0.8.2 with hardened systemd service
+  install.sh --component zeroagent --version v0.8.2 --systemd
 
   # Air-gapped install of storage node role from local tarball
-  install.sh --from-tar ./zerometrics-0.8.1-linux-aarch64.tar.gz --component zerometrics --systemd --role storage
+  install.sh --from-tar ./zerometrics-0.8.2-linux-aarch64.tar.gz --component zerometrics --systemd --role storage
 EOF
 }
 
@@ -189,8 +189,8 @@ resolve_version() {
         return 0
     fi
     if [ "$DRY_RUN" = "1" ]; then
-        TAG="v0.8.1"
-        VER_NUM="0.8.1"
+        TAG="v0.8.2"
+        VER_NUM="0.8.2"
         log "Dry-run: would query https://api.github.com/repos/${REPO}/releases/latest (showing example ${TAG})"
         return 0
     fi

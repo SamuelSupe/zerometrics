@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7
 # Fast prebuilt release image packager for CI and air-gapped operations.
 # Expects release tarballs under ${TARBALL_DIR} (default: out/), e.g.:
-#   out/zerometrics-0.8.1-linux-aarch64.tar.gz
-#   out/zerometrics-0.8.1-linux-x86_64.tar.gz
+#   out/zerometrics-0.8.2-linux-aarch64.tar.gz
+#   out/zerometrics-0.8.2-linux-x86_64.tar.gz
 #
 # Build example:
-#   docker build -f deploy/docker/Dockerfile.release --build-arg VERSION=0.8.1 -t zerometrics:0.8.1 .
+#   docker build -f deploy/docker/Dockerfile.release --build-arg VERSION=0.8.2 -t zerometrics:0.8.2 .
 
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUNTIME_IMAGE} AS extractor
-ARG VERSION=0.8.1
+ARG VERSION=0.8.2
 ARG TARGETARCH
 ARG TARBALL_DIR=out
 
@@ -41,7 +41,7 @@ RUN set -eu; \
     fi
 
 FROM ${RUNTIME_IMAGE} AS runtime
-ARG VERSION=0.8.1
+ARG VERSION=0.8.2
 
 LABEL org.opencontainers.image.title="ZeroMetrics" \
       org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database + ZeroAgent (prebuilt release image)" \

@@ -1,4 +1,4 @@
-# 3-node Shared-Nothing HA ZeroMetrics 0.8.1 Cluster (3 zm-storage + zm-insert + zm-select)
+# 3-node Shared-Nothing HA ZeroMetrics 0.8.2 Cluster (3 zm-storage + zm-insert + zm-select)
 # Run from deploy/docker/:
 #   docker compose -f docker-compose.cluster.yml up -d
 #
@@ -8,7 +8,7 @@
 #   Query  (PromQL + Remote Read):           http://127.0.0.1:8429
 
 x-zm-common: &zm-common
-  image: ${ZM_IMAGE:-zerometrics:0.8.1}
+  image: ${ZM_IMAGE:-zerometrics:0.8.2}
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
@@ -26,7 +26,7 @@ x-zm-common: &zm-common
 
 services:
   cluster-init:
-    image: ${ZM_IMAGE:-zerometrics:0.8.1}
+    image: ${ZM_IMAGE:-zerometrics:0.8.2}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile

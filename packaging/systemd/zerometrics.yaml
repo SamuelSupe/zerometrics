@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 production default standalone configuration
+# ZeroMetrics 0.8.2 production default standalone configuration
 # Installed at /etc/zerometrics/zerometrics.yaml
 # Validate before restart: zerometrics --check-config --config /etc/zerometrics/zerometrics.yaml
 

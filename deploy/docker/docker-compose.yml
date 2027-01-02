@@ -1,4 +1,4 @@
-# Standalone ZeroMetrics 0.8.1 + Grafana stack
+# Standalone ZeroMetrics 0.8.2 + Grafana stack
 # Run from deploy/docker/:
 #   docker compose up -d
 #
@@ -10,7 +10,7 @@
 
 services:
   zerometrics-init:
-    image: ${ZM_IMAGE:-zerometrics:0.8.1}
+    image: ${ZM_IMAGE:-zerometrics:0.8.2}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
@@ -28,7 +28,7 @@ services:
     restart: "no"
 
   zerometrics:
-    image: ${ZM_IMAGE:-zerometrics:0.8.1}
+    image: ${ZM_IMAGE:-zerometrics:0.8.2}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
