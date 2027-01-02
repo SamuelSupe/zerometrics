@@ -482,7 +482,7 @@ async fn http_api_v1_auth_decompression_bombs_and_endpoints() {
     assert_eq!(doc["status"], "error");
     assert_eq!(doc["errorType"], "bad_data");
 
-    // Snappy decompression bomb (> 1 MiB uncompressed limit) must be rejected with 400
+    // Snappy decompression bomb (> 1 MiB uncompressed limit) must be rejected with 413
     let huge_zeros = vec![0u8; 2 * 1024 * 1024];
     let snappy_bomb = snap::raw::Encoder::new().compress_vec(&huge_zeros).unwrap();
     assert!(snappy_bomb.len() < 256 * 1024);
@@ -501,7 +501,7 @@ async fn http_api_v1_auth_decompression_bombs_and_endpoints() {
         header::HeaderValue::from_static("snappy"),
     );
     let (code, _, _) = send(&app, bomb_req).await;
-    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
 
     // Gzip decompression bomb on OTLP /v1/metrics (> 1 MiB uncompressed limit) must be rejected with 400
     let mut gz = GzEncoder::new(Vec::new(), Compression::fast());

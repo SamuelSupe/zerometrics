@@ -1337,7 +1337,7 @@ async fn sender_worker_loop(
                         continue;
                     }
                 };
-                match deliver_block(&shared, block).await {
+                match deliver_with_downgrade(&shared, block).await.0 {
                     SendOutcome::Success => {
                         spool_item.ack();
                         backoff = Duration::ZERO;
@@ -1364,68 +1364,8 @@ async fn sender_worker_loop(
                         backoff = next_backoff(backoff, retry_after, &shared.opts);
                         sleep_or_shutdown(&mut shutdown_rx, backoff).await;
                     }
-                    SendOutcome::DowngradeAndRetry(reencoded) => {
-                        match deliver_block(&shared, reencoded).await {
-                            SendOutcome::Success => {
-                                spool_item.ack();
-                                backoff = Duration::ZERO;
-                            }
-                            SendOutcome::NonRetryable(msg) => {
-                                shared
-                                    .metrics
-                                    .non_retryable_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                                shared.metrics.set_error(msg);
-                                spool_item.ack();
-                                backoff = Duration::ZERO;
-                            }
-                            SendOutcome::Retryable {
-                                retry_after,
-                                reason,
-                            } => {
-                                shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                                shared.metrics.set_error(reason);
-                                spool_item.nack();
-                                if *shutdown_rx.borrow() {
-                                    break;
-                                }
-                                backoff = next_backoff(backoff, retry_after, &shared.opts);
-                                sleep_or_shutdown(&mut shutdown_rx, backoff).await;
-                            }
-                            SendOutcome::DowngradeAndRetry(reencoded2) => {
-                                match deliver_block(&shared, reencoded2).await {
-                                    SendOutcome::Success => {
-                                        spool_item.ack();
-                                        backoff = Duration::ZERO;
-                                    }
-                                    SendOutcome::NonRetryable(msg) => {
-                                        shared
-                                            .metrics
-                                            .non_retryable_errors
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        shared.metrics.set_error(msg);
-                                        spool_item.ack();
-                                        backoff = Duration::ZERO;
-                                    }
-                                    SendOutcome::Retryable {
-                                        retry_after,
-                                        reason,
-                                    } => {
-                                        shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                                        shared.metrics.set_error(reason);
-                                        spool_item.nack();
-                                        if *shutdown_rx.borrow() {
-                                            break;
-                                        }
-                                        backoff = next_backoff(backoff, retry_after, &shared.opts);
-                                        sleep_or_shutdown(&mut shutdown_rx, backoff).await;
-                                    }
-                                    SendOutcome::DowngradeAndRetry(_) => {
-                                        spool_item.nack();
-                                    }
-                                }
-                            }
-                        }
+                    SendOutcome::DowngradeAndRetry(_) => {
+                        spool_item.nack();
                     }
                 }
                 continue;
@@ -1471,11 +1411,11 @@ async fn sender_worker_loop(
             continue;
         }
 
-        match deliver_block(&shared, block.clone()).await {
-            SendOutcome::Success => {
+        match deliver_with_downgrade(&shared, block).await {
+            (SendOutcome::Success, _) => {
                 backoff = Duration::ZERO;
             }
-            SendOutcome::NonRetryable(msg) => {
+            (SendOutcome::NonRetryable(msg), _) => {
                 shared
                     .metrics
                     .non_retryable_errors
@@ -1483,52 +1423,53 @@ async fn sender_worker_loop(
                 shared.metrics.set_error(msg);
                 backoff = Duration::ZERO;
             }
-            SendOutcome::Retryable {
-                retry_after,
-                reason,
-            } => {
+            (
+                SendOutcome::Retryable {
+                    retry_after,
+                    reason,
+                },
+                latest_block,
+            ) => {
                 shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
                 shared.metrics.set_error(reason);
                 // Persist failed in-memory block into ZMSPOOL1 immediately for crash safety!
-                shared.spill_to_spool(&block);
+                shared.spill_to_spool(&latest_block);
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 backoff = next_backoff(backoff, retry_after, &shared.opts);
                 sleep_or_shutdown(&mut shutdown_rx, backoff).await;
             }
-            SendOutcome::DowngradeAndRetry(reencoded) => {
-                match deliver_block(&shared, reencoded.clone()).await {
-                    SendOutcome::Success => {
-                        backoff = Duration::ZERO;
-                    }
-                    SendOutcome::NonRetryable(msg) => {
-                        shared
-                            .metrics
-                            .non_retryable_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                        shared.metrics.set_error(msg);
-                    }
-                    SendOutcome::Retryable {
-                        retry_after,
-                        reason,
-                    } => {
-                        shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                        shared.metrics.set_error(reason);
-                        shared.spill_to_spool(&reencoded);
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        backoff = next_backoff(backoff, retry_after, &shared.opts);
-                        sleep_or_shutdown(&mut shutdown_rx, backoff).await;
-                    }
-                    SendOutcome::DowngradeAndRetry(_) => {
-                        shared.spill_to_spool(&reencoded);
-                    }
-                }
+            (SendOutcome::DowngradeAndRetry(_), latest_block) => {
+                shared.spill_to_spool(&latest_block);
             }
         }
     }
+}
+
+async fn deliver_with_downgrade(
+    shared: &TargetShared,
+    mut block: QueuedBlock,
+) -> (SendOutcome, QueuedBlock) {
+    // At most two downgrades per block: Zstd -> Snappy, then (in Auto mode) V2 -> V1.
+    for _ in 0..3 {
+        match deliver_block(shared, block.clone()).await {
+            SendOutcome::DowngradeAndRetry(reencoded) => {
+                block = reencoded;
+            }
+            outcome => return (outcome, block),
+        }
+    }
+    (
+        SendOutcome::Retryable {
+            retry_after: None,
+            reason: format!(
+                "downgrade retry limit exceeded for {}",
+                shared.sanitized_url
+            ),
+        },
+        block,
+    )
 }
 
 async fn deliver_block(shared: &TargetShared, block: QueuedBlock) -> SendOutcome {
@@ -1626,8 +1567,12 @@ async fn deliver_block(shared: &TargetShared, block: QueuedBlock) -> SendOutcome
     let retry_after = parse_retry_after(resp.headers());
     let body_snippet = read_bounded_error_body(resp).await;
 
-    // Auto protocol/compression negotiation fallback on 415 Unsupported Media Type.
-    if status.as_u16() == 415 && shared.cfg.protocol == RemoteWriteProtocol::Auto {
+    // Protocol/compression negotiation fallback on 415 Unsupported Media Type:
+    // - Always downgrade Zstd -> Snappy on 415 (whether protocol is Auto, V2, or V1) so
+    //   explicit V2/V1 + Zstd targets cleanly interoperate with Snappy-only receivers
+    //   without dropping samples.
+    // - Additionally downgrade V2 -> V1 when protocol is Auto.
+    if status.as_u16() == 415 {
         if block.comp == WireComp::Zstd {
             shared
                 .active_comp
@@ -1635,7 +1580,7 @@ async fn deliver_block(shared: &TargetShared, block: QueuedBlock) -> SendOutcome
             if let Ok(reencoded) = block.reencode(block.proto, WireComp::Snappy) {
                 return SendOutcome::DowngradeAndRetry(reencoded);
             }
-        } else if block.proto == WireProto::V2 {
+        } else if block.proto == WireProto::V2 && shared.cfg.protocol == RemoteWriteProtocol::Auto {
             shared
                 .active_proto
                 .store(WireProto::V1 as u8, Ordering::Relaxed);
@@ -2208,6 +2153,149 @@ mod tests {
             let decoded = zm_core::wire::WriteRequest::decode(raw.as_slice()).unwrap();
             assert_eq!(decoded.timeseries.len(), 1);
             assert_eq!(decoded.timeseries[0].samples[0].value, 42.0);
+        }
+
+        fanout.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fanout_explicit_v2_zstd_downgrades_to_v2_snappy_on_415_zero_loss() {
+        let received = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+        let zstd_rejects = Arc::new(AtomicUsize::new(0));
+        let rx_clone = Arc::clone(&received);
+        let rej_clone = Arc::clone(&zstd_rejects);
+        let app = Router::new().route(
+            "/api/v1/write",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let rx = Arc::clone(&rx_clone);
+                let rej = Arc::clone(&rej_clone);
+                async move {
+                    let ct = headers
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let ce = headers
+                        .get(CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    // Explicit V2 target must NEVER downgrade to V1.
+                    if !ct.contains("io.prometheus.write.v2.Request") {
+                        return (StatusCode::BAD_REQUEST, "expected RW v2");
+                    }
+                    // Simulate a Snappy-only RW v2 receiver returning HTTP 415 for Zstd.
+                    if ce != "snappy" {
+                        rej.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "Remote Write requires Snappy block compression",
+                        );
+                    }
+                    rx.lock().push((ct, ce, body.to_vec()));
+                    (StatusCode::NO_CONTENT, "")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spool_dir = tempdir().unwrap();
+        let cfg = RemoteWriteConfig {
+            url: format!("http://{addr}/api/v1/write"),
+            protocol: RemoteWriteProtocol::V2,
+            compression: Some(Compression::Zstd),
+            send_exemplars: true,
+            flush_interval: Duration::from_millis(20),
+            queues: 1,
+            ..Default::default()
+        };
+        let opts = RemoteWriteOptions {
+            retry_min_backoff: Duration::from_millis(20),
+            retry_max_backoff: Duration::from_millis(50),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let fanout = RemoteWriteFanout::with_options(&[cfg], spool_dir.path(), opts).unwrap();
+
+        // Batch 1 triggers Zstd -> Snappy downgrade on 415 and succeeds on retry with 0 loss.
+        let mut batch1 = AgentBatch::new();
+        batch1.samples.push(SeriesSample {
+            labels: vec![
+                Label::new("__name__", "explicit_v2_metric"),
+                Label::new("svc", "api"),
+            ],
+            value: 17.5,
+            ts_ms: 2_000,
+            start_ts_ms: 1_000,
+        });
+        batch1.exemplars.push(SeriesExemplar {
+            series_labels: vec![
+                Label::new("__name__", "explicit_v2_metric"),
+                Label::new("svc", "api"),
+            ],
+            exemplar_labels: vec![Label::new("trace_id", "trace-v2-fallback")],
+            value: 17.5,
+            ts_ms: 2_000,
+        });
+        fanout.push(&batch1);
+        fanout.flush();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fanout.statuses()[0].sent_samples < 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("explicit V2+Zstd -> V2+Snappy downgrade timed out");
+
+        // Batch 2 must go out directly as V2 + Snappy without another 415 roundtrip.
+        let mut batch2 = AgentBatch::new();
+        batch2.samples.push(SeriesSample {
+            labels: vec![
+                Label::new("__name__", "explicit_v2_metric"),
+                Label::new("svc", "api"),
+            ],
+            value: 33.25,
+            ts_ms: 3_000,
+            start_ts_ms: 1_000,
+        });
+        fanout.push(&batch2);
+        fanout.flush();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fanout.statuses()[0].sent_samples < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("second batch after downgrade timed out");
+
+        let st = fanout.statuses()[0].clone();
+        assert_eq!(st.protocol, "v2");
+        assert_eq!(st.compression, "snappy");
+        assert_eq!(st.sent_samples, 2);
+        assert_eq!(st.sent_exemplars, 1);
+        assert_eq!(st.dropped_samples, 0);
+        assert_eq!(st.non_retryable_errors, 0);
+        assert_eq!(zstd_rejects.load(Ordering::Relaxed), 1);
+
+        {
+            let rx = received.lock();
+            assert_eq!(rx.len(), 2);
+            let raw1 = decompress_payload(&rx[0].2, Compression::Snappy, 1024 * 1024).unwrap();
+            let req1 = zm_core::wire::WriteRequestV2::decode(raw1.as_slice()).unwrap();
+            assert_eq!(req1.timeseries.len(), 1);
+            assert_eq!(req1.timeseries[0].samples[0].value, 17.5);
+            assert_eq!(req1.timeseries[0].samples[0].start_timestamp, 1_000);
+            assert_eq!(req1.timeseries[0].exemplars.len(), 1);
+
+            let raw2 = decompress_payload(&rx[1].2, Compression::Snappy, 1024 * 1024).unwrap();
+            let req2 = zm_core::wire::WriteRequestV2::decode(raw2.as_slice()).unwrap();
+            assert_eq!(req2.timeseries[0].samples[0].value, 33.25);
         }
 
         fanout.shutdown().await;

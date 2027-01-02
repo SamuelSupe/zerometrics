@@ -36,6 +36,17 @@ pub enum Version {
     V2,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WireCompression {
+    #[default]
+    Snappy,
+    Zstd,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("uncompressed request too large")]
+pub struct PayloadTooLarge;
+
 pub fn version(content_type: &str) -> Result<Version> {
     let mut fields = content_type.split(';').map(str::trim);
     ensure!(
@@ -65,11 +76,78 @@ pub fn version(content_type: &str) -> Result<Version> {
     Ok(ver)
 }
 
+/// Compress a Remote Write protobuf payload using Snappy block or Zstd compression.
+pub fn compress(input: &[u8], compression: WireCompression) -> Result<Vec<u8>> {
+    match compression {
+        WireCompression::Snappy => snap::raw::Encoder::new()
+            .compress_vec(input)
+            .context("snappy compression failed"),
+        WireCompression::Zstd => zstd::bulk::compress(input, 3).context("zstd compression failed"),
+    }
+}
+
+/// Decompress a Snappy- or Zstd-compressed Remote Write payload with a strict decoded size cap.
+///
+/// Uses streaming `zstd::stream::read::Decoder` wrapped with `Read::take((max + 1) as u64)`
+/// so a Zstd decompression bomb can never OOM the process and fails immediately with
+/// [`PayloadTooLarge`] once decoded bytes exceed `max`.
+pub fn decompress(input: &[u8], compression: WireCompression, max: usize) -> Result<Vec<u8>> {
+    match compression {
+        WireCompression::Snappy => {
+            if snap::raw::decompress_len(input)? > max {
+                return Err(PayloadTooLarge.into());
+            }
+            Ok(snap::raw::Decoder::new().decompress_vec(input)?)
+        }
+        WireCompression::Zstd => {
+            use std::io::Read as _;
+            ensure!(!input.is_empty(), "empty zstd payload");
+            let mut dec = zstd::stream::read::Decoder::new(input).context("invalid zstd stream")?;
+            let win_log = if max >= (1 << 27) {
+                27
+            } else {
+                max.max(1)
+                    .next_power_of_two()
+                    .trailing_zeros()
+                    .clamp(23, 27)
+            };
+            dec.window_log_max(win_log)
+                .context("zstd window limit configuration failed")?;
+            let mut limited = dec.take(max.saturating_add(1) as u64);
+            let mut out = Vec::with_capacity(input.len().saturating_mul(2).min(max).min(64 * 1024));
+            limited
+                .read_to_end(&mut out)
+                .context("zstd decompression failed")?;
+            if out.len() > max {
+                return Err(PayloadTooLarge.into());
+            }
+            Ok(out)
+        }
+    }
+}
+
 pub fn decode(input: &[u8], ver: Version, max: usize) -> Result<Batch> {
-    decode_sized(input, ver, max).map(|(b, _)| b)
+    decode_with_compression(input, ver, WireCompression::Snappy, max)
+}
+pub fn decode_with_compression(
+    input: &[u8],
+    ver: Version,
+    compression: WireCompression,
+    max: usize,
+) -> Result<Batch> {
+    decode_sized_with_compression(input, ver, compression, max).map(|(b, _)| b)
 }
 pub fn decode_sized(input: &[u8], ver: Version, max: usize) -> Result<(Batch, usize)> {
-    let decoded = decode_with_exemplars(input, ver, max, ExemplarMode::Store)?;
+    decode_sized_with_compression(input, ver, WireCompression::Snappy, max)
+}
+pub fn decode_sized_with_compression(
+    input: &[u8],
+    ver: Version,
+    compression: WireCompression,
+    max: usize,
+) -> Result<(Batch, usize)> {
+    let decoded =
+        decode_with_exemplars_compressed(input, ver, compression, max, ExemplarMode::Store)?;
     Ok((decoded.batch, decoded.decoded_bytes))
 }
 pub fn decode_with_exemplars(
@@ -78,11 +156,16 @@ pub fn decode_with_exemplars(
     max: usize,
     mode: ExemplarMode,
 ) -> Result<DecodedRemote> {
-    ensure!(
-        snap::raw::decompress_len(input)? <= max,
-        "uncompressed request too large"
-    );
-    let bytes = snap::raw::Decoder::new().decompress_vec(input)?;
+    decode_with_exemplars_compressed(input, ver, WireCompression::Snappy, max, mode)
+}
+pub fn decode_with_exemplars_compressed(
+    input: &[u8],
+    ver: Version,
+    compression: WireCompression,
+    max: usize,
+    mode: ExemplarMode,
+) -> Result<DecodedRemote> {
+    let bytes = decompress(input, compression, max)?;
     let (batch, exemplars, exemplars_dropped) = decode_protobuf_with_exemplars(&bytes, ver, mode)?;
     Ok(DecodedRemote {
         batch,
@@ -101,10 +184,26 @@ pub async fn write_remote(
     max: usize,
     received: i64,
 ) -> Result<Outcome, RemoteWriteError> {
+    write_remote_with_compression(db, input, ver, WireCompression::Snappy, max, received).await
+}
+
+/// Decode Snappy- or Zstd-compressed Remote Write v1/v2 payload and write both samples and
+/// exemplars into `db` according to the active runtime `ExemplarMode`.
+pub async fn write_remote_with_compression(
+    db: &Database,
+    input: &[u8],
+    ver: Version,
+    compression: WireCompression,
+    max: usize,
+    received: i64,
+) -> Result<Outcome, RemoteWriteError> {
     let mode = db.exemplar_config().mode;
-    let decoded = match decode_with_exemplars(input, ver, max, mode) {
+    let decoded = match decode_with_exemplars_compressed(input, ver, compression, max, mode) {
         Ok(d) => d,
         Err(e) => {
+            if e.is::<PayloadTooLarge>() {
+                return Err(RemoteWriteError::Write(WriteError::TooLarge));
+            }
             if mode == ExemplarMode::Reject && e.to_string().contains("exemplars are rejected") {
                 db.record_rejected_exemplars(1);
             }
@@ -1469,5 +1568,211 @@ mod tests {
         assert!(ex_amp.len() <= MAX_EXEMPLARS_PER_REQUEST);
         assert!(ex_amp.len() * 40_000 <= MAX_REQUEST_EXEMPLAR_BYTES + 40_000);
         assert_eq!(ex_amp.len() + drop_amp, 4 * 300);
+    }
+
+    #[test]
+    fn zstd_roundtrip_rw_v1_and_v2_with_exemplars_and_bit_exact_floats() {
+        use std::io::Write as _;
+        use wire::*;
+
+        let neg_val = -42.25f64;
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002u64);
+
+        // 1. RW v1 compressed with Zstd (bulk)
+        let v1_req = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label {
+                        name: NAME.into(),
+                        value: "zstd_v1_metric".into(),
+                    },
+                    Label {
+                        name: "env".into(),
+                        value: "prod".into(),
+                    },
+                ],
+                samples: vec![
+                    Sample {
+                        value: 123.75,
+                        timestamp: 1_734_572_831_000,
+                        ..Default::default()
+                    },
+                    Sample {
+                        value: neg_val,
+                        timestamp: 1_734_572_846_000,
+                        ..Default::default()
+                    },
+                    Sample {
+                        value: stale_nan,
+                        timestamp: 1_734_572_861_000,
+                        ..Default::default()
+                    },
+                ],
+                exemplars: vec![Exemplar {
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "zstdv1trace".into(),
+                    }],
+                    value: 0.42,
+                    timestamp: 1_734_572_831_000,
+                }],
+                ..Default::default()
+            }],
+            metadata: vec![MetricMetadata {
+                kind: 1,
+                metric_family_name: "zstd_v1_metric".into(),
+                help: "v1 zstd counter".into(),
+                unit: "1".into(),
+            }],
+        };
+        let v1_raw = v1_req.encode_to_vec();
+        let v1_zstd = compress(&v1_raw, WireCompression::Zstd).unwrap();
+        let dec_v1 = decode_with_exemplars_compressed(
+            &v1_zstd,
+            Version::V1,
+            WireCompression::Zstd,
+            1 << 20,
+            ExemplarMode::Store,
+        )
+        .unwrap();
+        assert_eq!(dec_v1.decoded_bytes, v1_raw.len());
+        assert_eq!(dec_v1.batch.len(), 3);
+        assert_eq!(
+            dec_v1.batch.sample(&dec_v1.batch.points[0]).bits,
+            123.75f64.to_bits()
+        );
+        assert_eq!(
+            dec_v1.batch.sample(&dec_v1.batch.points[1]).bits,
+            neg_val.to_bits()
+        );
+        assert_eq!(
+            dec_v1.batch.sample(&dec_v1.batch.points[2]).bits,
+            stale_nan.to_bits()
+        );
+        assert_eq!(dec_v1.exemplars.len(), 1);
+        assert_eq!(
+            dec_v1.exemplars[0].exemplar_labels,
+            vec![("trace_id".into(), "zstdv1trace".into())]
+        );
+        assert!(dec_v1.batch.metadata.contains_key("zstd_v1_metric"));
+
+        // 2. RW v2 compressed with both bulk Zstd AND streaming Zstd (unknown frame content size)
+        let v2_req = WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "zstd_v2_metric".into(),
+                "service".into(),
+                "billing".into(),
+                "trace_id".into(),
+                "zstdv2trace".into(),
+            ],
+            timeseries: vec![TimeSeriesV2 {
+                labels_refs: vec![1, 2, 3, 4],
+                samples: vec![
+                    Sample {
+                        value: 99.5,
+                        timestamp: 1_734_572_900_000,
+                        start_timestamp: 1_734_570_000_000,
+                    },
+                    Sample {
+                        value: stale_nan,
+                        timestamp: 1_734_572_915_000,
+                        start_timestamp: 1_734_570_000_000,
+                    },
+                ],
+                exemplars: vec![ExemplarV2 {
+                    labels_refs: vec![5, 6],
+                    value: 99.5,
+                    timestamp: 1_734_572_900_000,
+                }],
+                ..Default::default()
+            }],
+        };
+        let v2_raw = v2_req.encode_to_vec();
+        let v2_bulk = compress(&v2_raw, WireCompression::Zstd).unwrap();
+        let mut stream_enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        stream_enc.write_all(&v2_raw).unwrap();
+        let v2_stream = stream_enc.finish().unwrap();
+
+        for payload in [&v2_bulk, &v2_stream] {
+            let dec_v2 = decode_with_exemplars_compressed(
+                payload,
+                Version::V2,
+                WireCompression::Zstd,
+                1 << 20,
+                ExemplarMode::Store,
+            )
+            .unwrap();
+            assert_eq!(dec_v2.decoded_bytes, v2_raw.len());
+            assert_eq!(dec_v2.batch.len(), 2);
+            let s0 = dec_v2.batch.sample(&dec_v2.batch.points[0]);
+            let s1 = dec_v2.batch.sample(&dec_v2.batch.points[1]);
+            assert_eq!(s0.bits, 99.5f64.to_bits());
+            assert_eq!(s0.start_ns(), 1_734_570_000_000u64 * 1_000_000);
+            assert_eq!(s1.bits, stale_nan.to_bits());
+            assert_eq!(dec_v2.exemplars.len(), 1);
+            assert_eq!(
+                dec_v2.exemplars[0].exemplar_labels,
+                vec![("trace_id".into(), "zstdv2trace".into())]
+            );
+        }
+
+        // Backwards-compatible default decode() still expects Snappy.
+        let v1_snappy = compress(&v1_raw, WireCompression::Snappy).unwrap();
+        assert_eq!(decode(&v1_snappy, Version::V1, 1 << 20).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn zstd_decompression_bomb_rejected_without_oom() {
+        // 8 MiB of zeros compresses to < 1 KiB in Zstd (> 8000x ratio).
+        let bomb_raw = vec![0u8; 8 * 1024 * 1024];
+        let zstd_bomb = compress(&bomb_raw, WireCompression::Zstd).unwrap();
+        assert!(zstd_bomb.len() < 2048);
+
+        let limit = 64 * 1024;
+        let err = decompress(&zstd_bomb, WireCompression::Zstd, limit).unwrap_err();
+        assert!(err.is::<PayloadTooLarge>(), "unexpected error: {err:#}");
+
+        let err2 = match decode_with_exemplars_compressed(
+            &zstd_bomb,
+            Version::V2,
+            WireCompression::Zstd,
+            limit,
+            ExemplarMode::Store,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected Zstd decompression bomb to fail"),
+        };
+        assert!(err2.is::<PayloadTooLarge>(), "unexpected error: {err2:#}");
+
+        // Exact limit boundary: `limit` bytes succeeds, `limit + 1` bytes fails with PayloadTooLarge.
+        let exact = compress(&vec![b'a'; 1024], WireCompression::Zstd).unwrap();
+        assert_eq!(
+            decompress(&exact, WireCompression::Zstd, 1024)
+                .unwrap()
+                .len(),
+            1024
+        );
+        let over = compress(&vec![b'a'; 1025], WireCompression::Zstd).unwrap();
+        assert!(
+            decompress(&over, WireCompression::Zstd, 1024)
+                .unwrap_err()
+                .is::<PayloadTooLarge>()
+        );
+
+        // Empty and corrupt Zstd inputs fail cleanly without panicking and without PayloadTooLarge.
+        let empty_err = decompress(&[], WireCompression::Zstd, 1024).unwrap_err();
+        assert!(!empty_err.is::<PayloadTooLarge>());
+        let corrupt_err = decompress(b"not-a-zstd-frame", WireCompression::Zstd, 1024).unwrap_err();
+        assert!(!corrupt_err.is::<PayloadTooLarge>());
+
+        // Snappy bomb also produces PayloadTooLarge consistently.
+        let snappy_bomb = compress(&vec![0u8; 256 * 1024], WireCompression::Snappy).unwrap();
+        assert!(
+            decompress(&snappy_bomb, WireCompression::Snappy, limit)
+                .unwrap_err()
+                .is::<PayloadTooLarge>()
+        );
     }
 }

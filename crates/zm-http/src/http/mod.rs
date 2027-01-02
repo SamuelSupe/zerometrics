@@ -165,21 +165,42 @@ fn v2_headers(mut r: Response, o: &Outcome, v: Version) -> Response {
     }
     r
 }
+fn parse_rw_compression(h: &HeaderMap) -> Result<remote::WireCompression, Response> {
+    let mut vals = h.get_all(header::CONTENT_ENCODING).iter();
+    let Some(first) = vals.next() else {
+        return Ok(remote::WireCompression::Snappy);
+    };
+    let reject = || {
+        (
+            SC::UNSUPPORTED_MEDIA_TYPE,
+            "Remote Write requires snappy or zstd compression",
+        )
+            .into_response()
+    };
+    if vals.next().is_some() {
+        return Err(reject());
+    }
+    let enc = first.to_str().map(str::trim).unwrap_or("");
+    if enc.eq_ignore_ascii_case("snappy") {
+        Ok(remote::WireCompression::Snappy)
+    } else if enc.eq_ignore_ascii_case("zstd") {
+        Ok(remote::WireCompression::Zstd)
+    } else {
+        Err(reject())
+    }
+}
 async fn write(S(app): S<Inlet>, h: HeaderMap, b: Bytes) -> Result<Response, Response> {
     let (ts, mt) = (now_ms(), SC::UNSUPPORTED_MEDIA_TYPE);
     let ct = hdr(&h, header::CONTENT_TYPE).unwrap_or("");
     let v = remote::version(ct).map_err(|e| (mt, e.to_string()).into_response())?;
-    let ce = hdr(&h, header::CONTENT_ENCODING);
-    if ce.is_some_and(|e| !e.eq_ignore_ascii_case("snappy")) {
-        return Err((mt, "Remote Write requires Snappy block compression").into_response());
-    }
+    let comp = parse_rw_compression(&h)?;
     let max = app.max_body();
     let ex_mode = either!(Target &app.target;
         d => d.db.exemplar_config().mode;
         g => g.config.exemplars.mode
     );
     let job = decode_body(b, move |b| {
-        remote::decode_with_exemplars(&b, v, max, ex_mode)
+        remote::decode_with_exemplars_compressed(&b, v, comp, max, ex_mode)
     })
     .await;
     let dec = job.map_err(|e| storage_error(WriteError::Unavailable(e.to_string())))?;
@@ -187,6 +208,9 @@ async fn write(S(app): S<Inlet>, h: HeaderMap, b: Bytes) -> Result<Response, Res
     let decoded = match dec {
         Ok(d) => d,
         Err(e) => {
+            if e.is::<remote::PayloadTooLarge>() {
+                return Err(v2e(SC::PAYLOAD_TOO_LARGE, e.to_string()));
+            }
             let msg = e.to_string();
             if ex_mode == crate::config::ExemplarMode::Reject
                 && msg.contains("exemplars are rejected")

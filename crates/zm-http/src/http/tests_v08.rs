@@ -2740,3 +2740,256 @@ async fn redteam_http_sliding_window_shift_cache_u_escaped_labels_and_url_query_
     assert_eq!(st_uns, StatusCode::OK, "{u_ns}");
     assert_eq!(u_ns["data"], json!(["team-a"]));
 }
+
+#[tokio::test]
+async fn remote_write_zstd_v1_v2_exemplars_bomb_and_unsupported_encoding() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let mut cfg_json = base_hs256_config(&key_dir.path().join("jwt.key"));
+    cfg_json["max_request_mib"] = json!(1);
+    let (_dir, _path, _access, app) = build_app_from_config(cfg_json);
+
+    let tok_w = make_hs256_jwt("101", "write", &[], 1);
+    let tok_r = make_hs256_jwt("101", "read", &[], 1);
+    let ts = now_ms() - 5_000;
+
+    // 1. Remote Write v2 + Zstd with samples and exemplars -> 204 + RW v2 headers + query parity.
+    let rw2 = WriteRequestV2 {
+        symbols: vec![
+            "".into(),
+            "__name__".into(),
+            "zstd_http_latency_seconds".into(),
+            "service".into(),
+            "edge".into(),
+            "trace_id".into(),
+            "zstdtrace001".into(),
+            "zstdtrace002".into(),
+        ],
+        timeseries: vec![TimeSeriesV2 {
+            labels_refs: vec![1, 2, 3, 4],
+            samples: vec![
+                Sample {
+                    value: 0.35,
+                    timestamp: ts,
+                    ..Default::default()
+                },
+                Sample {
+                    value: 0.75,
+                    timestamp: ts + 1_000,
+                    ..Default::default()
+                },
+            ],
+            exemplars: vec![
+                ExemplarV2 {
+                    labels_refs: vec![5, 6],
+                    value: 0.35,
+                    timestamp: ts,
+                },
+                ExemplarV2 {
+                    labels_refs: vec![5, 7],
+                    value: 0.75,
+                    timestamp: ts + 1_000,
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    let zstd_v2 = remote::compress(&rw2.encode_to_vec(), remote::WireCompression::Zstd).unwrap();
+    let r_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header(
+                    "content-type",
+                    "application/x-protobuf; proto=io.prometheus.write.v2.Request",
+                )
+                .header("content-encoding", "zstd")
+                .body(Body::from(zstd_v2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_v2.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        r_v2.headers()
+            .get("x-prometheus-remote-write-samples-written")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "2"
+    );
+    assert_eq!(
+        r_v2.headers()
+            .get("x-prometheus-remote-write-exemplars-written")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "2"
+    );
+
+    // Query back RW v2 sample and exemplars cleanly.
+    let (st_q, q_json) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/query?query=zstd_http_latency_seconds",
+                &tok_r,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::OK, "{q_json}");
+    assert_eq!(q_json["data"]["result"][0]["value"][1], "0.75");
+
+    let start_s = (ts - 10_000) / 1000;
+    let end_s = (ts + 10_000) / 1000;
+    let (st_ex, ex_json) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                &format!(
+                    "/api/v1/query_exemplars?query=zstd_http_latency_seconds&start={start_s}&end={end_s}"
+                ),
+                &tok_r,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "{ex_json}");
+    let ex_str = ex_json.to_string();
+    assert!(ex_str.contains("zstdtrace001") && ex_str.contains("zstdtrace002"));
+
+    // 2. Remote Write v1 + uppercase Content-Encoding: ZSTD -> 204 and queries back cleanly.
+    let rw1 = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![Label {
+                name: "__name__".into(),
+                value: "zstd_http_v1_gauge".into(),
+            }],
+            samples: vec![Sample {
+                value: 88.5,
+                timestamp: ts,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let zstd_v1 = remote::compress(&rw1.encode_to_vec(), remote::WireCompression::Zstd).unwrap();
+    let r_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "ZSTD")
+                .body(Body::from(zstd_v1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_v1.status(), StatusCode::NO_CONTENT);
+
+    let (st_v1q, v1q_json) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/query?query=zstd_http_v1_gauge",
+                &tok_r,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_v1q, StatusCode::OK, "{v1q_json}");
+    assert_eq!(v1q_json["data"]["result"][0]["value"][1], "88.5");
+
+    // 3. Zstd decompression bomb (> 1 MiB uncompressed limit) -> 413 Payload Too Large without OOM.
+    let zstd_bomb =
+        remote::compress(&vec![0u8; 4 * 1024 * 1024], remote::WireCompression::Zstd).unwrap();
+    assert!(zstd_bomb.len() < 4096);
+    let r_bomb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header(
+                    "content-type",
+                    "application/x-protobuf; proto=io.prometheus.write.v2.Request",
+                )
+                .header("content-encoding", "zstd")
+                .body(Body::from(zstd_bomb))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bomb.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        r_bomb
+            .headers()
+            .get("x-prometheus-remote-write-samples-written")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "0"
+    );
+
+    // 4. Unsupported Content-Encoding: gzip (and stacked encodings) -> 415 Unsupported Media Type.
+    let r_gzip = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "gzip")
+                .body(Body::from(vec![0x1f, 0x8b]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_gzip.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let gzip_body =
+        String::from_utf8_lossy(&to_bytes(r_gzip.into_body(), 4096).await.unwrap()).into_owned();
+    assert!(
+        gzip_body.contains("snappy or zstd"),
+        "unexpected 415 body: {gzip_body}"
+    );
+
+    let r_stacked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_w}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .header("content-encoding", "zstd")
+                .body(Body::from(vec![0u8]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_stacked.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
