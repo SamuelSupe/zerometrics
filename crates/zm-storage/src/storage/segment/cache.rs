@@ -35,6 +35,22 @@ type DecodeJob = (Key, Arc<CachedPage>, Vec<(usize, usize)>);
 const MAX_SKIP_HITS_IN_WAVE: usize = 64;
 const PAR_DECODE_BATCH_PAGES: usize = 32;
 
+/// Size the isolated leaf-only page-decompression pool from the global Rayon thread count:
+/// - `<= 1`: `0` (no pool; decode inline)
+/// - `2..=8`: `rayon_threads` (zero regression on 2..8-core hosts)
+/// - `> 8`: `(rayon_threads / 2).clamp(8, 32)` (scales smoothly on 16..64+ core servers while
+///   capping leaf-pool threads at 32 so huge hosts don't spawn excessive extra threads).
+#[inline]
+fn decode_pool_threads(rayon_threads: usize) -> usize {
+    if rayon_threads <= 1 {
+        0
+    } else if rayon_threads <= 8 {
+        rayon_threads
+    } else {
+        (rayon_threads / 2).clamp(8, 32)
+    }
+}
+
 /// Isolated pure-CPU leaf thread pool for cold page decompression on non-Rayon callers.
 ///
 /// Tasks submitted here NEVER touch `Blocks` shard locks, `InflightSlot::wait()`, or the
@@ -44,8 +60,8 @@ const PAR_DECODE_BATCH_PAGES: usize = 32;
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let n = rayon::current_num_threads().min(8);
-        if n <= 1 {
+        let n = decode_pool_threads(rayon::current_num_threads());
+        if n == 0 {
             return None;
         }
         rayon::ThreadPoolBuilder::new()
@@ -1210,5 +1226,42 @@ impl Blocks {
                     .sum::<usize>()
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_pool_threads;
+
+    #[test]
+    fn decode_pool_threads_scales_and_caps_cleanly() {
+        let cases = [
+            (0usize, 0usize),
+            (1, 0),
+            (2, 2),
+            (4, 4),
+            (8, 8),
+            (9, 8),
+            (12, 8),
+            (16, 8),
+            (24, 12),
+            (32, 16),
+            (64, 32),
+            (128, 32),
+        ];
+        for (rayon_threads, expected) in cases {
+            assert_eq!(
+                decode_pool_threads(rayon_threads),
+                expected,
+                "rayon_threads={rayon_threads}"
+            );
+        }
+        let mut prev = 0;
+        for n in 0..=256 {
+            let t = decode_pool_threads(n);
+            assert!(t >= prev, "non-monotonic at n={n}: {t} < {prev}");
+            assert!(t <= 32, "exceeded cap at n={n}: {t}");
+            prev = t;
+        }
     }
 }

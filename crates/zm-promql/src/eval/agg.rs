@@ -113,6 +113,60 @@ pub(super) fn fused_morsel_wave_plan(
     (chunk, per_super)
 }
 
+/// Shrink Wave-1 chunk size to 64 series on large parallel scans so high-footprint
+/// series (e.g. wide native histograms or dense windows) are probed safely before
+/// empirical per-series wave adaptation runs.
+#[inline]
+fn first_wave_probe_chunk(
+    cur_chunk: usize,
+    cur_per_super: usize,
+    total: usize,
+    parallel: bool,
+) -> usize {
+    if parallel && total > cur_per_super.saturating_mul(256) && cur_chunk > 64 {
+        64
+    } else {
+        cur_chunk
+    }
+}
+
+/// Adapt `(cur_chunk, cur_per_super)` to the empirically observed per-series byte
+/// footprint (`wave_bytes / wave_series`) after a wave's morsels have been dropped
+/// and refunded.
+fn adapt_morsel_wave(
+    wave_bytes: usize,
+    wave_series: usize,
+    steps: usize,
+    base_chunk: usize,
+    parallel: bool,
+    threads: usize,
+    rem_mem: usize,
+) -> Option<(usize, usize)> {
+    if wave_bytes == 0 || wave_series == 0 {
+        return None;
+    }
+    let base_chunk = base_chunk.max(1);
+    let target_wave = (rem_mem / 3).clamp(64 << 10, WAVE_MEM_CAP_BYTES);
+    let bps = (wave_bytes / wave_series)
+        .max(steps.saturating_mul(8))
+        .max(1);
+    let max_series_wave = (target_wave / bps).max(1);
+    let plan = if parallel {
+        let t = threads.max(2);
+        if max_series_wave >= t.saturating_mul(64) {
+            let lo = 64.min(base_chunk);
+            ((max_series_wave / t).clamp(lo, base_chunk), t)
+        } else {
+            let chunk = max_series_wave.min(base_chunk).max(1);
+            let per_super = (max_series_wave / chunk).clamp(1, t);
+            (chunk, per_super)
+        }
+    } else {
+        (max_series_wave.min(base_chunk).max(1), 1)
+    };
+    Some(plan)
+}
+
 #[inline]
 fn fold_slot(op: AggOp, sl: &mut Slot, c: &mut u32, v: f64) {
     *c += 1;
@@ -1084,12 +1138,8 @@ impl<'a> Evaluator<'a> {
 
         while cursor < total {
             self.check()?;
-            let wave_chunk = if first_wave
-                && parallel
-                && total > cur_per_super.saturating_mul(256)
-                && cur_chunk > 64
-            {
-                64
+            let wave_chunk = if first_wave {
+                first_wave_probe_chunk(cur_chunk, cur_per_super, total, parallel)
             } else {
                 cur_chunk
             };
@@ -1209,26 +1259,17 @@ impl<'a> Evaluator<'a> {
             // (e.g. wide native histograms vs compact float spans) after the wave has been released.
             if first_wave || wave_bytes > WAVE_MEM_CAP_BYTES {
                 first_wave = false;
-                if wave_bytes > 0 && wave_series > 0 {
-                    let rem_mem = self.db.query_memory_bytes();
-                    let target_wave = (rem_mem / 3).clamp(64 << 10, WAVE_MEM_CAP_BYTES);
-                    let bps = (wave_bytes / wave_series)
-                        .max(steps.saturating_mul(8))
-                        .max(1);
-                    let max_series_wave = (target_wave / bps).max(1);
-                    if parallel {
-                        let t = threads.max(2);
-                        if max_series_wave >= t * 64 {
-                            cur_chunk = (max_series_wave / t).clamp(64, base_chunk);
-                            cur_per_super = t;
-                        } else {
-                            cur_chunk = max_series_wave.min(base_chunk).max(1);
-                            cur_per_super = (max_series_wave / cur_chunk).clamp(1, t);
-                        }
-                    } else {
-                        cur_chunk = max_series_wave.min(base_chunk).max(1);
-                        cur_per_super = 1;
-                    }
+                if let Some((next_chunk, next_per_super)) = adapt_morsel_wave(
+                    wave_bytes,
+                    wave_series,
+                    steps,
+                    base_chunk,
+                    parallel,
+                    threads,
+                    self.db.query_memory_bytes(),
+                ) {
+                    cur_chunk = next_chunk;
+                    cur_per_super = next_per_super;
                 }
             }
         }
@@ -1258,7 +1299,7 @@ impl<'a> Evaluator<'a> {
         let threads = rayon::current_num_threads();
         let (base_chunk, parallel) =
             morsel_schedule(total, steps, req.op, self.db.active_concurrency());
-        let (chunk_size, per_super) = fused_morsel_wave_plan(
+        let (mut cur_chunk, mut cur_per_super) = fused_morsel_wave_plan(
             total,
             steps,
             base_chunk,
@@ -1270,10 +1311,6 @@ impl<'a> Evaluator<'a> {
         let exact_name = source.exact_single_metric_name();
         let drop_name = !req.op.keeps_name();
         let sorted_by = sorted_by_cols(grouping, without, drop_name);
-        let all_ranges: Vec<_> = (0..total)
-            .step_by(chunk_size)
-            .map(|s| s..(s + chunk_size).min(total))
-            .collect();
 
         struct MorselTopK {
             ga: KeyArena,
@@ -1284,6 +1321,7 @@ impl<'a> Evaluator<'a> {
             stats: crate::value::MorselStats,
             annos: Annotations,
             has_hist: bool,
+            charged_bytes: usize,
         }
         let prep = |r: &std::ops::Range<usize>| -> Result<MorselTopK, EvalError> {
             let ev = source
@@ -1344,6 +1382,7 @@ impl<'a> Evaluator<'a> {
             };
             let stats = m.stats.clone();
             let annos = std::mem::take(&mut m.annotations);
+            let charged_bytes = m.charged_bytes;
             drop(sm);
             Ok(MorselTopK {
                 ga,
@@ -1354,6 +1393,7 @@ impl<'a> Evaluator<'a> {
                 stats,
                 annos,
                 has_hist,
+                charged_bytes,
             })
         };
 
@@ -1366,14 +1406,34 @@ impl<'a> Evaluator<'a> {
         let mut ka = Vec::with_capacity(128);
         let mut kb = Vec::with_capacity(128);
         let mut key_of = |id: u32, buf: &mut Vec<u8>| catalog.canonical_key(id, drop_name, buf);
+        let mut cursor = 0usize;
+        let mut first_wave = true;
 
-        for super_slice in all_ranges.chunks(per_super) {
+        while cursor < total {
             self.check()?;
-            let prepared: Vec<MorselTopK> = if parallel && super_slice.len() > 1 {
-                super_slice.par_iter().map(prep).collect::<Result<_, _>>()?
+            let wave_chunk = if first_wave {
+                first_wave_probe_chunk(cur_chunk, cur_per_super, total, parallel)
             } else {
-                super_slice.iter().map(prep).collect::<Result<_, _>>()?
+                cur_chunk
             };
+            let wave_end = cursor
+                .saturating_add(wave_chunk.saturating_mul(cur_per_super))
+                .min(total);
+            let wave_ranges: Vec<_> = (cursor..wave_end)
+                .step_by(wave_chunk)
+                .map(|s| s..(s + wave_chunk).min(wave_end))
+                .collect();
+            let wave_series = wave_end - cursor;
+            cursor = wave_end;
+
+            let prepared: Vec<MorselTopK> = if parallel && wave_ranges.len() > 1 {
+                wave_ranges.par_iter().map(prep).collect::<Result<_, _>>()?
+            } else {
+                wave_ranges.iter().map(prep).collect::<Result<_, _>>()?
+            };
+            let wave_bytes = prepared
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.charged_bytes));
             for part in prepared {
                 total_active += part.active_len;
                 any_spans |= part.stats.used_float_spans;
@@ -1438,6 +1498,23 @@ impl<'a> Evaluator<'a> {
                     .charge_extra_bytes(ret - charged_retained)
                     .map_err(|e| map_select_error(e, self.db.is_cancelled()))?;
                 charged_retained = ret;
+            }
+            // Adapt subsequent wave sizes to the empirically observed per-series byte footprint
+            // (e.g. wide native histograms vs compact float spans) after the wave has been released.
+            if first_wave || wave_bytes > WAVE_MEM_CAP_BYTES {
+                first_wave = false;
+                if let Some((next_chunk, next_per_super)) = adapt_morsel_wave(
+                    wave_bytes,
+                    wave_series,
+                    steps,
+                    base_chunk,
+                    parallel,
+                    threads,
+                    self.db.query_memory_bytes(),
+                ) {
+                    cur_chunk = next_chunk;
+                    cur_per_super = next_per_super;
+                }
             }
         }
         if any_hist {
@@ -1863,5 +1940,594 @@ mod tests {
         let (chunk_s, per_super_s) = fused_morsel_wave_plan(10_000, 120, 10_000, false, 17, tight);
         assert_eq!(per_super_s, 1);
         assert!(chunk_s * 120 * WAVE_BYTES_PER_POINT <= tight / 4);
+    }
+
+    #[test]
+    fn first_wave_probe_and_adapt_morsel_wave_scale_smoothly() {
+        // Wave-1 probe shrinks to 64 only on large parallel scans with cur_chunk > 64.
+        assert_eq!(first_wave_probe_chunk(1024, 8, 16_384, true), 64);
+        assert_eq!(first_wave_probe_chunk(64, 8, 16_384, true), 64);
+        assert_eq!(first_wave_probe_chunk(32, 8, 16_384, true), 32);
+        assert_eq!(first_wave_probe_chunk(1024, 8, 2_048, true), 1024);
+        assert_eq!(first_wave_probe_chunk(1024, 8, 16_384, false), 1024);
+
+        // Zero wave bytes or zero wave series yields None (no adaptation).
+        assert_eq!(adapt_morsel_wave(0, 512, 1, 1024, true, 8, 8 << 20), None);
+        assert_eq!(adapt_morsel_wave(4096, 0, 1, 1024, true, 8, 8 << 20), None);
+
+        // Wide native histograms (4 KiB/series) under 16 MiB budget on 8 threads:
+        // target_wave = 16 MiB / 3 ~= 5.33 MiB -> max_series_wave = 1365 >= 8 * 64 -> chunk=170, per_super=8.
+        let (chunk_hist, per_hist) =
+            adapt_morsel_wave(512 * (4 << 10), 512, 1, 2048, true, 8, 16 << 20).unwrap();
+        assert_eq!(per_hist, 8);
+        assert!((64..2048).contains(&chunk_hist));
+        assert!(chunk_hist * per_hist * (4 << 10) <= (16 << 20) / 3);
+
+        // Very dense windows (16 KiB/series) under 8 MiB budget on 8 threads:
+        // target_wave = 8 MiB / 3 ~= 2.66 MiB -> max_series_wave = 170 < 8 * 64 -> shrinks to 1 morsel.
+        let (chunk_dense, per_dense) =
+            adapt_morsel_wave(512 * (16 << 10), 512, 4, 1024, true, 8, 8 << 20).unwrap();
+        assert_eq!(per_dense, 1);
+        assert!(chunk_dense < 200);
+        assert!(chunk_dense * per_dense * (16 << 10) <= (8 << 20) / 3);
+
+        // Extreme footprint (128 KiB/series) under 1 MiB budget shrinks to a handful of series.
+        let (chunk_huge, per_huge) =
+            adapt_morsel_wave(64 * (128 << 10), 64, 1, 1024, true, 8, 1 << 20).unwrap();
+        assert_eq!(per_huge, 1);
+        assert!((1..=3).contains(&chunk_huge));
+
+        // Compact float spans (64 B/series) under 256 MiB budget scale back up to full (base_chunk, threads).
+        let (chunk_fast, per_fast) =
+            adapt_morsel_wave(512 * 64, 512, 1, 2048, true, 8, 256 << 20).unwrap();
+        assert_eq!((chunk_fast, per_fast), (2048, 8));
+
+        // Serial mode always returns per_super == 1 and stays within target_wave.
+        let (chunk_ser, per_ser) =
+            adapt_morsel_wave(64 * (16 << 10), 64, 1, 4096, false, 8, 4 << 20).unwrap();
+        assert_eq!(per_ser, 1);
+        assert!(chunk_ser * (16 << 10) <= (4 << 20) / 3);
+
+        // Tiny base_chunk (< 64) never panics in clamp.
+        let (chunk_tiny, per_tiny) =
+            adapt_morsel_wave(32 * 64, 32, 1, 16, true, 8, 64 << 20).unwrap();
+        assert_eq!((chunk_tiny, per_tiny), (16, 8));
+    }
+
+    #[test]
+    fn eval_fused_morsel_topk_adapts_under_tight_memory_budget() {
+        use crate::{
+            eval::{EvalCounters, Evaluator},
+            parser::parse_expr,
+            value::{
+                CatalogView, ExtractedLabels, Labels, MorselStats, Queryable, SelectedSeries,
+                WindowMorselReq, canonical_from_labels, canonical_project,
+            },
+        };
+        use std::{
+            ops::Range,
+            sync::atomic::{AtomicUsize, Ordering::Relaxed},
+            time::{Duration, Instant},
+        };
+
+        struct MockCatalog {
+            num_groups: u32,
+        }
+        impl MockCatalog {
+            fn labels_for(&self, id: u32) -> Labels {
+                Labels::from_pairs(vec![
+                    ("__name__".into(), "m".into()),
+                    ("grp".into(), format!("g{}", id % self.num_groups)),
+                    ("id".into(), format!("s{id:05}")),
+                ])
+            }
+        }
+        impl CatalogView for MockCatalog {
+            fn project_batch(
+                &self,
+                ids: &[u32],
+                grouping: &[String],
+                wo: bool,
+                plain: bool,
+                drop_name: bool,
+                out: &mut KeyArena,
+            ) -> anyhow::Result<(usize, bool)> {
+                let mut total = 0usize;
+                let (mut raw, mut proj) = (Vec::with_capacity(64), Vec::with_capacity(64));
+                for &id in ids {
+                    raw.clear();
+                    canonical_from_labels(&self.labels_for(id), &mut raw);
+                    if plain && !drop_name {
+                        total += raw.len();
+                        out.push(&raw);
+                    } else {
+                        proj.clear();
+                        canonical_project(
+                            &raw,
+                            grouping,
+                            wo || plain,
+                            !plain || drop_name,
+                            &mut proj,
+                        );
+                        total += proj.len();
+                        out.push(&proj);
+                    }
+                }
+                Ok((total, false))
+            }
+            fn extract_labels_batch(&self, ids: &[u32], names: &[&str], out: &mut ExtractedLabels) {
+                out.reset(names.len(), ids.len());
+                let mut dict = HashMap::<String, u32>::new();
+                for (row, &id) in ids.iter().enumerate() {
+                    for (col, &name) in names.iter().enumerate() {
+                        let val = self.label_of(id, name);
+                        if !val.is_empty() {
+                            let lv = *dict
+                                .entry(val)
+                                .or_insert_with_key(|v| out.push_value(v.as_bytes()));
+                            out.set(row, col, lv);
+                        }
+                    }
+                }
+            }
+            fn collect_non_counter_names(&self, ids: &[u32]) -> Vec<String> {
+                if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["m".into()]
+                }
+            }
+            fn canonical_key(&self, id: u32, drop_name: bool, out: &mut Vec<u8>) {
+                let labels = self.labels_for(id);
+                if drop_name {
+                    canonical_from_labels(&labels.drop_name(), out);
+                } else {
+                    canonical_from_labels(&labels, out);
+                }
+            }
+            fn label_of(&self, id: u32, name: &str) -> String {
+                match name {
+                    "__name__" => "m".into(),
+                    "grp" => format!("g{}", id % self.num_groups),
+                    "id" => format!("s{id:05}"),
+                    _ => String::new(),
+                }
+            }
+            fn catalog_has_metadata_labels(&self) -> bool {
+                false
+            }
+            fn has_any_metadata_labels(&self, _ids: &[u32]) -> bool {
+                false
+            }
+        }
+
+        // Deterministic values with intentional ties so canonical-key tie-breaking is exercised.
+        fn value_for(id: u32, step: usize) -> f64 {
+            let mixed =
+                ((id as u64).wrapping_mul(2654435761) ^ ((step as u64) * 1013904223)) % 10_000;
+            // Create deliberate top/bottom ties across nearby ids in each group.
+            if id == 12_000 || id == 12_004 {
+                99_999.0 + step as f64
+            } else if id == 100 || id == 104 {
+                -99_999.0 - step as f64
+            } else {
+                (mixed as f64) * 0.5 - 2_500.0 + (step as f64) * 10.0
+            }
+        }
+
+        struct MockBudgetDb {
+            catalog: MockCatalog,
+            total: usize,
+            bytes_per_series: usize,
+            memory_limit: usize,
+            live_bytes: AtomicUsize,
+            peak_live_bytes: AtomicUsize,
+            first_morsel_len: AtomicUsize,
+            max_morsel_len: AtomicUsize,
+            morsel_calls: AtomicUsize,
+        }
+        impl MockBudgetDb {
+            fn new(
+                total: usize,
+                num_groups: u32,
+                bytes_per_series: usize,
+                memory_limit: usize,
+            ) -> Self {
+                Self {
+                    catalog: MockCatalog { num_groups },
+                    total,
+                    bytes_per_series,
+                    memory_limit,
+                    live_bytes: AtomicUsize::new(0),
+                    peak_live_bytes: AtomicUsize::new(0),
+                    first_morsel_len: AtomicUsize::new(0),
+                    max_morsel_len: AtomicUsize::new(0),
+                    morsel_calls: AtomicUsize::new(0),
+                }
+            }
+            fn charge(&self, bytes: usize) -> anyhow::Result<()> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                let mut cur = self.live_bytes.load(Relaxed);
+                loop {
+                    let next = cur.saturating_add(bytes);
+                    if next > self.memory_limit {
+                        anyhow::bail!(
+                            "SelectionLimit::Memory: query memory limit exceeded ({next} > {})",
+                            self.memory_limit
+                        );
+                    }
+                    match self
+                        .live_bytes
+                        .compare_exchange_weak(cur, next, Relaxed, Relaxed)
+                    {
+                        Ok(_) => {
+                            self.peak_live_bytes.fetch_max(next, Relaxed);
+                            return Ok(());
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            fn refund(&self, bytes: usize) {
+                if bytes > 0 {
+                    self.live_bytes.fetch_sub(bytes, Relaxed);
+                }
+            }
+        }
+        struct MockMorselSource<'a> {
+            db: &'a MockBudgetDb,
+        }
+        impl MorselSource for MockMorselSource<'_> {
+            fn total_series(&self) -> usize {
+                self.db.total
+            }
+            fn has_derived(&self) -> bool {
+                false
+            }
+            fn exact_single_metric_name(&self) -> Option<&str> {
+                Some("m")
+            }
+            fn eval_window_morsel(
+                &self,
+                r: Range<usize>,
+                req: &WindowMorselReq,
+            ) -> anyhow::Result<MorselEval> {
+                let len = r.end - r.start;
+                if r.start == 0 {
+                    self.db.first_morsel_len.store(len, Relaxed);
+                }
+                self.db.max_morsel_len.fetch_max(len, Relaxed);
+                self.db.morsel_calls.fetch_add(1, Relaxed);
+                let charged = len.saturating_mul(self.db.bytes_per_series);
+                self.db.charge(charged)?;
+
+                let steps = req.grid.count;
+                let mut active_ids = Vec::with_capacity(len);
+                let mut vals = Vec::with_capacity(len * steps);
+                for id in r.start as u32..r.end as u32 {
+                    active_ids.push(id);
+                    for s in 0..steps {
+                        vals.push(value_for(id, s));
+                    }
+                }
+                Ok(MorselEval {
+                    active_ids,
+                    values: BatchValues::Dense {
+                        vals,
+                        present: Vec::new(),
+                        steps,
+                    },
+                    histograms: None,
+                    all_safe_finite: true,
+                    annotations: Annotations::default(),
+                    stats: MorselStats {
+                        total_queryable: len * steps,
+                        samples_read: len * steps,
+                        max_win_samples: steps,
+                        series_touched: len,
+                        peak_samples: len * steps,
+                        used_float_spans: true,
+                        fell_back: false,
+                    },
+                    charged_bytes: charged,
+                })
+            }
+            fn catalog(&self) -> &dyn CatalogView {
+                &self.db.catalog
+            }
+            fn derived_series(
+                &self,
+                _lo_ms: i64,
+                _hi_ms: i64,
+            ) -> anyhow::Result<Vec<SelectedSeries>> {
+                Ok(Vec::new())
+            }
+            fn charge_extra_bytes(&self, bytes: usize) -> anyhow::Result<()> {
+                self.db.charge(bytes)
+            }
+            fn release_morsel_bytes(&self, bytes: usize) {
+                self.db.refund(bytes)
+            }
+        }
+        impl Queryable for MockBudgetDb {
+            fn select(
+                &self,
+                _lo: i64,
+                _hi: i64,
+                _sel: &CompiledSelector,
+            ) -> anyhow::Result<Vec<SelectedSeries>> {
+                anyhow::bail!("unexpected select() fallback; expected fused morsel topk")
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn open_morsel_source(
+                &self,
+                _s: &CompiledSelector,
+                _lo: i64,
+                _hi: i64,
+            ) -> Option<anyhow::Result<Box<dyn MorselSource + '_>>> {
+                Some(Ok(Box::new(MockMorselSource { db: self })))
+            }
+            fn catalog_view(&self) -> Option<&dyn CatalogView> {
+                Some(&self.catalog)
+            }
+            fn query_memory_bytes(&self) -> usize {
+                self.memory_limit
+                    .saturating_sub(self.live_bytes.load(Relaxed))
+            }
+        }
+
+        // Brute-force reference oracle for `(step -> sorted Vec<(id, val)>)`.
+        let reference =
+            |total: usize, num_groups: u32, steps: usize, desc: bool, k: usize, grouped: bool| {
+                let mut ka = Vec::new();
+                let mut kb = Vec::new();
+                let cat = MockCatalog { num_groups };
+                let mut key_of = |id: u32, buf: &mut Vec<u8>| cat.canonical_key(id, false, buf);
+                let mut expected: Vec<Vec<(u32, f64)>> = vec![Vec::new(); steps];
+                let group_count = if grouped { num_groups as usize } else { 1 };
+                for (step, exp_step) in expected.iter_mut().enumerate() {
+                    let mut by_g: Vec<Vec<(f64, u32)>> = vec![Vec::new(); group_count];
+                    for id in 0..total as u32 {
+                        let gi = if grouped {
+                            (id % num_groups) as usize
+                        } else {
+                            0
+                        };
+                        by_g[gi].push((value_for(id, step), id));
+                    }
+                    for mut g in by_g {
+                        g.sort_by(|&a, &b| topk_cmp(a, b, desc, &mut key_of, &mut ka, &mut kb));
+                        g.truncate(k);
+                        for (v, id) in g {
+                            exp_step.push((id, v));
+                        }
+                    }
+                    exp_step.sort_unstable_by_key(|&(id, _)| id);
+                }
+                expected
+            };
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (total, num_groups) = (16_384usize, 4u32);
+            let (bps, mem_limit) = (12 << 10, 8 << 20); // 12 KiB/series, 8 MiB tight cap
+
+            // Prove that static wide waves WOULD fail with SelectionLimit::Memory:
+            // static_chunk = 1024 -> even a single static morsel is 12 MiB > 8 MiB (and 8-wide wave is 96 MiB).
+            let (base_chunk, parallel) = morsel_schedule(
+                total,
+                4,
+                crate::value::WindowOp::VectorSelector {
+                    lookback_ms: 300_000,
+                },
+                1,
+            );
+            assert!(parallel);
+            let (static_chunk, static_per_super) =
+                fused_morsel_wave_plan(total, 4, base_chunk, parallel, 8, mem_limit);
+            assert_eq!((static_chunk, static_per_super), (1024, 8));
+            assert!(static_chunk * bps > mem_limit);
+            {
+                let static_db = MockBudgetDb::new(total, num_groups, bps, mem_limit);
+                let src = MockMorselSource { db: &static_db };
+                let dummy_req = crate::value::WindowMorselReq {
+                    op: crate::value::WindowOp::VectorSelector {
+                        lookback_ms: 300_000,
+                    },
+                    grid: StepGrid::instant(1_000_000),
+                    window_ms: 300_000,
+                    offset_ms: 0,
+                    pinned_ts: None,
+                    lookback_ms: 300_000,
+                    anchored: false,
+                    smoothed: false,
+                    use_start_timestamps: false,
+                    stats_hint_mode: false,
+                    collect_stats: false,
+                    arg_pos: 0,
+                    param_pos: 0,
+                    step_params: None,
+                };
+                let err = src
+                    .eval_window_morsel(0..static_chunk, &dummy_req)
+                    .err()
+                    .expect("static wide morsel must fail under tight memory budget");
+                assert!(
+                    err.to_string().contains("SelectionLimit::Memory"),
+                    "unexpected error: {err}"
+                );
+            }
+
+            // Now prove adaptive `eval_fused_morsel_topk` succeeds across all combinations:
+            // topk & bottomk, single-step & multi-step, ungrouped & `by (grp)`.
+            let cases = [
+                ("topk(3, m)", true, 3usize, false, 1usize),
+                ("bottomk(3, m)", false, 3, false, 1),
+                ("topk(3, m)", true, 3, false, 4),
+                ("bottomk(3, m)", false, 3, false, 4),
+                ("topk by (grp) (2, m)", true, 2, true, 1),
+                ("bottomk by (grp) (2, m)", false, 2, true, 1),
+                ("topk by (grp) (2, m)", true, 2, true, 4),
+                ("bottomk by (grp) (2, m)", false, 2, true, 4),
+            ];
+            for (expr_str, desc, k, grouped, steps) in cases {
+                let db = MockBudgetDb::new(total, num_groups, bps, mem_limit);
+                let grid = if steps == 1 {
+                    StepGrid::instant(1_000_000)
+                } else {
+                    StepGrid::range(1_000_000, 1_000_000 + ((steps as i64) - 1) * 60_000, 60_000)
+                };
+                let expr = parse_expr(expr_str).unwrap();
+                let Expr::Aggregate {
+                    op,
+                    expr: inner,
+                    param,
+                    grouping,
+                    without,
+                    pos,
+                } = &expr
+                else {
+                    panic!("expected aggregate expr");
+                };
+                let mut ev = Evaluator {
+                    db: &db,
+                    start_ms: grid.start_ms,
+                    end_ms: grid.end_ms,
+                    lookback_ms: 300_000,
+                    use_start_timestamps: false,
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    counts: EvalCounters::default(),
+                    stats_hint_mode: false,
+                    collect_stats: true,
+                    allow_cluster_sub_pushdown: false,
+                    annos: Annotations::default(),
+                };
+                let EvalBatchOut::Batch(batch) = ev
+                    .eval_batch_aggregate(*op, inner, param.as_deref(), grouping, *without, *pos, grid)
+                    .unwrap_or_else(|e| panic!("{expr_str} (steps={steps}) failed: {e}"))
+                else {
+                    panic!("expected batch output");
+                };
+
+                assert_eq!(
+                    db.first_morsel_len.load(Relaxed),
+                    64,
+                    "{expr_str} (steps={steps}): Wave-1 must probe at 64 series/morsel"
+                );
+                assert!(
+                    db.max_morsel_len.load(Relaxed) < static_chunk,
+                    "{expr_str} (steps={steps}): adapted morsel {} must stay below static {static_chunk}",
+                    db.max_morsel_len.load(Relaxed)
+                );
+                assert!(
+                    db.peak_live_bytes.load(Relaxed) <= mem_limit,
+                    "{expr_str} (steps={steps}): peak memory {} exceeded {mem_limit}",
+                    db.peak_live_bytes.load(Relaxed)
+                );
+                assert!(
+                    db.live_bytes.load(Relaxed) < 64 << 10,
+                    "{expr_str} (steps={steps}): transient morsel bytes leaked (live={})",
+                    db.live_bytes.load(Relaxed)
+                );
+                assert_eq!(ev.counts.series_touched, total);
+
+                // Verify bit-exact parity against brute-force reference oracle at every step.
+                let expected = reference(total, num_groups, steps, desc, k, grouped);
+                for (step, exp_step) in expected.iter().enumerate() {
+                    let mut got: Vec<(u32, f64)> = batch
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(si, key)| {
+                            let SeriesKey::Storage { id, .. } = *key else {
+                                panic!("expected storage key");
+                            };
+                            batch.values.value_at(si, step).map(|v| (id, v))
+                        })
+                        .collect();
+                    got.sort_unstable_by_key(|&(id, _)| id);
+                    assert_eq!(
+                        got.len(),
+                        exp_step.len(),
+                        "{expr_str} step={step}: count mismatch"
+                    );
+                    for (&(gid, gv), &(eid, ev_f)) in got.iter().zip(exp_step.iter()) {
+                        assert_eq!(gid, eid, "{expr_str} step={step}: winning id mismatch");
+                        assert_eq!(
+                            gv.to_bits(),
+                            ev_f.to_bits(),
+                            "{expr_str} step={step}: value bit mismatch"
+                        );
+                    }
+                }
+            }
+
+            // Also verify the parallel-adapted regime (cur_per_super == 8, 64 <= cur_chunk < static_chunk):
+            // 32_768 series, 4 KiB/series, 16 MiB cap -> static 8*2048*4 KiB = 64 MiB > 16 MiB;
+            // Wave 1 probes at 64 (2 MiB), Wave 2+ adapts to ~170 series/morsel * 8 threads (~5.3 MiB <= 16 MiB).
+            let db_par = MockBudgetDb::new(32_768, num_groups, 4 << 10, 16 << 20);
+            let grid = StepGrid::range(1_000_000, 1_180_000, 60_000);
+            let expr = parse_expr("topk by (grp) (2, m)").unwrap();
+            let Expr::Aggregate {
+                op,
+                expr: inner,
+                param,
+                grouping,
+                without,
+                pos,
+            } = &expr
+            else {
+                panic!("expected aggregate expr");
+            };
+            let mut ev = Evaluator {
+                db: &db_par,
+                start_ms: grid.start_ms,
+                end_ms: grid.end_ms,
+                lookback_ms: 300_000,
+                use_start_timestamps: false,
+                deadline: Instant::now() + Duration::from_secs(30),
+                counts: EvalCounters::default(),
+                stats_hint_mode: false,
+                collect_stats: false,
+                allow_cluster_sub_pushdown: false,
+                annos: Annotations::default(),
+            };
+            let EvalBatchOut::Batch(batch) = ev
+                .eval_batch_aggregate(*op, inner, param.as_deref(), grouping, *without, *pos, grid)
+                .expect("parallel-adapted fused topk must succeed")
+            else {
+                panic!("expected batch output");
+            };
+            assert_eq!(db_par.first_morsel_len.load(Relaxed), 64);
+            assert!((100..512).contains(&db_par.max_morsel_len.load(Relaxed)));
+            assert!(db_par.peak_live_bytes.load(Relaxed) <= 16 << 20);
+            let expected = reference(32_768, num_groups, 4, true, 2, true);
+            for (step, exp_step) in expected.iter().enumerate() {
+                let mut got: Vec<(u32, f64)> = batch
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(si, key)| {
+                        let SeriesKey::Storage { id, .. } = *key else {
+                            panic!("expected storage key");
+                        };
+                        batch.values.value_at(si, step).map(|v| (id, v))
+                    })
+                    .collect();
+                got.sort_unstable_by_key(|&(id, _)| id);
+                assert_eq!(got.len(), exp_step.len());
+                for (&(gid, gv), &(eid, ev_f)) in got.iter().zip(exp_step.iter()) {
+                    assert_eq!(gid, eid);
+                    assert_eq!(gv.to_bits(), ev_f.to_bits());
+                }
+            }
+        });
     }
 }
