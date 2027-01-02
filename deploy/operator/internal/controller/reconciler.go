@@ -267,12 +267,15 @@ func (r *Reconciler) podReloadURL(cluster *api.ZeroMetricsCluster, pod api.Pod, 
 	if r.PodReloadURLFunc != nil {
 		return r.PodReloadURLFunc(cluster, pod, endpointPath)
 	}
+	component := pod.Metadata.Labels["app.kubernetes.io/component"]
 	port := api.StorageHTTPPort
-	switch pod.Metadata.Labels["app.kubernetes.io/component"] {
+	switch component {
 	case "insert":
 		port = api.InsertHTTPPort
 	case "select":
 		port = api.SelectHTTPPort
+	case "agent":
+		port = api.AgentHTTPPort
 	}
 	host := ""
 	if ip := strings.TrimSpace(pod.Status.PodIP); ip != "" && net.ParseIP(ip) != nil {
@@ -283,7 +286,11 @@ func (r *Reconciler) podReloadURL(cluster *api.ZeroMetricsCluster, pod api.Pod, 
 		if ns == "" {
 			ns = "default"
 		}
-		host = fmt.Sprintf("%s.%s.%s.svc.cluster.local", pod.Metadata.Name, headlessServiceName(cluster.Metadata.Name), ns)
+		svcName := headlessServiceName(cluster.Metadata.Name)
+		if component == "agent" {
+			svcName = agentServiceName(cluster.Metadata.Name)
+		}
+		host = fmt.Sprintf("%s.%s.%s.svc.cluster.local", pod.Metadata.Name, svcName, ns)
 	}
 	return fmt.Sprintf("http://%s%s", net.JoinHostPort(host, strconv.Itoa(int(port))), endpointPath)
 }
@@ -333,12 +340,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		return Result{}, err
 	}
 
-	// 1. Reconcile Services (Headless Storage + Insert + Select).
-	for _, desiredSvc := range []*api.Service{
+	agentEnabled := cluster.Spec.Agent.IsEnabled()
+
+	// 1. Reconcile Services (Headless Storage + Insert + Select + optional Agent Headless).
+	desiredServices := []*api.Service{
 		BuildHeadlessService(cluster),
 		BuildInsertService(cluster),
 		BuildSelectService(cluster),
-	} {
+	}
+	if agentEnabled {
+		desiredServices = append(desiredServices, BuildAgentHeadlessService(cluster))
+	}
+	for _, desiredSvc := range desiredServices {
 		if err := r.reconcileService(ctx, desiredSvc); err != nil {
 			r.Metrics.IncReconcileErrors()
 			r.markDegraded(ctx, cluster, "ServiceReconcileFailed", err.Error())
@@ -346,7 +359,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		}
 	}
 
-	// 2. Render deterministic YAML ConfigMap with SHA-256 configHash.
+	// 2. Render deterministic YAML ConfigMap(s) with SHA-256 configHash.
 	yamlContent, configHash := RenderConfigYAML(cluster)
 	configChanged, err := r.reconcileConfigMap(ctx, BuildConfigMap(cluster, yamlContent, configHash))
 	if err != nil {
@@ -355,7 +368,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		return Result{}, err
 	}
 
-	// 3. Reconcile Insert and Select Deployments.
+	var (
+		agentConfigHash    string
+		agentConfigChanged bool
+		agentSTS           *api.StatefulSet
+	)
+	if agentEnabled {
+		agentYAML, hash := RenderAgentConfigYAML(cluster)
+		agentConfigHash = hash
+		agentConfigChanged, err = r.reconcileConfigMap(ctx, BuildAgentConfigMap(cluster, agentYAML, agentConfigHash))
+		if err != nil {
+			r.Metrics.IncReconcileErrors()
+			r.markDegraded(ctx, cluster, "AgentConfigMapReconcileFailed", err.Error())
+			return Result{}, err
+		}
+	}
+
+	// 3. Reconcile Insert and Select Deployments (and optional Agent StatefulSet).
 	insertDep, err := r.reconcileDeployment(ctx, BuildInsertDeployment(cluster, configHash))
 	if err != nil {
 		r.Metrics.IncReconcileErrors()
@@ -367,6 +396,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		r.Metrics.IncReconcileErrors()
 		r.markDegraded(ctx, cluster, "SelectReconcileFailed", err.Error())
 		return Result{}, err
+	}
+	if agentEnabled {
+		agentSTS, err = r.reconcileStatefulSet(ctx, BuildAgentStatefulSet(cluster, agentConfigHash))
+		if err != nil {
+			r.Metrics.IncReconcileErrors()
+			r.markDegraded(ctx, cluster, "AgentReconcileFailed", err.Error())
+			return Result{}, err
+		}
 	}
 
 	// 4. Reconcile Storage StatefulSet with safe online scale-out / scale-in reshard gating.
@@ -380,9 +417,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 	}
 
 	// 5. Live Hot-Reload on config hash change when enabled (no destructive pod restart!).
-	needHotReload := cluster.Spec.HotReload.IsEnabled() && (configChanged || (cluster.Status.ConfigHash != "" && cluster.Status.ConfigHash != configHash))
-	if needHotReload {
-		reloadedCount, err := r.triggerHotReload(ctx, cluster)
+	needClusterHotReload := cluster.Spec.HotReload.IsEnabled() && (configChanged || (cluster.Status.ConfigHash != "" && cluster.Status.ConfigHash != configHash))
+	needAgentHotReload := agentEnabled && cluster.Spec.HotReload.IsEnabled() && (agentConfigChanged || (cluster.Status.AgentConfigHash != "" && cluster.Status.AgentConfigHash != agentConfigHash))
+	if needClusterHotReload || needAgentHotReload {
+		reloadedCount, err := r.triggerHotReloadTargets(ctx, cluster, needClusterHotReload, needAgentHotReload)
 		if err != nil {
 			r.Metrics.IncReconcileErrors()
 			cluster.Status.SetCondition(api.Condition{
@@ -397,14 +435,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		}
 		if reloadedCount > 0 {
 			r.Metrics.IncHotReloads()
+			hashLabel := shortHash(configHash)
+			if needAgentHotReload && !needClusterHotReload {
+				hashLabel = shortHash(agentConfigHash)
+			}
 			cluster.Status.SetCondition(api.Condition{
 				Type:               "HotReloaded",
 				Status:             "True",
 				Reason:             "PodsReloaded",
-				Message:            fmt.Sprintf("Live reloaded config %s across %d pods via %s", shortHash(configHash), reloadedCount, cluster.Spec.HotReload.EndpointPath),
+				Message:            fmt.Sprintf("Live reloaded config %s across %d pods via %s", hashLabel, reloadedCount, cluster.Spec.HotReload.EndpointPath),
 				ObservedGeneration: cluster.Metadata.Generation,
 			}, r.now())
-			r.recordEvent(ctx, cluster, "Normal", "HotReloaded", fmt.Sprintf("Live reloaded %d pods to config hash %s", reloadedCount, shortHash(configHash)))
+			r.recordEvent(ctx, cluster, "Normal", "HotReloaded", fmt.Sprintf("Live reloaded %d pods to config hash %s", reloadedCount, hashLabel))
 		}
 	}
 
@@ -417,11 +459,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 	readyInsert := insertDep.Status.ReadyReplicas
 	readySelect := selectDep.Status.ReadyReplicas
 
+	var desiredAgent, readyAgent int32
+	if agentEnabled {
+		desiredAgent = cluster.Spec.Agent.ReplicasVal()
+		readyAgent = agentSTS.Status.ReadyReplicas
+	}
+
 	cluster.Status.ObservedGeneration = cluster.Metadata.Generation
 	cluster.Status.ReadyStorageReplicas = readyStorage
 	cluster.Status.ReadyInsertReplicas = readyInsert
 	cluster.Status.ReadySelectReplicas = readySelect
+	cluster.Status.ReadyAgentReplicas = readyAgent
 	cluster.Status.ConfigHash = configHash
+	cluster.Status.AgentConfigHash = agentConfigHash
 
 	cluster.Status.SetCondition(api.Condition{
 		Type:               "Valid",
@@ -431,18 +481,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 		ObservedGeneration: cluster.Metadata.Generation,
 	}, r.now())
 
+	agentReady := !agentEnabled || readyAgent >= desiredAgent
+	allZero := readyStorage == 0 && readyInsert == 0 && readySelect == 0 && (!agentEnabled || readyAgent == 0)
+	replicaSummary := fmt.Sprintf("storage=%d/%d, insert=%d/%d, select=%d/%d", readyStorage, desiredStorage, readyInsert, desiredInsert, readySelect, desiredSelect)
+	if agentEnabled {
+		replicaSummary += fmt.Sprintf(", agent=%d/%d", readyAgent, desiredAgent)
+	}
+
 	var res Result
 	switch {
-	case readyStorage >= desiredStorage && readyInsert >= desiredInsert && readySelect >= desiredSelect:
+	case readyStorage >= desiredStorage && readyInsert >= desiredInsert && readySelect >= desiredSelect && agentReady:
 		cluster.Status.Phase = api.PhaseReady
 		cluster.Status.SetCondition(api.Condition{
 			Type:               "Ready",
 			Status:             "True",
 			Reason:             "ClusterReady",
-			Message:            fmt.Sprintf("All replicas ready (storage=%d/%d, insert=%d/%d, select=%d/%d)", readyStorage, desiredStorage, readyInsert, desiredInsert, readySelect, desiredSelect),
+			Message:            fmt.Sprintf("All replicas ready (%s)", replicaSummary),
 			ObservedGeneration: cluster.Metadata.Generation,
 		}, r.now())
-	case readyStorage == 0 && readyInsert == 0 && readySelect == 0:
+	case allZero:
 		cluster.Status.Phase = api.PhasePending
 		cluster.Status.SetCondition(api.Condition{
 			Type:               "Ready",
@@ -458,7 +515,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 			Type:               "Ready",
 			Status:             "False",
 			Reason:             "WaitingForReplicas",
-			Message:            fmt.Sprintf("Waiting for replicas (storage=%d/%d, insert=%d/%d, select=%d/%d)", readyStorage, desiredStorage, readyInsert, desiredInsert, readySelect, desiredSelect),
+			Message:            fmt.Sprintf("Waiting for replicas (%s)", replicaSummary),
 			ObservedGeneration: cluster.Metadata.Generation,
 		}, r.now())
 		res.RequeueAfter = r.pollInterval()
@@ -526,6 +583,21 @@ func (r *Reconciler) reconcileDeployment(ctx context.Context, desired *api.Deplo
 	}
 	desired.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
 	return r.K8s.UpdateDeployment(ctx, desired)
+}
+
+func (r *Reconciler) reconcileStatefulSet(ctx context.Context, desired *api.StatefulSet) (*api.StatefulSet, error) {
+	existing, err := r.K8s.GetStatefulSet(ctx, desired.Metadata.Namespace, desired.Metadata.Name)
+	if err != nil {
+		if k8s.IsNotFound(err) {
+			return r.K8s.CreateStatefulSet(ctx, desired)
+		}
+		return nil, err
+	}
+	if jsonEqual(existing.Spec, desired.Spec) && jsonEqual(existing.Metadata.Labels, desired.Metadata.Labels) {
+		return existing, nil
+	}
+	desired.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
+	return r.K8s.UpdateStatefulSet(ctx, desired)
 }
 
 func (r *Reconciler) reconcileStorageWithReshardGating(
@@ -1018,6 +1090,10 @@ func (r *Reconciler) getClusterReshardStatus(ctx context.Context, cluster *api.Z
 }
 
 func (r *Reconciler) triggerHotReload(ctx context.Context, cluster *api.ZeroMetricsCluster) (int, error) {
+	return r.triggerHotReloadTargets(ctx, cluster, true, true)
+}
+
+func (r *Reconciler) triggerHotReloadTargets(ctx context.Context, cluster *api.ZeroMetricsCluster, reloadCluster, reloadAgent bool) (int, error) {
 	selector := fmt.Sprintf("app.kubernetes.io/instance=%s", cluster.Metadata.Name)
 	podList, err := r.K8s.ListPods(ctx, cluster.Metadata.Namespace, selector)
 	if err != nil {
@@ -1033,6 +1109,13 @@ func (r *Reconciler) triggerHotReload(ctx context.Context, cluster *api.ZeroMetr
 	var errs []string
 	for _, pod := range pods {
 		if !pod.IsReady() {
+			continue
+		}
+		isAgent := pod.Metadata.Labels["app.kubernetes.io/component"] == "agent"
+		if isAgent && !reloadAgent {
+			continue
+		}
+		if !isAgent && !reloadCluster {
 			continue
 		}
 		reloadURL := r.podReloadURL(cluster, pod, endpointPath)

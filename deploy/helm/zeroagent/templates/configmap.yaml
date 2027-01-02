@@ -1,0 +1,54 @@
+{{- if not .Values.config.existingConfigMap -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zeroagent.configMapName" . }}
+  labels:
+    {{- include "zeroagent.labels" . | nindent 4 }}
+data:
+  zeroagent.yaml: |
+{{- if .Values.config.raw }}
+{{- .Values.config.raw | nindent 4 }}
+{{- else }}
+    http_addr: "0.0.0.0:{{ .Values.service.httpPort }}"
+    {{- if .Values.otlpGrpc.enabled }}
+    grpc_addr: "0.0.0.0:{{ .Values.otlpGrpc.port }}"
+    {{- end }}
+    {{- if .Values.graphite.enabled }}
+    graphite_addr: "0.0.0.0:{{ .Values.graphite.port }}"
+    {{- end }}
+    spool_dir: {{ .Values.spoolDir | quote }}
+    log_level: {{ .Values.logLevel | quote }}
+    io_engine: {{ .Values.ioEngine | quote }}
+    global:
+      scrape_interval: {{ .Values.config.global.scrapeInterval | quote }}
+      scrape_timeout: {{ .Values.config.global.scrapeTimeout | quote }}
+      {{- if .Values.config.global.externalLabels }}
+      external_labels:
+        {{- toYaml .Values.config.global.externalLabels | nindent 8 }}
+      {{- end }}
+    cluster:
+      members_count: {{ if eq .Values.mode "statefulset" }}{{ .Values.replicas }}{{ else }}1{{ end }}
+      replication_factor: {{ .Values.cluster.replicationFactor }}
+    {{- if .Values.config.dedupMinScrapeInterval }}
+    dedup_min_scrape_interval: {{ .Values.config.dedupMinScrapeInterval | quote }}
+    {{- end }}
+    {{- if .Values.config.cardinality }}
+    cardinality:
+      {{- if .Values.config.cardinality.maxSeriesPerMetric }}
+      max_series_per_metric: {{ .Values.config.cardinality.maxSeriesPerMetric }}
+      {{- end }}
+      {{- if .Values.config.cardinality.maxValuesPerLabel }}
+      max_values_per_label: {{ .Values.config.cardinality.maxValuesPerLabel }}
+      {{- end }}
+    {{- end }}
+    {{- if .Values.config.streamAggr }}
+    stream_aggr:
+      {{- toYaml .Values.config.streamAggr | nindent 6 }}
+    {{- end }}
+    scrape_configs:
+      {{- toYaml .Values.config.scrapeConfigs | nindent 6 }}
+    remote_write:
+      {{- toYaml .Values.config.remoteWrite | nindent 6 }}
+{{- end }}
+{{- end }}

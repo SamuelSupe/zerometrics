@@ -1,0 +1,84 @@
+# nFPM manifest for standalone ZeroAgent 0.7.0 lightweight collector package (deb & rpm)
+# Example:
+#   ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm-zeroagent.yaml -p deb -t out/
+#   ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm-zeroagent.yaml -p rpm -t out/
+
+name: zeroagent
+arch: "${ZM_ARCH:-amd64}"
+platform: linux
+version: "0.7.0"
+release: "1"
+section: utils
+priority: optional
+maintainer: "ZeroMetrics Maintainers <maintainers@zerometrics.dev>"
+description: |
+  Lightweight, high-throughput Prometheus, OTLP, and multi-protocol metric collector for ZeroMetrics.
+  ZeroAgent provides drop-in prometheus.yml scraping with 6 service discoveries, consistent-hash
+  cluster scrape sharding, 3-stage relabeling with live /relabel-debug, edge stream aggregation
+  and deduplication, ZMSPOOL1 io_uring persistent disk spooling, and Remote Write v1/v2 (Zstd/Snappy) fanout.
+vendor: ZeroMetrics
+homepage: https://github.com/SamuelSupe/zerometrics
+license: Apache-2.0
+
+contents:
+  - src: "${ZM_BIN_DIR:-target/release}/zeroagent"
+    dst: /usr/bin/zeroagent
+    file_info:
+      mode: 0755
+
+  - dst: /etc/zeroagent
+    type: dir
+    file_info:
+      mode: 0750
+
+  - dst: /var/lib/zeroagent
+    type: dir
+    file_info:
+      mode: 0750
+
+  - dst: /var/lib/zeroagent/spool
+    type: dir
+    file_info:
+      mode: 0750
+
+  - src: packaging/systemd/zeroagent.yaml
+    dst: /etc/zeroagent/zeroagent.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+
+  - src: packaging/systemd/zeroagent.env
+    dst: /etc/default/zeroagent
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+  - src: packaging/systemd/zeroagent.service
+    dst: /usr/lib/systemd/system/zeroagent.service
+    file_info:
+      mode: 0644
+
+  - src: docs/zeroagent.md
+    dst: /usr/share/doc/zeroagent/zeroagent.md
+    file_info:
+      mode: 0644
+
+  - src: docs/en/zeroagent.md
+    dst: /usr/share/doc/zeroagent/zeroagent-en.md
+    file_info:
+      mode: 0644
+
+# Ensures the non-root `zerometrics` system user/group exists and reloads systemd;
+# zeroagent.service uses StateDirectory=zeroagent for /var/lib/zeroagent ownership.
+scripts:
+  postinstall: packaging/deb/postinst
+
+overrides:
+  deb:
+    contents:
+      - src: packaging/systemd/zeroagent.service
+        dst: /lib/systemd/system/zeroagent.service
+        file_info:
+          mode: 0644
+  rpm:
+    group: Applications/System

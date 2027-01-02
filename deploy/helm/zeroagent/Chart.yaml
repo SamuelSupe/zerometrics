@@ -1,0 +1,22 @@
+apiVersion: v2
+name: zeroagent
+description: Lightweight Prometheus, OTLP & multi-protocol metric collector with io_uring disk spool and Remote Write v2/Zstd
+type: application
+version: 0.7.0
+appVersion: "0.7.0"
+home: https://github.com/SamuelSupe/zerometrics
+sources:
+  - https://github.com/SamuelSupe/zerometrics
+keywords:
+  - metrics
+  - zeroagent
+  - zerometrics
+  - prometheus
+  - otlp
+  - remote-write
+  - scraper
+  - io_uring
+  - observability
+maintainers:
+  - name: ZeroMetrics Maintainers
+    url: https://github.com/SamuelSupe/zerometrics

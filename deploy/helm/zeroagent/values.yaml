@@ -1,0 +1,207 @@
+# Default values for ZeroAgent 0.7.0 Helm Chart.
+
+# Workload mode: "deployment", "daemonset", or "statefulset".
+# - deployment:  stateless push collector or single-replica scraper
+# - daemonset:   one collector per Kubernetes node (node-local kubelet/cAdvisor/pod scraping)
+# - statefulset: horizontal consistent-hash scrape sharding (auto-injects POD_NAME +
+#                --cluster-members-count={{ .Values.replicas }}) with per-pod PVC disk spool
+mode: statefulset
+
+# Number of replicas (used in deployment and statefulset modes; ignored in daemonset mode)
+replicas: 1
+
+image:
+  repository: ghcr.io/samuelsupe/zeroagent
+  # Defaults to Chart.appVersion when empty
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# --- Runtime & Engine Settings ---
+# Linux I/O engine for ZMSPOOL1 disk spool: auto (prefer io_uring with POSIX fallback), uring, or posix
+ioEngine: auto
+logLevel: info
+spoolDir: /var/lib/zeroagent/spool
+
+# Consistent-hash scrape sharding settings (active automatically when mode=statefulset)
+cluster:
+  # Number of zeroagent replicas that scrape each target (1 = no duplicate scraping, 2 = HA scraping)
+  replicationFactor: 1
+
+# Optional OTLP/gRPC push receiver on port 4317
+otlpGrpc:
+  enabled: false
+  port: 4317
+
+# Optional Graphite plaintext TCP push receiver
+graphite:
+  enabled: false
+  port: 2003
+
+# --- ZeroAgent Configuration (zeroagent.yaml) ---
+config:
+  # Use an existing ConfigMap containing `zeroagent.yaml` instead of generating one
+  existingConfigMap: ""
+  # Optional raw YAML string overriding the generated zeroagent.yaml completely
+  raw: ""
+  global:
+    scrapeInterval: 15s
+    scrapeTimeout: 10s
+    externalLabels:
+      agent: zeroagent
+  # Edge cardinality guardrails isolating runaway metrics without dropping healthy series
+  cardinality:
+    maxSeriesPerMetric: 100000
+    maxValuesPerLabel: 50000
+  # Optional edge deduplication interval (e.g. "15s")
+  dedupMinScrapeInterval: ""
+  # Optional edge stream aggregation rules
+  streamAggr: []
+  # Example:
+  #   - match: "http_requests_total"
+  #     interval: 1m
+  #     by: ["job", "status"]
+  #     outputs: ["increase", "sum_samples"]
+  #     drop_input: false
+
+  # Prometheus-compatible scrape_configs (supports static, file, http, dns, kubernetes, consul SDs)
+  scrapeConfigs:
+    - job_name: zeroagent
+      metrics_path: /metrics
+      static_configs:
+        - targets:
+            - "127.0.0.1:8429"
+    - job_name: kubernetes-pods
+      kubernetes_sd_configs:
+        - role: pod
+      relabel_configs:
+        - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+          action: keep
+          regex: "true"
+        - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scheme]
+          action: replace
+          target_label: __scheme__
+          regex: "(https?)"
+        - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+          action: replace
+          target_label: __metrics_path__
+          regex: "(.+)"
+        - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+          action: replace
+          regex: "([^:]+)(?::\\d+)?;(\\d+)"
+          replacement: "$1:$2"
+          target_label: __address__
+        - source_labels: [__meta_kubernetes_namespace]
+          action: replace
+          target_label: namespace
+        - source_labels: [__meta_kubernetes_pod_name]
+          action: replace
+          target_label: pod
+
+  # Remote Write destinations (isolated per-URL queues and persistent disk spools)
+  remoteWrite:
+    - url: http://zerometrics:8428/api/v1/write
+      protocol: v2
+      compression: zstd
+      remote_timeout: 30s
+      flush_interval: 1s
+      queues: 4
+      max_disk_usage: 1073741824
+      send_exemplars: true
+      send_native_histograms: true
+      send_metadata: true
+
+# When true, ConfigMap checksum annotation is omitted from PodTemplate so config updates
+# can be hot-reloaded via POST /-/reload without pod restarts.
+hotReload:
+  enabled: false
+
+serviceAccount:
+  create: true
+  # Must be true when using kubernetes_sd_configs to authenticate against the Kubernetes API server
+  automount: true
+  annotations: {}
+  name: ""
+
+# Least-privilege ClusterRole/ClusterRoleBinding for kubernetes_sd_configs
+rbac:
+  create: true
+
+service:
+  type: ClusterIP
+  httpPort: 8429
+  annotations: {}
+
+# Persistent disk spool (volumeClaimTemplates in statefulset mode; emptyDir in deployment/daemonset)
+persistence:
+  enabled: true
+  # Specific StorageClass name (e.g. "gp3", "local-nvme"), or "" for cluster default
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+# Pod-level security context.
+# NOTE ON NATIVE LINUX io_uring & SECCOMP:
+#   Standard containerd/Docker `RuntimeDefault` seccomp profiles block `io_uring_setup`,
+#   `io_uring_enter`, and `io_uring_register`. With `ioEngine: auto`, ZeroAgent safely
+#   falls back to POSIX I/O when blocked. To enable native Linux `io_uring` in Kubernetes,
+#   supply a custom Localhost seccomp profile allowing io_uring syscalls and uncapped memlock.
+podSecurityContext:
+  fsGroup: 10001
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+  bearerTokenSecret: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: ""
+
+networkPolicy:
+  enabled: false
+  # Restrict ingress to pods in matching namespaces (empty allows all namespaces)
+  ingressNamespaces: []
+  allowDnsEgress: true
+  # Allow scraping arbitrary cluster pods/APIs and sending to remote_write URLs
+  allowAllEgress: true
+  # Custom egress rules used when allowAllEgress is false
+  egressRules: []
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+extraEnv: []
+extraArgs: []
+extraVolumes: []
+extraVolumeMounts: []

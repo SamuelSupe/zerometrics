@@ -1,0 +1,45 @@
+[Unit]
+Description=ZeroMetrics ZeroAgent Lightweight Metric Collector
+Documentation=https://github.com/SamuelSupe/zerometrics
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zerometrics
+Group=zerometrics
+StateDirectory=zeroagent
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/zeroagent
+Environment="ZA_CONFIG=/etc/zeroagent/zeroagent.yaml"
+Environment="ZA_HTTP_ADDR=0.0.0.0:8429"
+Environment="ZA_SPOOL_DIR=/var/lib/zeroagent/spool"
+Environment="ZA_IO_ENGINE=auto"
+Environment="ZA_EXTRA_ARGS="
+EnvironmentFile=-/etc/default/zeroagent
+ExecStartPre=/usr/bin/zeroagent --check-config --config ${ZA_CONFIG}
+ExecStart=/usr/bin/zeroagent --config ${ZA_CONFIG} --http-addr ${ZA_HTTP_ADDR} --spool-dir ${ZA_SPOOL_DIR} --io-engine ${ZA_IO_ENGINE} $ZA_EXTRA_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+LimitNOFILE=1048576
+# Native Linux io_uring spool I/O benefits from uncapped memlock for ring buffers.
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60
+KillMode=mixed
+KillSignal=SIGTERM
+
+# Service hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true
+LockPersonality=true
+ReadWritePaths=/var/lib/zeroagent
+
+[Install]
+WantedBy=multi-user.target

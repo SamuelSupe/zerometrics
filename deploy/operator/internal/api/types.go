@@ -40,6 +40,14 @@ const (
 	DefaultObjectCredentialMode  = "ambient"
 	DefaultAuthMode              = "jwt"
 
+	DefaultAgentImage             = "ghcr.io/samuelsupe/zeroagent"
+	DefaultAgentReplicas          = int32(1)
+	DefaultAgentReplicationFactor = int32(1)
+	DefaultAgentSpoolVolumeSize   = "10Gi"
+	DefaultAgentScrapeInterval    = "15s"
+	DefaultAgentProtocol          = "v2"
+	DefaultAgentCompression       = "zstd"
+
 	StorageRPCPort  int32 = 9400
 	StorageHTTPPort int32 = 9430
 	InsertHTTPPort  int32 = 8428
@@ -47,6 +55,8 @@ const (
 	InsertMgmtPort  int32 = 9440
 	SelectHTTPPort  int32 = 8429
 	SelectMgmtPort  int32 = 9442
+	AgentHTTPPort   int32 = 8429
+	AgentGRPCPort   int32 = 4317
 
 	AnnotationConfigHash = "zerometrics.io/config-hash"
 	AnnotationHotReload  = "zerometrics.io/hot-reload"
@@ -146,6 +156,84 @@ type ZeroMetricsClusterSpec struct {
 	ObjectStorage     *ObjectStorageSpec     `json:"objectStorage,omitempty"`
 	Auth              *AuthSpec              `json:"auth,omitempty"`
 	HotReload         HotReloadSpec          `json:"hotReload,omitempty"`
+	Agent             *AgentSpec             `json:"agent,omitempty"`
+}
+
+// AgentSpec configures an optional Operator-managed zeroagent StatefulSet tier
+// that scrapes targets with consistent-hash sharding and pushes to <cluster>-insert via Remote Write.
+type AgentSpec struct {
+	Enabled            bool                  `json:"enabled,omitempty"`
+	Image              string                `json:"image,omitempty"`
+	Replicas           *int32                `json:"replicas,omitempty"`
+	ReplicationFactor  *int32                `json:"replicationFactor,omitempty"`
+	StorageClassName   string                `json:"storageClassName,omitempty"`
+	SpoolVolumeSize    string                `json:"spoolVolumeSize,omitempty"`
+	Resources          ResourceRequirements  `json:"resources,omitempty"`
+	ScrapeInterval     string                `json:"scrapeInterval,omitempty"`
+	EnableOtlpGrpc     bool                  `json:"enableOtlpGrpc,omitempty"`
+	Protocol           string                `json:"protocol,omitempty"`
+	Compression        string                `json:"compression,omitempty"`
+	ServiceAccountName string                `json:"serviceAccountName,omitempty"`
+	ScrapeTargets      []AgentScrapeTarget   `json:"scrapeTargets,omitempty"`
+	ScrapeConfigsYAML  string                `json:"scrapeConfigsYAML,omitempty"`
+	StreamAggr         []AgentStreamAggrRule `json:"streamAggr,omitempty"`
+}
+
+// IsEnabled reports whether the managed zeroagent tier is enabled.
+func (a *AgentSpec) IsEnabled() bool { return a != nil && a.Enabled }
+
+// ReplicasVal returns the resolved zeroagent StatefulSet replica count.
+func (a AgentSpec) ReplicasVal() int32 {
+	if a.Replicas == nil {
+		return DefaultAgentReplicas
+	}
+	return *a.Replicas
+}
+
+// ReplicationFactorVal returns the resolved scrape sharding replication factor.
+func (a AgentSpec) ReplicationFactorVal() int32 {
+	if a.ReplicationFactor == nil {
+		return DefaultAgentReplicationFactor
+	}
+	return *a.ReplicationFactor
+}
+
+// ImageRef returns the full container image reference for zeroagent, appending clusterVersion
+// if a.Image does not already include an explicit tag or digest.
+func (a AgentSpec) ImageRef(clusterVersion string) string {
+	img := strings.TrimSpace(a.Image)
+	if img == "" {
+		img = DefaultAgentImage
+	}
+	if strings.Contains(img, "@") || strings.LastIndex(img, ":") > strings.LastIndex(img, "/") {
+		return img
+	}
+	ver := strings.TrimSpace(clusterVersion)
+	if ver == "" {
+		ver = DefaultVersion
+	}
+	return img + ":" + ver
+}
+
+// AgentScrapeTarget defines a structured static scrape job for zeroagent.
+type AgentScrapeTarget struct {
+	JobName        string            `json:"jobName"`
+	Targets        []string          `json:"targets"`
+	MetricsPath    string            `json:"metricsPath,omitempty"`
+	Scheme         string            `json:"scheme,omitempty"`
+	ScrapeInterval string            `json:"scrapeInterval,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
+}
+
+// AgentStreamAggrRule defines an edge stream aggregation rule for zeroagent.
+type AgentStreamAggrRule struct {
+	Match           string   `json:"match"`
+	Interval        string   `json:"interval"`
+	Outputs         []string `json:"outputs"`
+	By              []string `json:"by,omitempty"`
+	Without         []string `json:"without,omitempty"`
+	DropInput       bool     `json:"dropInput,omitempty"`
+	KeepMetricNames bool     `json:"keepMetricNames,omitempty"`
 }
 
 // StorageSpec configures the stateful storage tier.
@@ -273,7 +361,9 @@ type ZeroMetricsClusterStatus struct {
 	ReadyStorageReplicas int32          `json:"readyStorageReplicas,omitempty"`
 	ReadyInsertReplicas  int32          `json:"readyInsertReplicas,omitempty"`
 	ReadySelectReplicas  int32          `json:"readySelectReplicas,omitempty"`
+	ReadyAgentReplicas   int32          `json:"readyAgentReplicas,omitempty"`
 	ConfigHash           string         `json:"configHash,omitempty"`
+	AgentConfigHash      string         `json:"agentConfigHash,omitempty"`
 	ReshardStatus        *ReshardStatus `json:"reshardStatus,omitempty"`
 	Conditions           []Condition    `json:"conditions,omitempty"`
 }
@@ -389,6 +479,33 @@ func (s *ZeroMetricsClusterSpec) Default() {
 	}
 	if strings.TrimSpace(s.HotReload.EndpointPath) == "" {
 		s.HotReload.EndpointPath = DefaultHotReloadEndpointPath
+	}
+	if a := s.Agent; a != nil {
+		if strings.TrimSpace(a.Image) == "" {
+			a.Image = DefaultAgentImage
+		}
+		if a.Replicas == nil {
+			a.Replicas = Int32Ptr(DefaultAgentReplicas)
+		}
+		if a.ReplicationFactor == nil {
+			a.ReplicationFactor = Int32Ptr(DefaultAgentReplicationFactor)
+		}
+		if strings.TrimSpace(a.SpoolVolumeSize) == "" {
+			a.SpoolVolumeSize = DefaultAgentSpoolVolumeSize
+		}
+		if strings.TrimSpace(a.ScrapeInterval) == "" {
+			a.ScrapeInterval = DefaultAgentScrapeInterval
+		}
+		if strings.TrimSpace(a.Protocol) == "" {
+			a.Protocol = DefaultAgentProtocol
+		}
+		if strings.TrimSpace(a.Compression) == "" {
+			if a.Protocol == "v1" {
+				a.Compression = "snappy"
+			} else {
+				a.Compression = DefaultAgentCompression
+			}
+		}
 	}
 }
 
@@ -733,10 +850,212 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 		}
 	}
 
+	if a := s.Agent; a != nil && a.Enabled {
+		if strings.TrimSpace(a.Image) == "" || HasWhitespaceOrControl(a.Image) {
+			errs = append(errs, fmt.Sprintf("spec.agent.image must be non-empty without control characters or whitespace (got %q)", a.Image))
+		}
+		agentReplicas := a.ReplicasVal()
+		if agentReplicas < 1 {
+			errs = append(errs, fmt.Sprintf("spec.agent.replicas must be >= 1 (got %d)", agentReplicas))
+		}
+		agentRF := a.ReplicationFactorVal()
+		if agentRF < 1 {
+			errs = append(errs, fmt.Sprintf("spec.agent.replicationFactor must be >= 1 (got %d)", agentRF))
+		} else if agentReplicas >= 1 && agentRF > agentReplicas {
+			errs = append(errs, fmt.Sprintf("spec.agent.replicationFactor (%d) cannot exceed spec.agent.replicas (%d)", agentRF, agentReplicas))
+		}
+		if a.StorageClassName != "" {
+			sc := strings.TrimSpace(a.StorageClassName)
+			if HasControlChar(a.StorageClassName) || !IsValidDNS1123Subdomain(sc) {
+				errs = append(errs, fmt.Sprintf("spec.agent.storageClassName must be a valid DNS-1123 subdomain (got %q)", a.StorageClassName))
+			}
+		}
+		if strings.TrimSpace(a.SpoolVolumeSize) == "" || HasWhitespaceOrControl(a.SpoolVolumeSize) {
+			errs = append(errs, "spec.agent.spoolVolumeSize must not be empty or contain control characters/whitespace")
+		}
+		validateResources("spec.agent.resources", a.Resources)
+		if strings.TrimSpace(a.ScrapeInterval) == "" || HasWhitespaceOrControl(a.ScrapeInterval) {
+			errs = append(errs, fmt.Sprintf("spec.agent.scrapeInterval must not be empty or contain control characters/whitespace (got %q)", a.ScrapeInterval))
+		} else if err := validateDuration(a.ScrapeInterval); err != nil {
+			errs = append(errs, fmt.Sprintf("spec.agent.scrapeInterval is invalid: %v", err))
+		}
+		switch a.Protocol {
+		case "v2", "v1":
+		default:
+			errs = append(errs, fmt.Sprintf("spec.agent.protocol must be v2 or v1 (got %q)", a.Protocol))
+		}
+		switch a.Compression {
+		case "zstd", "snappy":
+		default:
+			errs = append(errs, fmt.Sprintf("spec.agent.compression must be zstd or snappy (got %q)", a.Compression))
+		}
+		if a.ServiceAccountName != "" {
+			sa := strings.TrimSpace(a.ServiceAccountName)
+			if HasControlChar(a.ServiceAccountName) || !IsValidDNS1123Subdomain(sa) {
+				errs = append(errs, fmt.Sprintf("spec.agent.serviceAccountName must be a valid DNS-1123 subdomain (got %q)", a.ServiceAccountName))
+			}
+		}
+		if len(a.ScrapeTargets) > 1024 {
+			errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets exceeds maximum of 1024 jobs (got %d)", len(a.ScrapeTargets)))
+		}
+		for i, job := range a.ScrapeTargets {
+			if strings.TrimSpace(job.JobName) == "" || HasWhitespaceOrControl(job.JobName) || len(job.JobName) > 128 {
+				errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].jobName must be non-empty without control characters or whitespace (got %q)", i, job.JobName))
+			}
+			if len(job.Targets) == 0 {
+				errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].targets must not be empty", i))
+			}
+			if len(job.Targets) > 4096 {
+				errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].targets exceeds maximum of 4096 entries", i))
+			}
+			for j, tgt := range job.Targets {
+				if strings.TrimSpace(tgt) == "" || HasWhitespaceOrControl(tgt) || len(tgt) > 512 {
+					errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].targets[%d] must be non-empty without control characters or whitespace (got %q)", i, j, tgt))
+				}
+			}
+			if job.MetricsPath != "" {
+				mp := job.MetricsPath
+				if !strings.HasPrefix(mp, "/") || HasWhitespaceOrControl(mp) || len(mp) > 256 ||
+					strings.Contains(mp, "..") || strings.Contains(mp, "//") || strings.ContainsAny(mp, "#\\") {
+					errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].metricsPath contains disallowed path characters or traversal (got %q)", i, mp))
+				}
+			}
+			if job.Scheme != "" && job.Scheme != "http" && job.Scheme != "https" {
+				errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].scheme must be http or https (got %q)", i, job.Scheme))
+			}
+			if job.ScrapeInterval != "" {
+				if HasWhitespaceOrControl(job.ScrapeInterval) {
+					errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].scrapeInterval must not contain control characters or whitespace (got %q)", i, job.ScrapeInterval))
+				} else if err := validateDuration(job.ScrapeInterval); err != nil {
+					errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].scrapeInterval is invalid: %v", i, err))
+				}
+			}
+			if len(job.Labels) > 0 {
+				lkeys := make([]string, 0, len(job.Labels))
+				for k := range job.Labels {
+					lkeys = append(lkeys, k)
+				}
+				sort.Strings(lkeys)
+				for _, k := range lkeys {
+					if strings.TrimSpace(k) == "" || HasWhitespaceOrControl(k) || len(k) > 256 {
+						errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].labels contains invalid label key %q", i, k))
+					}
+					if HasControlChar(job.Labels[k]) || len(job.Labels[k]) > 1024 {
+						errs = append(errs, fmt.Sprintf("spec.agent.scrapeTargets[%d].labels[%q] contains invalid control characters or exceeds length limit", i, k))
+					}
+				}
+			}
+		}
+		if a.ScrapeConfigsYAML != "" {
+			if err := ValidateScrapeConfigsYAML(a.ScrapeConfigsYAML); err != nil {
+				errs = append(errs, fmt.Sprintf("spec.agent.scrapeConfigsYAML is invalid: %v", err))
+			}
+		}
+		if len(a.StreamAggr) > 256 {
+			errs = append(errs, fmt.Sprintf("spec.agent.streamAggr exceeds maximum of 256 rules (got %d)", len(a.StreamAggr)))
+		}
+		for i, rule := range a.StreamAggr {
+			if strings.TrimSpace(rule.Match) == "" || HasControlChar(rule.Match) || len(rule.Match) > 512 {
+				errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].match must be non-empty without control characters", i))
+			}
+			if strings.TrimSpace(rule.Interval) == "" || HasWhitespaceOrControl(rule.Interval) {
+				errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].interval must be non-empty without control characters or whitespace", i))
+			} else if err := validateDuration(rule.Interval); err != nil {
+				errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].interval is invalid: %v", i, err))
+			}
+			if len(rule.Outputs) == 0 {
+				errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].outputs must not be empty", i))
+			}
+			for j, out := range rule.Outputs {
+				if !isValidStreamAggrOutput(out) {
+					errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].outputs[%d] has unsupported output %q", i, j, out))
+				}
+			}
+			if len(rule.By) > 0 && len(rule.Without) > 0 {
+				errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d] cannot set both by and without", i))
+			}
+			for j, lbl := range rule.By {
+				if strings.TrimSpace(lbl) == "" || HasWhitespaceOrControl(lbl) || len(lbl) > 128 {
+					errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].by[%d] is invalid (%q)", i, j, lbl))
+				}
+			}
+			for j, lbl := range rule.Without {
+				if strings.TrimSpace(lbl) == "" || HasWhitespaceOrControl(lbl) || len(lbl) > 128 {
+					errs = append(errs, fmt.Sprintf("spec.agent.streamAggr[%d].without[%d] is invalid (%q)", i, j, lbl))
+				}
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid ZeroMetricsCluster spec: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// ValidateScrapeConfigsYAML enforces strict framing and anti-injection invariants on raw
+// scrape_configs YAML snippets embedded under top-level `scrape_configs:`.
+func ValidateScrapeConfigsYAML(raw string) error {
+	if len(raw) > 256*1024 {
+		return fmt.Errorf("exceeds maximum size of 256 KiB")
+	}
+	for _, r := range raw {
+		if r == '\n' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			return fmt.Errorf("contains disallowed control character U+%04X", r)
+		}
+	}
+	lines := strings.Split(raw, "\n")
+	sawItem := false
+	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "---" || trimmed == "..." ||
+			strings.HasPrefix(trimmed, "--- ") || strings.HasPrefix(trimmed, "... ") ||
+			strings.HasPrefix(trimmed, "%") {
+			return fmt.Errorf("line %d contains disallowed YAML document marker or directive", idx+1)
+		}
+		if !strings.HasPrefix(line, " ") {
+			if line != "-" && !strings.HasPrefix(line, "- ") {
+				return fmt.Errorf("line %d must start a YAML sequence item ('- ') rather than an unindented mapping key", idx+1)
+			}
+			sawItem = true
+		} else if !sawItem {
+			return fmt.Errorf("line %d is indented before the first YAML sequence item ('- ')", idx+1)
+		}
+	}
+	if !sawItem && strings.TrimSpace(raw) != "" {
+		return fmt.Errorf("must contain at least one scrape_configs sequence item starting with '- '")
+	}
+	return nil
+}
+
+func isValidStreamAggrOutput(out string) bool {
+	if strings.TrimSpace(out) == "" || HasWhitespaceOrControl(out) {
+		return false
+	}
+	switch out {
+	case "sum_samples", "avg", "min", "max", "count_samples", "count_series", "increase", "total":
+		return true
+	}
+	if strings.HasPrefix(out, "quantiles(") && strings.HasSuffix(out, ")") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(out, "quantiles("), ")")
+		if inner == "" {
+			return false
+		}
+		for _, part := range strings.Split(inner, ",") {
+			v, err := strconv.ParseFloat(part, 64)
+			if err != nil || v < 0 || v > 1 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // ImageRef returns the full container image reference "<image>:<version>".

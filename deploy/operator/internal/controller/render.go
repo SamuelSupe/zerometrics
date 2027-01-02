@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	configMapFileKey = "deployment.yaml"
-	objectCredMount  = "/etc/zerometrics/object-creds"
+	configMapFileKey      = "deployment.yaml"
+	agentConfigMapFileKey = "zeroagent.yaml"
+	objectCredMount       = "/etc/zerometrics/object-creds"
 )
 
 // ScaleNode describes a storage node sent to ZeroMetrics's online cluster scale API.
@@ -25,14 +26,27 @@ type ScaleNode struct {
 func headlessServiceName(name string) string { return name + "-storage-headless" }
 func insertServiceName(name string) string   { return name + "-insert" }
 func selectServiceName(name string) string   { return name + "-select" }
+func agentServiceName(name string) string    { return name + "-agent" }
 func configMapName(name string) string       { return name + "-config" }
+func agentConfigMapName(name string) string  { return name + "-agent-config" }
 func storageSTSName(name string) string      { return name + "-storage" }
 func insertDeployName(name string) string    { return name + "-insert" }
 func selectDeployName(name string) string    { return name + "-select" }
+func agentSTSName(name string) string        { return name + "-agent" }
 
 // StoragePodName returns the StatefulSet pod name for a given ordinal.
 func StoragePodName(clusterName string, ordinal int32) string {
 	return fmt.Sprintf("%s-storage-%d", clusterName, ordinal)
+}
+
+// AgentPodName returns the zeroagent StatefulSet pod name for a given ordinal.
+func AgentPodName(clusterName string, ordinal int32) string {
+	return fmt.Sprintf("%s-agent-%d", clusterName, ordinal)
+}
+
+// AgentRemoteWriteURL returns the auto-wired cluster-internal Remote Write endpoint for zeroagent.
+func AgentRemoteWriteURL(cluster *api.ZeroMetricsCluster) string {
+	return fmt.Sprintf("http://%s:%d/api/v1/write", insertServiceName(cluster.Metadata.Name), api.InsertHTTPPort)
 }
 
 // HeadlessDNSService returns the Kubernetes DNS SRV target for storage peer discovery.
@@ -704,6 +718,291 @@ func BuildSelectDeployment(cluster *api.ZeroMetricsCluster, configHash string) *
 						{Name: "cluster-config", ConfigMap: &api.ConfigMapVolumeSource{Name: configMapName(cluster.Metadata.Name)}},
 						{Name: "state", EmptyDir: &api.EmptyDirVolumeSource{}},
 						{Name: "tmp", EmptyDir: &api.EmptyDirVolumeSource{}},
+					},
+				},
+			},
+		},
+	}
+}
+
+func agentServiceAccountName(spec api.ZeroMetricsClusterSpec) string {
+	if spec.Agent != nil && strings.TrimSpace(spec.Agent.ServiceAccountName) != "" {
+		return strings.TrimSpace(spec.Agent.ServiceAccountName)
+	}
+	return serviceAccountName(spec)
+}
+
+// RenderAgentConfigYAML deterministically renders zeroagent.yaml auto-wired to
+// http://<cluster>-insert:8428/api/v1/write along with its SHA-256 hex digest.
+func RenderAgentConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
+	spec := cluster.Spec
+	spec.Default()
+
+	var agent api.AgentSpec
+	if spec.Agent != nil {
+		agent = *spec.Agent
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "http_addr: %s\n", yamlQuote(fmt.Sprintf("0.0.0.0:%d", api.AgentHTTPPort)))
+	if agent.EnableOtlpGrpc {
+		fmt.Fprintf(&b, "grpc_addr: %s\n", yamlQuote(fmt.Sprintf("0.0.0.0:%d", api.AgentGRPCPort)))
+	}
+	b.WriteString("spool_dir: \"/var/lib/zeroagent/spool\"\n")
+	b.WriteString("io_engine: auto\n")
+
+	b.WriteString("global:\n")
+	fmt.Fprintf(&b, "  scrape_interval: %s\n", yamlQuote(agent.ScrapeInterval))
+	b.WriteString("  external_labels:\n")
+	fmt.Fprintf(&b, "    cluster: %s\n", yamlQuote(cluster.Metadata.Name))
+
+	b.WriteString("cluster:\n")
+	fmt.Fprintf(&b, "  members_count: %d\n", agent.ReplicasVal())
+	fmt.Fprintf(&b, "  replication_factor: %d\n", agent.ReplicationFactorVal())
+
+	b.WriteString("scrape_configs:\n")
+	hasRawYAML := strings.TrimSpace(agent.ScrapeConfigsYAML) != ""
+	if len(agent.ScrapeTargets) == 0 && !hasRawYAML {
+		b.WriteString("  - job_name: \"zeroagent\"\n")
+		b.WriteString("    metrics_path: \"/metrics\"\n")
+		b.WriteString("    static_configs:\n")
+		b.WriteString("      - targets:\n")
+		fmt.Fprintf(&b, "          - %s\n", yamlQuote(fmt.Sprintf("127.0.0.1:%d", api.AgentHTTPPort)))
+	}
+	for _, job := range agent.ScrapeTargets {
+		fmt.Fprintf(&b, "  - job_name: %s\n", yamlQuote(job.JobName))
+		if job.MetricsPath != "" {
+			fmt.Fprintf(&b, "    metrics_path: %s\n", yamlQuote(job.MetricsPath))
+		}
+		if job.Scheme != "" {
+			fmt.Fprintf(&b, "    scheme: %s\n", yamlSafeEnum(job.Scheme, "http", "https"))
+		}
+		if job.ScrapeInterval != "" {
+			fmt.Fprintf(&b, "    scrape_interval: %s\n", yamlQuote(job.ScrapeInterval))
+		}
+		b.WriteString("    static_configs:\n")
+		b.WriteString("      - targets:\n")
+		for _, tgt := range job.Targets {
+			fmt.Fprintf(&b, "          - %s\n", yamlQuote(tgt))
+		}
+		if len(job.Labels) > 0 {
+			b.WriteString("        labels:\n")
+			lkeys := make([]string, 0, len(job.Labels))
+			for k := range job.Labels {
+				lkeys = append(lkeys, k)
+			}
+			sort.Strings(lkeys)
+			for _, k := range lkeys {
+				fmt.Fprintf(&b, "          %s: %s\n", yamlQuote(k), yamlQuote(job.Labels[k]))
+			}
+		}
+	}
+	if hasRawYAML && api.ValidateScrapeConfigsYAML(agent.ScrapeConfigsYAML) == nil {
+		for _, line := range strings.Split(agent.ScrapeConfigsYAML, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			b.WriteString("  ")
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+
+	b.WriteString("remote_write:\n")
+	fmt.Fprintf(&b, "  - url: %s\n", yamlQuote(AgentRemoteWriteURL(cluster)))
+	fmt.Fprintf(&b, "    protocol: %s\n", yamlSafeEnum(agent.Protocol, "v2", "v1"))
+	fmt.Fprintf(&b, "    compression: %s\n", yamlSafeEnum(agent.Compression, "zstd", "snappy"))
+	b.WriteString("    send_exemplars: true\n")
+	b.WriteString("    send_native_histograms: true\n")
+	b.WriteString("    send_metadata: true\n")
+
+	if len(agent.StreamAggr) > 0 {
+		b.WriteString("stream_aggr:\n")
+		for _, rule := range agent.StreamAggr {
+			fmt.Fprintf(&b, "  - match: %s\n", yamlQuote(rule.Match))
+			fmt.Fprintf(&b, "    interval: %s\n", yamlQuote(rule.Interval))
+			b.WriteString("    outputs:\n")
+			for _, out := range rule.Outputs {
+				fmt.Fprintf(&b, "      - %s\n", yamlQuote(out))
+			}
+			if len(rule.By) > 0 {
+				b.WriteString("    by:\n")
+				for _, lbl := range rule.By {
+					fmt.Fprintf(&b, "      - %s\n", yamlQuote(lbl))
+				}
+			}
+			if len(rule.Without) > 0 {
+				b.WriteString("    without:\n")
+				for _, lbl := range rule.Without {
+					fmt.Fprintf(&b, "      - %s\n", yamlQuote(lbl))
+				}
+			}
+			fmt.Fprintf(&b, "    drop_input: %t\n", rule.DropInput)
+			fmt.Fprintf(&b, "    keep_metric_names: %t\n", rule.KeepMetricNames)
+		}
+	}
+
+	yamlContent := b.String()
+	sum := sha256.Sum256([]byte(yamlContent))
+	return yamlContent, hex.EncodeToString(sum[:])
+}
+
+// BuildAgentHeadlessService builds the headless <cluster>-agent Service for StatefulSet pod DNS and push ingest.
+func BuildAgentHeadlessService(cluster *api.ZeroMetricsCluster) *api.Service {
+	ports := []api.ServicePort{
+		{Name: "http", Port: api.AgentHTTPPort, TargetPort: "http", Protocol: "TCP"},
+	}
+	if cluster.Spec.Agent != nil && cluster.Spec.Agent.EnableOtlpGrpc {
+		ports = append(ports, api.ServicePort{
+			Name: "grpc", Port: api.AgentGRPCPort, TargetPort: "grpc", Protocol: "TCP",
+		})
+	}
+	return &api.Service{
+		TypeMeta: api.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		Metadata: api.ObjectMeta{
+			Name:            agentServiceName(cluster.Metadata.Name),
+			Namespace:       cluster.Metadata.Namespace,
+			Labels:          commonLabels(cluster, "agent"),
+			OwnerReferences: ownerReferences(cluster),
+		},
+		Spec: api.ServiceSpec{
+			ClusterIP:                "None",
+			PublishNotReadyAddresses: true,
+			Selector:                 selectorLabels(cluster, "agent"),
+			Ports:                    ports,
+		},
+	}
+}
+
+// BuildAgentConfigMap builds the <cluster>-agent-config ConfigMap carrying zeroagent.yaml and its SHA-256 hash.
+func BuildAgentConfigMap(cluster *api.ZeroMetricsCluster, yamlContent, configHash string) *api.ConfigMap {
+	return &api.ConfigMap{
+		TypeMeta: api.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		Metadata: api.ObjectMeta{
+			Name:      agentConfigMapName(cluster.Metadata.Name),
+			Namespace: cluster.Metadata.Namespace,
+			Labels:    commonLabels(cluster, "agent"),
+			Annotations: map[string]string{
+				api.AnnotationConfigHash: configHash,
+			},
+			OwnerReferences: ownerReferences(cluster),
+		},
+		Data: map[string]string{
+			agentConfigMapFileKey: yamlContent,
+		},
+	}
+}
+
+// BuildAgentStatefulSet constructs the <cluster>-agent StatefulSet with POD_NAME sharding and persistent spool PVCs.
+func BuildAgentStatefulSet(cluster *api.ZeroMetricsCluster, configHash string) *api.StatefulSet {
+	spec := cluster.Spec
+	spec.Default()
+
+	var agent api.AgentSpec
+	if spec.Agent != nil {
+		agent = *spec.Agent
+	}
+	replicas := agent.ReplicasVal()
+	rf := agent.ReplicationFactorVal()
+
+	args := []string{
+		"--config", "/etc/zeroagent/" + agentConfigMapFileKey,
+		"--http-addr", fmt.Sprintf("0.0.0.0:%d", api.AgentHTTPPort),
+	}
+	ports := []api.ContainerPort{
+		{Name: "http", ContainerPort: api.AgentHTTPPort, Protocol: "TCP"},
+	}
+	if agent.EnableOtlpGrpc {
+		args = append(args, "--grpc-addr", fmt.Sprintf("0.0.0.0:%d", api.AgentGRPCPort))
+		ports = append(ports, api.ContainerPort{Name: "grpc", ContainerPort: api.AgentGRPCPort, Protocol: "TCP"})
+	}
+	args = append(args,
+		"--spool-dir", "/var/lib/zeroagent/spool",
+		"--cluster-members-count", fmt.Sprintf("%d", replicas),
+		"--cluster-replication-factor", fmt.Sprintf("%d", rf),
+	)
+
+	var scName *string
+	if strings.TrimSpace(agent.StorageClassName) != "" {
+		v := strings.TrimSpace(agent.StorageClassName)
+		scName = &v
+	}
+
+	return &api.StatefulSet{
+		TypeMeta: api.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"},
+		Metadata: api.ObjectMeta{
+			Name:            agentSTSName(cluster.Metadata.Name),
+			Namespace:       cluster.Metadata.Namespace,
+			Labels:          commonLabels(cluster, "agent"),
+			OwnerReferences: ownerReferences(cluster),
+		},
+		Spec: api.StatefulSetSpec{
+			ServiceName:         agentServiceName(cluster.Metadata.Name),
+			PodManagementPolicy: "Parallel",
+			Replicas:            api.Int32Ptr(replicas),
+			Selector:            &api.LabelSelector{MatchLabels: selectorLabels(cluster, "agent")},
+			Template: api.PodTemplateSpec{
+				Metadata: api.ObjectMeta{
+					Labels:      commonLabels(cluster, "agent"),
+					Annotations: podTemplateAnnotations(spec, configHash),
+				},
+				Spec: api.PodSpec{
+					ServiceAccountName: agentServiceAccountName(spec),
+					SecurityContext:    podSecurityContext(),
+					Containers: []api.Container{
+						{
+							Name:            "zeroagent",
+							Image:           agent.ImageRef(spec.Version),
+							ImagePullPolicy: "IfNotPresent",
+							Command:         []string{"/usr/bin/zeroagent"},
+							Args:            args,
+							Env: []api.EnvVar{
+								{
+									Name: "POD_NAME",
+									ValueFrom: &api.EnvVarSource{
+										FieldRef: &api.ObjectFieldSelector{FieldPath: "metadata.name"},
+									},
+								},
+							},
+							Ports: ports,
+							LivenessProbe: &api.Probe{
+								HTTPGet:             &api.HTTPGetAction{Path: "/-/healthy", Port: "http"},
+								InitialDelaySeconds: 5,
+								PeriodSeconds:       15,
+								TimeoutSeconds:      3,
+							},
+							ReadinessProbe: &api.Probe{
+								HTTPGet:             &api.HTTPGetAction{Path: "/-/ready", Port: "http"},
+								InitialDelaySeconds: 5,
+								PeriodSeconds:       10,
+								TimeoutSeconds:      3,
+							},
+							Resources:       agent.Resources,
+							SecurityContext: containerSecurityContext(),
+							VolumeMounts: []api.VolumeMount{
+								{Name: "agent-config", MountPath: "/etc/zeroagent", ReadOnly: true},
+								{Name: "spool", MountPath: "/var/lib/zeroagent/spool"},
+								{Name: "tmp", MountPath: "/tmp"},
+							},
+						},
+					},
+					Volumes: []api.Volume{
+						{Name: "agent-config", ConfigMap: &api.ConfigMapVolumeSource{Name: agentConfigMapName(cluster.Metadata.Name)}},
+						{Name: "tmp", EmptyDir: &api.EmptyDirVolumeSource{}},
+					},
+				},
+			},
+			VolumeClaimTemplates: []api.PersistentVolumeClaim{
+				{
+					Metadata: api.ObjectMeta{Name: "spool"},
+					Spec: api.PersistentVolumeClaimSpec{
+						AccessModes:      []string{"ReadWriteOnce"},
+						StorageClassName: scName,
+						Resources: api.ResourceRequirements{
+							Requests: map[string]string{
+								"storage": agent.SpoolVolumeSize,
+							},
+						},
 					},
 				},
 			},

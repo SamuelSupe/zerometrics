@@ -116,7 +116,51 @@ spec:
         labelSelectors:
           - 'cluster="prod-eks-1"'
 
-  # Live HTTP config hot-reload without restarting storage/gateway pods
+  # Live HTTP config hot-reload without restarting storage/gateway/agent pods
   hotReload:
     enabled: true
     endpointPath: /-/reload
+
+  # Optional managed zeroagent StatefulSet tier auto-wired to http://prod-metrics-insert:8428/api/v1/write
+  agent:
+    enabled: true
+    image: ghcr.io/samuelsupe/zeroagent
+    replicas: 2
+    replicationFactor: 1
+    storageClassName: gp3
+    spoolVolumeSize: 20Gi
+    scrapeInterval: 15s
+    enableOtlpGrpc: true
+    protocol: v2
+    compression: zstd
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        cpu: "2"
+        memory: 1Gi
+    scrapeTargets:
+      - jobName: zeroagent-self
+        metricsPath: /metrics
+        targets:
+          - 127.0.0.1:8429
+      - jobName: app-services
+        metricsPath: /metrics
+        scheme: http
+        scrapeInterval: 15s
+        targets:
+          - checkout-api.payments.svc.cluster.local:9090
+          - ledger-api.payments.svc.cluster.local:9090
+        labels:
+          env: prod
+    streamAggr:
+      - match: http_requests_total
+        interval: 1m
+        by:
+          - job
+          - status
+        outputs:
+          - increase
+          - sum_samples
+        dropInput: false

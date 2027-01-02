@@ -1,0 +1,173 @@
+# ZeroMetrics 0.7.0 + ZeroAgent 0.7.0 end-to-end collection stack
+# Run from deploy/docker/:
+#   docker compose -f docker-compose.agent.yml up -d
+#
+# Endpoints:
+#   ZeroMetrics TSDB (PromQL / RW / OTLP HTTP):  http://127.0.0.1:8428
+#   ZeroAgent Web UI / Targets / Push / Metrics: http://127.0.0.1:8429
+#   ZeroAgent OTLP/gRPC Push Receiver:           127.0.0.1:4317
+#
+# Note on native Linux io_uring:
+#   memlock is set to unlimited. When container runtimes restrict io_uring under
+#   the default seccomp profile, both zerometrics and zeroagent automatically
+#   fall back to POSIX I/O under ZM_IO_ENGINE=auto.
+
+services:
+  zerometrics-init:
+    image: ${ZM_IMAGE:-zerometrics:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        mkdir -p /etc/zerometrics/auth
+        if [ ! -f /etc/zerometrics/auth/issuer.key ]; then
+          umask 077
+          dd if=/dev/urandom of=/etc/zerometrics/auth/issuer.key bs=32 count=1 2>/dev/null
+          echo "Initialized standalone JWT secret at /etc/zerometrics/auth/issuer.key"
+        fi
+    volumes:
+      - zerometrics_auth:/etc/zerometrics/auth
+    restart: "no"
+
+  zerometrics:
+    image: ${ZM_IMAGE:-zerometrics:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    depends_on:
+      zerometrics-init:
+        condition: service_completed_successfully
+    command: ["--config", "/etc/zerometrics/zerometrics.yaml"]
+    environment:
+      ZM_IO_ENGINE: ${ZM_IO_ENGINE:-auto}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "8428:8428"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - zerometrics_data:/var/lib/zerometrics
+      - zerometrics_auth:/etc/zerometrics/auth:ro
+      - ../../packaging/systemd/zerometrics.yaml:/etc/zerometrics/zerometrics.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8428/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  zeroagent-init:
+    image: ${ZA_IMAGE:-zeroagent:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.zeroagent
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        mkdir -p /etc/zeroagent
+        if [ ! -f /etc/zeroagent/zeroagent.yaml ]; then
+          cat > /etc/zeroagent/zeroagent.yaml <<'EOF'
+        http_addr: "0.0.0.0:8429"
+        grpc_addr: "0.0.0.0:4317"
+        spool_dir: /var/lib/zeroagent/spool
+        log_level: info
+        io_engine: auto
+        global:
+          scrape_interval: 15s
+          scrape_timeout: 10s
+          external_labels:
+            env: docker-compose
+            agent: zeroagent
+        cluster:
+          members_count: 1
+          replication_factor: 1
+        cardinality:
+          max_series_per_metric: 100000
+          max_values_per_label: 50000
+        scrape_configs:
+          - job_name: zeroagent
+            metrics_path: /metrics
+            static_configs:
+              - targets:
+                  - "127.0.0.1:8429"
+          - job_name: zerometrics
+            metrics_path: /metrics
+            static_configs:
+              - targets:
+                  - "zerometrics:8428"
+        remote_write:
+          - url: http://zerometrics:8428/api/v1/write
+            protocol: v2
+            compression: zstd
+            remote_timeout: 30s
+            flush_interval: 1s
+            queues: 4
+            max_disk_usage: 1073741824
+            send_exemplars: true
+            send_native_histograms: true
+            send_metadata: true
+        EOF
+          echo "Initialized zeroagent.yaml pointing to http://zerometrics:8428/api/v1/write (RW v2 + Zstd)"
+        fi
+    volumes:
+      - zeroagent_config:/etc/zeroagent
+    restart: "no"
+
+  zeroagent:
+    image: ${ZA_IMAGE:-zeroagent:0.7.0}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.zeroagent
+    depends_on:
+      zerometrics:
+        condition: service_healthy
+      zeroagent-init:
+        condition: service_completed_successfully
+    command:
+      - --config
+      - /etc/zeroagent/zeroagent.yaml
+      - --http-addr
+      - "0.0.0.0:8429"
+      - --grpc-addr
+      - "0.0.0.0:4317"
+      - --spool-dir
+      - /var/lib/zeroagent/spool
+      - --io-engine
+      - ${ZM_IO_ENGINE:-auto}
+    environment:
+      ZM_IO_ENGINE: ${ZM_IO_ENGINE:-auto}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "8429:8429"
+      - "4317:4317"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - zeroagent_spool:/var/lib/zeroagent/spool
+      - zeroagent_config:/etc/zeroagent:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8429/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  zerometrics_data:
+  zerometrics_auth:
+  zeroagent_spool:
+  zeroagent_config:

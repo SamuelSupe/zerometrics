@@ -37,6 +37,9 @@ spec:
         - name: Select
           type: integer
           jsonPath: .status.readySelectReplicas
+        - name: Agent
+          type: integer
+          jsonPath: .status.readyAgentReplicas
         - name: Version
           type: string
           jsonPath: .spec.version
@@ -350,6 +353,137 @@ spec:
                       description: HTTP reload endpoint path on ZeroMetrics pods.
                       type: string
                       default: /-/reload
+                agent:
+                  description: Optional managed zeroagent StatefulSet collector tier auto-wired to <cluster>-insert via Remote Write.
+                  type: object
+                  properties:
+                    enabled:
+                      description: Enable Operator-managed zeroagent StatefulSet, headless Service, and ConfigMap provisioning.
+                      type: boolean
+                      default: false
+                    image:
+                      description: ZeroAgent container image repository (optionally with explicit tag or digest).
+                      type: string
+                      default: ghcr.io/samuelsupe/zeroagent
+                    replicas:
+                      description: Number of zeroagent StatefulSet replicas participating in consistent-hash scrape sharding.
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 1
+                    replicationFactor:
+                      description: Number of zeroagent replicas scraping each target (must be <= replicas).
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 1
+                    storageClassName:
+                      description: Kubernetes StorageClass name for zeroagent ZMSPOOL1 disk spool PVCs.
+                      type: string
+                    spoolVolumeSize:
+                      description: PersistentVolumeClaim storage size per zeroagent pod for disk spooling.
+                      type: string
+                      default: 10Gi
+                    resources:
+                      description: Container CPU/memory requests and limits for zeroagent.
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                    scrapeInterval:
+                      description: Global default scrape interval for zeroagent (e.g. 15s, 30s).
+                      type: string
+                      default: 15s
+                    enableOtlpGrpc:
+                      description: Expose OTLP/gRPC push receiver on port 4317 in addition to HTTP port 8429.
+                      type: boolean
+                      default: false
+                    protocol:
+                      description: Prometheus Remote Write wire protocol used when pushing to <cluster>-insert.
+                      type: string
+                      enum:
+                        - v2
+                        - v1
+                      default: v2
+                    compression:
+                      description: HTTP payload compression codec for Remote Write batches.
+                      type: string
+                      enum:
+                        - zstd
+                        - snappy
+                      default: zstd
+                    serviceAccountName:
+                      description: Optional Kubernetes ServiceAccount name bound to zeroagent pods (for kubernetes_sd_configs RBAC).
+                      type: string
+                    scrapeTargets:
+                      description: Structured static scrape job definitions rendered safely into zeroagent.yaml.
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - jobName
+                          - targets
+                        properties:
+                          jobName:
+                            type: string
+                          targets:
+                            type: array
+                            minItems: 1
+                            items:
+                              type: string
+                          metricsPath:
+                            type: string
+                          scheme:
+                            type: string
+                            enum:
+                              - http
+                              - https
+                          scrapeInterval:
+                            type: string
+                          labels:
+                            type: object
+                            additionalProperties:
+                              type: string
+                    scrapeConfigsYAML:
+                      description: Optional Prometheus-compatible scrape_configs YAML sequence snippet (validated against control chars and YAML injection).
+                      type: string
+                    streamAggr:
+                      description: Optional edge stream aggregation rules executed before Remote Write dispatch.
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - match
+                          - interval
+                          - outputs
+                        properties:
+                          match:
+                            type: string
+                          interval:
+                            type: string
+                          outputs:
+                            type: array
+                            minItems: 1
+                            items:
+                              type: string
+                          by:
+                            type: array
+                            items:
+                              type: string
+                          without:
+                            type: array
+                            items:
+                              type: string
+                          dropInput:
+                            type: boolean
+                          keepMetricNames:
+                            type: boolean
             status:
               description: Observed state of the ZeroMetricsCluster.
               type: object
@@ -380,8 +514,15 @@ spec:
                   description: Count of ready zm-select replicas.
                   type: integer
                   format: int32
+                readyAgentReplicas:
+                  description: Count of ready zeroagent replicas when spec.agent.enabled is true.
+                  type: integer
+                  format: int32
                 configHash:
                   description: SHA-256 hex digest of the last applied ConfigMap payload.
+                  type: string
+                agentConfigHash:
+                  description: SHA-256 hex digest of the last applied zeroagent ConfigMap payload.
                   type: string
                 reshardStatus:
                   description: Detailed status of the current or most recent online reshard operation.

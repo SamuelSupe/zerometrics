@@ -1,0 +1,79 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage source build for standalone ZeroAgent 0.7.0 (ultra-lightweight collector binary only)
+
+ARG RUST_IMAGE=rust:1.95-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG ZERO_VERSION=0.18.2
+
+FROM ${RUST_IMAGE} AS rust-builder
+ARG TARGETARCH
+ARG ZERO_VERSION
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        pkg-config \
+        protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pinned Zerolang static verifier/packer (matches scripts/tools.py)
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        arm64) ZERO_ARCH="arm64"; ZERO_SHA="6abdebd769530d73e44a60bc43b7a3b20fb0a272e3a51cb3639efa083802ba8b" ;; \
+        amd64) ZERO_ARCH="x64";   ZERO_SHA="adcc07325ce762a45d3f6f5f8b1c156a964884b7fab65f35f2f23bef5dfc4f84" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 "https://github.com/vercel-labs/zerolang/releases/download/v${ZERO_VERSION}/zero-linux-${ZERO_ARCH}" -o /usr/local/bin/zero; \
+    echo "${ZERO_SHA}  /usr/local/bin/zero" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/zero; \
+    zero version
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src ./src
+COPY kernels ./kernels
+COPY proto ./proto
+COPY bench/fixture.rs bench/leaves.rs ./bench/
+
+# Build ONLY the standalone `zeroagent` binary (no storage/promql/cluster binaries)
+RUN cargo build --release --locked --bin zeroagent && \
+    mkdir -p /out/bin && \
+    cp target/release/zeroagent /out/bin/zeroagent
+
+FROM ${RUNTIME_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="ZeroAgent" \
+      org.opencontainers.image.description="Lightweight Prometheus, OTLP & multi-protocol metric collector with io_uring persistent disk spool and Remote Write v2/Zstd" \
+      org.opencontainers.image.version="0.7.0" \
+      org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 zerometrics \
+    && useradd --system --uid 10001 --gid zerometrics \
+        --home-dir /var/lib/zeroagent --no-create-home \
+        --shell /usr/sbin/nologin zerometrics \
+    && install -d -m 0750 -o zerometrics -g zerometrics \
+        /var/lib/zeroagent \
+        /var/lib/zeroagent/spool \
+        /etc/zeroagent
+
+COPY --from=rust-builder --chmod=0755 /out/bin/zeroagent /usr/bin/zeroagent
+COPY --chown=zerometrics:zerometrics packaging/systemd/zeroagent.yaml /etc/zeroagent/zeroagent.yaml
+
+ENV ZM_IO_ENGINE=auto \
+    RUST_LOG=info
+
+USER zerometrics:zerometrics
+WORKDIR /var/lib/zeroagent
+VOLUME ["/var/lib/zeroagent"]
+EXPOSE 8429 4317
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8429/-/healthy || exit 1
+
+ENTRYPOINT ["/usr/bin/zeroagent"]
+CMD ["--config", "/etc/zeroagent/zeroagent.yaml"]

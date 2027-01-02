@@ -1,0 +1,30 @@
+{{- if eq .Values.mode "statefulset" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zeroagent.fullname" . }}-headless
+  labels:
+    {{- include "zeroagent.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    {{- if .Values.otlpGrpc.enabled }}
+    - name: grpc
+      port: {{ .Values.otlpGrpc.port }}
+      targetPort: grpc
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.graphite.enabled }}
+    - name: graphite
+      port: {{ .Values.graphite.port }}
+      targetPort: graphite
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "zeroagent.selectorLabels" . | nindent 4 }}
+{{- end }}

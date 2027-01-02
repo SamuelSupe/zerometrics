@@ -1,0 +1,28 @@
+ZeroAgent {{ .Chart.AppVersion }} has been deployed in {{ .Values.mode }} mode!
+
+{{- if eq .Values.mode "statefulset" }}
+1. Consistent-hash scrape sharding is active across {{ .Values.replicas }} StatefulSet pod(s)
+   (replicationFactor={{ .Values.cluster.replicationFactor }}). Each pod derives its shard ordinal
+   automatically from POD_NAME and persists queued blocks to {{ .Values.spoolDir }}.
+{{- else if eq .Values.mode "daemonset" }}
+1. ZeroAgent is running as a DaemonSet (one collector per Kubernetes node) with NODE_NAME
+   and POD_NAME injected for node-local scraping.
+{{- else }}
+1. ZeroAgent is running as a Deployment ({{ .Values.replicas }} replica(s)).
+{{- end }}
+
+2. Forward the HTTP UI / Push / Diagnostics port{{ if .Values.otlpGrpc.enabled }} and OTLP/gRPC port{{ end }}:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zeroagent.fullname" . }} {{ .Values.service.httpPort }}:{{ .Values.service.httpPort }}{{ if .Values.otlpGrpc.enabled }} {{ .Values.otlpGrpc.port }}:{{ .Values.otlpGrpc.port }}{{ end }}
+
+3. Inspect live targets, service discovery, relabel debugger, and Remote Write spool queues:
+   - Web UI:           http://127.0.0.1:{{ .Values.service.httpPort }}/
+   - Active Targets:   http://127.0.0.1:{{ .Values.service.httpPort }}/targets
+   - Relabel Debugger: http://127.0.0.1:{{ .Values.service.httpPort }}/relabel-debug
+   - Health / Ready:   curl -fsS http://127.0.0.1:{{ .Values.service.httpPort }}/-/healthy
+                       curl -fsS http://127.0.0.1:{{ .Values.service.httpPort }}/-/ready
+   - Live Hot Reload:  curl -fsS -X POST http://127.0.0.1:{{ .Values.service.httpPort }}/-/reload
+
+Note on native Linux io_uring:
+  Current ioEngine setting: {{ .Values.ioEngine }}
+  If your Kubernetes runtime's default seccomp profile blocks io_uring syscalls,
+  ZeroAgent automatically falls back to POSIX I/O when ioEngine=auto.

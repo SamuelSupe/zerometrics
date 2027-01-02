@@ -1,0 +1,73 @@
+# ZeroAgent 0.7.0 production default configuration
+# Installed at /etc/zeroagent/zeroagent.yaml
+# Validate before reload/restart:
+#   zeroagent --check-config --config /etc/zeroagent/zeroagent.yaml
+# Hot reload without restart:
+#   systemctl reload zeroagent  (or: curl -fsS -X POST http://127.0.0.1:8429/-/reload)
+
+http_addr: "0.0.0.0:8429"
+# Optional OTLP/gRPC listener (uncomment if port 4317 is not used by a local zerometrics instance)
+# grpc_addr: "0.0.0.0:4317"
+spool_dir: /var/lib/zeroagent/spool
+log_level: info
+# Linux I/O engine for ZMSPOOL1 disk spool: auto (prefer io_uring, POSIX fallback), uring, or posix
+io_engine: auto
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    agent: zeroagent
+
+# Consistent-hash scrape sharding across multiple zeroagent instances
+cluster:
+  members_count: 1
+  replication_factor: 1
+
+# Edge cardinality protection isolating runaway metrics without dropping healthy series
+cardinality:
+  max_series_per_metric: 100000
+  max_values_per_label: 50000
+
+# Optional edge deduplication interval (uncomment to deduplicate HA scraper overlaps)
+# dedup_min_scrape_interval: 15s
+
+# Optional edge stream aggregation rules
+# stream_aggr:
+#   - match: "http_requests_total"
+#     interval: 1m
+#     by: ["job", "status"]
+#     outputs: ["increase", "sum_samples"]
+#     drop_input: false
+
+scrape_configs:
+  - job_name: zeroagent
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:8429"
+
+  # Example: scrape a local ZeroMetrics server (uncomment and configure bearer_token_file if auth is enabled)
+  # - job_name: zerometrics
+  #   metrics_path: /metrics
+  #   bearer_token_file: /etc/zeroagent/scrape.token
+  #   static_configs:
+  #     - targets:
+  #         - "127.0.0.1:8428"
+
+remote_write:
+  - url: http://127.0.0.1:8428/api/v1/write
+    protocol: v2
+    compression: zstd
+    remote_timeout: 30s
+    flush_interval: 1s
+    queues: 4
+    # Persistent disk spool budget in bytes (1 GiB)
+    max_disk_usage: 1073741824
+    send_exemplars: true
+    send_native_histograms: true
+    send_metadata: true
+    # Optional dynamic multi-tenant routing (splits batches by label into X-Scope-OrgID header):
+    # tenant_label: tenant_id
+    # Optional bearer token file (re-read automatically on rotation):
+    # bearer_token_file: /etc/zeroagent/remote_write.token
