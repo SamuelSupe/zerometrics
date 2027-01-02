@@ -7,7 +7,7 @@ defineProps<{ embedded?: boolean }>()
 const { lang } = useData()
 const isEn = computed(() => lang.value.startsWith('en'))
 
-type SuiteKey = 'tsdb' | 'tsdb-v081' | 'agent'
+type SuiteKey = 'tsdb' | 'zl-v082' | 'tsdb-v081' | 'agent'
 
 type MetricDef = {
   key: 'cold' | 'nocacheWarm' | 'cachedWarm' | 'ingest' | 'storageBps' | 'warmRss'
@@ -79,7 +79,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [3.91, 6.556],
         storageNote: ['', '268.4 MiB'],
         warmRss: [1028.8, 1484.0],
-        v08Delta: 'Cold 428.0 ms (15.46× vs VM) · Warm 231.5 ms (21.16×) · Q86 42.1 ms · v0.8.1 adds 0-OOM streaming & W3 -80.3% RSS',
+        v08Delta: 'Cold 428.0 ms (15.46× vs VM) · Warm 231.5 ms (21.16×) · Q86 42.1 ms · v0.8.2 adds 73×2 Zerolang SIMD (MIN2 5.15× · Kahan Hist 2.71×)',
         oracleZm: '160 / 160 semantic parity (0 real diffs)',
         oracleVm: '106 / 160 semantic parity (54 real diffs)',
         oracleNote: 'Combined across medium + 500k vs live Prometheus 3.17.0; Prometheus skipped at 1.14m',
@@ -100,7 +100,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [2.106, 3.720],
         storageNote: ['115.3 MiB', '203.7 MiB'],
         warmRss: [989.5, 783.3],
-        v08Delta: 'Cold 8.18× vs VM · Warm 13.24× vs VM · Disk 2.106 B/s (-43.4% vs VM) · v0.8.1 adds +17.0× limit=100 labels',
+        v08Delta: 'Cold 8.18× vs VM · Warm 13.24× vs VM · Disk 2.106 B/s (-43.4% vs VM) · v0.8.2 adds 73×2 Zerolang SIMD (SCALED_DOD 1.60× · Welford 1.78×)',
         oracleZm: '88 / 92 exact · 92 / 92 semantic (0 real diffs)',
         oracleVm: '53 / 92 exact · 57 / 92 semantic (35 real diffs)',
         oracleNote: 'All 4 ZM diffs are non-deterministic topk ties or limit=1000 truncation order',
@@ -144,7 +144,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [3.91, 6.556],
         storageNote: ['', '268.4 MiB'],
         warmRss: [1028.8, 1484.0],
-        v08Delta: '冷查 428.0 ms（15.46× vs VM）· 热查 231.5 ms（21.16×）· Q86 42.1 ms · v0.8.1 新增 0 OOM 流式退还与 W3 RSS -80.3%',
+        v08Delta: '冷查 428.0 ms（15.46× vs VM）· 热查 231.5 ms（21.16×）· Q86 42.1 ms · v0.8.2 新增 73×2 Zerolang SIMD（MIN2 5.15× · 直方图 2.71×）',
         oracleZm: '160 / 160 语义一致（0 实质偏差）',
         oracleVm: '106 / 160 语义一致（54 项实质偏差）',
         oracleNote: '两档（medium + 500k）对 live Prometheus 3.17.0 合计；1.14m 未跑 Prometheus',
@@ -165,7 +165,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [2.106, 3.720],
         storageNote: ['115.3 MiB', '203.7 MiB'],
         warmRss: [989.5, 783.3],
-        v08Delta: '冷查 8.18× vs VM · 热查 13.24× vs VM · 占盘 2.106 B/s（省 43.4%）· v0.8.1 新增 limit=100 标签值 +17.0×',
+        v08Delta: '冷查 8.18× vs VM · 热查 13.24× vs VM · 占盘 2.106 B/s（省 43.4%）· v0.8.2 新增 73×2 Zerolang SIMD（SCALED_DOD 1.60× · Welford 1.78×）',
         oracleZm: '88 / 92 精确 · 92 / 92 语义（0 实质偏差）',
         oracleVm: '53 / 92 精确 · 57 / 92 语义（35 项实质偏差）',
         oracleNote: 'ZM 的 4 项差异均为 topk 等值并列或 limit=1000 截断序',
@@ -1307,15 +1307,417 @@ const agentBenches = computed<ScenarioBench[]>(() => isEn.value
     ]
 )
 
+// Verified v0.8.2 73×2 (146) dual-arch Zerolang SIMD A/B benchmarks (OrbStack Linux aarch64, --release --locked, 41b6e3c + a1990e7, 0-ULP bit-exact).
+const zlV082Benches = computed<ScenarioBench[]>(() => isEn.value
+  ? [
+      {
+        id: 'zl-storage-agent',
+        label: 'Storage & ZeroAgent',
+        subtitle: 'MIN2 5.15× · SCALED_DOD 1.60× · Parsers 1.99×',
+        workload: 'OrbStack Linux aarch64 (--release --locked, 0-ULP bit-exact, 73×2 = 146 leaves + 12×2 Guard-Page C suites) · Zerolang ON vs OFF',
+        metrics: [
+          {
+            key: 'min2-finish',
+            name: 'Group #1 · MIN2 Finish (1,024×64 jittered)',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 5.15× (4.31×–5.15×)',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (125.4 µs · regular 541.6 M/s)', cls: 'za-v2', value: 522.5 },
+              { label: 'Zerolang OFF (645.5 µs Rust baseline)', cls: 'vm', value: 101.5 },
+            ],
+          },
+          {
+            key: 'min2-decode',
+            name: 'Group #1 · MIN2 Decode (1,024×64 regular)',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 2.03× (2.15× jittered)',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (86.1 µs · jittered 646.5 M/s)', cls: 'za-v2', value: 760.9 },
+              { label: 'Zerolang OFF (174.6 µs Rust baseline)', cls: 'vm', value: 375.3 },
+            ],
+          },
+          {
+            key: 'scaled-dod',
+            name: 'Group #3 · SCALED_DOD Decode (k=0 ord-1)',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 1.60× dec · 1.31× enc',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (4.36 µs · enc 286.6 M/s)', cls: 'za-v2', value: 235.0 },
+              { label: 'Zerolang OFF (6.97 µs Rust baseline)', cls: 'vm', value: 146.8 },
+            ],
+          },
+          {
+            key: 'za-graphite',
+            name: 'Group #2 · ZeroAgent Graphite (10k lines)',
+            unit: 'MiB/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 1.55×–1.99×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (1.17 ms · 1.99× interleaved)', cls: 'za-v2', value: 783.1 },
+              { label: 'Zerolang OFF (1.81 ms Rust baseline)', cls: 'vm', value: 504.7 },
+            ],
+          },
+          {
+            key: 'za-influx',
+            name: 'Group #2 · ZeroAgent InfluxDB (10k lines)',
+            unit: 'MiB/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 1.27×–1.30×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (2.38 ms · find_delim4 + u64)', cls: 'za-v2', value: 472.3 },
+              { label: 'Zerolang OFF (3.09 ms Rust baseline)', cls: 'vm', value: 364.6 },
+            ],
+          },
+          {
+            key: 'za-promtext',
+            name: 'Group #2 · ZeroAgent PromText (50k lines)',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'ZL ON 1.20× faster',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (a1990e7 inline short-token)', cls: 'za-v2', value: 7.92 },
+              { label: 'Zerolang OFF (Rust baseline)', cls: 'vm', value: 9.48 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: '73×2 = 146 Verified Leaves', strong: '+12 New Leaves · 12×2 Guard-Page Suites', small: 'Dual-arch ARM64 & x86_64; v0.8.2 accelerates both ZeroMetrics and ZeroAgent' },
+          { label: 'MIN2 & SCALED_DOD Storage SIMD', strong: 'MIN2 Finish 4.31×–5.15× · Decode 1.43×–2.15×', small: 'SCALED_DOD encode 1.13×–1.31×, decode 1.10×–1.60×; 0-ULP IEEE-754 parity' },
+          { label: 'ZeroAgent SIMD Parser Suite', strong: 'Graphite 1.99× · Influx 1.30× · PromText 1.20×', small: 'OpenTSDB 1.10× & RW v1 1.01× with UTF8_SIMD_MIN_BYTES=64 short-label guard' },
+        ],
+        honestNote: 'Commit a1990e7 eliminated short-token FFI tax (UTF8_SIMD_MIN_BYTES=64) so decode_rw_v1_proto stays at 1.01× (822 → 815 µs) with 0 regressions; --no-zerolang toggles pure-Rust 0-ULP fallback at runtime.',
+      },
+      {
+        id: 'zl-promql-hist',
+        label: 'PromQL SoA & Native Hist',
+        subtitle: 'Welford 1.78× · Extrema 5.4 G/s · Kahan 2.71×',
+        workload: 'PromQL SoA Dense (4,096 series × 240 steps = 983,040 pts) & Native Histogram (2,000 series × 160 buckets) · 0-ULP bit-exact',
+        metrics: [
+          {
+            key: 'welford',
+            name: 'Group #4 · Zero-Copy dense_welford_finite',
+            unit: 'µs',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 0,
+            badgeText: 'ZL ON 1.78× faster',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (a1990e7 zero-copy)', cls: 'za-v2', value: 925 },
+              { label: 'Zerolang OFF (Rust scalar)', cls: 'vm', value: 1650 },
+            ],
+          },
+          {
+            key: 'extrema',
+            name: 'Group #4 · accumulate_extrema (max, 4k×240)',
+            unit: 'µs',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZL ON 1.24×–1.48× (5.4 G/s)',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (5,379 M/s · min 181.1 µs)', cls: 'za-v2', value: 182.8 },
+              { label: 'Zerolang OFF (Rust scalar)', cls: 'vm', value: 270.3 },
+            ],
+          },
+          {
+            key: 'stddev-e2e',
+            name: 'Group #4 · End-to-End stddev(m) (4k×240)',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.2 1.26× vs v0.8.1',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.2 (eval_http 5.41 ms)', cls: 'za-v2', value: 6.72 },
+              { label: 'ZeroMetrics 0.8.1 Baseline (7a50296)', cls: 'vm', value: 8.44 },
+            ],
+          },
+          {
+            key: 'hist-sum',
+            name: 'Group #5 · HistAccumulator::add (sum, Kahan)',
+            unit: 'µs',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZL ON 2.08×–2.71×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (2.21 G bkt/s · 130 µs a1990e7)', cls: 'za-v2', value: 144.5 },
+              { label: 'Zerolang OFF (817 M bkt/s Rust baseline)', cls: 'vm', value: 391.3 },
+            ],
+          },
+          {
+            key: 'hist-avg',
+            name: 'Group #5 · HistAccumulator::add (avg, Kahan)',
+            unit: 'µs',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 0,
+            badgeText: 'ZL ON 1.41×–1.42×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON (a1990e7 · 378.9 µs on 41b6e3c)', cls: 'za-v2', value: 335 },
+              { label: 'Zerolang OFF (Rust baseline)', cls: 'vm', value: 474 },
+            ],
+          },
+          {
+            key: 'hist-sub',
+            name: 'Group #5 · Uncompensated FloatHistogram::sub',
+            unit: 'µs',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: '1.00× (0 regression)',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.2 (inline · add 49.6 µs)', cls: 'za-v2', value: 48.2 },
+              { label: 'Zerolang OFF (Rust baseline)', cls: 'vm', value: 48.1 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'PromQL SoA Dense (Group #4)', strong: 'Welford 1.78× · Extrema 1.24×–1.48×', small: 'Zero-copy dense_welford_finite (925 µs), 5.4 G/s min/max, dense_binop 1.00×–1.07×' },
+          { label: 'Native Histogram Kahan (Group #5)', strong: 'sum 2.08×–2.71× · avg 1.41×–1.42×', small: 'hist_combine_kahan at 2.21 G bkt/s across 2,000 series × 160 buckets (0-ULP)' },
+          { label: 'Zero-Regression FFI Guard (a1990e7)', strong: 'Binop 1.00×–1.07× · Uncomp Hist 1.00×', small: 'DENSE_BINOP_FFI_MIN=4096 & inline uncompensated add/sub remove FFI overhead' },
+        ],
+        honestNote: 'End-to-end 4,096×240 PromQL queries sit atop a ~4.5 ms MemDb::select floor (stddev 1.09×–1.26×, max 1.04×–1.21×); dense_binop (1.00×–1.07×) and uncompensated FloatHistogram::add/sub (1.00×) match LLVM auto-vectorization with zero regressions.',
+      },
+    ]
+  : [
+      {
+        id: 'zl-storage-agent',
+        label: '存储内核与 ZeroAgent',
+        subtitle: 'MIN2 5.15× · SCALED_DOD 1.60× · 解析 1.99×',
+        workload: 'OrbStack Linux aarch64（--release --locked，0-ULP 比特级一致，73×2 = 146 叶函数 + 12×2 护栏页测试）· Zerolang ON vs OFF',
+        metrics: [
+          {
+            key: 'min2-finish',
+            name: 'Group #1 · MIN2 编码（1,024×64 抖动）',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 5.15×（4.31×–5.15×）',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（125.4 µs · 规则 541.6 M/s）', cls: 'za-v2', value: 522.5 },
+              { label: 'Zerolang OFF（645.5 µs 纯 Rust 基线）', cls: 'vm', value: 101.5 },
+            ],
+          },
+          {
+            key: 'min2-decode',
+            name: 'Group #1 · MIN2 解码（1,024×64 规则）',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 2.03×（抖动 2.15×）',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（86.1 µs · 抖动 646.5 M/s）', cls: 'za-v2', value: 760.9 },
+              { label: 'Zerolang OFF（174.6 µs 纯 Rust 基线）', cls: 'vm', value: 375.3 },
+            ],
+          },
+          {
+            key: 'scaled-dod',
+            name: 'Group #3 · SCALED_DOD 解码（k=0 1 阶）',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 解码 1.60× · 编码 1.31×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（4.36 µs · 编码 286.6 M/s）', cls: 'za-v2', value: 235.0 },
+              { label: 'Zerolang OFF（6.97 µs 纯 Rust 基线）', cls: 'vm', value: 146.8 },
+            ],
+          },
+          {
+            key: 'za-graphite',
+            name: 'Group #2 · ZeroAgent Graphite（1 万行）',
+            unit: 'MiB/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 1.55×–1.99×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（1.17 ms · 交错对照 1.99×）', cls: 'za-v2', value: 783.1 },
+              { label: 'Zerolang OFF（1.81 ms 纯 Rust 基线）', cls: 'vm', value: 504.7 },
+            ],
+          },
+          {
+            key: 'za-influx',
+            name: 'Group #2 · ZeroAgent InfluxDB（1 万行）',
+            unit: 'MiB/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 1,
+            badgeText: 'ZL ON 1.27×–1.30×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（2.38 ms · find_delim4 + u64）', cls: 'za-v2', value: 472.3 },
+              { label: 'Zerolang OFF（3.09 ms 纯 Rust 基线）', cls: 'vm', value: 364.6 },
+            ],
+          },
+          {
+            key: 'za-promtext',
+            name: 'Group #2 · ZeroAgent PromText（5 万行）',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'ZL ON 快 1.20×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（a1990e7 短词元内联扫描）', cls: 'za-v2', value: 7.92 },
+              { label: 'Zerolang OFF（纯 Rust 基线）', cls: 'vm', value: 9.48 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: '73×2 = 146 静态验证叶函数', strong: '新增 12×2 叶函数 · 12×2 护栏页 C 套件', small: '覆盖 ARM64 与 x86_64，v0.8.2 首次同时加速 ZeroMetrics 与 ZeroAgent' },
+          { label: 'MIN2 与 SCALED_DOD 列存加速', strong: 'MIN2 编码 4.31×–5.15× · 解码 1.43×–2.15×', small: 'SCALED_DOD 编码 1.13×–1.31×、解码 1.10×–1.60×，严格 0-ULP 一致' },
+          { label: 'ZeroAgent SIMD 协议解析器', strong: 'Graphite 1.99× · Influx 1.30× · PromText 1.20×', small: 'OpenTSDB 1.10×、RW v1 1.01×，UTF8_SIMD_MIN_BYTES=64 消除短词元 FFI 开销' },
+        ],
+        honestNote: '提交 a1990e7 消除短词元 FFI 开销（UTF8_SIMD_MIN_BYTES=64），使 decode_rw_v1_proto 保持 1.01×（822 → 815 µs）零回退；运行时可用 --no-zerolang 切换至纯 Rust 0-ULP 回退路径。',
+      },
+      {
+        id: 'zl-promql-hist',
+        label: 'PromQL SoA 与原生直方图',
+        subtitle: 'Welford 1.78× · 极值 5.4 G/s · Kahan 2.71×',
+        workload: 'PromQL SoA 稠密聚合（4,096 序列 × 240 步 = 983,040 点）与原生直方图（2,000 序列 × 160 桶）· 0-ULP 比特级一致',
+        metrics: [
+          {
+            key: 'welford',
+            name: 'Group #4 · 零拷贝 dense_welford_finite',
+            unit: 'µs',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 0,
+            badgeText: 'ZL ON 快 1.78×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（a1990e7 零拷贝实现）', cls: 'za-v2', value: 925 },
+              { label: 'Zerolang OFF（纯 Rust 标量）', cls: 'vm', value: 1650 },
+            ],
+          },
+          {
+            key: 'extrema',
+            name: 'Group #4 · accumulate_extrema（max，4k×240）',
+            unit: 'µs',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZL ON 1.24×–1.48×（5.4 G/s）',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（5,379 M/s · min 181.1 µs）', cls: 'za-v2', value: 182.8 },
+              { label: 'Zerolang OFF（纯 Rust 标量）', cls: 'vm', value: 270.3 },
+            ],
+          },
+          {
+            key: 'stddev-e2e',
+            name: 'Group #4 · 端到端 stddev(m)（4k×240）',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.2 快 1.26× vs v0.8.1',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.2（eval_http 5.41 ms）', cls: 'za-v2', value: 6.72 },
+              { label: 'ZeroMetrics 0.8.1 基线 (7a50296)', cls: 'vm', value: 8.44 },
+            ],
+          },
+          {
+            key: 'hist-sum',
+            name: 'Group #5 · HistAccumulator::add（sum，Kahan）',
+            unit: 'µs',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZL ON 2.08×–2.71×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（2.21 G bkt/s · 交错 130 µs）', cls: 'za-v2', value: 144.5 },
+              { label: 'Zerolang OFF（817 M bkt/s 纯 Rust 基线）', cls: 'vm', value: 391.3 },
+            ],
+          },
+          {
+            key: 'hist-avg',
+            name: 'Group #5 · HistAccumulator::add（avg，Kahan）',
+            unit: 'µs',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 0,
+            badgeText: 'ZL ON 1.41×–1.42×',
+            zaWins: true,
+            rows: [
+              { label: 'Zerolang ON（a1990e7 · 41b6e3c 378.9 µs）', cls: 'za-v2', value: 335 },
+              { label: 'Zerolang OFF（纯 Rust 基线）', cls: 'vm', value: 474 },
+            ],
+          },
+          {
+            key: 'hist-sub',
+            name: 'Group #5 · 非补偿 FloatHistogram::sub',
+            unit: 'µs',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: '1.00×（零回退）',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.2（内联 · add 49.6 µs）', cls: 'za-v2', value: 48.2 },
+              { label: 'Zerolang OFF（纯 Rust 基线）', cls: 'vm', value: 48.1 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'PromQL SoA 稠密算子（Group #4）', strong: 'Welford 1.78× · 极值 1.24×–1.48×', small: '零拷贝 dense_welford_finite（925 µs）、5.4 G/s min/max、dense_binop 1.00×–1.07×' },
+          { label: '原生直方图 Kahan 归约（Group #5）', strong: 'sum 2.08×–2.71× · avg 1.41×–1.42×', small: '2,000 序列 × 160 桶 Kahan 补偿累加达 2.21 G bkt/s（严格 0-ULP）' },
+          { label: '零回退 FFI 阈值治理（a1990e7）', strong: '二元运算 1.00×–1.07× · 非补偿直方图 1.00×', small: 'DENSE_BINOP_FFI_MIN=4096 与内联非补偿 add/sub 彻底消除短数组 FFI 开销' },
+        ],
+        honestNote: '4,096×240 端到端 PromQL 查询受约 4.5 ms 的 MemDb::select 读取底噪约束（stddev 1.09×–1.26×、max 1.04×–1.21×）；dense_binop（1.00×–1.07×）与非补偿 FloatHistogram::add/sub（1.00×）与 LLVM 自动向量化持平且零回退。',
+      },
+    ]
+)
+
 const ui = computed(() => isEn.value
   ? {
-      heading: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 Bare-Metal Benchmarks',
+      heading: 'ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 Bare-Metal Benchmarks',
       leadTsdb: 'ZeroMetrics 0.8.x vs VictoriaMetrics v1.159.0 on unmodified 3-scale ninedb-bench (real drop_caches before every cold query category).',
-      leadTsdbV081: 'ZeroMetrics 0.8.1 (2263390) vs v0.8.0 (197ae34) across 7 adversarial TSDB workloads (W1–W7): 0 false OOMs, +26.2× late writes, +46.7× stats=all, -80.3% W3 RSS.',
-      leadAgent: 'ZeroAgent 0.8.1 (2263390, 4 threads) vs vmagent-prod v1.159.0 across 6 collector workloads (A1–A6) and 4s outage recovery.',
+      leadZlV082: 'v0.8.2 expands statically verified Zerolang SIMD to 73×2 = 146 dual-arch leaves (+12 leaves, 12×2 Guard-Page suites) across both ZeroMetrics and ZeroAgent — 0-ULP bit-exact on OrbStack Linux aarch64.',
+      leadTsdbV081: 'ZeroMetrics 0.8.1 (2263390) vs v0.8.0 (197ae34) across 7 adversarial TSDB workloads (W1–W7) carried into v0.8.2: 0 false OOMs, +26.2× late writes, +46.7× stats=all, -80.3% W3 RSS.',
+      leadAgent: 'ZeroAgent 0.8.1/0.8.2 (4 threads) vs vmagent-prod v1.159.0 across A1–A6 & 4s outage; v0.8.2 further accelerates Graphite (1.99×), Influx (1.30×) & PromText (1.20×) via Zerolang SIMD.',
       suiteTsdb: 'TSDB · ninedb-bench vs VM',
+      suiteZlV082: 'v0.8.2 · 73×2 Zerolang SIMD',
       suiteTsdbV081: 'TSDB · v0.8.1 W1–W7 Stress',
-      suiteAgent: 'Collector · ZeroAgent 0.8.1 vs vmagent',
+      suiteAgent: 'Collector · ZeroAgent 0.8.2 vs vmagent',
       suiteAria: 'Select benchmark suite',
       fullLinkText: 'View full benchmark',
       fullLinkUrl: '/benchmarks.html',
@@ -1329,13 +1731,15 @@ const ui = computed(() => isEn.value
       honestLabel: 'Honest Trade-Offs: ',
     }
   : {
-      heading: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 裸机实测对比',
+      heading: 'ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 裸机实测对比',
       leadTsdb: 'ZeroMetrics 0.8.x 对比 VictoriaMetrics v1.159.0：未修改三档 ninedb-bench 套件，每次冷查前真实 drop_caches。',
-      leadTsdbV081: 'ZeroMetrics 0.8.1（2263390）对比 v0.8.0（197ae34）7 类对抗型 TSDB 负载（W1–W7）：0 误 OOM、迟到写 +26.2×、stats=all +46.7×、W3 RSS -80.3%。',
-      leadAgent: 'ZeroAgent 0.8.1（2263390，4 线程）对比 vmagent-prod v1.159.0：覆盖 A1–A6 6 类采集/推送/多租户/热重载与 4 秒断网恢复。',
+      leadZlV082: 'v0.8.2 将静态验证 Zerolang SIMD 扩展至 73×2 = 146 个双架构叶函数（新增 12 个、12×2 护栏页套件），同步加速 ZeroMetrics 与 ZeroAgent，OrbStack Linux aarch64 0-ULP 比特级一致。',
+      leadTsdbV081: 'v0.8.2 延续的 v0.8.1（2263390）对比 v0.8.0（197ae34）7 类对抗 TSDB 负载（W1–W7）：0 误 OOM、迟到写 +26.2×、stats=all +46.7×、W3 RSS -80.3%。',
+      leadAgent: 'ZeroAgent 0.8.1/0.8.2（4 线程）对比 vmagent-prod v1.159.0（A1–A6 与 4 秒断网恢复）；v0.8.2 叠加 Zerolang SIMD 进一步加速 Graphite（1.99×）、Influx（1.30×）与 PromText（1.20×）。',
       suiteTsdb: 'TSDB · ninedb-bench vs VM',
+      suiteZlV082: 'v0.8.2 · 73×2 Zerolang SIMD',
       suiteTsdbV081: 'TSDB · v0.8.1 W1–W7 压测',
-      suiteAgent: '采集代理 · ZeroAgent 0.8.1 vs vmagent',
+      suiteAgent: '采集代理 · ZeroAgent 0.8.2 vs vmagent',
       suiteAria: '选择对比测试套件',
       fullLinkText: '查看全量对比',
       fullLinkUrl: '/zh/benchmarks.html',
@@ -1350,25 +1754,38 @@ const ui = computed(() => isEn.value
     }
 )
 
-const engines = ['ZeroMetrics 0.8.1', 'VictoriaMetrics v1.159.0'] as const
+const engines = ['ZeroMetrics 0.8.2', 'VictoriaMetrics v1.159.0'] as const
 const activeSuite = ref<SuiteKey>('tsdb')
 const selectedScaleId = ref<string>('highcard-1.14m')
+const selectedZlId = ref<string>('zl-storage-agent')
 const selectedV081Id = ref<string>('w1-w4')
 const selectedAgentId = ref<string>('pull-a1')
 
 const selectedScale = computed(() => scales.value.find(item => item.id === selectedScaleId.value) ?? scales.value[0])
+const selectedZl = computed(() => zlV082Benches.value.find(item => item.id === selectedZlId.value) ?? zlV082Benches.value[0])
 const selectedV081 = computed(() => tsdbV081Benches.value.find(item => item.id === selectedV081Id.value) ?? tsdbV081Benches.value[0])
 const selectedAgent = computed(() => agentBenches.value.find(item => item.id === selectedAgentId.value) ?? agentBenches.value[0])
-const activeScenario = computed(() => activeSuite.value === 'tsdb-v081' ? selectedV081.value : selectedAgent.value)
-const activeScenarioList = computed(() => activeSuite.value === 'tsdb-v081' ? tsdbV081Benches.value : agentBenches.value)
+const activeScenario = computed(() => {
+  if (activeSuite.value === 'zl-v082') return selectedZl.value
+  if (activeSuite.value === 'tsdb-v081') return selectedV081.value
+  return selectedAgent.value
+})
+const activeScenarioList = computed(() => {
+  if (activeSuite.value === 'zl-v082') return zlV082Benches.value
+  if (activeSuite.value === 'tsdb-v081') return tsdbV081Benches.value
+  return agentBenches.value
+})
 const activeLead = computed(() => {
   if (activeSuite.value === 'tsdb') return ui.value.leadTsdb
+  if (activeSuite.value === 'zl-v082') return ui.value.leadZlV082
   if (activeSuite.value === 'tsdb-v081') return ui.value.leadTsdbV081
   return ui.value.leadAgent
 })
 
 function selectScenario(id: string) {
-  if (activeSuite.value === 'tsdb-v081') {
+  if (activeSuite.value === 'zl-v082') {
+    selectedZlId.value = id
+  } else if (activeSuite.value === 'tsdb-v081') {
     selectedV081Id.value = id
   } else {
     selectedAgentId.value = id
@@ -1452,6 +1869,9 @@ function barWidth(values: number[], idx: number) {
       <div class="qb-suite-bar" role="group" :aria-label="ui.suiteAria">
         <button type="button" :aria-pressed="activeSuite === 'tsdb'" @click="activeSuite = 'tsdb'">
           {{ ui.suiteTsdb }}
+        </button>
+        <button type="button" :aria-pressed="activeSuite === 'zl-v082'" @click="activeSuite = 'zl-v082'">
+          {{ ui.suiteZlV082 }}
         </button>
         <button type="button" :aria-pressed="activeSuite === 'tsdb-v081'" @click="activeSuite = 'tsdb-v081'">
           {{ ui.suiteTsdbV081 }}

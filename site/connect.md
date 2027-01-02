@@ -1,14 +1,14 @@
 ---
-description: Ingest live metrics via ZeroAgent 0.8.1, Prometheus Remote Write v1/v2 (Zstd/Snappy + Exemplars), or OpenTelemetry OTLP, and explore them in the built-in Web UI or Grafana.
+description: Ingest live metrics via ZeroAgent 0.8.2, Prometheus Remote Write v1/v2 (Zstd/Snappy + Exemplars), or OpenTelemetry OTLP, and explore them in the built-in Web UI or Grafana.
 ---
 
 # Connect & Grafana
 
-Keep the ZeroMetrics 0.8.1 standalone instance from [Quick Start](./start.md) running. The table below summarizes every ingest and query endpoint (for production scraping and multi-protocol forwarding, we recommend **[ZeroAgent 0.8.1](./zeroagent.md)** with `34.58M–37.90M s/s` RW forwarding, `2.5–3.4×` lower Pull CPU than `vmagent`, RW v2 + Zstd wire savings up to `19.7×`, and zero-loss `ZMSPOOL1` disk buffering):
+Keep the ZeroMetrics 0.8.2 standalone instance from [Quick Start](./start.md) running. The table below summarizes every ingest and query endpoint (for production scraping and multi-protocol forwarding, we recommend **[ZeroAgent 0.8.2](./zeroagent.md)** with Zerolang SIMD parsers, `34.58M–37.90M s/s` RW forwarding, `2.5–3.4×` lower Pull CPU than `vmagent`, RW v2 + Zstd wire savings up to `19.7×`, and zero-loss `ZMSPOOL1` disk buffering):
 
 | Client / Protocol | Standalone Endpoint | Compression & Capabilities | Tenant 101 Credential |
 | --- | --- | --- | --- |
-| **ZeroAgent 0.8.1** (Recommended) | `http://127.0.0.1:8428/api/v1/write` | RW v2 + **Zstd** / Snappy · Exemplars · Native Histograms · `ZMSPOOL1` | `101.write.token` |
+| **ZeroAgent 0.8.2** (Recommended) | `http://127.0.0.1:8428/api/v1/write` | RW v2 + **Zstd** / Snappy · Exemplars · Native Histograms · `ZMSPOOL1` | `101.write.token` |
 | Prometheus Remote Write v1 / v2 | `http://127.0.0.1:8428/api/v1/write` | Supports **`Content-Encoding: zstd` & `snappy`**, Exemplars, Start Timestamps | `101.write.token` |
 | Prometheus scraping service metrics | `http://127.0.0.1:8428/metrics` | Prometheus exposition format | `101.platform.token` |
 | OpenTelemetry OTLP/gRPC | `127.0.0.1:4317` | Gauge / Sum / Histogram / ExpHistogram / Summary + **Exemplars** | `101.write.token` |
@@ -17,10 +17,10 @@ Keep the ZeroMetrics 0.8.1 standalone instance from [Quick Start](./start.md) ru
 | Grafana Prometheus datasource | `http://127.0.0.1:8428` | 0-ULP PromQL + `/api/v1/query_exemplars` | `101.read.token` or OIDC Bearer |
 
 ::: tip Production Authentication: OIDC/JWKS & Label-Level RBAC
-Beyond locally issued tokens, ZeroMetrics 0.8.1 natively supports `auth.mode: oidc` (asymmetric JWKS `RS/ES/EdDSA` with Keycloak, Okta, Dex, or Auth0) paired with zero-bypass AST **label-level RBAC**, automatically scoping each team's queries to allowed `namespace` or `service` selectors. See [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
+Beyond locally issued tokens, ZeroMetrics 0.8.2 natively supports `auth.mode: oidc` (asymmetric JWKS `RS/ES/EdDSA` with Keycloak, Okta, Dex, or Auth0) paired with zero-bypass AST **label-level RBAC**, automatically scoping each team's queries to allowed `namespace` or `service` selectors. See [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
 :::
 
-## Collect & Forward with ZeroAgent 0.8.1 (Recommended) {#zeroagent}
+## Collect & Forward with ZeroAgent 0.8.2 (Recommended) {#zeroagent}
 
 `zeroagent` is drop-in compatible with `prometheus.yml` and adds 6 service discoveries, 6 push protocols (RW v1/v2, OTLP HTTP/gRPC, InfluxDB, Graphite TCP, OpenTSDB), edge stream aggregation, cardinality guardrails, and `ZMSPOOL1` persistent disk spooling. Create a minimal `zeroagent.yaml`:
 
@@ -58,11 +58,11 @@ Validate and start:
 ./zeroagent --config zeroagent.yaml
 ```
 
-Open `http://127.0.0.1:8429/` to inspect live scrape targets (`/targets`), Remote Write queue and spool state (`/api/v1/status/remotewrite`), and the interactive **`/relabel-debug`** tracer; reload config changes atomically via `curl -fsS -X POST http://127.0.0.1:8429/-/reload` (v0.8.1 preserves active targets across reloads with 0 `STALE_NAN` storms). See [ZeroAgent 0.8.1 Overview](./zeroagent.md) and [ZeroAgent Operations Guide](./docs/zeroagent.md).
+Open `http://127.0.0.1:8429/` to inspect live scrape targets (`/targets`), Remote Write queue and spool state (`/api/v1/status/remotewrite`), and the interactive **`/relabel-debug`** tracer; reload config changes atomically via `curl -fsS -X POST http://127.0.0.1:8429/-/reload` (preserving active targets across reloads with 0 `STALE_NAN` storms). See [ZeroAgent 0.8.2 Overview](./zeroagent.md) and [ZeroAgent Operations Guide](./docs/zeroagent.md).
 
 ## Ingest and Query Back with Prometheus {#prometheus}
 
-[prometheus.yaml](https://github.com/SamuelSupe/zerometrics/blob/main/examples/prometheus.yaml) scrapes ZeroMetrics `/metrics` every 15 seconds with `platform` credentials and forwards samples to tenant `101` via `write` credentials. ZeroMetrics 0.8.1 `/api/v1/write` natively supports both **Remote Write v1 & v2** and **Zstd & Snappy** compression, reporting written exemplar counts via `X-Prometheus-Remote-Write-Exemplars-Written`.
+[prometheus.yaml](https://github.com/SamuelSupe/zerometrics/blob/main/examples/prometheus.yaml) scrapes ZeroMetrics `/metrics` every 15 seconds with `platform` credentials and forwards samples to tenant `101` via `write` credentials. ZeroMetrics 0.8.2 `/api/v1/write` natively supports both **Remote Write v1 & v2** and **Zstd & Snappy** compression, reporting written exemplar counts via `X-Prometheus-Remote-Write-Exemplars-Written`.
 
 ```bash
 export PATH="${ZMBASE:-$HOME/.cache/zerometrics}/bin:$PATH"
@@ -122,7 +122,7 @@ curl -fsSG -H @run/local/auth/101.read.headers \
 
 ## Explore Metrics in the Built-In Web UI or Grafana {#grafana}
 
-### Option A: ZeroMetrics 0.8.1 Embedded Zero-CDN Web UI
+### Option A: ZeroMetrics 0.8.2 Embedded Zero-CDN Web UI
 
 Open `http://127.0.0.1:8428/` directly (or `zm-select` on `:8429` in cluster mode)—with zero external frontend dependencies or CDN assets—for:
 - Instant and range PromQL execution, charting, and expression formatting;

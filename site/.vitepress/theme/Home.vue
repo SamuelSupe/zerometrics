@@ -10,95 +10,95 @@ const isEn = computed(() => lang.value.startsWith('en'))
 
 const copy = computed(() => isEn.value
   ? {
-      pillText: 'v0.8.1 Released · TSDB (+26.2× Late Write · 0 OOM) + ZeroAgent (37.9M s/s · 3.4× Lower Pull CPU)',
-      pillUrl: '/benchmarks.html',
+      pillText: 'v0.8.2 Released · 73×2 Zerolang SIMD (MIN2 5.15× · Kahan Hist 2.71× · ZeroAgent Parsers 1.99×)',
+      pillUrl: '/benchmarks.html#v082-simd',
       subtitle: 'High-Performance Multi-Tenant TSDB & Edge Collector Suite',
       leadBefore: 'Pure Rust with native Linux ',
-      leadAfter: ' and 61 verified Zerolang kernels. Ship ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 with 0-ULP PromQL, 0-OOM high-cardinality streaming, 37.9M s/s RW v2 forwarding, built-in Web UI, Exemplars, Ambient IAM, OIDC/JWKS RBAC, and K8s Operator.',
+      leadAfter: ' and 73×2 (146) statically verified Zerolang SIMD kernels accelerating both ZeroMetrics 0.8.2 and ZeroAgent 0.8.2. Ship 0-ULP PromQL, 0-OOM high-cardinality streaming, 37.9M s/s RW v2 forwarding, built-in Web UI, Exemplars, Ambient IAM, OIDC/JWKS RBAC, and K8s Operator.',
       ctaPrimary: 'Quick Start',
       ctaPrimaryUrl: '/start.html',
-      ctaAgent: 'ZeroAgent 0.8.1',
+      ctaAgent: 'ZeroAgent 0.8.2',
       ctaAgentUrl: '/zeroagent.html',
       ctaBench: 'vs VictoriaMetrics',
       ctaBenchUrl: '/benchmarks.html',
       ctaDeploy: 'Deploy & Operator',
       ctaDeployUrl: '/deploy.html',
-      kpiAria: 'ZeroMetrics 0.8.1 and ZeroAgent 0.8.1 verified benchmark highlights',
-      topicsAria: 'Explore ZeroMetrics 0.8.1 and ZeroAgent 0.8.1 capabilities',
+      kpiAria: 'ZeroMetrics 0.8.2 and ZeroAgent 0.8.2 verified benchmark highlights',
+      topicsAria: 'Explore ZeroMetrics 0.8.2 and ZeroAgent 0.8.2 capabilities',
       manualsTitle: 'Deploy & Operations',
       allDocsText: 'Browse all docs',
       allDocsUrl: '/guide.html',
       homeUrl: '/',
       pdfUrl: '/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf',
       pdfText: 'PDF Benchmark Report',
-      downloadText: 'Download v0.8.1',
+      downloadText: 'Download v0.8.2',
       licenseText: 'Apache License 2.0 (Apache-2.0)',
     }
   : {
-      pillText: 'v0.8.1 发布 · TSDB（迟到写 +26.2× · 0 OOM）+ ZeroAgent（37.9M/s · Pull CPU 低 3.4×）',
-      pillUrl: '/zh/benchmarks.html',
+      pillText: 'v0.8.2 发布 · 73×2 Zerolang SIMD（MIN2 5.15× · 原生直方图 2.71× · ZeroAgent 解析 1.99×）',
+      pillUrl: '/zh/benchmarks.html#v082-simd',
       subtitle: '高性能多租户时序数据库与边缘采集套件',
       leadBefore: '纯 Rust 打造，内置原生 Linux ',
-      leadAfter: ' 与 61 个静态验证 Zerolang 内核。ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 一站式提供 0-ULP PromQL、高基数 0 OOM 流式聚合、37.9M/s RW v2 转发、内置 Web UI、Exemplars、多云无密 IAM、OIDC+RBAC 与 K8s Operator。',
+      leadAfter: ' 与 73×2（146 个）静态验证 Zerolang SIMD 内核，同步加速 ZeroMetrics 0.8.2 与 ZeroAgent 0.8.2。一站式提供 0-ULP PromQL、高基数 0 OOM 流式聚合、37.9M/s RW v2 转发、内置 Web UI、Exemplars、多云无密 IAM、OIDC+RBAC 与 K8s Operator。',
       ctaPrimary: '快速开始',
       ctaPrimaryUrl: '/zh/start.html',
-      ctaAgent: 'ZeroAgent 0.8.1',
+      ctaAgent: 'ZeroAgent 0.8.2',
       ctaAgentUrl: '/zh/zeroagent.html',
       ctaBench: '与 VM 实测对比',
       ctaBenchUrl: '/zh/benchmarks.html',
       ctaDeploy: '部署与 Operator',
       ctaDeployUrl: '/zh/deploy.html',
-      kpiAria: 'ZeroMetrics 0.8.1 与 ZeroAgent 0.8.1 实测关键指标',
-      topicsAria: '探索 ZeroMetrics 0.8.1 与 ZeroAgent 0.8.1 核心能力',
+      kpiAria: 'ZeroMetrics 0.8.2 与 ZeroAgent 0.8.2 实测关键指标',
+      topicsAria: '探索 ZeroMetrics 0.8.2 与 ZeroAgent 0.8.2 核心能力',
       manualsTitle: '部署与运维',
       allDocsText: '浏览全部文档',
       allDocsUrl: '/zh/guide.html',
       homeUrl: '/zh/',
       pdfUrl: '/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf',
       pdfText: 'PDF 基准对比报告',
-      downloadText: '下载 v0.8.1',
+      downloadText: '下载 v0.8.2',
       licenseText: 'Apache License 2.0 (Apache-2.0)',
     }
 )
 
 const highlights = computed(() => isEn.value
   ? [
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '15.5× / 21.2×', label: '1.14M Cold / Warm vs VM', note: '428.0 ms Cold · 231.5 ms Warm · 53.6× Cached' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '+26.2× / 0 OOM', label: 'Late Writes & High-Card Streaming', note: 'W6 late 3.41M s/s · 0 false 422 OOM @ 256 MiB' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '+46.7× / -80.3%', label: 'stats=all & W3 300k Peak RSS', note: 'W2 limit=100 +17.0× · W3 RSS 1,113 → 219 MiB' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '160 / 160', label: 'Prometheus 3.17 Parity', note: '0 real diffs (0-ULP) vs VM 54 · -40–43% disk' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '34.6M / 37.9M', label: 'RW v1 / RW v2 Zstd Push s/s', note: '3.80×–5.01× vs v0.8.0 · 1.64× less CPU than vmagent' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '2.5×–3.4×', label: 'Lower Pull CPU vs vmagent', note: '400k@2s: 0.78s vs 2.63s · 11.2×–19.7× less wire' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '+28% / +53%', label: 'OTLP & OpenTSDB Ahead of VM', note: 'OTLP 11.72M · Influx 11.80M · OpenTSDB 10.94M s/s' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '-24.3× · 0 Storm', label: '100-Tenant RSS & 20k Reload', note: 'RSS 1,500 → 61.8 MiB · 0 STALE_NAN · 11.52 MiB bin' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2 SIMD', value: '5.15× / 2.71×', label: '73×2 Zerolang MIN2 & Hist SIMD', note: 'MIN2 541.6M/s · Welford 1.78× · SCALED_DOD 1.60×' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '15.5× / 21.2×', label: '1.14M Cold / Warm vs VM', note: '428.0 ms Cold · 231.5 ms Warm · 53.6× Cached' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '+26.2× / -80.3%', label: 'Late Writes & W3 300k Peak RSS', note: 'W6 late 3.41M/s · stats=all +46.7× · 0 false OOM' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '160 / 160', label: 'Prometheus 3.17 Parity', note: '0 real diffs (0-ULP) vs VM 54 · -40–43% disk' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2 SIMD', value: '1.99× / 1.30×', label: 'Zerolang SIMD Text Parsers', note: 'Graphite 783+ MiB/s · Influx 472 MiB/s · PromText 1.20×' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '34.6M / 37.9M', label: 'RW v1 / RW v2 Zstd Push s/s', note: '3.80×–5.01× vs v0.8.0 · 1.64× less CPU than vmagent' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '2.5×–3.4×', label: 'Lower Pull CPU vs vmagent', note: '400k@2s: 0.78s vs 2.63s · 11.2×–19.7× less wire' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '-24.3× · 0 Storm', label: '100-Tenant RSS & 20k Reload', note: 'RSS 1,500 → 61.8 MiB · 0 STALE_NAN · 11.52 MiB bin' },
     ]
   : [
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '15.5× / 21.2×', label: '1.14M 冷查 / 热查领先', note: '冷查 428.0 ms · 热查 231.5 ms · 缓存 53.6×' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '+26.2× / 0 OOM', label: '乱序迟到写与高基数流式查询', note: 'W6 迟到写 3.41M/s · 256 MiB 限额 0 误 OOM' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '+46.7× / -80.3%', label: 'stats=all 提速与 W3 峰值内存', note: 'W2 limit=100 +17.0× · W3 RSS 1,113→219 MiB' },
-      { kind: 'tsdb', tag: 'TSDB v0.8.1', value: '160 / 160', label: 'Prometheus 3.17 语义一致', note: '0 偏差（0-ULP）vs VM 54 · 高基数省盘 40–43%' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '34.6M / 37.9M', label: 'RW v1 / RW v2 Zstd 推送吞吐', note: '较 v0.8.0 快 3.80×–5.01× · CPU 较 vmagent 低 1.64×' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '2.5×–3.4×', label: 'Pull 抓取 CPU 全面反超 vmagent', note: '400k@2s：0.78s vs 2.63s · 省带宽 11.2×–19.7×' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '+28% / +53%', label: 'OTLP / OpenTSDB 反超 vmagent', note: 'OTLP 11.72M · Influx 11.80M · OpenTSDB 10.94M/s' },
-      { kind: 'agent', tag: 'ZeroAgent 0.8.1', value: '-24.3× · 0 风暴', label: '100 租户内存与 20k 热重载', note: 'RSS 1,500→61.8 MiB · 0 STALE_NAN · 11.52 MiB 体积' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2 SIMD', value: '5.15× / 2.71×', label: '73×2 Zerolang MIN2 与直方图加速', note: 'MIN2 541.6M/s · Welford 1.78× · SCALED_DOD 1.60×' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '15.5× / 21.2×', label: '1.14M 冷查 / 热查领先', note: '冷查 428.0 ms · 热查 231.5 ms · 缓存 53.6×' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '+26.2× / -80.3%', label: '乱序迟到写与 W3 峰值内存', note: 'W6 迟到写 3.41M/s · stats=all +46.7× · 0 误 OOM' },
+      { kind: 'tsdb', tag: 'TSDB v0.8.2', value: '160 / 160', label: 'Prometheus 3.17 语义一致', note: '0 偏差（0-ULP）vs VM 54 · 高基数省盘 40–43%' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2 SIMD', value: '1.99× / 1.30×', label: 'Zerolang SIMD 文本解析加速', note: 'Graphite 783+ MiB/s · Influx 472 MiB/s · PromText 1.20×' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '34.6M / 37.9M', label: 'RW v1 / RW v2 Zstd 推送吞吐', note: '较 v0.8.0 快 3.80×–5.01× · CPU 较 vmagent 低 1.64×' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '2.5×–3.4×', label: 'Pull 抓取 CPU 全面反超 vmagent', note: '400k@2s：0.78s vs 2.63s · 省带宽 11.2×–19.7×' },
+      { kind: 'agent', tag: 'ZeroAgent 0.8.2', value: '-24.3× · 0 风暴', label: '100 租户内存与 20k 热重载', note: 'RSS 1,500→61.8 MiB · 0 STALE_NAN · 11.52 MiB 体积' },
     ]
 )
 
 const topics = computed(() => isEn.value
   ? [
       {
-        title: 'ZeroAgent 0.8.1 Edge Collector', url: '/zeroagent.html',
-        desc: '11.52 MiB Rust collector with FlatBatch arena, 34.6M–37.9M s/s RW pass-through, 2.5×–3.4× lower Pull CPU than vmagent, OTLP/Influx/OpenTSDB lead, -24.3× 100-tenant RSS, and 0-storm 20k reload.',
+        title: 'ZeroAgent 0.8.2 Edge Collector', url: '/zeroagent.html',
+        desc: '11.52 MiB Rust collector now accelerated by Zerolang SIMD parsers (Graphite 1.99×, Influx 1.30×, PromText 1.20×), FlatBatch arena, 34.6M–37.9M s/s RW push, 2.5×–3.4× lower Pull CPU than vmagent, and 0-storm 20k reload.',
         icon: 'M4 12h16M12 4l8 8-8 8M4 6v12',
       },
       {
-        title: '0-ULP PromQL, Web UI & Exemplars', url: '/promql.html',
-        desc: '160/160 Prometheus 3.17.0 parity, 0 false OOM on 100k–500k streaming queries, +46.7× stats=all, +17.0× limit=100 labels, dedicated metadata lane, embedded Web UI, and persistent Exemplars.',
+        title: '0-ULP PromQL, SIMD SoA & Exemplars', url: '/promql.html',
+        desc: '160/160 Prometheus 3.17.0 parity; v0.8.2 adds zero-copy Welford 1.78×, 5.4 G/s extrema, and 2.71× Kahan native histograms on top of 0-OOM streaming, +46.7× stats=all, built-in Web UI, and persistent Exemplars.',
         icon: 'M3 17V6m0 11q0 4 4 4h14M6 13h3l3-9 4 13 2-7h4',
       },
       {
-        title: 'Adaptive MIN2 Storage & v0.7+ Compat', url: '/docs/upgrade.html',
-        desc: 'Deadlock-free Blocks singleflight (-80.3% W3 RSS), +26.2× W6 late writes (3.41M s/s), multi-core decode_pool, core-aware io_uring waves, and permanent v0.7.0+ dual-read compatibility.',
+        title: '73×2 Zerolang MIN2 Storage & v0.7+ Compat', url: '/docs/upgrade.html',
+        desc: 'v0.8.2 SIMD MIN2 byte-plane finish 5.15× (541.6M/s), decode 2.15× (760.9M/s), SCALED_DOD 1.60×, deadlock-free singleflight (-80.3% RSS), +26.2× late writes, and permanent v0.7.0+ dual-read compatibility.',
         icon: 'm12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5',
       },
       {
@@ -119,18 +119,18 @@ const topics = computed(() => isEn.value
     ]
   : [
       {
-        title: 'ZeroAgent 0.8.1 边缘采集代理', url: '/zh/zeroagent.html',
-        desc: '11.52 MiB 纯 Rust 代理：FlatBatch 零分配内存池、34.6M–37.9M/s RW 转发、Pull CPU 较 vmagent 低 2.5×–3.4×、OTLP/Influx/OpenTSDB 反超、100 租户内存降 24.3× 与 20k 零风暴热重载。',
+        title: 'ZeroAgent 0.8.2 边缘采集代理', url: '/zh/zeroagent.html',
+        desc: '11.52 MiB 纯 Rust 代理：v0.8.2 新增 Zerolang SIMD 解析加速（Graphite 1.99×、Influx 1.30×、PromText 1.20×），叠加 FlatBatch、34.6M–37.9M/s RW 转发、低 2.5×–3.4× Pull CPU 与 20k 零风暴热重载。',
         icon: 'M4 12h16M12 4l8 8-8 8M4 6v12',
       },
       {
-        title: '0-ULP PromQL、内置 Web UI 与 Exemplars', url: '/zh/promql.html',
-        desc: '160/160 对齐 Prometheus 3.17.0；100k–500k 高基数流式查询 0 误 OOM、stats=all 快 46.7×、limit=100 快 17.0×、独立元数据泳道、内置 Web UI 与持久化 Exemplars。',
+        title: '0-ULP PromQL、SIMD SoA 与 Exemplars', url: '/zh/promql.html',
+        desc: '160/160 对齐 Prometheus 3.17.0；v0.8.2 新增零拷贝 Welford 1.78×、5.4 G/s 极值与 2.71× Kahan 原生直方图，叠加 0 OOM 流式查询、+46.7× stats=all、内置 Web UI 与持久化 Exemplars。',
         icon: 'M3 17V6m0 11q0 4 4 4h14M6 13h3l3-9 4 13 2-7h4',
       },
       {
-        title: '自适应 MIN2 列存与 v0.7+ 永久兼容', url: '/zh/docs/upgrade.html',
-        desc: '无死锁 Blocks singleflight（W3 内存降 80.3%）、W6 迟到写提速 26.2×（3.41M/s）、多核 decode_pool 与核心感知 io_uring；v0.7.0+ 永久双读兼容与后台压实无感升级。',
+        title: '73×2 Zerolang MIN2 列存与 v0.7+ 兼容', url: '/zh/docs/upgrade.html',
+        desc: 'v0.8.2 SIMD MIN2 编码快 5.15×（541.6M/s）、解码快 2.15×（760.9M/s）、SCALED_DOD 1.60×，叠加无死锁 singleflight（-80.3% RSS）、+26.2× 迟到写与 v0.7.0+ 永久双读兼容。',
         icon: 'm12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5',
       },
       {
@@ -153,20 +153,20 @@ const topics = computed(() => isEn.value
 
 const handbook = computed(() => isEn.value
   ? [
-      { url: '/zeroagent.html', text: 'ZeroAgent 0.8.1 Product Overview & Quick Start' },
-      { url: '/docs/zeroagent.html', text: 'ZeroAgent 0.8.1 Collector & Operations Guide' },
+      { url: '/zeroagent.html', text: 'ZeroAgent 0.8.2 Product Overview & Quick Start' },
+      { url: '/docs/zeroagent.html', text: 'ZeroAgent 0.8.2 Collector & Operations Guide' },
       { url: '/deploy.html', text: 'Deployment, Packaging, Helm & Kubernetes Operator' },
-      { url: '/benchmarks.html', text: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent' },
+      { url: '/benchmarks.html', text: 'ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics + vmagent' },
       { url: '/docs/operations.html', text: 'Standalone Ops, Web UI, Exemplars, Cardinality & Hot Reload' },
       { url: '/docs/cluster.html', text: 'Shared Nothing Cluster, Online Auto-Resharding & Recovery' },
       { url: '/docs/tenancy.html', text: 'Multi-Cloud Ambient IAM, OIDC/JWKS & Label-Level RBAC' },
       { url: '/docs/upgrade.html', text: 'v0.7.0+ Storage Upgrade Compatibility & Rolling Upgrades' },
     ]
   : [
-      { url: '/zh/zeroagent.html', text: 'ZeroAgent 0.8.1 采集代理产品概览与快速体验' },
-      { url: '/zh/docs/zeroagent.html', text: 'ZeroAgent 0.8.1 使用与生产运维手册' },
+      { url: '/zh/zeroagent.html', text: 'ZeroAgent 0.8.2 采集代理产品概览与快速体验' },
+      { url: '/zh/docs/zeroagent.html', text: 'ZeroAgent 0.8.2 使用与生产运维手册' },
       { url: '/zh/deploy.html', text: '部署打包、Helm Chart 与 Kubernetes Operator' },
-      { url: '/zh/benchmarks.html', text: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent' },
+      { url: '/zh/benchmarks.html', text: 'ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics + vmagent' },
       { url: '/zh/docs/operations.html', text: '单机运维、内置 Web UI、Exemplars、基数限流与热重载' },
       { url: '/zh/docs/cluster.html', text: 'Shared Nothing 集群、在线自动重分片与副本恢复' },
       { url: '/zh/docs/tenancy.html', text: '多云无密 Ambient IAM、OIDC/JWKS 与标签级 RBAC' },
@@ -241,7 +241,7 @@ const handbook = computed(() => isEn.value
       <a class="wordmark" :href="withBase(copy.homeUrl)"><img :src="withBase('/logo.svg')" alt="" width="25" height="25" /> ZeroMetrics</a>
       <a :href="withBase(copy.pdfUrl)" target="_blank" rel="noopener">{{ copy.pdfText }}</a>
       <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">{{ copy.licenseText }}</a>
-      <a href="https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1">{{ copy.downloadText }}</a>
+      <a href="https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.2">{{ copy.downloadText }}</a>
       <a href="https://github.com/SamuelSupe/zerometrics">GitHub</a>
     </div>
   </footer>

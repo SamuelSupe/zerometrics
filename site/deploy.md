@@ -1,17 +1,17 @@
 ---
-description: Production deployment and packaging guide for ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 covering install script, .deb/.rpm, Docker Compose, Helm v3 Charts, Kubernetes Operator (auto-resharding + spec.agent), multi-cloud Ambient IAM, OIDC RBAC, and hot reload.
+description: Production deployment and packaging guide for ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 covering install script, .deb/.rpm, Docker Compose, Helm v3 Charts, Kubernetes Operator (auto-resharding + spec.agent), multi-cloud Ambient IAM, OIDC RBAC, and hot reload.
 ---
 
 # Deploy, Packaging & Kubernetes Operator
 
-**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** (released under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE)) ship complete distribution artifacts for bare-metal hosts, Linux packages, containers, Helm v3 Charts, and a zero-dependency Kubernetes Operator—every release bundle verified with `SHA256SUMS`.
+**ZeroMetrics 0.8.2 + ZeroAgent 0.8.2** (released under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE)) ship complete distribution artifacts for bare-metal hosts, Linux packages, containers, Helm v3 Charts, and a zero-dependency Kubernetes Operator—every release bundle verified with `SHA256SUMS`.
 
 | Distribution | Best For | Artifact / Source Path | Managed Ops & Orchestration |
 | --- | --- | --- | --- |
 | [One-Line Install Script](#install-script) | Bare-metal, VMs, air-gapped hosts | `scripts/install.sh` | Supports `--systemd` & offline `--from-tar` |
-| [Debian / Ubuntu `.deb`](#deb) | Ubuntu / Debian production servers | `zerometrics_0.8.1_{amd64,arm64}.deb`<br>`zeroagent_0.8.1_{amd64,arm64}.deb` | Hardened systemd + `conffiles` preservation |
-| [RHEL / Rocky / Fedora `.rpm`](#rpm) | RHEL 8/9, Rocky, Alma, Fedora | `zerometrics-0.8.1-1.{x86_64,aarch64}.rpm`<br>`zeroagent-0.8.1-1.{x86_64,aarch64}.rpm` | Hardened systemd + `config(noreplace)` |
-| [Portable Archive `.tar.gz`](#tarball) | Any Linux distro, side-by-side installs | `zerometrics-0.8.1-linux-{x86_64,aarch64}.tar.gz` | All 7 binaries + unit templates + examples |
+| [Debian / Ubuntu `.deb`](#deb) | Ubuntu / Debian production servers | `zerometrics_0.8.2_{amd64,arm64}.deb`<br>`zeroagent_0.8.2_{amd64,arm64}.deb` | Hardened systemd + `conffiles` preservation |
+| [RHEL / Rocky / Fedora `.rpm`](#rpm) | RHEL 8/9, Rocky, Alma, Fedora | `zerometrics-0.8.2-1.{x86_64,aarch64}.rpm`<br>`zeroagent-0.8.2-1.{x86_64,aarch64}.rpm` | Hardened systemd + `config(noreplace)` |
+| [Portable Archive `.tar.gz`](#tarball) | Any Linux distro, side-by-side installs | `zerometrics-0.8.2-linux-{x86_64,aarch64}.tar.gz` | All 7 binaries + unit templates + examples |
 | [Docker & Docker Compose](#docker) | Grafana stack, ZeroAgent stack, 3-node HA | `deploy/docker/` | Standalone + Grafana, Agent stack, 3-node cluster |
 | [Kubernetes Helm v3 Charts](#helm) | K8s standalone, cluster & standalone ZeroAgent | `deploy/helm/zerometrics`<br>`deploy/helm/zeroagent` | StatefulSet / DaemonSet / Deployment / RBAC / PDB / ServiceMonitor |
 | [**Kubernetes Operator (`zm-operator`)**](#operator) | Automated K8s clusters, safe auto-resharding, zero-restart reload | `deploy/operator/` (`ZeroMetricsCluster` CRD) | Pure-Go zero external deps; drain-before-shrink RF3 + `spec.agent` |
@@ -27,40 +27,40 @@ The POSIX `sh` installer `scripts/install.sh` auto-detects host architecture (`x
 # Install the latest release into /usr/local/bin
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
 
-# Pin v0.8.1 and provision systemd unit, default config, and zerometrics system user
+# Pin v0.8.2 and provision systemd unit, default config, and zerometrics system user
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh \
-  | sudo sh -s -- --version v0.8.1 --systemd
+  | sudo sh -s -- --version v0.8.2 --systemd
 ```
 
-Key flags: `--version <v0.8.1|latest>`, `--dir <install_dir>`, `--systemd`, `--role <standalone|storage|insert|select>`, `--from-tar <local.tar.gz>` (air-gapped offline install), `--dry-run`, and `--uninstall`.
+Key flags: `--version <v0.8.2|latest>`, `--dir <install_dir>`, `--systemd`, `--role <standalone|storage|insert|select>`, `--from-tar <local.tar.gz>` (air-gapped offline install), `--dry-run`, and `--uninstall`.
 
 ```bash
 # Air-gapped offline install
-sudo sh scripts/install.sh --from-tar ./zerometrics-0.8.1-linux-$(uname -m).tar.gz --systemd
+sudo sh scripts/install.sh --from-tar ./zerometrics-0.8.2-linux-$(uname -m).tar.gz --systemd
 
 # Install only the cluster storage role
-sudo sh scripts/install.sh --version v0.8.1 --systemd --role storage
+sudo sh scripts/install.sh --version v0.8.2 --systemd --role storage
 ```
 
 ## 2. Debian / Ubuntu `.deb` Packages (TSDB & Standalone ZeroAgent) {#deb}
 
-Download matching `.deb` packages (`amd64` or `arm64`) from [GitHub Releases v0.8.1](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1):
+Download matching `.deb` packages (`amd64` or `arm64`) from [GitHub Releases v0.8.2](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.2):
 
 ```bash
 ARCH=$(dpkg --print-architecture)
-URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
+URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2"
 
-# 1. Full ZeroMetrics 0.8.1 package
-curl -fLsS -O "$URL/zerometrics_0.8.1_${ARCH}.deb"
-curl -fLsS -O "$URL/zerometrics_0.8.1_${ARCH}.deb.sha256"
-sha256sum --check "zerometrics_0.8.1_${ARCH}.deb.sha256"
-sudo dpkg -i "zerometrics_0.8.1_${ARCH}.deb"
+# 1. Full ZeroMetrics 0.8.2 package
+curl -fLsS -O "$URL/zerometrics_0.8.2_${ARCH}.deb"
+curl -fLsS -O "$URL/zerometrics_0.8.2_${ARCH}.deb.sha256"
+sha256sum --check "zerometrics_0.8.2_${ARCH}.deb.sha256"
+sudo dpkg -i "zerometrics_0.8.2_${ARCH}.deb"
 
-# 2. Standalone lightweight ZeroAgent 0.8.1 package (for edge / workload hosts)
-curl -fLsS -O "$URL/zeroagent_0.8.1_${ARCH}.deb"
-curl -fLsS -O "$URL/zeroagent_0.8.1_${ARCH}.deb.sha256"
-sha256sum --check "zeroagent_0.8.1_${ARCH}.deb.sha256"
-sudo dpkg -i "zeroagent_0.8.1_${ARCH}.deb"
+# 2. Standalone lightweight ZeroAgent 0.8.2 package (for edge / workload hosts)
+curl -fLsS -O "$URL/zeroagent_0.8.2_${ARCH}.deb"
+curl -fLsS -O "$URL/zeroagent_0.8.2_${ARCH}.deb.sha256"
+sha256sum --check "zeroagent_0.8.2_${ARCH}.deb.sha256"
+sudo dpkg -i "zeroagent_0.8.2_${ARCH}.deb"
 ```
 
 ### Standard Package Paths & systemd Integration
@@ -86,23 +86,23 @@ Standard RPM v4 packages are published for `x86_64` and `aarch64` alongside `pac
 
 ```bash
 ARCH=$(uname -m)
-URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
+URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2"
 
-curl -fLsS -O "$URL/zerometrics-0.8.1-1.${ARCH}.rpm"
-curl -fLsS -O "$URL/zerometrics-0.8.1-1.${ARCH}.rpm.sha256"
-sha256sum --check "zerometrics-0.8.1-1.${ARCH}.rpm.sha256"
-sudo dnf install -y "./zerometrics-0.8.1-1.${ARCH}.rpm"
+curl -fLsS -O "$URL/zerometrics-0.8.2-1.${ARCH}.rpm"
+curl -fLsS -O "$URL/zerometrics-0.8.2-1.${ARCH}.rpm.sha256"
+sha256sum --check "zerometrics-0.8.2-1.${ARCH}.rpm.sha256"
+sudo dnf install -y "./zerometrics-0.8.2-1.${ARCH}.rpm"
 
 # Standalone ZeroAgent RPM package
-curl -fLsS -O "$URL/zeroagent-0.8.1-1.${ARCH}.rpm"
-sudo dnf install -y "./zeroagent-0.8.1-1.${ARCH}.rpm"
+curl -fLsS -O "$URL/zeroagent-0.8.2-1.${ARCH}.rpm"
+sudo dnf install -y "./zeroagent-0.8.2-1.${ARCH}.rpm"
 ```
 
 ## 4. Portable Binary Archive `.tar.gz` + `SHA256SUMS` {#tarball}
 
 ```bash
-PKG="zerometrics-0.8.1-linux-$(uname -m)"
-URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
+PKG="zerometrics-0.8.2-linux-$(uname -m)"
+URL="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2"
 curl -fLsS -O "$URL/$PKG.tar.gz"
 curl -fLsS -O "$URL/$PKG.tar.gz.sha256"
 sha256sum --check "$PKG.tar.gz.sha256"
@@ -120,7 +120,7 @@ Contains all 7 binaries (`zerometrics`, `zm-storage`, `zm-insert`, `zm-select`, 
 - **`deploy/docker/Dockerfile` & `Dockerfile.release`**: Production ZeroMetrics image (`EXPOSE 8428 4317`, `HEALTHCHECK /-/healthy`).
 - **`deploy/docker/Dockerfile.zeroagent`**: Minimal standalone ZeroAgent image (compiles only `--bin zeroagent`, non-root UID `10001`).
 - **`deploy/docker/docker-compose.yml`**: Standalone ZeroMetrics + pre-provisioned Grafana.
-- **`deploy/docker/docker-compose.agent.yml`**: End-to-end ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 stack (RW v2 Zstd + persistent `ZMSPOOL1` volume).
+- **`deploy/docker/docker-compose.agent.yml`**: End-to-end ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 stack (RW v2 Zstd + persistent `ZMSPOOL1` volume).
 - **`deploy/docker/docker-compose.cluster.yml`**: 3-storage + `zm-insert` + `zm-select` Shared Nothing high-availability cluster.
 
 ```bash
@@ -159,7 +159,7 @@ helm upgrade --install zm-cluster deploy/helm/zerometrics \
   --set networkPolicy.enabled=true
 ```
 
-### B. ZeroAgent 0.8.1 Chart (`deploy/helm/zeroagent`)
+### B. ZeroAgent 0.8.2 Chart (`deploy/helm/zeroagent`)
 
 Supports **3 workload modes** (`statefulset`, `daemonset`, `deployment`), least-privilege read-only Kubernetes SD `ClusterRole`, automatic `POD_NAME` injection for zero-config consistent-hash sharding, and optional OTLP/gRPC `:4317`:
 
@@ -205,7 +205,7 @@ kubectl -n observability get zmc
 - **Native `spec.agent` Provisioning**: Enabling `spec.agent.enabled: true` automatically provisions `<cluster>-agent` StatefulSet, PVC-backed `ZMSPOOL1` volumes, and ConfigMaps auto-wired to `http://<cluster>-insert:8428/api/v1/write` (RW v2 + Zstd) with automatic `POD_NAME` sharding.
 - **Zero-Restart Live Hot Reload**: With `spec.hotReload.enabled: true` (default), runtime changes to cardinality limits, exemplars, OIDC/RBAC, object stores, or `spec.agent` update ConfigMaps and trigger `POST /-/reload` across ready pods instead of rolling restarts.
 
-## 8. v0.8.1 Enterprise Operational Capabilities {#enterprise-ops}
+## 8. v0.8.2 Enterprise Operational Capabilities {#enterprise-ops}
 
 ### Embedded Zero-CDN Web UI & Atomic Hot Reload (`SIGHUP` / `/-/reload`)
 - Standalone (`:8428`) and `zm-select` (`:8429`) embed a single-binary zero-CDN Web UI (`/`, `/ui/`) for PromQL exploration, Exemplars, TSDB/cardinality diagnostics, and redacted configuration inspection.
@@ -220,7 +220,7 @@ kubectl -n observability get zmc
 - `auth.mode: oidc` validates asymmetric IdP JWKS (`RS/ES/EdDSA`) and enforces zero-bypass AST label-level RBAC. See [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
 
 ### Permanent v0.7.0+ On-Disk Upgrade Compatibility
-- ZeroMetrics 0.8.1 preserves 0-ULP dual-read compatibility for all persisted storage written by `>= v0.7.0` (`ZMSEG007` `MINI` & `MIN2`, `ZMPS0003`, `MANIFEST`, `wal-*.log`, `latest-*.idx`, `exemplars.bin`) with transparent background compaction upgrades. See [v0.7.0+ Upgrade Compat & Rollback](./docs/upgrade.md).
+- ZeroMetrics 0.8.2 preserves 0-ULP dual-read compatibility for all persisted storage written by `>= v0.7.0` (`ZMSEG007` `MINI` & `MIN2`, `ZMPS0003`, `MANIFEST`, `wal-*.log`, `latest-*.idx`, `exemplars.bin`) with transparent background compaction upgrades. See [v0.7.0+ Upgrade Compat & Rollback](./docs/upgrade.md).
 
 ## 9. Homebrew, Local Multi-Arch Builds & Linux `io_uring` Tuning {#homebrew}
 
@@ -232,7 +232,7 @@ brew install --formula packaging/homebrew/zerometrics.rb
 make tools
 make build-all
 make pkg-all          # Build .tar.gz / .deb / .rpm + .sha256
-make pkg-helm         # Package zerometrics-0.8.1.tgz
+make pkg-helm         # Package zerometrics-0.8.2.tgz
 ```
 
 ### Linux `io_uring` Precedence & Monitoring

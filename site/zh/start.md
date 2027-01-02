@@ -1,10 +1,10 @@
 ---
-description: 通过一键脚本、.deb/.rpm、Docker 或便携发行包快速安装并启动 ZeroMetrics 0.8.1 + ZeroAgent 0.8.1，体验内置 Web UI、热重载与第一条 PromQL 查询。
+description: 通过一键脚本、.deb/.rpm、Docker 或便携发行包快速安装并启动 ZeroMetrics 0.8.2 + ZeroAgent 0.8.2，体验内置 Web UI、热重载与第一条 PromQL 查询。
 ---
 
 # 快速开始
 
-在几分钟内启动 **ZeroMetrics 0.8.1** 单机实例，用租户 `101` 执行第一条 PromQL 查询，打开内置零 CDN Web UI，并可选联动 **ZeroAgent 0.8.1** 边缘采集代理。
+在几分钟内启动 **ZeroMetrics 0.8.2** 单机实例，用租户 `101` 执行第一条 PromQL 查询，打开内置零 CDN Web UI，并可选联动 **ZeroAgent 0.8.2** 边缘采集代理。
 
 ## 选择安装方式
 
@@ -13,31 +13,31 @@ description: 通过一键脚本、.deb/.rpm、Docker 或便携发行包快速安
 ::: code-group
 
 ```bash [一键脚本（推荐）]
-# 下载 v0.8.1、自动校验 SHA-256 并安装到 /usr/local/bin（追加 --systemd 可自动托管服务）
+# 下载 v0.8.2、自动校验 SHA-256 并安装到 /usr/local/bin（追加 --systemd 可自动托管服务）
 curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh \
-  | sudo sh -s -- --version v0.8.1
+  | sudo sh -s -- --version v0.8.2
 ```
 
 ```bash [Debian / Ubuntu (.deb)]
 ARCH=$(dpkg --print-architecture)
-curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zerometrics_0.8.1_${ARCH}.deb"
-sudo dpkg -i "zerometrics_0.8.1_${ARCH}.deb"
+curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2/zerometrics_0.8.2_${ARCH}.deb"
+sudo dpkg -i "zerometrics_0.8.2_${ARCH}.deb"
 # 如需独立部署轻量 ZeroAgent 采集节点（11.52 MiB）：
-curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zeroagent_0.8.1_${ARCH}.deb"
-sudo dpkg -i "zeroagent_0.8.1_${ARCH}.deb"
+curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2/zeroagent_0.8.2_${ARCH}.deb"
+sudo dpkg -i "zeroagent_0.8.2_${ARCH}.deb"
 ```
 
 ```bash [RHEL / Rocky (.rpm)]
 ARCH=$(uname -m)
-curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zerometrics-0.8.1-1.${ARCH}.rpm"
-sudo dnf install -y "./zerometrics-0.8.1-1.${ARCH}.rpm"
+curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2/zerometrics-0.8.2-1.${ARCH}.rpm"
+sudo dnf install -y "./zerometrics-0.8.2-1.${ARCH}.rpm"
 ```
 
 ```bash [Docker Compose]
-# 单机 ZeroMetrics 0.8.1 + 预置数据源的 Grafana
+# 单机 ZeroMetrics 0.8.2 + 预置数据源的 Grafana
 docker compose -f deploy/docker/docker-compose.yml up -d
 
-# 或一键启动 ZeroMetrics 0.8.1 + ZeroAgent 0.8.1（RW v2 Zstd + ZMSPOOL1 持久化缓冲）
+# 或一键启动 ZeroMetrics 0.8.2 + ZeroAgent 0.8.2（RW v2 Zstd + ZMSPOOL1 持久化缓冲）
 docker compose -f deploy/docker/docker-compose.agent.yml up -d
 ```
 
@@ -45,13 +45,13 @@ docker compose -f deploy/docker/docker-compose.agent.yml up -d
 
 下文以**便携 `.tar.gz` 发行包**（无需 root 权限）为例，完整演示本地单机演练流程。
 
-## 1. 下载并校验 v0.8.1 发行包
+## 1. 下载并校验 v0.8.2 发行包
 
-在 Linux（或 **OrbStack Linux**）中打开一个空目录，准备好 `curl`、`tar`、`sha256sum` 和 Python 3。以下命令根据 `uname -m` 自动选择 [v0.8.1 发行包](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.1)，支持 `aarch64` 和 `x86_64`，包内含 `zerometrics`、`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`、`zeroagent` 与 `zmmigrate`。
+在 Linux（或 **OrbStack Linux**）中打开一个空目录，准备好 `curl`、`tar`、`sha256sum` 和 Python 3。以下命令根据 `uname -m` 自动选择 [v0.8.2 发行包](https://github.com/SamuelSupe/zerometrics/releases/tag/v0.8.2)，支持 `aarch64` 和 `x86_64`，包内含 `zerometrics`、`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`、`zeroagent` 与 `zmmigrate`。
 
 ```bash
-pkg="zerometrics-0.8.1-linux-$(uname -m)"
-url="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1"
+pkg="zerometrics-0.8.2-linux-$(uname -m)"
+url="https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2"
 curl -fLsS -O "$url/$pkg.tar.gz" &&
 curl -fLsS -O "$url/$pkg.tar.gz.sha256" &&
 sha256sum --check "$pkg.tar.gz.sha256" &&
@@ -76,7 +76,7 @@ make build-all
 bin="$CARGO_TARGET_DIR/release/zerometrics"
 ```
 
-构建完成后，终端会打印 `zerometrics 0.8.1`（以及独立的 `zeroagent` 二进制）。后续命令的工作目录改为仓库根目录。
+构建完成后，终端会打印 `zerometrics 0.8.2`（以及独立的 `zeroagent` 二进制）。后续命令的工作目录改为仓库根目录。
 :::
 
 ## 2. 签发本地凭据
@@ -122,10 +122,10 @@ curl -fsSG -H @run/local/auth/101.read.headers \
   | python3 -m json.tool
 ```
 
-响应中 `status` 应为 `success`，`data.resultType` 为 `vector`，`data.result[0].value` 第二项为字符串 `"1"`。接着可以体验 v0.8.1 的核心运维入口：
+响应中 `status` 应为 `success`，`data.resultType` 为 `vector`，`data.result[0].value` 第二项为字符串 `"1"`。接着可以体验 v0.8.2 的核心运维入口：
 
 - **内置零 CDN Web UI**：浏览器打开 `http://127.0.0.1:8428/`（或 `/ui/`），填入租户 `101` 与对应 Token，即可直接执行 PromQL 即时/范围查询、查看 Exemplars、检查 TSDB 基数分布（`/api/v1/status/tsdb`、`/api/v1/status/cardinality`）与集群健康状态。
-- **验证 `io_uring` 与 Zerolang 内核**：
+- **验证 `io_uring` 与 73×2 Zerolang SIMD 内核**：
 
 ```bash
 curl -fsS -H @run/local/auth/101.platform.headers "$base/metrics" \
@@ -138,7 +138,7 @@ curl -fsS -H @run/local/auth/101.platform.headers "$base/metrics" \
 curl -fsS -X POST -H @run/local/auth/101.platform.headers "$base/-/reload"
 ```
 
-接下来可以部署 [ZeroAgent 0.8.1](./zeroagent.md) 或按[接入指标与看板](./connect.md)写入 Prometheus / OpenTelemetry 真实样本，或前往[部署、打包与 K8s Operator](./deploy.md)迁移至生产环境。
+接下来可以部署 [ZeroAgent 0.8.2](./zeroagent.md) 或按[接入指标与看板](./connect.md)写入 Prometheus / OpenTelemetry 真实样本，或前往[部署、打包与 K8s Operator](./deploy.md)迁移至生产环境。
 
 ## 停止与重启
 

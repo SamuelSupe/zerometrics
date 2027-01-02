@@ -1,5 +1,5 @@
 ---
-description: Full bare-metal benchmarks of ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 — verified 13-workload TSDB + ZeroAgent breakthroughs (W6 late writes +26.2×, W2 limit=100 +17.0×, stats=all +46.7×, W3 RSS -80.3%, 0 OOM, ZeroAgent RW v1 34.58M / RW v2 37.90M s/s, Pull CPU 2.5–3.4× lower than vmagent, 100-tenant RSS -24.3×) plus 15.46× Cold / 21.16× Warm ninedb-bench & 160/160 0-ULP parity.
+description: Full bare-metal benchmarks of ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 — v0.8.2 73×2 (146) Zerolang SIMD A/B speedups (MIN2 finish 4.31×–5.15×, Kahan Hist 2.08×–2.71×, ZeroAgent Graphite 1.55×–1.99× / Influx 1.27×–1.30× / PromText 1.20×, Welford 1.78×, Extrema 5.4 G/s, SCALED_DOD 1.60×), v0.8.1 13-workload breakthroughs, and 15.46× Cold / 21.16× Warm ninedb-bench & 160/160 0-ULP parity.
 ---
 
 <script setup>
@@ -12,16 +12,16 @@ const reports = ref([
     featured: true,
     tag: 'v0.7.0 Baseline Report · 9-Page Vector Charts',
     title: 'ZeroMetrics vs VictoriaMetrics v1.159.0 Bare-Metal ninedb-bench Baseline Report',
-    desc: 'Full three-scale breakdown (medium 68q / highcard-500k 92q / highcard-1.14m 92q), 252-query cold and warm details, native io_uring telemetry, and Prometheus 3.17.0 0-ULP verification (v0.8.0–v0.8.1 further advance this baseline by 15.9%–48.7% and add 13 adversarial workload breakthroughs).',
+    desc: 'Full three-scale breakdown (medium 68q / highcard-500k 92q / highcard-1.14m 92q), 252-query cold and warm details, native io_uring telemetry, and Prometheus 3.17.0 0-ULP verification (v0.8.0–v0.8.2 further advance this baseline by 15.9%–48.7%, add 13 adversarial workload breakthroughs, and expand Zerolang SIMD to 73×2 leaves).',
     url: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf'),
     zhUrl: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf'),
     open: false,
   },
   {
     featured: false,
-    tag: 'SIMD Kernel Evaluation · 8 Pages',
-    title: 'Zerolang SIMD Native Kernel Optimization & Performance Report',
-    desc: 'Three-build comparison, microbenchmark speedups, and zero-specialization fallback checks across all 122 statically verified Zerolang leaf kernels (61 per architecture on ARM64 and x86_64).',
+    tag: 'v0.7 Baseline · 61×2 SIMD Kernel Evaluation · 8 Pages',
+    title: 'Zerolang SIMD Native Kernel Optimization & Performance Report (v0.7 61×2 Baseline)',
+    desc: 'Three-build comparison, microbenchmark speedups, and zero-specialization fallback checks across the v0.7 baseline of 122 statically verified Zerolang leaf kernels (61 per architecture on ARM64 and x86_64) — expanded in v0.8.2 to 73×2 = 146 leaves across both ZeroMetrics and ZeroAgent.',
     url: withBase('/reports/zerolang-optimization-report-en.pdf'),
     zhUrl: withBase('/reports/zerolang-optimization-report.pdf'),
     open: false,
@@ -29,11 +29,14 @@ const reports = ref([
 ])
 </script>
 
-# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent
+# ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics + vmagent
 
-This page reports three complete same-host bare-metal benchmark suites: the **v0.8.1 13-workload adversarial suite** (TSDB `W1–W7` + ZeroAgent `A1–A6`, `main @ 2263390` + `050e27c` / `d698e14` vs `v0.8.0 @ 197ae34` and `vmagent-prod v1.159.0`), the **3-scale 252-query `ninedb-bench` TSDB comparison** (vs **VictoriaMetrics v1.159.0** & **Prometheus 3.17.0** Oracle), and the **4-second outage durability test**.
+This page reports four complete same-host bare-metal benchmark suites: the **v0.8.2 73×2 (146) Zerolang SIMD A/B suite** (5 kernel groups spanning `zm-storage`, `zm-agent`, and `zm-promql`, `41b6e3c` + `a1990e7`), the **v0.8.1 13-workload adversarial suite** carried into v0.8.2 (TSDB `W1–W7` + ZeroAgent `A1–A6`, `2263390` + `050e27c` / `d698e14` vs `v0.8.0 @ 197ae34` and `vmagent-prod v1.159.0`), the **3-scale 252-query `ninedb-bench` TSDB comparison** (vs **VictoriaMetrics v1.159.0** & **Prometheus 3.17.0** Oracle), and the **4-second outage durability test**.
 
-- **v0.8.1 TSDB 7-workload adversarial breakthroughs (`W1–W7`, 0 timeouts, 0 deadlocks, 0 false OOMs)**:
+- **v0.8.2 73×2 = 146 dual-arch statically verified Zerolang SIMD breakthroughs (`+12` new leaves, `12×2 = 24` Guard-Page C suites, 0-ULP bit-exact)**:
+  - **Now accelerates both ZeroMetrics AND ZeroAgent**: Group #1 `MIN2` byte-plane SIMD speeds `MiniPageBuilder::finish` **`4.31×–5.15×`** (`458.8–541.6 M/s`) and `MiniPageView::decode` **`1.43×–2.15×`** (`362.7–760.9 M/s`); Group #2 `ZeroAgent` SIMD parsers speed **Graphite** **`1.55×–1.99×`** (`783.1+ MiB/s`), **InfluxDB** **`1.27×–1.30×`** (`472.3 MiB/s`), **PromText 50k** **`1.20×`** (`9.48 → 7.92 ms`), **OpenTSDB** **`1.10×`**, and **RW v1** **`1.01×`**.
+  - **Storage codecs, PromQL SoA & Native Histograms**: Group #3 `SCALED_DOD` speeds encode **`1.13×–1.31×`** and decode **`1.10×–1.60×`**; Group #4 PromQL SoA zero-copy `dense_welford_finite` runs **`1.78×`** (`1,650 → 925 µs`, end-to-end `stddev` **`1.26×`** vs v0.8.1), `accumulate_extrema` (`min`/`max`) runs **`1.24×–1.48×`** (`5.4 G/s`), `dense_binop` runs **`1.00×–1.07×`** (0 regressions); Group #5 Native Histogram `hist_combine_kahan` boosts `HistAccumulator::add` **`2.08×–2.71×`** (`sum`) and **`1.41×–1.42×`** (`avg`) with uncompensated `add`/`sub` at **`1.00×`**.
+- **v0.8.1 TSDB 7-workload adversarial breakthroughs carried into v0.8.2 (`W1–W7`, 0 timeouts, 0 deadlocks, 0 false OOMs)**:
   - **Zero false 422 OOMs on high-cardinality streaming queries**: Wave-scoped RAII memory quota refund + Wave-1 empirical adaptive sizing eliminate all 4 HTTP 422 OOM failures under the default `256 MiB` query budget across `W1` (33.3h 20M pts) and `W4` (10k native histograms 60-step `q99`/`frac`/`avg`), while trimming peak RSS by **43.6%–49.7%**.
   - **Order-of-magnitude bottleneck fixes**: `W6` 15% out-of-order late writes jump **`+26.2×`** (`0.13 → 3.41 M/s`, CPU `-13.2×`), `W2` `/label/pod/values?limit=100` speeds up **`+17.0×`** (`6.11 → 0.36 ms`), `W3` `stats=all` speeds up **`+46.7×`** (`406.9 → 8.7 ms`), `W3` 300k-series peak RSS plunges **`-80.3%`** (`1,113.37 → 219.03 MiB`, deadlock-free `Blocks` singleflight `16× → 1×` dedup), and `W7` dedicated metadata lane lifts QPS by **`3.81×`** (`label_pod_values` P50 **`+10.5×`**).
 - **v0.8.1 ZeroAgent 6-workload sweep ahead of `vmagent-prod v1.159.0` (`A1–A6`, 4 threads)**:
@@ -62,19 +65,60 @@ This page reports three complete same-host bare-metal benchmark suites: the **v0
 3. **Fair collector comparison**: ZeroAgent 0.8.1 and `vmagent-prod v1.159.0` both run pinned to 4 threads (`TOKIO_WORKER_THREADS=4` / `GOMAXPROCS=4`, `queues=8`, `max_block_samples=10000`) sequentially on exclusive CPU.
 :::
 
-## Interactive Three-Suite Comparison (TSDB + v0.8.1 13 Workloads + ZeroAgent) {#interactive}
+## Interactive Four-Suite Comparison (TSDB + v0.8.2 73×2 SIMD + W1–W7 + ZeroAgent) {#interactive}
 
-Toggle between **TSDB · ninedb-bench vs VM**, **TSDB · v0.8.1 W1–W7 Stress**, and **Collector · ZeroAgent 0.8.1 vs vmagent** below to inspect verified readings.
+Toggle between **TSDB · ninedb-bench vs VM**, **v0.8.2 · 73×2 Zerolang SIMD**, **TSDB · v0.8.1 W1–W7 Stress**, and **Collector · ZeroAgent 0.8.2 vs vmagent** below to inspect verified readings.
 
 <QueryBench :embedded="true" />
 
 ---
 
-## 1. v0.8.1 13-Workload Adversarial Breakthroughs (`W1–W7` + `A1–A6`) {#v081-13workloads}
+## 1. v0.8.2 73×2 Zerolang SIMD A/B Benchmarks (5 Groups, 0-ULP Bit-Exact) {#v082-simd}
+
+**v0.8.2** expands statically verified dual-architecture [Zerolang](https://github.com/vercel-labs/zerolang) native kernels from `61×2 = 122` to **`73×2 = 146` leaf functions** (`+12` new leaves per architecture across ARM64 `aarch64` & `x86_64`, verified by **`12×2 = 24` dual-arch Guard-Page C suites**), accelerating **both ZeroMetrics and ZeroAgent** with **0-ULP IEEE-754 bit-exact parity**. All measurements below were captured on OrbStack Linux `aarch64` (`--release --locked`, commits `41b6e3c` + `a1990e7`), comparing Zerolang **OFF** (`--no-default-features` / `--no-zerolang`) vs **ON**.
+
+### 1.1 Group #1 (`MIN2` Byte-Plane SIMD) & Group #3 (`SCALED_DOD` Codec) — `zm-storage`
+
+| Kernel Group & Workload | Operation | Zerolang OFF | **Zerolang ON (v0.8.2)** | Verified Speedup |
+| --- | --- | ---: | ---: | ---: |
+| **MIN2** `8,192×16` jittered ts | `MiniPageBuilder::finish` | 1,231.3 µs (106.5 M/s) | **285.7 µs (458.8 M/s)** | **4.31×** |
+| **MIN2** `8,192×16` regular ts | `MiniPageBuilder::finish` | 1,269.6 µs (103.2 M/s) | **277.4 µs (472.5 M/s)** | **4.58×** |
+| **MIN2** `1,024×64` jittered ts | `MiniPageBuilder::finish` | 645.5 µs (101.5 M/s) | **125.4 µs (522.5 M/s)** | **5.15×** |
+| **MIN2** `1,024×64` regular ts | `MiniPageBuilder::finish` | 587.4 µs (111.6 M/s) | **121.0 µs (541.6 M/s)** | **4.85×** |
+| **MIN2** `8,192×16` jittered / regular | `MiniPageView::decode` | 518.0 / 421.0 µs | **361.4 / 279.2 µs (362.7 / 469.5 M/s)** | **1.43× / 1.51×** |
+| **MIN2** `1,024×64` jittered / regular | `MiniPageView::decode` | 218.5 / 174.6 µs | **101.4 / 86.1 µs (646.5 / 760.9 M/s)** | **2.15× / 2.03×** |
+| **SCALED_DOD** `k=0` int order-1 (1,024 pts) | encode / decode | 4.67 / 6.97 µs | **3.57 / 4.36 µs (286.6 / 235.0 M/s)** | **1.31× / 1.60×** |
+| **SCALED_DOD** `k=0` int order-2 (1,024 pts) | encode / decode | 4.17 / 4.92 µs | **3.59 / 4.38 µs (285.2 / 233.6 M/s)** | **1.16× / 1.12×** |
+| **SCALED_DOD** `k=2` dec order-1 (1,024 pts) | encode / decode | 4.50 / 4.98 µs | **3.79 / 4.51 µs (270.4 / 227.0 M/s)** | **1.19× / 1.10×** |
+| **SCALED_DOD** `k=2` dec order-2 (1,024 pts) | encode / decode | 4.15 / 4.97 µs | **3.68 / 4.32 µs (278.6 / 237.0 M/s)** | **1.13× / 1.15×** |
+
+### 1.2 Group #2 (`ZeroAgent` SIMD Parsers), Group #4 (`PromQL SoA Dense`) & Group #5 (`Native Histogram Kahan`)
+
+| Group & Target Workload | Zerolang OFF | **Zerolang ON (v0.8.2)** | Verified Speedup | Implementation Notes |
+| --- | ---: | ---: | ---: | --- |
+| **#2** `parse_graphite_lines` (10k) | 1.81 ms (504.7 MiB/s) | **1.17 ms (783.1+ MiB/s)** | **1.55×–1.99×** | `find_delim4`, `parse_u64_digits`, `zm_ascii` |
+| **#2** `parse_influx_lines` (10k) | 3.09 ms (364.6 MiB/s) | **2.38 ms (472.3 MiB/s)** | **1.27×–1.30×** | `find_delim4`, `parse_u64_digits` |
+| **#2** `parse_text_exposition` (50k) | 9.48 ms | **7.92 ms** | **1.20×** | Whole-body SIMD UTF-8/lines + inline short tokens |
+| **#2** `parse_opentsdb_telnet_line` (10k) | 2.72 ms (287.6 MiB/s) | **2.54 ms (307.8+ MiB/s)** | **1.10×** | `find_delim4` + `parse_u64_digits` |
+| **#2** `decode_rw_v1_proto` (10k smp) | 822 µs | **815 µs** | **1.01×** | `UTF8_SIMD_MIN_BYTES = 64` (0 short-label regression) |
+| **#4** `dense_welford_finite` (4,096×240) | 1,650 µs | **925 µs** | **1.78×** | Zero-copy finite Welford; end-to-end `stddev` **1.26×** vs v0.8.1 |
+| **#4** `accumulate_extrema` (`min`/`max`, 4k×240) | 220–270 µs | **180–183 µs (`5.4 G/s`)** | **1.24×–1.48×** | SoA dense extrema (`5,379–5,427 M/s`, 0-ULP) |
+| **#4** `dense_binop` (`m*2.5+1`, `a/b`) | — | — | **1.00×–1.07×** | `DENSE_BINOP_FFI_MIN = 4_096` (0 regressions; `count(m*2.5+1)` **1.07×**) |
+| **#5** `HistAccumulator::add` (`sum`, Kahan) | 270–391.3 µs | **130–144.5 µs (`2.21 G bkt/s`)** | **2.08×–2.71×** | 2,000 series × 160 buckets `hist_combine_kahan` |
+| **#5** `HistAccumulator::add` (`avg`, Kahan) | 474–533.3 µs | **335–378.9 µs** | **1.41×–1.42×** | Compensated Kahan bucket accumulation |
+| **#5** Uncompensated `FloatHistogram::add`/`sub` | 49.7 / 48.1 µs | **49.6 / 48.2 µs** | **1.00×** | Inlined specialized `+=`/`-=` with fused zero check (0 FFI tax) |
+
+::: info v0.8.2 Zero-Regression FFI Thresholds (`a1990e7`)
+Every call site is guarded against small-input FFI overhead: short label/token scans run inline (`UTF8_SIMD_MIN_BYTES = 64`), `dense_welford_finite` runs zero-copy directly on finite buffers, `DENSE_BINOP_FFI_MIN = 4_096` avoids per-row FFI on narrow vectors, and uncompensated `FloatHistogram::add`/`sub` execute inline so all 5 groups deliver pure wins with zero regressions.
+:::
+
+---
+
+## 2. v0.8.1 13-Workload Adversarial Breakthroughs (`W1–W7` + `A1–A6`, Carried into v0.8.2) {#v081-13workloads}
 
 Beyond `ninedb-bench`, we built a **13-workload adversarial suite** (TSDB `W1–W7` and ZeroAgent `A1–A6`) targeting extreme real-world production cliffs, benchmarked sequentially on exclusive OrbStack Linux CPU comparing **v0.8.0 (`197ae34`)** against **v0.8.1 (`2263390` + `050e27c` / `d698e14`)**.
 
-### 1.1 ZeroMetrics TSDB 0.8.1: `W1–W7` Before vs After (Query Cache Disabled)
+### 2.1 ZeroMetrics TSDB 0.8.1: `W1–W7` Before vs After (Query Cache Disabled)
 
 **0 timeouts, 0 deadlocks, 0 false HTTP 422 OOMs** across all 7 workloads (entire suite completed in 1m 36s):
 
@@ -102,11 +146,11 @@ Beyond `ninedb-bench`, we built a **13-workload adversarial suite** (TSDB `W1–
 
 ---
 
-## 2. ZeroAgent 0.8.1 vs `vmagent-prod v1.159.0` Collector Benchmarks {#zeroagent-bench}
+## 3. ZeroAgent 0.8.2 vs `vmagent-prod v1.159.0` Collector Benchmarks {#zeroagent-bench}
 
-Powered by a flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming codecs, parity-hardened RW pass-through with micro-batch coalescing (`d698e14`), bounded global multi-tenant buffers, sharded `StreamAggr` (with SplitMix64 quantile reservoir RNG), and active-target-preserving reload, **ZeroAgent 0.8.1** pulls decisively ahead of **`vmagent-prod v1.159.0`** on 4-thread same-host runs.
+Powered by a flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming codecs, parity-hardened RW pass-through with micro-batch coalescing (`d698e14`), bounded global multi-tenant buffers, sharded `StreamAggr` (with SplitMix64 quantile reservoir RNG), active-target-preserving reload, and **v0.8.2 Zerolang SIMD parsers** (`Graphite 1.55×–1.99×`, `Influx 1.27×–1.30×`, `PromText 1.20×`, `OpenTSDB 1.10×`, see [§1.2](#v082-simd)), **ZeroAgent** pulls decisively ahead of **`vmagent-prod v1.159.0`** on 4-thread same-host runs.
 
-### 2.1 `A1–A6` Six-Workload Collector Scorecard (4 Threads)
+### 3.1 `A1–A6` Six-Workload Collector Scorecard (4 Threads)
 
 | Workload / Scenario | ZeroAgent 0.8.0 (`197ae34`) | **ZeroAgent 0.8.1 (`2263390`)** | `vmagent v1.159.0` | Verdict (vs v0.8.0 / vs `vmagent`) |
 | --- | ---: | ---: | ---: | --- |
@@ -132,7 +176,7 @@ Powered by a flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming co
 | **A5** Paced 500k HOL P50 / P99 / CPU | 7.41 / 11.98ms / 8.18s | **0.94 / 2.88ms / 1.43s** | — | **7.88× P50 · 4.16× P99 · 5.72× less CPU** |
 | **A6** 20k `file_sd` / `http_sd` `/targets` & Reload | 76.3 / 73.3ms · **`active=0`** | **14.8 / 14.3ms · `active=2,523`** | — | **5.1× `/targets` · -33%/-39% RSS · 0 `STALE_NAN` storm** |
 
-### 2.2 4-Second Outage Buffering & Drain (@ 200k/s, 1.398M Total Samples)
+### 3.2 4-Second Outage Buffering & Drain (@ 200k/s, 1.398M Total Samples)
 
 | Benchmark / Metric | ZeroAgent (`RW v1 Snappy`) | ZeroAgent (`RW v2 Zstd`) | `vmagent-prod v1.159.0` | Verdict |
 | --- | ---: | ---: | ---: | --- |
@@ -142,25 +186,25 @@ Powered by a flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming co
 | **Recovery Total Drain Time** | **1.000s (`<1ms` net)** | **1.000s (`<1ms` net)** | 3.13s (`2.13s` net) | **3.1× faster total · near-instant net drain** |
 | **50k/s Pull Wire & WaitReady** | **5.77 B/s · 13.6 ms** | **0.87 B/s · 26.7 ms** | 17.27 B/s · 44.3 ms | **RW v2 Zstd 19.7× less · 1.7×–3.3× faster boot** |
 
-### 2.3 Honest Boundaries: ZeroAgent 0.8.1 vs `vmagent` {#vmagent-leads}
+### 3.3 Honest Boundaries: ZeroAgent 0.8.2 vs `vmagent` {#vmagent-leads}
 
-::: warning Balanced Collector Trade-Offs (Updated for v0.8.1)
-- **Where `ZeroAgent 0.8.1` dominates**:
+::: warning Balanced Collector Trade-Offs (Updated for v0.8.2)
+- **Where `ZeroAgent 0.8.2` dominates**:
   1. **Pull scrape CPU ahead of `vmagent`**: Uses **2.53× less CPU** on 50k@1s (`0.32s` vs `0.81s`) and **3.25×–3.37× less CPU** on 400k@2s (`0.78–0.81s` vs `2.63s`).
-  2. **Multi-protocol Push lead**: Outperforms `vmagent` on OTLP/HTTP (**+28%**), InfluxDB (**+3%**), and OpenTSDB (**+53%**) while using **2.25×–2.75× less RSS** and ~2× lower P99 latency; RW v1→v1 also consumes **1.64× less CPU** than `vmagent`, and RW v2→v2 Zstd hits **37.90M s/s**.
+  2. **Multi-protocol Push & v0.8.2 Zerolang SIMD parsers**: Outperforms `vmagent` on OTLP/HTTP (**+28%**), InfluxDB (**+3%**), and OpenTSDB (**+53%**) while using **2.25×–2.75× less RSS** and ~2× lower P99 latency; RW v1→v1 also consumes **1.64× less CPU** than `vmagent`, RW v2→v2 Zstd hits **37.90M s/s**, and v0.8.2 adds Zerolang SIMD parser acceleration (Graphite **1.55×–1.99×**, Influx **1.27×–1.30×**, PromText **1.20×**, OpenTSDB **1.10×**).
   3. **WAN egress & outage spool efficiency**: RW v2 `symbols` + Zstd cuts Pull wire bytes by **11.2×–19.7×** (`0.87–1.85` vs `17.27–20.74 B/s`), shrinks outage `ZMSPOOL1` disk usage by **3.0×**, and drains in **`<1 ms` net** (**3.1× faster** total).
   4. **Compact footprint & reload safety**: `11.52 MiB` binary (-45%), 100-tenant split at `61.8 MiB` RSS (-24.3× vs v0.8.0), and 0 `STALE_NAN` storms across 20k target hot reloads.
 - **Where `vmagent-prod v1.159.0` retains an edge**:
   1. **Synthetic raw RW v1→v1 peak ceiling**: `39.74M` vs ZeroAgent `34.58M s/s` (~15% higher ceiling, though ZeroAgent uses **1.64× less CPU** and lower RSS `29.4` vs `35.6 MiB`).
-  2. **Graphite TCP raw throughput**: `11.24M` vs ZeroAgent `5.01M s/s` (ZeroAgent uses **3.56× less RSS**: `18.5` vs `65.9 MiB`).
+  2. **Graphite TCP raw throughput (v0.8.1 4-thread baseline)**: `11.24M` vs ZeroAgent `5.01M s/s` (ZeroAgent uses **3.56× less RSS**: `18.5` vs `65.9 MiB`, and v0.8.2 accelerates `parse_graphite_lines` by **1.55×–1.99×** via Zerolang SIMD).
   3. **A1b 400k@2s Pull peak RSS**: `99.0 MiB` vs ZeroAgent `110.8 MiB` (ZeroAgent uses **3.25×–3.37× less CPU**).
 :::
 
 ---
 
-## 3. ZeroMetrics 0.8.1 TSDB vs VictoriaMetrics v1.159.0 Full Scorecard {#scorecard}
+## 4. ZeroMetrics 0.8.2 TSDB vs VictoriaMetrics v1.159.0 Full Scorecard {#scorecard}
 
-Verified `ninedb-bench` results comparing ZeroMetrics (`v0.8.x`, carrying forward the `490faf7` general-purpose baseline plus v0.8.1 `W1–W7` memory/concurrency hardening) against **VictoriaMetrics v1.159.0** (**bold** indicates the leader between ZM and VM):
+Verified `ninedb-bench` results comparing ZeroMetrics (`v0.8.x`, carrying forward the `490faf7` general-purpose baseline plus v0.8.1 `W1–W7` hardening and v0.8.2 `73×2` Zerolang SIMD kernels) against **VictoriaMetrics v1.159.0** (**bold** indicates the leader between ZM and VM):
 
 | Metric | `medium` (78.6k series / 58.8M pts / 68q) | `highcard-500k` (541k series / 57.4M pts / 92q) | `highcard-1.14m` (1.14M series / 42.9M pts / 92q) |
 | --- | --- | --- | --- |
@@ -177,21 +221,21 @@ Verified `ninedb-bench` results comparing ZeroMetrics (`v0.8.x`, carrying forwar
 | **Prometheus 3.17.0 Oracle** | **68/68** vs 48/68 (VM 19 real diffs) | **88/92 exact · 92/92 semantic** vs 53/92 (VM 35 diffs) | Prometheus skipped |
 | **Prometheus 3.17.0 Reference** | Ingest `2.46M/s` · Disk `13.41 B/s` · Cold `3,426.8 ms` | Ingest `2.35M/s` · Disk `17.12 B/s` · Cold `6,086.3 ms` | — |
 
-## 4. Multi-Release Evolution (`v0.6.0 → v0.7.0 → v0.8.0 → v0.8.1`) {#evolution}
+## 5. Multi-Release Evolution (`v0.6.0 → v0.7.0 → v0.8.0 → v0.8.1 → v0.8.2`) {#evolution}
 
-| Scale / Workload | Metric | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | ZeroMetrics 0.8.0 | **ZeroMetrics 0.8.1** |
-| --- | --- | ---: | ---: | ---: | --- |
-| `medium` | Cold / NoCache-Warm (ms) | 1,069.9 / 588.9 | 335.4 / 56.1 | 280.6 / 53.4 | **280.6 / 53.4** (**3.81× / 11.03×** vs 0.6) |
-| `highcard-500k` | Cold / NoCache-Warm (ms) | 3,553.6 / 2,862.5 | 389.3 / 149.7 | 389.3 / 149.7 | **389.3 / 149.7** (Disk **2.106 B/s**, -43.4% vs VM) |
-| `highcard-1.14m` | Cold / NoCache-Warm (ms) | 7,144.7 / 6,653.3 | 508.9 / 289.5 | 428.0 / 231.5 | **428.0 / 231.5** (**16.69× / 28.74×** vs 0.6) |
-| `highcard-1.14m` | Peak RSS / `Q86` Tail | 3,507.7 MiB / — | 1,146.2 MiB / 82.1 ms | 1,028.8 MiB / 42.1 ms | **1,028.8 MiB / 42.1 ms** (-30.7% vs VM) |
-| **v0.8.1 Stress** | `W6` Late / `W3` RSS / `stats=all` | — | — | 0.13 M/s · 1,113 MiB · 406.9 ms | **3.41 M/s (+26.2×) · 219 MiB (-80.3%) · 8.7 ms (+46.7×)** |
-| **v0.8.1 Stress** | `W1`/`W4` @ `256 MiB` False OOMs | — | — | 4× HTTP 422 OOM | **0 False OOMs (All 200 OK)** |
-| **ZeroAgent** | RW v1 / RW v2 / 100-Tenant RSS | — | — | 9.09M / 7.57M · 1,500 MiB | **34.58M / 37.90M s/s · 61.8 MiB (-24.3×)** |
+| Scale / Workload | Metric | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | ZeroMetrics 0.8.0 | ZeroMetrics 0.8.1 | **ZeroMetrics 0.8.2** |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `medium` | Cold / NoCache-Warm (ms) | 1,069.9 / 588.9 | 335.4 / 56.1 | 280.6 / 53.4 | 280.6 / 53.4 | **280.6 / 53.4** (**3.81× / 11.03×** vs 0.6) |
+| `highcard-500k` | Cold / NoCache-Warm (ms) | 3,553.6 / 2,862.5 | 389.3 / 149.7 | 389.3 / 149.7 | 389.3 / 149.7 | **389.3 / 149.7** (Disk **2.106 B/s**, -43.4% vs VM) |
+| `highcard-1.14m` | Cold / NoCache-Warm (ms) | 7,144.7 / 6,653.3 | 508.9 / 289.5 | 428.0 / 231.5 | 428.0 / 231.5 | **428.0 / 231.5** (**16.69× / 28.74×** vs 0.6) |
+| `highcard-1.14m` | Peak RSS / `Q86` Tail | 3,507.7 MiB / — | 1,146.2 MiB / 82.1 ms | 1,028.8 MiB / 42.1 ms | 1,028.8 MiB / 42.1 ms | **1,028.8 MiB / 42.1 ms** (-30.7% vs VM) |
+| **Adversarial Stress** | `W6` Late / `W3` RSS / `stats=all` | — | — | 0.13 M/s · 1,113 MiB · 406.9 ms | 3.41 M/s · 219 MiB · 8.7 ms | **3.41 M/s (+26.2×) · 219 MiB (-80.3%) · 8.7 ms (+46.7×) · 0 OOM** |
+| **ZeroAgent** | RW v1 / RW v2 / 100-Tenant RSS | — | — | 9.09M / 7.57M · 1,500 MiB | 34.58M / 37.90M · 61.8 MiB | **34.58M / 37.90M s/s · 61.8 MiB + SIMD Parsers (1.99× Graphite)** |
+| **Zerolang SIMD** | Dual-Arch Verified Leaves / Highlights | — | 61×2 (122) | 61×2 (122) | 61×2 (122) | **73×2 (146) · MIN2 5.15× · Kahan Hist 2.71× · Welford 1.78×** |
 
-See [v0.8.1 Architecture & Verification](./docs/vs-victoriametrics.md) for deep technical details.
+See [v0.8.2 Architecture & Verification](./docs/vs-victoriametrics.md) for deep technical details.
 
-## 5. Per-Category Sweep & Representative Spotlights {#per-category}
+## 6. Per-Category Sweep & Representative Spotlights {#per-category}
 
 ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** categories on `highcard-500k` and `highcard-1.14m` across Cold, NoCache-Warm, and Cached-Warm latency:
 
@@ -234,7 +278,7 @@ ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** catego
 
 :::
 
-## 6. Honest Boundaries: Where VictoriaMetrics Leads {#vm-leads}
+## 7. Honest Boundaries: Where VictoriaMetrics Leads {#vm-leads}
 
 ::: warning Areas Where VictoriaMetrics v1.159.0 Leads in TSDB Benchmarks
 1. **Smaller `medium` static storage**: VM `96.8 MiB (1.725 B/sample)` vs ZM `107.8 MiB (1.921 B/sample)` (VM is `10.2%` smaller). At 500k and 1.14M high cardinality, ZM pulls ahead by **-43.4%** and **-40.4%**.
@@ -247,24 +291,24 @@ ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** catego
 5. **Small subset of individual queries (Cold 5/252, Unc-W 12/252)**: Primarily sub-millisecond (`0.03–0.10 ms`) lookups plus `1.14m` `Q64` (Unc-W `0.70` vs `1.49 ms`).
 :::
 
-## 7. Prometheus 3.17.0 Oracle 0-ULP Correctness {#oracle}
+## 8. Prometheus 3.17.0 Oracle 0-ULP Correctness {#oracle}
 
 `ninedb-bench` runs live **Prometheus 3.17.0** as the golden Oracle on `medium` (68q) and `highcard-500k` (92q), verifying every series, timestamp, and floating-point value:
 
 | Scale (Queries) | Engine | Exact Match | Non-Deterministic Tie / `limit` Order | Semantic Parity | **Real Numerical / Semantic Diffs** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `medium` (68q) | **ZeroMetrics 0.8.1** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
+| `medium` (68q) | **ZeroMetrics 0.8.2** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 48 / 68 | 1 | 49 / 68 (72.1%) | **19** |
-| `highcard-500k` (92q) | **ZeroMetrics 0.8.1** | **88 / 92** | 4 (`Q86` topk tie, `Q87–89` `limit=1000`) | **92 / 92 (100%)** | **0** |
+| `highcard-500k` (92q) | **ZeroMetrics 0.8.2** | **88 / 92** | 4 (`Q86` topk tie, `Q87–89` `limit=1000`) | **92 / 92 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 53 / 92 | 4 | 57 / 92 (62.0%) | **35** |
-| **Combined (160q)** | **ZeroMetrics 0.8.1** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
+| **Combined (160q)** | **ZeroMetrics 0.8.2** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 101 / 160 | 5 | 106 / 160 (66.3%) | **54** |
 
 VictoriaMetrics' 54 real discrepancies consist of **24 value mismatches**, **16 timestamp grid alignment diffs**, **10 sample count mismatches**, **3 missing series**, and **1 semantic divergence**. ZeroMetrics maintains **0 real diffs**, backed by `2,977/2,977` official PromQL corpus replay, `660/660` upstream compliance, and `681/681` live differential checks.
 
-## 8. Native Linux `io_uring` & Zerolang SIMD Kernels {#io-uring}
+## 9. Native Linux `io_uring` & 73×2 Zerolang SIMD Kernels {#io-uring}
 
-Both ZeroMetrics 0.8.1 and ZeroAgent 0.8.1 enable pure-`libc` native Linux `io_uring` by default (`fallbacks = 0`), reducing cold-query `syscr` read syscalls by **95.6%–97.6%** vs VictoriaMetrics while keeping the on-disk footprint at a clean **11 files** (vs VM's `104–114` files). Both ARM64 and x86_64 also ship **61 statically verified** [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels (122 total), togglable via `--no-zerolang` for pure-Rust baseline comparison.
+Both ZeroMetrics 0.8.2 and ZeroAgent 0.8.2 enable pure-`libc` native Linux `io_uring` by default (`fallbacks = 0`), reducing cold-query `syscr` read syscalls by **95.6%–97.6%** vs VictoriaMetrics while keeping the on-disk footprint at a clean **11 files** (vs VM's `104–114` files). Both ARM64 (`aarch64`) and `x86_64` also ship **73 statically verified** [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels (**146 total**, `+12×2` over v0.8.1, verified by **12×2 = 24 Guard-Page C suites**) accelerating **both ZeroMetrics and ZeroAgent**, togglable via `--no-zerolang` for pure-Rust 0-ULP baseline comparison.
 
 ## Inline PDF Report Preview {#preview}
 
@@ -279,14 +323,14 @@ Both ZeroMetrics 0.8.1 and ZeroAgent 0.8.1 enable pure-`libc` native Linux `io_u
 ## Reproducible Environment & Commands {#reproduce}
 
 - **Hardware & OS**: OrbStack Linux (`ubuntu`, aarch64, 17 vCPU, 31.36 GiB RAM, native Linux filesystem).
-- **Software versions**: ZeroMetrics `0.8.1` & ZeroAgent `0.8.1` (`2263390` + `050e27c` / `d698e14`), VictoriaMetrics & `vmagent-prod` `v1.159.0`, Prometheus `3.17.0`.
+- **Software versions**: ZeroMetrics `0.8.2` & ZeroAgent `0.8.2` (v0.8.2 SIMD `41b6e3c` + `a1990e7`; v0.8.1 `W1–W7`/`A1–A6` baseline `2263390` + `050e27c` / `d698e14`), VictoriaMetrics & `vmagent-prod` `v1.159.0`, Prometheus `3.17.0`.
 
 ```bash
-# 1. Build all v0.8.1 binaries including zeroagent (inside OrbStack Linux)
+# 1. Build all v0.8.2 binaries including zeroagent (inside OrbStack Linux)
 make tools
 make build-all
 
-# 2. Static checks, dual-arch kernels, unit/property/golden-upgrade tests, crash recovery, and PromQL parity
+# 2. Static checks, 73x2 dual-arch kernels (12x2 Guard-Page C suites), unit/property/golden-upgrade tests, crash recovery, and PromQL parity
 make lint
 make leaves
 make unit

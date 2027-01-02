@@ -24,11 +24,11 @@ const section = computed(() => {
     <template #doc-after>
       <div class="doc-license">
         <template v-if="isEn">
-          ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 · Released under the
+          ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 · Released under the
           <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>.
         </template>
         <template v-else>
-          ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 · 基于
+          ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 · 基于
           <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>
           开源协议发布。
         </template>

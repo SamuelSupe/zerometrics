@@ -1,5 +1,5 @@
 ---
-description: ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 全量裸机基准：v0.8.1 13 类 TSDB 与 ZeroAgent 对抗压测（W6 迟到写 +26.2×、W2 limit=100 +17×、stats=all +46.7×、W3 RSS -80.3%、0 误 OOM、ZeroAgent RW v1 34.58M / RW v2 37.90M s/s、Pull CPU 比 vmagent 低 2.5–3.4×、100 租户 RSS -24.3×），叠加 ninedb-bench 15.46× 冷查 / 21.16× 热查 / 160/160 0-ULP 正确性。
+description: ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 全量裸机基准：v0.8.2 73×2（146）Zerolang SIMD A/B 实测（MIN2 编码 4.31×–5.15×、Kahan 直方图 2.08×–2.71×、ZeroAgent Graphite 1.55×–1.99× / Influx 1.27×–1.30× / PromText 1.20×、Welford 1.78×、极值 5.4 G/s、SCALED_DOD 1.60×），叠加 v0.8.1 13 类对抗压测与 ninedb-bench 15.46× 冷查 / 21.16× 热查 / 160/160 0-ULP 正确性。
 ---
 
 <script setup>
@@ -12,16 +12,16 @@ const reports = ref([
     featured: true,
     tag: 'v0.7.0 基线完整对比报告 · 9 页矢量图表',
     title: 'ZeroMetrics vs VictoriaMetrics v1.159.0 全量裸机 ninedb-bench 基线报告',
-    desc: '三档规模（medium 68q / highcard-500k 92q / highcard-1.14m 92q）、252 条查询冷热明细、原生 io_uring 遥测与 Prometheus 3.17.0 0-ULP 核验（v0.8.0–v0.8.1 在此基线上进一步提速 15.9%–48.7% 并完成 13 类对抗负载全面突破）。',
+    desc: '三档规模（medium 68q / highcard-500k 92q / highcard-1.14m 92q）、252 条查询冷热明细、原生 io_uring 遥测与 Prometheus 3.17.0 0-ULP 核验（v0.8.0–v0.8.2 在此基线上进一步提速 15.9%–48.7%、完成 13 类对抗负载全面突破并将 Zerolang SIMD 扩展至 73×2 叶函数）。',
     url: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf'),
     enUrl: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf'),
     open: false,
   },
   {
     featured: false,
-    tag: 'SIMD 专项评估 · 8 页',
-    title: 'Zerolang SIMD 原生内核优化与性能评估',
-    desc: 'ARM64 与 x86_64 共 122 个静态验证 Zerolang 叶函数（每架构 61 个）的三组构建对照、微基准加速比与零特化回退验证。',
+    tag: 'v0.7 基线 · 61×2 SIMD 专项评估 · 8 页',
+    title: 'Zerolang SIMD 原生内核优化与性能评估（v0.7 61×2 基线）',
+    desc: '覆盖 v0.7 基线 ARM64 与 x86_64 共 122 个静态验证 Zerolang 叶函数（每架构 61 个）的三组构建对照、微基准加速比与零特化回退验证；v0.8.2 已进一步扩展至 73×2 = 146 个叶函数，同步加速 ZeroMetrics 与 ZeroAgent。',
     url: withBase('/reports/zerolang-optimization-report.pdf'),
     enUrl: withBase('/reports/zerolang-optimization-report-en.pdf'),
     open: false,
@@ -29,11 +29,14 @@ const reports = ref([
 ])
 </script>
 
-# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent 基准对比
+# ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics + vmagent 基准对比
 
-本页汇总全栈三组同机裸机实测：**v0.8.1 13 类对抗型压测套件**（TSDB `W1–W7` + ZeroAgent `A1–A6`，`main @ 2263390` + `050e27c` / `d698e14` 对比 `v0.8.0 @ 197ae34` 与 `vmagent-prod v1.159.0`）、**TSDB 核心 `ninedb-bench` 三档 252 条查询**（vs **VictoriaMetrics v1.159.0** & **Prometheus 3.17.0** Oracle），以及 **4 秒断网容灾压测**。
+本页汇总全栈四组同机裸机实测：**v0.8.2 73×2（146）Zerolang SIMD A/B 套件**（覆盖 `zm-storage`、`zm-agent` 与 `zm-promql` 5 大内核组，`41b6e3c` + `a1990e7`）、v0.8.2 延续的 **v0.8.1 13 类对抗型压测套件**（TSDB `W1–W7` + ZeroAgent `A1–A6`，`2263390` + `050e27c` / `d698e14` 对比 `v0.8.0 @ 197ae34` 与 `vmagent-prod v1.159.0`）、**TSDB 核心 `ninedb-bench` 三档 252 条查询**（vs **VictoriaMetrics v1.159.0** & **Prometheus 3.17.0** Oracle），以及 **4 秒断网容灾压测**。
 
-- **v0.8.1 TSDB 7 类对抗负载全面突破（`W1–W7`，0 超时、0 死锁、0 误报 OOM）**：
+- **v0.8.2 73×2 = 146 双架构静态验证 Zerolang SIMD 突破（新增 12×2 叶函数、12×2 = 24 护栏页 C 套件，0-ULP 比特级一致）**：
+  - **首次同步加速 ZeroMetrics 与 ZeroAgent**：Group #1 `MIN2` 字节平面 SIMD 使 `MiniPageBuilder::finish` 提速 **`4.31×–5.15×`**（`458.8–541.6 M/s`）、`MiniPageView::decode` 提速 **`1.43×–2.15×`**（`362.7–760.9 M/s`）；Group #2 `ZeroAgent` SIMD 解析器使 **Graphite** 快 **`1.55×–1.99×`**（`783.1+ MiB/s`）、**InfluxDB** 快 **`1.27×–1.30×`**（`472.3 MiB/s`）、**PromText 50k** 快 **`1.20×`**（`9.48 → 7.92 ms`）、**OpenTSDB** 快 **`1.10×`**、**RW v1** 达 **`1.01×`**。
+  - **列存编解码、PromQL SoA 与原生直方图**：Group #3 `SCALED_DOD` 编码快 **`1.13×–1.31×`**、解码快 **`1.10×–1.60×`**；Group #4 PromQL SoA 零拷贝 `dense_welford_finite` 快 **`1.78×`**（`1,650 → 925 µs`，端到端 `stddev` 较 v0.8.1 快 **`1.26×`**）、`accumulate_extrema`（`min`/`max`）快 **`1.24×–1.48×`**（`5.4 G/s`）、`dense_binop` 保持 **`1.00×–1.07×`** 零回退；Group #5 原生直方图 `hist_combine_kahan` 使 `HistAccumulator::add` 快 **`2.08×–2.71×`**（`sum`）与 **`1.41×–1.42×`**（`avg`），非补偿 `add`/`sub` 保持 **`1.00×`**。
+- **v0.8.1 TSDB 7 类对抗负载全面突破（延续至 v0.8.2，`W1–W7`，0 超时、0 死锁、0 误报 OOM）**：
   - **高基数流式查询 0 误 OOM**：通过波次瞬态内存配额 RAII 退还与 Wave-1 自适应分波，消除默认 `256 MiB` 下 `W1`（33.3h 2,000 万点）与 `W4`（10k 原生直方图 60 步 `q99`/`frac`/`avg`）全部 4 例 HTTP 422 误报 OOM，峰值 RSS 同步下降 **43.6%–49.7%**。
   - **极端瓶颈成倍击穿**：`W6` 15% 乱序迟到写入提速 **`+26.2×`**（`0.13 → 3.41 M/s`，CPU 降 **13.2×**）、`W2` `/label/pod/values?limit=100` 热查提速 **`+17.0×`**（`6.11 → 0.36 ms`）、`W3` `stats=all` 提速 **`+46.7×`**（`406.9 → 8.7 ms`）、`W3` 30 万序列峰值 RSS 锐减 **`-80.3%`**（`1,113.37 → 219.03 MiB`，无死锁 `Blocks` singleflight 精确 `16× → 1×` 去重）、`W7` 独立元数据泳道 QPS 提速 **`3.81×`**（`label_pod_values` P50 **`+10.5×`**）。
 - **v0.8.1 ZeroAgent 6 类负载全面反超 `vmagent-prod v1.159.0`（`A1–A6`，4 线程）**：
@@ -62,19 +65,60 @@ const reports = ref([
 3. **采集代理公平对照**：ZeroAgent 0.8.1 与 `vmagent-prod v1.159.0` 均严格锁定 4 线程（`TOKIO_WORKER_THREADS=4` / `GOMAXPROCS=4`、`queues=8`、`max_block_samples=10000`）在同机顺序独占 CPU 执行。
 :::
 
-## 交互式三套件对比（TSDB + v0.8.1 13 负载 + ZeroAgent） {#interactive}
+## 交互式四套件对比（TSDB + v0.8.2 73×2 SIMD + W1–W7 + ZeroAgent） {#interactive}
 
-点击下方切换 **TSDB · ninedb-bench vs VM**、**TSDB · v0.8.1 W1–W7 压测** 或 **采集代理 · ZeroAgent 0.8.1 vs vmagent**，探索全量裸机实测数据。
+点击下方切换 **TSDB · ninedb-bench vs VM**、**v0.8.2 · 73×2 Zerolang SIMD**、**TSDB · v0.8.1 W1–W7 压测** 或 **采集代理 · ZeroAgent 0.8.2 vs vmagent**，探索全量裸机实测数据。
 
 <QueryBench :embedded="true" />
 
 ---
 
-## 一、v0.8.1 13 类对抗型负载实测突破（`W1–W7` + `A1–A6`） {#v081-13workloads}
+## 一、v0.8.2 73×2 Zerolang SIMD A/B 实测（5 大内核组，0-ULP 比特级一致） {#v082-simd}
+
+**v0.8.2** 将静态验证双架构 [Zerolang](https://github.com/vercel-labs/zerolang) 原生内核从 `61×2 = 122` 扩展至 **`73×2 = 146` 个叶函数**（ARM64 `aarch64` 与 `x86_64` 各新增 12 个，配套 **`12×2 = 24` 个双架构护栏页 C 验证套件**），首次同步加速 **ZeroMetrics 与 ZeroAgent** 且全部保持 **0-ULP IEEE-754 比特级一致**。下表数据均在 OrbStack Linux `aarch64`（`--release --locked`，提交 `41b6e3c` + `a1990e7`）上实测 Zerolang **OFF**（`--no-default-features` / `--no-zerolang`）vs **ON** 所得。
+
+### 1.1 Group #1（`MIN2` 字节平面 SIMD）与 Group #3（`SCALED_DOD` 编解码）— `zm-storage`
+
+| 内核组与负载 | 操作 | Zerolang OFF | **Zerolang ON (v0.8.2)** | 实测提速 |
+| --- | --- | ---: | ---: | ---: |
+| **MIN2** `8,192×16` 抖动时间戳 | `MiniPageBuilder::finish` | 1,231.3 µs (106.5 M/s) | **285.7 µs (458.8 M/s)** | **4.31×** |
+| **MIN2** `8,192×16` 规则时间戳 | `MiniPageBuilder::finish` | 1,269.6 µs (103.2 M/s) | **277.4 µs (472.5 M/s)** | **4.58×** |
+| **MIN2** `1,024×64` 抖动时间戳 | `MiniPageBuilder::finish` | 645.5 µs (101.5 M/s) | **125.4 µs (522.5 M/s)** | **5.15×** |
+| **MIN2** `1,024×64` 规则时间戳 | `MiniPageBuilder::finish` | 587.4 µs (111.6 M/s) | **121.0 µs (541.6 M/s)** | **4.85×** |
+| **MIN2** `8,192×16` 抖动 / 规则 | `MiniPageView::decode` | 518.0 / 421.0 µs | **361.4 / 279.2 µs (362.7 / 469.5 M/s)** | **1.43× / 1.51×** |
+| **MIN2** `1,024×64` 抖动 / 规则 | `MiniPageView::decode` | 218.5 / 174.6 µs | **101.4 / 86.1 µs (646.5 / 760.9 M/s)** | **2.15× / 2.03×** |
+| **SCALED_DOD** `k=0` 整数 1 阶（1,024 点） | 编码 / 解码 | 4.67 / 6.97 µs | **3.57 / 4.36 µs (286.6 / 235.0 M/s)** | **1.31× / 1.60×** |
+| **SCALED_DOD** `k=0` 整数 2 阶（1,024 点） | 编码 / 解码 | 4.17 / 4.92 µs | **3.59 / 4.38 µs (285.2 / 233.6 M/s)** | **1.16× / 1.12×** |
+| **SCALED_DOD** `k=2` 小数 1 阶（1,024 点） | 编码 / 解码 | 4.50 / 4.98 µs | **3.79 / 4.51 µs (270.4 / 227.0 M/s)** | **1.19× / 1.10×** |
+| **SCALED_DOD** `k=2` 小数 2 阶（1,024 点） | 编码 / 解码 | 4.15 / 4.97 µs | **3.68 / 4.32 µs (278.6 / 237.0 M/s)** | **1.13× / 1.15×** |
+
+### 1.2 Group #2（`ZeroAgent` SIMD 解析器）、Group #4（`PromQL SoA 稠密`）与 Group #5（`原生直方图 Kahan`）
+
+| 内核组与目标负载 | Zerolang OFF | **Zerolang ON (v0.8.2)** | 实测提速 | 工程实现说明 |
+| --- | ---: | ---: | ---: | --- |
+| **#2** `parse_graphite_lines`（1 万行） | 1.81 ms (504.7 MiB/s) | **1.17 ms (783.1+ MiB/s)** | **1.55×–1.99×** | `find_delim4`、`parse_u64_digits`、`zm_ascii` |
+| **#2** `parse_influx_lines`（1 万行） | 3.09 ms (364.6 MiB/s) | **2.38 ms (472.3 MiB/s)** | **1.27×–1.30×** | `find_delim4`、`parse_u64_digits` |
+| **#2** `parse_text_exposition`（5 万行） | 9.48 ms | **7.92 ms** | **1.20×** | 整包 SIMD UTF-8/分行 + 短词元内联 |
+| **#2** `parse_opentsdb_telnet_line`（1 万行） | 2.72 ms (287.6 MiB/s) | **2.54 ms (307.8+ MiB/s)** | **1.10×** | `find_delim4` + `parse_u64_digits` |
+| **#2** `decode_rw_v1_proto`（1 万样本） | 822 µs | **815 µs** | **1.01×** | `UTF8_SIMD_MIN_BYTES = 64`（短标签零回退） |
+| **#4** `dense_welford_finite`（4,096×240） | 1,650 µs | **925 µs** | **1.78×** | 零拷贝有限值 Welford；端到端 `stddev` 较 v0.8.1 **1.26×** |
+| **#4** `accumulate_extrema`（`min`/`max`，4k×240） | 220–270 µs | **180–183 µs（`5.4 G/s`）** | **1.24×–1.48×** | SoA 稠密极值（`5,379–5,427 M/s`，0-ULP） |
+| **#4** `dense_binop`（`m*2.5+1`、`a/b`） | — | — | **1.00×–1.07×** | `DENSE_BINOP_FFI_MIN = 4_096`（零回退；`count(m*2.5+1)` **1.07×**） |
+| **#5** `HistAccumulator::add`（`sum`，Kahan） | 270–391.3 µs | **130–144.5 µs（`2.21 G bkt/s`）** | **2.08×–2.71×** | 2,000 序列 × 160 桶 `hist_combine_kahan` |
+| **#5** `HistAccumulator::add`（`avg`，Kahan） | 474–533.3 µs | **335–378.9 µs** | **1.41×–1.42×** | Kahan 补偿桶累加归约 |
+| **#5** 非补偿 `FloatHistogram::add`/`sub` | 49.7 / 48.1 µs | **49.6 / 48.2 µs** | **1.00×** | 内联特化 `+=`/`-=` 融合零值检测（零 FFI 开销） |
+
+::: info v0.8.2 零回退 FFI 阈值治理（`a1990e7`）
+所有调用点均针对短输入做阈值保护：短标签与短词元内联扫描（`UTF8_SIMD_MIN_BYTES = 64`）、`dense_welford_finite` 直接零拷贝操作有限值缓冲区、`DENSE_BINOP_FFI_MIN = 4_096` 避免窄数组逐行 FFI，非补偿 `FloatHistogram::add`/`sub` 保持内联，确保 5 大内核组全面净增益、零回退。
+:::
+
+---
+
+## 二、v0.8.1 13 类对抗型负载实测突破（`W1–W7` + `A1–A6`，延续至 v0.8.2） {#v081-13workloads}
 
 在 `ninedb-bench` 之外，我们构建了覆盖真实生产极端瓶颈的 **13 类对抗型负载**（TSDB `W1–W7` 与 ZeroAgent `A1–A6`），在相同 OrbStack Linux 宿主机上对 **v0.8.0（`197ae34`）** 与 **v0.8.1（`2263390` + `050e27c` / `d698e14`）** 执行顺序独占 CPU 复测。
 
-### 1.1 ZeroMetrics TSDB 0.8.1：`W1–W7` 实测对照（关闭查询缓存）
+### 2.1 ZeroMetrics TSDB 0.8.1：`W1–W7` 实测对照（关闭查询缓存）
 
 全部 7 类负载 **0 超时、0 死锁、0 误报 HTTP 422 OOM**（整套测试 1 分 36 秒全绿完成）：
 
@@ -102,11 +146,11 @@ const reports = ref([
 
 ---
 
-## 二、ZeroAgent 0.8.1 vs `vmagent-prod v1.159.0` 实测全景 {#zeroagent-bench}
+## 三、ZeroAgent 0.8.2 vs `vmagent-prod v1.159.0` 实测全景 {#zeroagent-bench}
 
-v0.8.1 通过扁平字节池 `FlatBatch` + `mimalloc`、零 `prost` 流式编解码、严格语义对齐的 Remote Write 校验透传（含微批合并 `d698e14`）、全局多租户缓冲硬顶、分片 `StreamAggr`（含 SplitMix64 分位数蓄水池采样）与保留活跃目标的零风暴热重载，在 **4 线程同机对照**中全面反超 `vmagent-prod v1.159.0`。
+在扁平字节池 `FlatBatch` + `mimalloc`、零 `prost` 流式编解码、严格语义对齐的 Remote Write 校验透传（含微批合并 `d698e14`）、全局多租户缓冲硬顶、分片 `StreamAggr`（含 SplitMix64 分位数蓄水池采样）与保留活跃目标的零风暴热重载之上，**v0.8.2** 叠加 **Zerolang SIMD 解析器**（Graphite `1.55×–1.99×`、Influx `1.27×–1.30×`、PromText `1.20×`、OpenTSDB `1.10×`，见[§1.2](#v082-simd)），在 **4 线程同机对照**中全面反超 `vmagent-prod v1.159.0`。
 
-### 2.1 `A1–A6` 6 类采集与转发负载实测总表（4 线程）
+### 3.1 `A1–A6` 6 类采集与转发负载实测总表（4 线程）
 
 | 负载 / 场景 | ZeroAgent 0.8.0 (`197ae34`) | **ZeroAgent 0.8.1 (`2263390`)** | `vmagent v1.159.0` | 实测结论（vs v0.8.0 / vs `vmagent`） |
 | --- | ---: | ---: | ---: | --- |
@@ -132,7 +176,7 @@ v0.8.1 通过扁平字节池 `FlatBatch` + `mimalloc`、零 `prost` 流式编解
 | **A5** 500k 稳态队头隔离 P50 / P99 / CPU | 7.41 / 11.98ms / 8.18s | **0.94 / 2.88ms / 1.43s** | — | **P50 快 7.88× · P99 快 4.16× · CPU 降 5.72×** |
 | **A6** 20k `file_sd` / `http_sd` `/targets` & 热重载 | 76.3 / 73.3ms · **`active=0`** | **14.8 / 14.3ms · `active=2,523`** | — | **`/targets` 快 5.1× · RSS -33%/-39% · 0 `STALE_NAN` 风暴** |
 
-### 2.2 4 秒全断网缓冲恢复对照（@ 200k/s，合计 139.8 万样本）
+### 3.2 4 秒全断网缓冲恢复对照（@ 200k/s，合计 139.8 万样本）
 
 | 测试项目 / 指标 | ZeroAgent (`RW v1 Snappy`) | ZeroAgent (`RW v2 Zstd`) | `vmagent-prod v1.159.0` | 对比结论 |
 | --- | ---: | ---: | ---: | --- |
@@ -142,25 +186,25 @@ v0.8.1 通过扁平字节池 `FlatBatch` + `mimalloc`、零 `prost` 流式编解
 | **恢复总排空时间** | **1.000s（净 `<1ms`）** | **1.000s（净 `<1ms`）** | 3.13s（净 `2.13s`） | **总排空快 3.1×，净排空近乎瞬时** |
 | **50k/s Pull 线缆带宽 & 冷启动** | **5.77 B/s · 13.6 ms** | **0.87 B/s · 26.7 ms** | 17.27 B/s · 44.3 ms | **RW v2 Zstd 省 19.7× · 启动快 1.7×–3.3×** |
 
-### 2.3 客观边界：ZeroAgent 0.8.1 vs `vmagent` 各自领先领域 {#vmagent-leads}
+### 3.3 客观边界：ZeroAgent 0.8.2 vs `vmagent` 各自领先领域 {#vmagent-leads}
 
-::: warning 采集代理客观边界说明（v0.8.1 更新）
-- **`ZeroAgent 0.8.1` 决定性领先项**：
+::: warning 采集代理客观边界说明（v0.8.2 更新）
+- **`ZeroAgent 0.8.2` 决定性领先项**：
   1. **Pull 抓取 CPU 全面反超**：在 50k@1s（`0.32s` vs `0.81s`，低 **2.53×**）与 400k@2s（`0.78–0.81s` vs `2.63s`，低 **3.25×–3.37×**）中，CPU 消耗显著低于 `vmagent`。
-  2. **多协议 Push 全面反超**：OTLP/HTTP（**+28%**）、InfluxDB（**+3%**）与 OpenTSDB（**+53%**）吞吐领先 `vmagent`，同时内存低 **2.25×–2.75×**、P99 延迟低约 **2×**；RW v1→v1 CPU 亦比 `vmagent` 低 **1.64×**，RW v2→v2 Zstd 达 **37.90M s/s**。
+  2. **多协议 Push 与 v0.8.2 Zerolang SIMD 解析**：OTLP/HTTP（**+28%**）、InfluxDB（**+3%**）与 OpenTSDB（**+53%**）吞吐领先 `vmagent`，同时内存低 **2.25×–2.75×**、P99 延迟低约 **2×**；RW v1→v1 CPU 亦比 `vmagent` 低 **1.64×**，RW v2→v2 Zstd 达 **37.90M s/s**；v0.8.2 再叠加 Zerolang SIMD 解析加速（Graphite **1.55×–1.99×**、Influx **1.27×–1.30×**、PromText **1.20×**、OpenTSDB **1.10×**）。
   3. **跨机房带宽与磁盘缓冲锐减**：RW v2 符号表 + Zstd 将 Pull 线缆流量压低 **11.2×–19.7×**（`0.87–1.85 B/s` vs `17.27–20.74 B/s`）、断网 `ZMSPOOL1` 体积小 **3.0×**、恢复净排空 **`<1 ms`**（总排空快 **3.1×**）。
   4. **极低内存与轻量二进制**：`11.52 MiB`（小 45%），100 租户仅 `61.8 MiB` RSS，20k Target 热重载 0 `STALE_NAN` 风暴。
 - **`vmagent-prod v1.159.0` 仍保持领先的项**：
   1. **合成极限 RW v1→v1 峰值天花板**：`39.74M` vs ZeroAgent `34.58M s/s`（`vmagent` 高 ~15%，但 ZeroAgent 消耗低 1.64× CPU 与更低 RSS `29.4` vs `35.6 MiB`）。
-  2. **Graphite TCP 原始吞吐**：`11.24M` vs ZeroAgent `5.01M s/s`（ZeroAgent RSS 低 **3.56×**：`18.5` vs `65.9 MiB`）。
+  2. **Graphite TCP 原始吞吐（v0.8.1 4 线程基线）**：`11.24M` vs ZeroAgent `5.01M s/s`（ZeroAgent RSS 低 **3.56×**：`18.5` vs `65.9 MiB`，v0.8.2 已通过 Zerolang SIMD 将 `parse_graphite_lines` 加速 **1.55×–1.99×**）。
   3. **A1b 400k@2s Pull 峰值 RSS**：`99.0 MiB` vs ZeroAgent `110.8 MiB`（ZeroAgent CPU 低 **3.25×–3.37×**）。
 :::
 
 ---
 
-## 三、ZeroMetrics 0.8.1 TSDB vs VictoriaMetrics v1.159.0 全维度总表 {#scorecard}
+## 四、ZeroMetrics 0.8.2 TSDB vs VictoriaMetrics v1.159.0 全维度总表 {#scorecard}
 
-下表整合 ZeroMetrics 在未修改三档 `ninedb-bench` 上对 **VictoriaMetrics v1.159.0** 的全量实测对照（`v0.8.x` 核心冷热延迟、P99、高基数存储与峰值 RSS 承接自 `490faf7` 通用化基线，并叠加 v0.8.1 `W1–W7` 稳定性与流式内存加固；**加粗数值**表示 ZM 与 VM 对照领先方）：
+下表整合 ZeroMetrics 在未修改三档 `ninedb-bench` 上对 **VictoriaMetrics v1.159.0** 的全量实测对照（`v0.8.x` 核心冷热延迟、P99、高基数存储与峰值 RSS 承接自 `490faf7` 通用化基线，并叠加 v0.8.1 `W1–W7` 稳定性加固与 v0.8.2 `73×2` Zerolang SIMD 内核；**加粗数值**表示 ZM 与 VM 对照领先方）：
 
 | 指标 | `medium`（78.6k 序列 / 58.8M 点 / 68q） | `highcard-500k`（541k 序列 / 57.4M 点 / 92q） | `highcard-1.14m`（1.14M 序列 / 42.9M 点 / 92q） |
 | --- | --- | --- | --- |
@@ -177,23 +221,23 @@ v0.8.1 通过扁平字节池 `FlatBatch` + `mimalloc`、零 `prost` 流式编解
 | **Prometheus 3.17.0 Oracle** | **68/68** vs 48/68（VM 19 实质偏差） | **88/92 精确 · 92/92 语义** vs 53/92（VM 35 偏差） | 未跑 Prometheus |
 | **Prometheus 3.17.0 参考基线** | 写入 `2.46M/s` · 占盘 `13.41 B/s` · Cold `3,426.8 ms` | 写入 `2.35M/s` · 占盘 `17.12 B/s` · Cold `6,086.3 ms` | — |
 
-## 四、`v0.6.0 → v0.7.0 → v0.8.0 → v0.8.1` 持续演进 {#evolution}
+## 五、`v0.6.0 → v0.7.0 → v0.8.0 → v0.8.1 → v0.8.2` 持续演进 {#evolution}
 
-在相同 `ninedb-bench` 三档基准及 13 类对抗型负载上，ZeroMetrics 持续实现代际跃升：
+在相同 `ninedb-bench` 三档基准、13 类对抗型负载及 Zerolang SIMD 基准上，ZeroMetrics 持续实现代际跃升：
 
-| 规模 / 负载 | 指标 | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | ZeroMetrics 0.8.0 | **ZeroMetrics 0.8.1** |
-| --- | --- | ---: | ---: | ---: | --- |
-| `medium` | Cold / NoCache-Warm（ms） | 1,069.9 / 588.9 | 335.4 / 56.1 | 280.6 / 53.4 | **280.6 / 53.4**（**3.81× / 11.03×** vs 0.6） |
-| `highcard-500k` | Cold / NoCache-Warm（ms） | 3,553.6 / 2,862.5 | 389.3 / 149.7 | 389.3 / 149.7 | **389.3 / 149.7**（占盘 **2.106 B/s**，-43.4% vs VM） |
-| `highcard-1.14m` | Cold / NoCache-Warm（ms） | 7,144.7 / 6,653.3 | 508.9 / 289.5 | 428.0 / 231.5 | **428.0 / 231.5**（**16.69× / 28.74×** vs 0.6） |
-| `highcard-1.14m` | 峰值 RSS / `Q86` 尾查询 | 3,507.7 MiB / — | 1,146.2 MiB / 82.1 ms | 1,028.8 MiB / 42.1 ms | **1,028.8 MiB / 42.1 ms**（较 VM 低 30.7%） |
-| **v0.8.1 对抗负载** | `W6` 迟到写 / `W3` RSS / `stats=all` | — | — | 0.13 M/s · 1,113 MiB · 406.9 ms | **3.41 M/s（+26.2×）· 219 MiB（-80.3%）· 8.7 ms（+46.7×）** |
-| **v0.8.1 对抗负载** | `W1`/`W4` 默认 `256 MiB` 误 OOM | — | — | 4 题 HTTP 422 OOM | **0 误报 OOM（全部 200 OK）** |
-| **ZeroAgent** | RW v1 / RW v2 / 100 租户 RSS | — | — | 9.09M / 7.57M · 1,500 MiB | **34.58M / 37.90M s/s · 61.8 MiB（-24.3×）** |
+| 规模 / 负载 | 指标 | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | ZeroMetrics 0.8.0 | ZeroMetrics 0.8.1 | **ZeroMetrics 0.8.2** |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `medium` | Cold / NoCache-Warm（ms） | 1,069.9 / 588.9 | 335.4 / 56.1 | 280.6 / 53.4 | 280.6 / 53.4 | **280.6 / 53.4**（**3.81× / 11.03×** vs 0.6） |
+| `highcard-500k` | Cold / NoCache-Warm（ms） | 3,553.6 / 2,862.5 | 389.3 / 149.7 | 389.3 / 149.7 | 389.3 / 149.7 | **389.3 / 149.7**（占盘 **2.106 B/s**，-43.4% vs VM） |
+| `highcard-1.14m` | Cold / NoCache-Warm（ms） | 7,144.7 / 6,653.3 | 508.9 / 289.5 | 428.0 / 231.5 | 428.0 / 231.5 | **428.0 / 231.5**（**16.69× / 28.74×** vs 0.6） |
+| `highcard-1.14m` | 峰值 RSS / `Q86` 尾查询 | 3,507.7 MiB / — | 1,146.2 MiB / 82.1 ms | 1,028.8 MiB / 42.1 ms | 1,028.8 MiB / 42.1 ms | **1,028.8 MiB / 42.1 ms**（较 VM 低 30.7%） |
+| **对抗压测** | `W6` 迟到写 / `W3` RSS / `stats=all` | — | — | 0.13 M/s · 1,113 MiB · 406.9 ms | 3.41 M/s · 219 MiB · 8.7 ms | **3.41 M/s（+26.2×）· 219 MiB（-80.3%）· 8.7 ms（+46.7×）· 0 OOM** |
+| **ZeroAgent** | RW v1 / RW v2 / 100 租户 RSS | — | — | 9.09M / 7.57M · 1,500 MiB | 34.58M / 37.90M · 61.8 MiB | **34.58M / 37.90M s/s · 61.8 MiB + SIMD 解析（Graphite 1.99×）** |
+| **Zerolang SIMD** | 双架构静态验证叶函数 / 代表提速 | — | 61×2（122） | 61×2（122） | 61×2（122） | **73×2（146）· MIN2 5.15× · Kahan 直方图 2.71× · Welford 1.78×** |
 
-详见[v0.8.1 架构演进与工程验证](./docs/vs-victoriametrics.md)。
+详见[v0.8.2 架构演进与工程验证](./docs/vs-victoriametrics.md)。
 
-## 五、分查询类别与 Spotlight 剖析 {#per-category}
+## 六、分查询类别与 Spotlight 剖析 {#per-category}
 
 ZeroMetrics 在 `medium` 全部 **13/13** 类别及 `highcard-500k`、`highcard-1.14m` 全部 **17/17** 类别的冷查、无缓存热查与缓存热查汇总耗时中全部领先：
 
@@ -236,7 +280,7 @@ ZeroMetrics 在 `medium` 全部 **13/13** 类别及 `highcard-500k`、`highcard-
 
 :::
 
-## 六、客观边界：VictoriaMetrics 领先项 {#vm-leads}
+## 七、客观边界：VictoriaMetrics 领先项 {#vm-leads}
 
 ::: warning VictoriaMetrics v1.159.0 在 TSDB 测试中的真实领先领域
 1. **`medium` 静态存储体积更小**：VM `96.8 MiB (1.725 B/sample)` vs ZM `107.8 MiB (1.921 B/sample)`（VM 少 `10.2%`）。进入 50 万与 114 万高基数后，ZM 反超节省 **43.4%** 与 **40.4%**。
@@ -249,24 +293,24 @@ ZeroMetrics 在 `medium` 全部 **13/13** 类别及 `highcard-500k`、`highcard-
 5. **极少数单查询（Cold 5/252 题、Unc-W 12/252 题）**：多为 `0.03–0.10 ms` 极短点查及 `1.14m` `Q64`（Unc-W `0.70` vs `1.49 ms`）。
 :::
 
-## 七、Prometheus 3.17.0 Oracle 0-ULP 正确性对比 {#oracle}
+## 八、Prometheus 3.17.0 Oracle 0-ULP 正确性对比 {#oracle}
 
 `ninedb-bench` 在 `medium`（68q）与 `highcard-500k`（92q）上运行实时 **Prometheus 3.17.0** 作为黄金 Oracle 逐点比对：
 
 | 规模（题数） | 引擎 | 逐点精确一致 | 非确定性并列 / `limit` 序 | 语义一致总计 | **实质数值 / 语义偏差** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `medium`（68q） | **ZeroMetrics 0.8.1** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
+| `medium`（68q） | **ZeroMetrics 0.8.2** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 48 / 68 | 1 | 49 / 68 (72.1%) | **19** |
-| `highcard-500k`（92q） | **ZeroMetrics 0.8.1** | **88 / 92** | 4（`Q86` topk 并列，`Q87–89` `limit=1000`） | **92 / 92 (100%)** | **0** |
+| `highcard-500k`（92q） | **ZeroMetrics 0.8.2** | **88 / 92** | 4（`Q86` topk 并列，`Q87–89` `limit=1000`） | **92 / 92 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 53 / 92 | 4 | 57 / 92 (62.0%) | **35** |
-| **合计（160q）** | **ZeroMetrics 0.8.1** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
+| **合计（160q）** | **ZeroMetrics 0.8.2** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 101 / 160 | 5 | 106 / 160 (66.3%) | **54** |
 
 VictoriaMetrics 的 54 项实质偏差由 **24 项数值偏差**、**16 项时间戳网格对齐偏差**、**10 项返回点数偏差**、**3 项缺失序列**与 **1 项语义差异**组成；ZeroMetrics 保持 **0 项实质偏差**，同时在独立兼容套件通过 `2,977` 项官方语料、`660/660` 上游合规测试与 `681/681` 实时差分。
 
-## 八、原生 Linux `io_uring` 与 Zerolang SIMD 内核 {#io-uring}
+## 九、原生 Linux `io_uring` 与 73×2 Zerolang SIMD 内核 {#io-uring}
 
-ZeroMetrics 0.8.1 与 ZeroAgent 0.8.1 在 Linux 上均默认启用纯 `libc` 原生 `io_uring`（零外部 crate 依赖，`fallbacks = 0`），冷查 `syscr` 系统调用较 VictoriaMetrics 减少 **95.6%–97.6%**，落盘文件恒定精简为 **11 文件**（vs VM `104–114` 文件）。同时 ARM64 与 x86_64 双架构均默认启用 **61 个**静态验证 [zerolang](https://github.com/vercel-labs/zerolang) 原生叶函数（共 122 个），可用 `--no-zerolang` 一键对照纯 Rust 路径。
+ZeroMetrics 0.8.2 与 ZeroAgent 0.8.2 在 Linux 上均默认启用纯 `libc` 原生 `io_uring`（零外部 crate 依赖，`fallbacks = 0`），冷查 `syscr` 系统调用较 VictoriaMetrics 减少 **95.6%–97.6%**，落盘文件恒定精简为 **11 文件**（vs VM `104–114` 文件）。同时 ARM64（`aarch64`）与 `x86_64` 双架构均默认启用 **73 个**静态验证 [zerolang](https://github.com/vercel-labs/zerolang) 原生叶函数（共 **146 个**，较 v0.8.1 新增 12×2 个，配套 **12×2 = 24 个护栏页 C 套件**），同步加速 **ZeroMetrics 与 ZeroAgent**，可用 `--no-zerolang` 一键对照纯 Rust 0-ULP 回退路径。
 
 ## 在线预览完整 PDF 报告 {#preview}
 
@@ -281,14 +325,14 @@ ZeroMetrics 0.8.1 与 ZeroAgent 0.8.1 在 Linux 上均默认启用纯 `libc` 原
 ## 可复现环境与验证命令 {#reproduce}
 
 - **硬件与系统**：OrbStack Linux（`ubuntu`，aarch64，17 vCPU，31.36 GiB RAM，原生 Linux 文件系统）。
-- **软件版本**：ZeroMetrics `0.8.1` & ZeroAgent `0.8.1`（`2263390` + `050e27c` / `d698e14`）、VictoriaMetrics & `vmagent-prod` `v1.159.0`、Prometheus `3.17.0`。
+- **软件版本**：ZeroMetrics `0.8.2` & ZeroAgent `0.8.2`（v0.8.2 SIMD `41b6e3c` + `a1990e7`；v0.8.1 `W1–W7`/`A1–A6` 基线 `2263390` + `050e27c` / `d698e14`）、VictoriaMetrics & `vmagent-prod` `v1.159.0`、Prometheus `3.17.0`。
 
 ```bash
-# 1. 在 OrbStack Linux 内构建 v0.8.1 全部组件（含 zeroagent）
+# 1. 在 OrbStack Linux 内构建 v0.8.2 全部组件（含 zeroagent）
 make tools
 make build-all
 
-# 2. 静态检查、双架构内核、单元/属性/黄金升级测试、崩溃恢复与 Prometheus 3.17 兼容性
+# 2. 静态检查、73x2 双架构内核（12x2 护栏页 C 套件）、单元/属性/黄金升级测试、崩溃恢复与 Prometheus 3.17 兼容性
 make lint
 make leaves
 make unit
