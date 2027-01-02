@@ -1,8 +1,8 @@
 import { defineConfig } from 'vitepress'
 
 const repo = 'https://github.com/SamuelSupe/zerometrics'
-const zhDescription = '用 Rust 构建的多租户时序数据库。接入 Prometheus 和 OpenTelemetry，用 PromQL 查询单机和集群中的指标。'
-const enDescription = 'Multi-tenant time-series database built in Rust. Ingest Prometheus and OpenTelemetry, query standalone and clusters with 0-ULP PromQL.'
+const zhDescription = 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0：用 Rust 构建的高性能多租户时序数据库与轻量级指标采集代理。原生 io_uring、0-ULP PromQL、内置 Web UI、Exemplars、多云无密 IAM、OIDC+RBAC 与 K8s Operator。'
+const enDescription = 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0: high-performance multi-tenant Rust TSDB and lightweight metric collector with native io_uring, 0-ULP PromQL, built-in Web UI, Exemplars, multi-cloud Ambient IAM, OIDC/JWKS RBAC, and Kubernetes Operator.'
 
 function editLinkPattern({ filePath }: { filePath: string }) {
   const base = 'https://github.com/SamuelSupe/zerometrics/edit/main/'
@@ -35,11 +35,12 @@ export default defineConfig({
       ],
       themeConfig: {
         nav: [
-          { text: '文档中心', link: '/guide', activeMatch: '^/(guide|start|connect|docs/)' },
+          { text: '文档中心', link: '/guide', activeMatch: '^/(guide|start|connect|docs/(?!zeroagent))' },
+          { text: 'ZeroAgent 0.8', link: '/zeroagent', activeMatch: '^/(zeroagent|docs/zeroagent)' },
           { text: '打包与部署', link: '/deploy' },
           { text: 'PromQL', link: '/promql' },
           { text: '与 VM 对比', link: '/benchmarks' },
-          { text: 'v0.7.0', link: repo + '/releases/tag/v0.7.0' },
+          { text: 'v0.8.0', link: repo + '/releases/tag/v0.8.0' },
         ],
         sidebar: [
           {
@@ -51,22 +52,29 @@ export default defineConfig({
             ],
           },
           {
+            text: 'ZeroAgent 0.8 采集代理', collapsed: false,
+            items: [
+              { text: 'ZeroAgent 0.8 产品概览', link: '/zeroagent' },
+              { text: 'ZeroAgent 0.8 使用与运维手册', link: '/docs/zeroagent' },
+            ],
+          },
+          {
             text: '查询指标', collapsed: false,
             items: [
-              { text: 'PromQL 查询与兼容性', link: '/promql' },
+              { text: 'PromQL、Exemplars 与兼容性', link: '/promql' },
               { text: '慢查询与资源治理', link: '/docs/queries' },
             ],
           },
           {
             text: '部署与运维', collapsed: false,
             items: [
-              { text: '部署与打包方案', link: '/deploy' },
-              { text: '单机配置与运维', link: '/docs/operations' },
-              { text: '集群部署与恢复', link: '/docs/cluster' },
-              { text: '租户与冷热分层', link: '/docs/tenancy' },
-              { text: '隔离故障与在线扩缩容', link: '/docs/cluster-publication' },
+              { text: '部署、打包与 K8s Operator', link: '/deploy' },
+              { text: '单机配置、Web UI 与热重载', link: '/docs/operations' },
+              { text: '集群部署、弹性扩缩容与恢复', link: '/docs/cluster' },
+              { text: '多云无密 IAM、OIDC RBAC 与分层', link: '/docs/tenancy' },
+              { text: '隔离故障与在线变更', link: '/docs/cluster-publication' },
               { text: '导入与导出数据', link: '/docs/migration' },
-              { text: '滚动升级与回退', link: '/docs/upgrade' },
+              { text: 'v0.7.0+ 存储兼容与滚动升级', link: '/docs/upgrade' },
             ],
           },
           {
@@ -79,37 +87,19 @@ export default defineConfig({
           {
             text: '性能与验证', collapsed: false,
             items: [
-              { text: 'ZeroMetrics vs VictoriaMetrics', link: '/benchmarks' },
-              { text: 'v0.7.0 架构演进与工程验证', link: '/docs/vs-victoriametrics' },
+              { text: 'ZeroMetrics & ZeroAgent vs VM', link: '/benchmarks' },
+              { text: 'v0.8.0 架构演进与工程验证', link: '/docs/vs-victoriametrics' },
               { text: '构建与验证', link: '/docs/testing' },
-            ],
-          },
-          {
-            text: '历史版本', collapsed: true,
-            items: [
-              { text: '0.5 · 功能验证', link: '/docs/validation-0.5' },
-              { text: '0.4 · Shared Nothing 验证', link: '/docs/validation-0.4' },
-              { text: '0.4 · 集群混测与对照', link: '/docs/cluster-performance-0.4' },
-              { text: '0.3 · 多租户与对象存储设计', link: '/docs/multi-tenant-object-storage' },
-              { text: '0.3 · Zerolang 内核增强', link: '/docs/zerolang-kernels-0.3' },
-              { text: '0.3 · x86_64 与 ARM64 内核', link: '/docs/zerolang-x86_64-0.3' },
-              { text: '0.3 · 检查点与主副本切换', link: '/docs/checkpoint-leader-0.3' },
-              { text: '0.3 · 集群运维', link: '/docs/cluster-0.3' },
-              { text: '0.3 · 集群混合读写', link: '/docs/cluster-performance-0.3' },
-              { text: '0.3 · 集群同步落盘', link: '/docs/cluster-stability-0.3' },
-              { text: '0.3 · 构建与回归', link: '/docs/testing-0.3' },
-              { text: '0.3 · 功能验收', link: '/docs/validation-0.3' },
-              { text: '0.2 · 集群扩缩容', link: '/docs/cluster-scaling' },
-              { text: '0.2 · 原生集群设计', link: '/docs/cluster-design-0.2' },
-              { text: '0.2 · 集群验证', link: '/docs/cluster-validation' },
-              { text: '0.1 · 单机查询验收', link: '/docs/query-performance' },
-              { text: '0.1 · 单机验收', link: '/docs/validation' },
             ],
           },
         ],
         editLink: {
           pattern: editLinkPattern,
           text: '在 GitHub 上编辑此页',
+        },
+        footer: {
+          message: '基于 <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a> 开源协议发布。',
+          copyright: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0',
         },
         outline: { level: [2, 3], label: '本页目录' },
         docFooter: { prev: '上一篇', next: '下一篇' },
@@ -139,11 +129,12 @@ export default defineConfig({
       ],
       themeConfig: {
         nav: [
-          { text: 'Docs', link: '/en/guide', activeMatch: '^/en/(guide|start|connect|docs/)' },
-          { text: 'PromQL', link: '/en/promql' },
+          { text: 'Docs', link: '/en/guide', activeMatch: '^/en/(guide|start|connect|docs/(?!zeroagent))' },
+          { text: 'ZeroAgent 0.8', link: '/en/zeroagent', activeMatch: '^/en/(zeroagent|docs/zeroagent)' },
           { text: 'Deploy', link: '/en/deploy' },
+          { text: 'PromQL', link: '/en/promql' },
           { text: 'vs VM', link: '/en/benchmarks' },
-          { text: 'v0.7.0', link: repo + '/releases/tag/v0.7.0' },
+          { text: 'v0.8.0', link: repo + '/releases/tag/v0.8.0' },
         ],
         sidebar: [
           {
@@ -155,22 +146,29 @@ export default defineConfig({
             ],
           },
           {
+            text: 'ZeroAgent 0.8 Collector', collapsed: false,
+            items: [
+              { text: 'ZeroAgent 0.8 Overview', link: '/en/zeroagent' },
+              { text: 'ZeroAgent 0.8 Operations Guide', link: '/en/docs/zeroagent' },
+            ],
+          },
+          {
             text: 'Querying', collapsed: false,
             items: [
-              { text: 'PromQL & Compatibility', link: '/en/promql' },
+              { text: 'PromQL, Exemplars & Parity', link: '/en/promql' },
               { text: 'Slow Queries & Resource Governance', link: '/en/docs/queries' },
             ],
           },
           {
             text: 'Deploy & Operations', collapsed: false,
             items: [
-              { text: 'Deployment & Packaging', link: '/en/deploy' },
-              { text: 'Standalone Configuration & Ops', link: '/en/docs/operations' },
-              { text: 'Cluster Deployment & Recovery', link: '/en/docs/cluster' },
-              { text: 'Tenancy & Storage Tiering', link: '/en/docs/tenancy' },
+              { text: 'Deploy, Packaging & K8s Operator', link: '/en/deploy' },
+              { text: 'Standalone Ops, Web UI & Reload', link: '/en/docs/operations' },
+              { text: 'Cluster Ops, Resharding & Recovery', link: '/en/docs/cluster' },
+              { text: 'Ambient IAM, OIDC RBAC & Tiering', link: '/en/docs/tenancy' },
               { text: 'Fault Isolation & Online Scaling', link: '/en/docs/cluster-publication' },
               { text: 'Import & Export Data', link: '/en/docs/migration' },
-              { text: 'Rolling Upgrade & Rollback', link: '/en/docs/upgrade' },
+              { text: 'v0.7.0+ Upgrade Compat & Rollback', link: '/en/docs/upgrade' },
             ],
           },
           {
@@ -183,8 +181,8 @@ export default defineConfig({
           {
             text: 'Benchmarks & Verification', collapsed: false,
             items: [
-              { text: 'ZeroMetrics vs VictoriaMetrics', link: '/en/benchmarks' },
-              { text: 'v0.7.0 Architecture & Verification', link: '/en/docs/vs-victoriametrics' },
+              { text: 'ZeroMetrics & ZeroAgent vs VM', link: '/en/benchmarks' },
+              { text: 'v0.8.0 Architecture & Verification', link: '/en/docs/vs-victoriametrics' },
               { text: 'Build & Verification', link: '/en/docs/testing' },
             ],
           },
@@ -192,6 +190,10 @@ export default defineConfig({
         editLink: {
           pattern: editLinkPattern,
           text: 'Edit this page on GitHub',
+        },
+        footer: {
+          message: 'Released under the <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>.',
+          copyright: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0',
         },
         outline: { level: [2, 3], label: 'On this page' },
         docFooter: { prev: 'Previous page', next: 'Next page' },

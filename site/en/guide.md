@@ -1,39 +1,39 @@
 ---
-description: Documentation index for ZeroMetrics 0.7.0 covering quick installation, production packaging, Prometheus/OpenTelemetry/Grafana integration, cluster operations, and bare-metal benchmarks.
+description: Documentation index for ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 covering quick installation, built-in Web UI, Exemplars, Cardinality Limiter, multi-cloud Ambient IAM, OIDC/JWKS Label RBAC, K8s Operator auto-resharding, and bare-metal benchmarks.
 ---
 
 # Documentation Guide
 
-ZeroMetrics 0.7.0 delivers both standalone and Shared Nothing distributed cluster deployments behind a single multi-tenant interface. Version 0.7.0 introduces the unified SoA vectorized query engine, `ZMPS0003` persistent inverted index and `MmapTrigram`, `ZMSEG007` compact columnar segments, native Linux `io_uring` async I/O, and production-ready multi-format packaging.
+**ZeroMetrics 0.8.0 + ZeroAgent 0.8.0** deliver an end-to-end pure-Rust observability stack—covering edge collection, standalone TSDB nodes, and Shared Nothing distributed clusters—released under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE).
+
+Building on native Linux `io_uring` and adaptive 64-point byte-budgeted `MIN2` columnar storage, v0.8.0 introduces the **ZeroAgent 0.8.0** edge collector alongside full enterprise capabilities: **embedded zero-CDN Web UI** (`/` & `/ui/`), **native persistent Exemplars** (`ZMEX0001`), **per-metric Cardinality Limiter**, **multi-cloud Ambient IAM** (S3/GCS/Azure/OSS/COS), **OIDC/JWKS + zero-bypass AST Label RBAC**, **minimal-movement RF3 online auto-resharding & pure-Go Kubernetes Operator**, **atomic `SIGHUP`/`POST /-/reload` hot reload**, and **permanent v0.7.0+ storage upgrade compatibility**.
 
 ## Run Your First Metric
 
-1. [Quick Start](./start.md) — Launch a standalone instance with the one-line installer, `.deb`/`.rpm`, or portable `.tar.gz`, issue local tenant credentials, and verify readiness with `vector(1)`.
-2. [Deployment & Packaging](./deploy.md) — Production systemd units, Docker Compose (with Grafana and a 3-node HA cluster), Kubernetes Helm v3 Chart, Homebrew, and Linux `io_uring` tuning.
-3. [Connect Prometheus](./connect.md#prometheus) or [OpenTelemetry](./connect.md#opentelemetry) — Ingest live samples and confirm collectors are delivering batches cleanly.
-4. [Query with PromQL](./promql.md) — Pick time windows, steps, and storage tiers, then [configure a Grafana datasource](./connect.md#grafana) to chart your series.
+1. [Quick Start](./start.md) — Launch standalone ZeroMetrics 0.8.0 via the one-line installer, `.deb`/`.rpm`, Docker Compose, or portable `.tar.gz`, open the built-in Web UI (`/`), run `vector(1)`, and test hot reload.
+2. [ZeroAgent 0.8.0 Overview](./zeroagent.md) — Deploy the 11.52 MiB pure-Rust collector with RW v2 + Zstd (up to 19.7× lower Pull wire traffic) and `ZMSPOOL1` zero-loss disk buffering.
+3. [Connect & Grafana](./connect.md) — Ingest live samples from ZeroAgent, Prometheus Remote Write v1/v2 (Zstd/Snappy + Exemplars), or OpenTelemetry OTLP/gRPC (`:4317`), and explore them in the built-in Web UI or Grafana.
+4. [PromQL, Exemplars & Parity](./promql.md) — Query with 160/160 Prometheus 3.17.0 0-ULP semantic parity, trace-linked `/api/v1/query_exemplars`, TSDB cardinality status, and label-level RBAC isolation.
 
-## Choose a Deployment Mode
+## Choose Components & Deployment Modes
 
-| Dimension | [Standalone](./docs/operations.md) | [Shared Nothing Cluster](./docs/cluster.md) |
-| --- | --- | --- |
-| Processes | Single `zerometrics` binary | `zm-insert`, `zm-select`, `zm-storage` |
-| Local example ports | Shared HTTP `8428` for read/write | Write `8428`, Query `8429` |
-| Write durability | Synchronous WAL by default (supports chained `io_uring` sync) | `quorum` by default (2 replicas), optional `all` / `fast` / `async` |
-| Packaging & ops | Install script / `.deb` / `.rpm` / Docker / Helm | Dedicated role systemd units / Cluster Compose / Helm `mode=cluster` |
-| Recovery | Checkpoints and local WAL (`footer_and_index` fast verification) | Replica repair, corrupted slot isolation, node replacement, or backup restore |
-
-Both examples accept OTLP/gRPC on port `4317`. Every business request carries a single tenant's identity and scoped permission. Deploy separate instances or clusters when physical isolation is required.
+| Dimension | [Standalone TSDB](./docs/operations.md) | [Shared Nothing Cluster](./docs/cluster.md) | [ZeroAgent 0.8 Collector](./zeroagent.md) |
+| --- | --- | --- | --- |
+| Processes | Single `zerometrics` binary | `zm-insert`, `zm-select`, `zm-storage` | Single `zeroagent` (11.52 MiB, pure `zm-core`) |
+| Default ports | HTTP `8428` (with Web UI) · OTLP/gRPC `4317` | Write `8428` / `4317` · Query `8429` (with Web UI) | HTTP `8429` (UI + `/relabel-debug`) · optional OTLP `4317` |
+| Durability | Sync WAL (`io_uring` chained sync) + `v0.7.0+` dual-read | `quorum` / `all` RF3 + minimal-movement online resharding | Per-URL isolated `ZMSPOOL1` disk spool (CRC32 + `io_uring`) |
+| Distribution | Install script / `.deb` / `.rpm` / Docker / Helm | Role systemd / Cluster Compose / Helm / **`zm-operator` CRD** | Standalone `.deb` / `.rpm` / Docker / Helm `zeroagent` / Operator `spec.agent` |
+| Hot reload & controls | `SIGHUP` / `POST /-/reload`, Exemplars, Cardinality Limiter | Operator `/-/reload` + drain-before-shrink safety | `SIGHUP` / `POST /-/reload`, 6 SDs, StreamAggr, edge cardinality guard |
 
 ## Day-2 Operational Tasks
 
-- **Production installation & upgrades**: Pick your target platform in [Deployment & Packaging](./deploy.md), tune `io_uring`, compression, and segment verification in [Standalone Configuration & Ops](./docs/operations.md), and review [Rolling Upgrade & Rollback](./docs/upgrade.md) before upgrading.
-- **Tenant policies & storage tiering**: Configure read/write permissions, ingest quotas, and OpenDAL object storage archival in [Tenancy & Storage Tiering](./docs/tenancy.md), plus downsampling tiers in [Standalone Configuration & Ops](./docs/operations.md).
-- **Troubleshooting requests**: Inspect service metrics (including `zerometrics_io_uring_*`) and overload/retry status in [Standalone Configuration & Ops](./docs/operations.md), and diagnose slow queries or resource limits in [Slow Queries & Resource Governance](./docs/queries.md).
-- **Topology changes & data migration**: Plan replica placement in [Cluster Routing & Consistency](./docs/cluster-design.md), adjust live nodes with [Fault Isolation & Online Scaling](./docs/cluster-publication.md), move data across versions with [Import & Export Data](./docs/migration.md), and restore single-tenant or full-cluster backups via [Tenancy & Storage Tiering](./docs/tenancy.md) or [Cluster Deployment & Recovery](./docs/cluster.md).
+- **Production installs, Operator & zero-downtime upgrades**: Select your deployment method in [Deploy, Packaging & K8s Operator](./deploy.md); configure built-in Web UI, Exemplars, cardinality limits, and hot reload in [Standalone Ops, Web UI & Reload](./docs/operations.md); review permanent `v0.7.0+` on-disk compatibility and rolling upgrades in [v0.7.0+ Upgrade Compat & Rollback](./docs/upgrade.md).
+- **Multi-cloud object storage & zero-trust access**: Configure secretless S3/GCS/Azure/OSS/COS archival (`credential_mode: ambient`), OIDC/JWKS verification, and zero-bypass AST label-level RBAC in [Ambient IAM, OIDC RBAC & Tiering](./docs/tenancy.md).
+- **Edge collection & governance**: Follow the [ZeroAgent 0.8.0 Operations Guide](./docs/zeroagent.md) for all 6 service discoveries, consistent-hash scrape sharding, 6 push protocols, 15 relabel actions, stream aggregation, and `zeroagent_*` alerting rules.
+- **Query diagnostics & elastic scaling**: Inspect `/api/v1/status/tsdb`, `/api/v1/status/cardinality`, and [Slow Queries & Resource Governance](./docs/queries.md); scale clusters online with `POST /api/v1/admin/cluster/scale`, `zm-operator`, or [Fault Isolation & Online Scaling](./docs/cluster-publication.md); migrate across legacy versions with [Import & Export Data](./docs/migration.md).
 
 ## Architecture, Benchmarks & Verification
 
-- **Architecture & consistency**: Read [Data Path & Storage Engine](./docs/architecture.md) to understand how the Rust engine and 61 dual-architecture Zerolang native kernels work together; for clusters, review [Cluster Routing & Consistency](./docs/cluster-design.md) and deployment boundaries in [Tenancy & Storage Tiering](./docs/tenancy.md).
-- **Benchmarks & v0.7.0 evolution**: Explore the full [ZeroMetrics vs VictoriaMetrics Bare-Metal Benchmark](./benchmarks.md) (with the 9-page PDF report and interactive 3-scale comparison) and [v0.7.0 Architecture & Engineering Verification](./docs/vs-victoriametrics.md).
-- **Build & testing**: Follow [Build & Verification](./docs/testing.md) for reproducible commands covering 335 unit/property tests, Prometheus 3.17.0 parity, dual-engine (`uring`/`posix`) crash recovery, and dual-architecture kernel verification.
+- **Storage & cluster architecture**: Read [Data Path & Storage Engine](./docs/architecture.md) for the Rust engine, `ZMSEG007` (`MINI`/`MIN2`) columnar layout, and 61 dual-architecture Zerolang kernels; review RF3 routing and visibility guarantees in [Cluster Routing & Consistency](./docs/cluster-design.md).
+- **TSDB + ZeroAgent benchmarks**: Explore [ZeroMetrics & ZeroAgent vs VictoriaMetrics + vmagent](./benchmarks.md) (with interactive dual-suite charts and downloadable PDF reports) and [v0.8.0 Architecture & Verification](./docs/vs-victoriametrics.md).
+- **Build & testing**: Follow [Build & Verification](./docs/testing.md) for reproducible commands covering unit, property, golden upgrade compatibility, Prometheus 3.17.0 parity, dual-engine (`uring`/`posix`) crash recovery, and dual-architecture kernel tests.

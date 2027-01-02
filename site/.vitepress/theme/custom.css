@@ -84,9 +84,9 @@
 .VPSidebar .VPSidebarItem.level-1.is-active > .item { background: var(--vp-c-brand-soft); }
 .VPSidebar .VPSidebarItem.level-1.is-active > .item .text { font-weight: 600; }
 .VPDoc .doc-trail { display: flex; gap: 8px; align-items: center; color: var(--vp-c-text-2); font-size: 13px; margin-bottom: 15px; }
-.doc-trail a, .archive-notice a { color: var(--vp-c-brand-1); font-weight: 550; }
-.doc-trail a:hover, .archive-notice a:hover { text-decoration: underline; }
-.archive-notice { background: var(--vp-c-warning-soft); font-size: 14px; margin: 0 0 16px; padding: 12px 16px; border-radius: 6px; }
+.doc-trail a, .doc-license a { color: var(--vp-c-brand-1); font-weight: 550; }
+.doc-trail a:hover, .doc-license a:hover { text-decoration: underline; }
+.doc-license { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--vp-c-gutter); font-size: 13px; color: var(--vp-c-text-2); line-height: 1.7; }
 .Layout .VPDoc.has-aside .content-container { max-width: 780px; }
 .Layout .VPDoc .content { min-width: 0; width: 100%; }
 .VPDoc .vp-doc h1 { font-size: clamp(28px, 3vw, 36px); line-height: 1.32; letter-spacing: -.028em; font-weight: 680; }

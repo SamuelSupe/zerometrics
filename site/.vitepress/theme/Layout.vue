@@ -20,15 +20,17 @@ const section = computed(() => {
         <a :href="withBase(isEn ? '/en/guide.html' : '/guide.html')">{{ isEn ? 'Docs' : '文档中心' }}</a>
         <span aria-hidden="true" class="vpi-chevron-right" /> {{ section }}
       </nav>
-      <div v-if="section === '历史版本' || section === 'Historical Versions'" class="archive-notice">
+    </template>
+    <template #doc-after>
+      <div class="doc-license">
         <template v-if="isEn">
-          This page preserves historical design and test conditions. For v0.7.0, see
-          <a :href="withBase('/en/docs/cluster-design.html')">Cluster Architecture</a>,
-          <a :href="withBase('/en/docs/cluster.html')">Cluster Operations</a>, and
-          <a :href="withBase('/en/docs/testing.html')">Build &amp; Verification</a>.
+          ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 · Released under the
+          <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>.
         </template>
         <template v-else>
-          本页保留旧版设计与测试条件。使用 0.7.0 时请查阅<a :href="withBase('/docs/cluster-design.html')">集群架构</a>、<a :href="withBase('/docs/cluster.html')">运维手册</a>和<a :href="withBase('/docs/testing.html')">验证说明</a>。
+          ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 · 基于
+          <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>
+          开源协议发布。
         </template>
       </div>
     </template>

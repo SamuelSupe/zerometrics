@@ -4,8 +4,9 @@
  *
  * CRITICAL PACKAGING CONSTRAINT:
  * - Never mutate ../docs/** or write any artifacts into ../docs/.
- * - Copy ../docs/*.md -> site/docs/ (gitignored) with link & Vue-template sanitization.
- * - Copy ../docs/en/*.md -> site/en/docs/ (gitignored, if docs/en/ exists) with link & Vue-template sanitization.
+ * - Clean stale previously synced outputs in site/docs/, site/en/docs/, and site/public/reports/.
+ * - Copy the 12 active ../docs/*.md -> site/docs/ (gitignored) with link & Vue-template sanitization.
+ * - Copy the 12 active ../docs/en/*.md -> site/en/docs/ (gitignored) with link & Vue-template sanitization.
  * - Copy ../docs/*.pdf -> site/public/reports/ (gitignored), covering both zh and -en.pdf reports.
  */
 
@@ -25,12 +26,6 @@ const DEST_EN_DOCS_DIR = path.join(SITE_DIR, 'en', 'docs');
 const DEST_REPORTS_DIR = path.join(SITE_DIR, 'public', 'reports');
 
 const GITHUB_BLOB_BASE = 'https://github.com/SamuelSupe/zerometrics/blob/main';
-// GitHub drops dots in numbered headings. VitePress replaces them with dashes
-// and prefixes IDs that start with a digit. Leave the source manuals unchanged.
-const NUMBERED_SECTIONS = new Map([
-  ['testing-0.3.md#030-多租户冷热混合负载', 'testing-0.3.md#_0-3-0-多租户冷热混合负载'],
-  ['multi-tenant-object-storage.md#132-正确性验收', 'multi-tenant-object-storage.md#_13-2-正确性验收'],
-]);
 
 // Standard HTML5 & SVG tag names that Vue 3 template compiler handles safely.
 const ALLOWED_HTML_TAGS = new Set([
@@ -48,6 +43,25 @@ const ALLOWED_HTML_TAGS = new Set([
   'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'tr', 'track', 'u',
   'ul', 'var', 'video', 'wbr',
 ]);
+
+function findClosingBackticks(str, start, count) {
+  let i = start;
+  while (i < str.length) {
+    if (str[i] === '`') {
+      let run = 0;
+      while (i + run < str.length && str[i + run] === '`') {
+        run++;
+      }
+      if (run === count) {
+        return i;
+      }
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  return -1;
+}
 
 /**
  * Split a line into segments alternating between plain text and inline code spans
@@ -87,98 +101,160 @@ function transformOutsideInlineCode(line, transformFn) {
   return result;
 }
 
-function findClosingBackticks(str, start, count) {
-  let i = start;
-  while (i < str.length) {
-    if (str[i] === '`') {
-      let run = 0;
-      while (i + run < str.length && str[i + run] === '`') {
-        run++;
-      }
-      if (run === count) {
-        return i;
-      }
-      i += run;
-    } else {
-      i++;
+/**
+ * Rewrite a single Markdown link `[label](rawHref)` for VitePress site paths:
+ * 1. Links to PDF reports (*.pdf) -> `/reports/<filename>.pdf`.
+ * 2. Cross-locale links (`en/<doc>.md` from `docs/`, or `../<doc>.md` from `docs/en/`).
+ * 3. Repo-relative links outside `docs/` (`../...` or `../../...`) -> GitHub blob URL if present.
+ * 4. Sibling `.md` links stay relative (`/docs/<doc>` or `/en/docs/<doc>`).
+ */
+function rewriteSingleLink(label, rawHref, { isEn, srcDir, fileName }) {
+  if (
+    rawHref.startsWith('http://') ||
+    rawHref.startsWith('https://') ||
+    rawHref.startsWith('mailto:') ||
+    rawHref.startsWith('#') ||
+    rawHref.startsWith('/')
+  ) {
+    return `[${label}](${rawHref})`;
+  }
+
+  const hashIdx = rawHref.indexOf('#');
+  const targetPath = hashIdx === -1 ? rawHref : rawHref.slice(0, hashIdx);
+  const hash = hashIdx === -1 ? '' : rawHref.slice(hashIdx);
+  const cleanTarget = targetPath.replace(/^\.\//, '');
+
+  // 1. Local PDF report links (e.g. foo.pdf, ./foo.pdf, or ../foo.pdf from docs/en/)
+  if (cleanTarget.toLowerCase().endsWith('.pdf')) {
+    const pdfName = path.basename(cleanTarget);
+    return `[${label}](/reports/${pdfName}${hash})`;
+  }
+
+  // 2. Cross-locale link from docs/<file>.md to docs/en/<doc>.md (e.g. en/vs-victoriametrics.md)
+  if (!isEn && cleanTarget.startsWith('en/') && cleanTarget.toLowerCase().endsWith('.md')) {
+    const docName = path.basename(cleanTarget);
+    if (fs.existsSync(path.join(SRC_EN_DOCS_DIR, docName))) {
+      return `[${label}](/en/docs/${docName}${hash})`;
     }
   }
-  return -1;
+
+  // 3. Parent-directory links (../... from docs/ or ../... / ../../... from docs/en/)
+  if (targetPath.startsWith('../')) {
+    const absFromSrc = path.resolve(srcDir, targetPath);
+
+    // From docs/en/, a single-level ../<file>.md refers to a Chinese doc in docs/
+    if (isEn && path.dirname(absFromSrc) === SRC_DOCS_DIR && cleanTarget.toLowerCase().endsWith('.md')) {
+      const docName = path.basename(cleanTarget);
+      if (docName === fileName || /中文/.test(label)) {
+        if (fs.existsSync(absFromSrc)) {
+          return `[${label}](/docs/${docName}${hash})`;
+        }
+      }
+      if (fs.existsSync(path.join(SRC_EN_DOCS_DIR, docName))) {
+        return `[${label}](${docName}${hash})`;
+      }
+      if (fs.existsSync(absFromSrc)) {
+        return `[${label}](/docs/${docName}${hash})`;
+      }
+    }
+
+    // Repo-relative target (../<repoRel> from docs/, or ../../<repoRel> from docs/en/)
+    const repoRelFromSrc = path.relative(REPO_ROOT, absFromSrc).split(path.sep).join('/');
+    if (!repoRelFromSrc.startsWith('..') && fs.existsSync(absFromSrc)) {
+      return `[${label}](${GITHUB_BLOB_BASE}/${repoRelFromSrc}${hash})`;
+    }
+
+    // Fallback: strip leading ../ prefixes and check against REPO_ROOT
+    const repoRel = targetPath.replace(/^(\.\.\/)+/, '');
+    const absFromRoot = path.resolve(REPO_ROOT, repoRel);
+    if (fs.existsSync(absFromRoot)) {
+      return `[${label}](${GITHUB_BLOB_BASE}/${repoRel}${hash})`;
+    }
+
+    // Target path no longer present in the workspace
+    return isEn
+      ? `${label} (\`${repoRel}\`)`
+      : `${label}（\`${repoRel}\`）`;
+  }
+
+  // 4. Relative sibling markdown links stay relative
+  return `[${label}](${rawHref})`;
 }
 
 /**
- * Rewrite relative links in a plain-text (non-code) segment:
- * 1. Links to PDF reports (*.pdf) in docs/ (including ../<name>.pdf from docs/en/ or <name>.pdf):
- *    - Rewrite to /reports/<filename>.pdf (VitePress applies base: '/zerometrics/' automatically).
- * 2. Links outside docs/ (../<repoRel> from docs/ or ../../<repoRel> from docs/en/):
- *    - If target exists in the repository, rewrite to GitHub blob URL.
- *    - If target is a legacy pre-0.6 path removed from main, render safely as text + inline code.
- * 3. Relative sibling links (foo.md) stay relative (resolving to /docs/foo or /en/docs/foo).
+ * Scan a line for Markdown links `[label](href)` outside top-level inline code spans,
+ * properly supporting inline code spans (e.g. `[Manual (`AGENTS.md`)](../AGENTS.md)`)
+ * nested inside link labels.
  */
-function rewriteLinks(segment, { isEn, srcDir }) {
-  return segment.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (full, label, rawHref) => {
-    if (
-      rawHref.startsWith('http://') ||
-      rawHref.startsWith('https://') ||
-      rawHref.startsWith('mailto:') ||
-      rawHref.startsWith('#') ||
-      rawHref.startsWith('/')
-    ) {
-      return full;
+function rewriteLinksInLine(line, opts) {
+  let out = '';
+  let i = 0;
+
+  while (i < line.length) {
+    // Skip top-level inline code spans untouched
+    if (line[i] === '`') {
+      let tickCount = 0;
+      while (i + tickCount < line.length && line[i + tickCount] === '`') {
+        tickCount++;
+      }
+      const closeIdx = findClosingBackticks(line, i + tickCount, tickCount);
+      if (closeIdx !== -1) {
+        out += line.slice(i, closeIdx + tickCount);
+        i = closeIdx + tickCount;
+        continue;
+      }
+      out += line.slice(i, i + tickCount);
+      i += tickCount;
+      continue;
     }
 
-    const hashIdx = rawHref.indexOf('#');
-    const targetPath = hashIdx === -1 ? rawHref : rawHref.slice(0, hashIdx);
-    const hash = hashIdx === -1 ? '' : rawHref.slice(hashIdx);
-    const cleanTarget = targetPath.replace(/^\.\//, '');
-
-    // 1. Local PDF report links (e.g. foo.pdf, ./foo.pdf, or ../foo.pdf from docs/en/)
-    if (cleanTarget.toLowerCase().endsWith('.pdf')) {
-      const pdfName = path.basename(cleanTarget);
-      return `[${label}](/reports/${pdfName}${hash})`;
-    }
-
-    // 2. Parent-directory links (../... from docs/ or ../... / ../../... from docs/en/)
-    if (targetPath.startsWith('../')) {
-      const absFromSrc = path.resolve(srcDir, targetPath);
-
-      // From docs/en/, a single-level ../<file>.md may refer to a Chinese doc in docs/
-      if (isEn && path.dirname(absFromSrc) === SRC_DOCS_DIR && cleanTarget.toLowerCase().endsWith('.md')) {
-        const docName = path.basename(cleanTarget);
-        if (fs.existsSync(path.join(SRC_EN_DOCS_DIR, docName))) {
-          return `[${label}](${docName}${hash})`;
+    // Match [label](href), skipping image syntax ![alt](src)
+    if (line[i] === '[' && (i === 0 || line[i - 1] !== '!')) {
+      let j = i + 1;
+      let depth = 1;
+      while (j < line.length && depth > 0) {
+        if (line[j] === '`') {
+          let tickCount = 0;
+          while (j + tickCount < line.length && line[j + tickCount] === '`') {
+            tickCount++;
+          }
+          const closeIdx = findClosingBackticks(line, j + tickCount, tickCount);
+          if (closeIdx !== -1) {
+            j = closeIdx + tickCount;
+            continue;
+          }
+          j += tickCount;
+          continue;
         }
-        if (fs.existsSync(absFromSrc)) {
-          const section = NUMBERED_SECTIONS.get(docName + hash);
-          return `[${label}](/docs/${section ?? (docName + hash)})`;
+        if (line[j] === '\\' && j + 1 < line.length) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === '[') depth++;
+        else if (line[j] === ']') depth--;
+        j++;
+      }
+
+      if (depth === 0 && line[j] === '(') {
+        const label = line.slice(i + 1, j - 1);
+        let k = j + 1;
+        while (k < line.length && line[k] !== ')' && !/\s/.test(line[k])) {
+          k++;
+        }
+        if (k > j + 1 && line[k] === ')') {
+          const rawHref = line.slice(j + 1, k);
+          out += rewriteSingleLink(label, rawHref, opts);
+          i = k + 1;
+          continue;
         }
       }
-
-      // Repo-relative target (../<repoRel> from docs/, or ../../<repoRel> from docs/en/)
-      const repoRelFromSrc = path.relative(REPO_ROOT, absFromSrc).split(path.sep).join('/');
-      if (!repoRelFromSrc.startsWith('..') && fs.existsSync(absFromSrc)) {
-        return `[${label}](${GITHUB_BLOB_BASE}/${repoRelFromSrc}${hash})`;
-      }
-
-      // Fallback: strip leading ../ prefixes and check against REPO_ROOT
-      const repoRel = targetPath.replace(/^(\.\.\/)+/, '');
-      const absFromRoot = path.resolve(REPO_ROOT, repoRel);
-      if (fs.existsSync(absFromRoot)) {
-        return `[${label}](${GITHUB_BLOB_BASE}/${repoRel}${hash})`;
-      }
-
-      // Legacy source path no longer present in the workspace
-      return isEn
-        ? `${label} (legacy source \`${repoRel}\`)`
-        : `${label}（历史源码 \`${repoRel}\`）`;
     }
 
-    // 3. Relative sibling markdown links stay relative
-    const section = NUMBERED_SECTIONS.get(cleanTarget + hash);
-    if (section) return `[${label}](${section})`;
+    out += line[i];
+    i++;
+  }
 
-    return full;
-  });
+  return out;
 }
 
 /**
@@ -216,12 +292,13 @@ function escapeVueTemplateHazards(segment) {
   return out;
 }
 
+function transformLine(content, opts) {
+  const withLinks = rewriteLinksInLine(content, opts);
+  return transformOutsideInlineCode(withLinks, escapeVueTemplateHazards);
+}
+
 function transformMarkdown(source, opts) {
-  // The site layout supplies one archive notice with current links for all old manuals.
-  const stripped = opts.isEn
-    ? source
-    : source.replace(/^> 历史材料，保留原版本的设计、操作或验证条件。当前版本请查阅 .*验证说明.*$/m, '');
-  const lines = stripped.split(/\r?\n/);
+  const lines = source.split(/\r?\n/);
   const output = [];
   let inFence = false;
   let fenceChar = '';
@@ -252,34 +329,32 @@ function transformMarkdown(source, opts) {
     // Preserve blockquote markers at line start while transforming content
     const bqMatch = line.match(/^(\s*(?:>\s*)+)(.*)$/);
     if (bqMatch) {
-      const prefix = bqMatch[1];
-      const rest = transformOutsideInlineCode(bqMatch[2], (seg) =>
-        escapeVueTemplateHazards(rewriteLinks(seg, opts))
-      );
-      output.push(prefix + rest);
+      output.push(bqMatch[1] + transformLine(bqMatch[2], opts));
     } else {
-      output.push(
-        transformOutsideInlineCode(line, (seg) =>
-          escapeVueTemplateHazards(rewriteLinks(seg, opts))
-        )
-      );
+      output.push(transformLine(line, opts));
     }
   }
 
   return output.join('\n');
 }
 
+function clearAndEnsureDir(dirPath) {
+  fs.rmSync(dirPath, { recursive: true, force: true });
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
 function syncMarkdownDir(srcDir, destDir, isEn) {
   if (!fs.existsSync(srcDir)) {
     return 0;
   }
-  fs.mkdirSync(destDir, { recursive: true });
-  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  clearAndEnsureDir(destDir);
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.md'))
+    .sort((a, b) => a.name.localeCompare(b.name));
   let count = 0;
   for (const entry of entries) {
-    if (!entry.isFile() || entry.name.startsWith('.') || !entry.name.endsWith('.md')) continue;
     const raw = fs.readFileSync(path.join(srcDir, entry.name), 'utf8');
-    const transformed = transformMarkdown(raw, { isEn, srcDir });
+    const transformed = transformMarkdown(raw, { isEn, srcDir, fileName: entry.name });
     fs.writeFileSync(path.join(destDir, entry.name), transformed, 'utf8');
     count++;
   }
@@ -291,12 +366,10 @@ function main() {
     throw new Error(`Source docs directory not found: ${SRC_DOCS_DIR}`);
   }
 
-  // Clean and recreate generated output directories
+  // Always clear stale previously synced Markdown and PDF artifacts before syncing
   fs.rmSync(DEST_DOCS_DIR, { recursive: true, force: true });
   fs.rmSync(DEST_EN_DOCS_DIR, { recursive: true, force: true });
-  fs.rmSync(DEST_REPORTS_DIR, { recursive: true, force: true });
-  fs.mkdirSync(DEST_DOCS_DIR, { recursive: true });
-  fs.mkdirSync(DEST_REPORTS_DIR, { recursive: true });
+  clearAndEnsureDir(DEST_REPORTS_DIR);
 
   const zhMdCount = syncMarkdownDir(SRC_DOCS_DIR, DEST_DOCS_DIR, false);
   const enMdCount = syncMarkdownDir(SRC_EN_DOCS_DIR, DEST_EN_DOCS_DIR, true);
