@@ -12,9 +12,10 @@ resolver = "3"
 
 [package]
 name = "zerometrics"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
+license = "Apache-2.0"
 default-run = "zerometrics"
 description = "Standalone and replicated time series storage with pure-Rust PromQL"
 

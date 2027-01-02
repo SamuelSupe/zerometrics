@@ -1,4 +1,6 @@
-# nFPM manifest for ZeroMetrics 0.7.0 (deb & rpm)
+# nFPM manifest for ZeroMetrics 0.8.0 (deb & rpm)
+# Ships core DB + cluster binaries with zero file collisions against standalone
+# `zeroagent` packages built via packaging/nfpm-zeroagent.yaml.
 # Example:
 #   ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb -t out/
 #   ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm.yaml -p rpm -t out/
@@ -6,7 +8,7 @@
 name: zerometrics
 arch: "${ZM_ARCH:-amd64}"
 platform: linux
-version: "0.7.0"
+version: "0.8.0"
 release: "1"
 section: database
 priority: optional

@@ -1,15 +1,17 @@
 #!/bin/sh
-# ZeroMetrics POSIX ops installer
+# ZeroMetrics & ZeroAgent POSIX ops installer
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
-#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --version v0.7.0 --systemd
+#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --version v0.8.0 --systemd
+#   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh -s -- --component zeroagent --version v0.8.0 --systemd
 set -eu
 
 REPO="SamuelSupe/zerometrics"
 VERSION="latest"
+COMPONENT="all"
 INSTALL_DIR="/usr/local/bin"
 SYSTEMD="0"
-ROLE="standalone"
+ROLE=""
 FROM_TAR=""
 DRY_RUN="0"
 UNINSTALL="0"
@@ -20,36 +22,55 @@ DEFAULT_ENV_FILE="${ZM_DEFAULT_ENV_FILE:-/etc/default/zerometrics}"
 DATA_DIR="${ZM_DATA_DIR:-/var/lib/zerometrics}"
 LOG_DIR="${ZM_LOG_DIR:-/var/log/zerometrics}"
 
-BINARIES="zerometrics zm-storage zm-insert zm-select zm-ops zmmigrate"
-SERVICES="zerometrics zerometrics-storage zerometrics-insert zerometrics-select"
+ZA_ETC_DIR="${ZA_ETC_DIR:-/etc/zeroagent}"
+ZA_DEFAULT_ENV_FILE="${ZA_DEFAULT_ENV_FILE:-/etc/default/zeroagent}"
+ZA_DATA_DIR="${ZA_DATA_DIR:-/var/lib/zeroagent}"
+ZA_SPOOL_DIR="${ZA_SPOOL_DIR:-${ZA_DATA_DIR}/spool}"
+
+CORE_BINARIES="zerometrics zm-storage zm-insert zm-select zm-ops zmmigrate"
+AGENT_BINARIES="zeroagent"
+ALL_BINARIES="${CORE_BINARIES} ${AGENT_BINARIES}"
+
+CORE_SERVICES="zerometrics zerometrics-storage zerometrics-insert zerometrics-select"
+AGENT_SERVICES="zeroagent"
+ALL_SERVICES="${CORE_SERVICES} ${AGENT_SERVICES}"
 
 usage() {
     cat <<'EOF'
-ZeroMetrics Installer (Linux x86_64 / aarch64)
+ZeroMetrics & ZeroAgent Installer (Linux x86_64 / aarch64)
 
 Usage:
   install.sh [OPTIONS]
 
 Options:
   --version <vX.Y.Z|latest>       Release version to install (default: latest)
+  --component <all|zerometrics|zeroagent>
+                                  Component bundle to install/uninstall (default: all)
+                                    all         - ZeroMetrics DB, cluster tools, and ZeroAgent
+                                    zerometrics - ZeroMetrics DB & cluster binaries only
+                                    zeroagent   - Lightweight standalone ZeroAgent collector only
   --dir <path>                    Binary installation directory (default: /usr/local/bin)
   --systemd                       Install systemd unit, config, env, user & data directories
-  --role <standalone|storage|insert|select>
-                                  Systemd service role to install (default: standalone)
+  --role <standalone|storage|insert|select|zeroagent>
+                                  Systemd service role to install
+                                  (default: zeroagent when --component zeroagent, else standalone)
   --from-tar <file.tar.gz>        Offline / air-gapped install from a local release tarball
   --dry-run                       Print planned actions without modifying the system
   --uninstall                     Remove installed binaries and systemd units (preserves data)
   -h, --help                      Show this help message
 
 Examples:
-  # Install latest release binaries to /usr/local/bin
+  # Install latest release binaries (ZeroMetrics + ZeroAgent) to /usr/local/bin
   curl -fsSL https://raw.githubusercontent.com/SamuelSupe/zerometrics/main/scripts/install.sh | sudo sh
 
-  # Install v0.7.0 with hardened standalone systemd service
-  install.sh --version v0.7.0 --systemd
+  # Install v0.8.0 with hardened standalone ZeroMetrics systemd service
+  install.sh --version v0.8.0 --systemd
+
+  # Install standalone lightweight ZeroAgent v0.8.0 with hardened systemd service
+  install.sh --component zeroagent --version v0.8.0 --systemd
 
   # Air-gapped install of storage node role from local tarball
-  install.sh --from-tar ./zerometrics-0.7.0-linux-aarch64.tar.gz --systemd --role storage
+  install.sh --from-tar ./zerometrics-0.8.0-linux-aarch64.tar.gz --component zerometrics --systemd --role storage
 EOF
 }
 
@@ -72,6 +93,41 @@ run_cmd() {
         return 0
     fi
     "$@"
+}
+
+validate_component_and_role() {
+    case "$COMPONENT" in
+        all)
+            BINARIES="$ALL_BINARIES"
+            SERVICES="$ALL_SERVICES"
+            ;;
+        zerometrics)
+            BINARIES="$CORE_BINARIES"
+            SERVICES="$CORE_SERVICES"
+            ;;
+        zeroagent)
+            BINARIES="$AGENT_BINARIES"
+            SERVICES="$AGENT_SERVICES"
+            ;;
+        *)
+            err "Invalid --component '${COMPONENT}' (expected: all, zerometrics, or zeroagent)"
+            ;;
+    esac
+
+    if [ -z "$ROLE" ]; then
+        if [ "$COMPONENT" = "zeroagent" ]; then
+            ROLE="zeroagent"
+        else
+            ROLE="standalone"
+        fi
+    fi
+
+    if [ "$COMPONENT" = "zeroagent" ] && [ "$ROLE" != "zeroagent" ]; then
+        err "--component zeroagent cannot be combined with --role '${ROLE}' (use --role zeroagent)"
+    fi
+    if [ "$COMPONENT" = "zerometrics" ] && [ "$ROLE" = "zeroagent" ]; then
+        err "--component zerometrics cannot be combined with --role zeroagent (use --component zeroagent or --component all)"
+    fi
 }
 
 detect_platform() {
@@ -133,8 +189,8 @@ resolve_version() {
         return 0
     fi
     if [ "$DRY_RUN" = "1" ]; then
-        TAG="v0.7.0"
-        VER_NUM="0.7.0"
+        TAG="v0.8.0"
+        VER_NUM="0.8.0"
         log "Dry-run: would query https://api.github.com/repos/${REPO}/releases/latest (showing example ${TAG})"
         return 0
     fi
@@ -154,15 +210,13 @@ role_unit_name() {
         storage)    printf 'zerometrics-storage.service\n' ;;
         insert)     printf 'zerometrics-insert.service\n' ;;
         select)     printf 'zerometrics-select.service\n' ;;
-        *) err "Invalid --role '${ROLE}' (expected: standalone, storage, insert, or select)" ;;
+        zeroagent)  printf 'zeroagent.service\n' ;;
+        *) err "Invalid --role '${ROLE}' (expected: standalone, storage, insert, select, or zeroagent)" ;;
     esac
 }
 
-ensure_system_account() {
-    if [ "$DRY_RUN" = "1" ]; then
-        log "[dry-run] Ensure system group/user 'zerometrics' and directories ${DATA_DIR}, ${LOG_DIR}, ${ETC_DIR}"
-        return 0
-    fi
+ensure_zerometrics_user() {
+    home_dir="$1"
     if ! getent group zerometrics >/dev/null 2>&1; then
         if command -v groupadd >/dev/null 2>&1; then
             groupadd --system zerometrics
@@ -175,11 +229,30 @@ ensure_system_account() {
         [ -x "$nologin" ] || nologin="/sbin/nologin"
         [ -x "$nologin" ] || nologin="/bin/false"
         if command -v useradd >/dev/null 2>&1; then
-            useradd --system --gid zerometrics --home-dir "$DATA_DIR" --no-create-home --shell "$nologin" --comment "ZeroMetrics daemon" zerometrics
+            useradd --system --gid zerometrics --home-dir "$home_dir" --no-create-home --shell "$nologin" --comment "ZeroMetrics daemon" zerometrics
         elif command -v adduser >/dev/null 2>&1; then
-            adduser --system --ingroup zerometrics --home "$DATA_DIR" --no-create-home --shell "$nologin" zerometrics
+            adduser --system --ingroup zerometrics --home "$home_dir" --no-create-home --shell "$nologin" zerometrics
         fi
     fi
+}
+
+ensure_system_account() {
+    if [ "$ROLE" = "zeroagent" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            log "[dry-run] Ensure system group/user 'zerometrics' and directories ${ZA_DATA_DIR}, ${ZA_SPOOL_DIR}, ${ZA_ETC_DIR}"
+            return 0
+        fi
+        ensure_zerometrics_user "$ZA_DATA_DIR"
+        install -d -m 0750 -o zerometrics -g zerometrics "$ZA_DATA_DIR" "$ZA_SPOOL_DIR"
+        install -d -m 0750 -o root -g zerometrics "$ZA_ETC_DIR"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[dry-run] Ensure system group/user 'zerometrics' and directories ${DATA_DIR}, ${LOG_DIR}, ${ETC_DIR}"
+        return 0
+    fi
+    ensure_zerometrics_user "$DATA_DIR"
     install -d -m 0750 -o zerometrics -g zerometrics "$DATA_DIR" "${DATA_DIR}/state" "$LOG_DIR"
     install -d -m 0750 -o root -g zerometrics "$ETC_DIR" "${ETC_DIR}/auth"
     if [ ! -f "${ETC_DIR}/auth/issuer.key" ]; then
@@ -201,23 +274,35 @@ install_systemd_files() {
         err "Archive does not contain packaging/systemd/; cannot configure --systemd"
     fi
 
-    if [ ! -f "${ETC_DIR}/zerometrics.yaml" ]; then
-        run_cmd install -m 0640 "${src_systemd}/zerometrics.yaml" "${ETC_DIR}/zerometrics.yaml"
-        if [ "$DRY_RUN" = "0" ] && getent group zerometrics >/dev/null 2>&1; then
-            chown root:zerometrics "${ETC_DIR}/zerometrics.yaml"
-        fi
-        log "Installed default configuration to ${ETC_DIR}/zerometrics.yaml"
+    if [ "$ROLE" = "zeroagent" ]; then
+        cfg_src="${src_systemd}/zeroagent.yaml"
+        cfg_dst="${ZA_ETC_DIR}/zeroagent.yaml"
+        env_src="${src_systemd}/zeroagent.env"
+        env_dst="$ZA_DEFAULT_ENV_FILE"
     else
-        log "Preserving existing ${ETC_DIR}/zerometrics.yaml"
+        cfg_src="${src_systemd}/zerometrics.yaml"
+        cfg_dst="${ETC_DIR}/zerometrics.yaml"
+        env_src="${src_systemd}/zerometrics.env"
+        env_dst="$DEFAULT_ENV_FILE"
     fi
 
-    if [ ! -f "$DEFAULT_ENV_FILE" ]; then
-        env_parent="$(dirname "$DEFAULT_ENV_FILE")"
-        run_cmd mkdir -p "$env_parent"
-        run_cmd install -m 0644 "${src_systemd}/zerometrics.env" "$DEFAULT_ENV_FILE"
-        log "Installed environment defaults to ${DEFAULT_ENV_FILE}"
+    if [ ! -f "$cfg_dst" ]; then
+        run_cmd install -m 0640 "$cfg_src" "$cfg_dst"
+        if [ "$DRY_RUN" = "0" ] && getent group zerometrics >/dev/null 2>&1; then
+            chown root:zerometrics "$cfg_dst"
+        fi
+        log "Installed default configuration to ${cfg_dst}"
     else
-        log "Preserving existing ${DEFAULT_ENV_FILE}"
+        log "Preserving existing ${cfg_dst}"
+    fi
+
+    if [ ! -f "$env_dst" ]; then
+        env_parent="$(dirname "$env_dst")"
+        run_cmd mkdir -p "$env_parent"
+        run_cmd install -m 0644 "$env_src" "$env_dst"
+        log "Installed environment defaults to ${env_dst}"
+    else
+        log "Preserving existing ${env_dst}"
     fi
 
     run_cmd mkdir -p "$SYSTEMD_DIR"
@@ -228,7 +313,10 @@ install_systemd_files() {
         log "[dry-run] systemctl daemon-reload"
     else
         unit_tmp="${TMP_DIR}/${unit_name}"
-        sed "s|ExecStart=/usr/bin/|ExecStart=${INSTALL_DIR}/|g" "$unit_src" > "$unit_tmp"
+        sed \
+            -e "s|ExecStart=/usr/bin/|ExecStart=${INSTALL_DIR}/|g" \
+            -e "s|ExecStartPre=/usr/bin/|ExecStartPre=${INSTALL_DIR}/|g" \
+            "$unit_src" > "$unit_tmp"
         install -m 0644 "$unit_tmp" "$unit_dst"
         log "Installed systemd unit: ${unit_dst}"
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -238,7 +326,7 @@ install_systemd_files() {
 }
 
 do_uninstall() {
-    log "Uninstalling ZeroMetrics from ${INSTALL_DIR}"
+    log "Uninstalling component '${COMPONENT}' from ${INSTALL_DIR}"
     removed_unit=0
     if [ "$(id -u)" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         for svc in $SERVICES; do
@@ -268,7 +356,17 @@ do_uninstall() {
             log "Removed ${target}"
         fi
     done
-    log "Uninstall complete. Configuration (${ETC_DIR}) and data (${DATA_DIR}) were preserved."
+    case "$COMPONENT" in
+        zeroagent)
+            log "Uninstall complete. Configuration (${ZA_ETC_DIR}) and spool (${ZA_DATA_DIR}) were preserved."
+            ;;
+        zerometrics)
+            log "Uninstall complete. Configuration (${ETC_DIR}) and data (${DATA_DIR}) were preserved."
+            ;;
+        *)
+            log "Uninstall complete. Configurations (${ETC_DIR}, ${ZA_ETC_DIR}) and data (${DATA_DIR}, ${ZA_DATA_DIR}) were preserved."
+            ;;
+    esac
 }
 
 while [ "$#" -gt 0 ]; do
@@ -276,6 +374,9 @@ while [ "$#" -gt 0 ]; do
         --version)
             [ "$#" -ge 2 ] || err "--version requires a value"
             VERSION="$2"; shift 2 ;;
+        --component)
+            [ "$#" -ge 2 ] || err "--component requires a value"
+            COMPONENT="$2"; shift 2 ;;
         --dir)
             [ "$#" -ge 2 ] || err "--dir requires a value"
             INSTALL_DIR="$2"; shift 2 ;;
@@ -298,6 +399,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+validate_component_and_role
 role_unit_name >/dev/null
 
 if [ "$UNINSTALL" = "1" ]; then
@@ -320,17 +422,25 @@ if [ -n "$FROM_TAR" ]; then
     fi
 else
     resolve_version
-    ARCHIVE="zerometrics-${VER_NUM}-linux-${ARCH}.tar.gz"
+    if [ "$COMPONENT" = "zeroagent" ]; then
+        ARCHIVE="zeroagent-${VER_NUM}-linux-${ARCH}.tar.gz"
+    else
+        ARCHIVE="zerometrics-${VER_NUM}-linux-${ARCH}.tar.gz"
+    fi
     BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
     TARBALL="${TMP_DIR}/${ARCHIVE}"
     SUMFILE="${TMP_DIR}/${ARCHIVE}.sha256"
     if [ "$DRY_RUN" = "1" ]; then
         log "[dry-run] Would download ${BASE_URL}/${ARCHIVE}"
         log "[dry-run] Would verify SHA-256 against ${BASE_URL}/${ARCHIVE}.sha256"
-        log "[dry-run] Would install binaries (${BINARIES}) to ${INSTALL_DIR}"
+        log "[dry-run] Would install component '${COMPONENT}' binaries (${BINARIES}) to ${INSTALL_DIR}"
         if [ "$SYSTEMD" = "1" ]; then
             unit_name="$(role_unit_name)"
-            log "[dry-run] Would configure systemd unit ${SYSTEMD_DIR}/${unit_name}, ${ETC_DIR}/zerometrics.yaml, ${DEFAULT_ENV_FILE}, user 'zerometrics', and ${DATA_DIR}"
+            if [ "$ROLE" = "zeroagent" ]; then
+                log "[dry-run] Would configure systemd unit ${SYSTEMD_DIR}/${unit_name}, ${ZA_ETC_DIR}/zeroagent.yaml, ${ZA_DEFAULT_ENV_FILE}, user 'zerometrics', and ${ZA_SPOOL_DIR}"
+            else
+                log "[dry-run] Would configure systemd unit ${SYSTEMD_DIR}/${unit_name}, ${ETC_DIR}/zerometrics.yaml, ${DEFAULT_ENV_FILE}, user 'zerometrics', and ${DATA_DIR}"
+            fi
         fi
         exit 0
     fi
@@ -346,15 +456,15 @@ tar -xzf "$TARBALL" -C "$EXTRACT_DIR"
 
 SRC_ROOT=""
 for d in "$EXTRACT_DIR"/*; do
-    if [ -d "$d" ] && [ -f "${d}/zerometrics" ]; then
+    if [ -d "$d" ] && { [ -f "${d}/zerometrics" ] || [ -f "${d}/zeroagent" ]; }; then
         SRC_ROOT="$d"
         break
     fi
 done
-if [ -z "$SRC_ROOT" ] && [ -f "${EXTRACT_DIR}/zerometrics" ]; then
+if [ -z "$SRC_ROOT" ] && { [ -f "${EXTRACT_DIR}/zerometrics" ] || [ -f "${EXTRACT_DIR}/zeroagent" ]; }; then
     SRC_ROOT="$EXTRACT_DIR"
 fi
-[ -n "$SRC_ROOT" ] || err "Archive does not contain a zerometrics binary"
+[ -n "$SRC_ROOT" ] || err "Archive does not contain a zerometrics or zeroagent binary"
 
 if [ -f "${SRC_ROOT}/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
     (cd "$SRC_ROOT" && sha256sum -c --quiet SHA256SUMS)
@@ -370,7 +480,7 @@ for bin in $BINARIES; do
         installed_count=$((installed_count + 1))
     fi
 done
-[ "$installed_count" -gt 0 ] || err "No binaries installed from ${TARBALL}"
+[ "$installed_count" -gt 0 ] || err "No binaries matching component '${COMPONENT}' found in ${TARBALL}"
 
 if [ "$SYSTEMD" = "1" ]; then
     install_systemd_files "$SRC_ROOT"
@@ -379,7 +489,7 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
     log "Dry-run complete (no files were modified)."
 else
-    log "ZeroMetrics installed successfully (${installed_count} binaries in ${INSTALL_DIR})."
+    log "Installation complete (${installed_count} binary/binaries in ${INSTALL_DIR})."
     if [ "$SYSTEMD" = "1" ]; then
         unit_name="$(role_unit_name)"
         log "Enable & start with: sudo systemctl enable --now ${unit_name}"

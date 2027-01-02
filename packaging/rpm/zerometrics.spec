@@ -1,5 +1,5 @@
 Name:           zerometrics
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        High-performance Prometheus & OTLP time-series database
 License:        Apache-2.0
@@ -111,5 +111,8 @@ exit 0
 %doc %{_docdir}/%{name}
 
 %changelog
+* Sat Jan 02 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.8.0-1
+- Release ZeroMetrics 0.8.0 with MIN2 compaction upgrade, embedded Web UI, exemplars, cardinality limiter, OIDC/RBAC, ambient cloud IAM, online auto-resharding, and companion ZeroAgent 0.8.0 packaging.
+
 * Fri Jan 01 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.7.0-1
 - Release ZeroMetrics 0.7.0 with native Linux io_uring, dedicated cluster binaries, and hardened systemd packaging.

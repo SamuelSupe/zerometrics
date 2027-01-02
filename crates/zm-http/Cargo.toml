@@ -1,8 +1,9 @@
 [package]
 name = "zm-http"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
+license = "Apache-2.0"
 description = "ZeroMetrics unified HTTP/gRPC server, mTLS transport, OTLP collector, and standalone/cluster role runtime"
 
 [features]

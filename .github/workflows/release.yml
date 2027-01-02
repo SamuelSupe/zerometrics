@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (leave empty to build & verify artifacts only)"
+        description: "Release tag to publish (e.g. v0.8.0; leave empty to build & verify artifacts only)"
         required: false
         type: string
         default: ""
@@ -91,37 +91,72 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zero" version
 
-      - name: Build all ZeroMetrics release binaries
+      - name: Build all ZeroMetrics & ZeroAgent release binaries
         run: |
           cargo build --release --locked \
             --bin zerometrics \
             --bin zm-storage \
             --bin zm-insert \
             --bin zm-select \
-            --bin zm-ops
+            --bin zm-ops \
+            --bin zeroagent
           ./target/release/zerometrics --version
+          ./target/release/zeroagent --version
 
-      - name: Package tar.gz, deb, and rpm artifacts
+      - name: Package tar.gz, deb, and rpm artifacts (ZeroMetrics + ZeroAgent)
         run: |
           python3 scripts/package.py \
             --binary target/release/zerometrics \
             --out dist \
-            --format all
+            --format all \
+            --component all
 
-      - name: Verify generated packages and checksums
+      - name: Verify generated packages, zero collisions, and checksums
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c ./*.sha256)
           dpkg-deb --info dist/zerometrics_*_${{ matrix.deb_arch }}.deb
           dpkg-deb --contents dist/zerometrics_*_${{ matrix.deb_arch }}.deb | head -n 30
+          dpkg-deb --info dist/zeroagent_*_${{ matrix.deb_arch }}.deb
+          dpkg-deb --contents dist/zeroagent_*_${{ matrix.deb_arch }}.deb | head -n 30
+          # Prove zero regular-file collisions between zerometrics and zeroagent .deb packages
+          python3 - <<'PY'
+          import glob, subprocess, sys
+          def deb_files(pattern):
+              paths = glob.glob(pattern)
+              assert len(paths) == 1, f"expected 1 deb for {pattern}, got {paths}"
+              out = subprocess.check_output(["dpkg-deb", "--contents", paths[0]], text=True)
+              files = set()
+              for line in out.splitlines():
+                  if not line or line.startswith("d"):
+                      continue
+                  parts = line.split(None, 5)
+                  if len(parts) >= 6:
+                      files.add(parts[5].split(" -> ", 1)[0])
+              return files
+          zm = deb_files("dist/zerometrics_*_${{ matrix.deb_arch }}.deb")
+          za = deb_files("dist/zeroagent_*_${{ matrix.deb_arch }}.deb")
+          overlap = sorted(zm & za)
+          if overlap:
+              print("ERROR: file collisions between zerometrics and zeroagent .deb packages:", file=sys.stderr)
+              for p in overlap:
+                  print(f"  {p}", file=sys.stderr)
+              sys.exit(1)
+          assert "./usr/bin/zeroagent" not in zm and "./usr/bin/zeroagent" in za
+          print(f"Verified zero .deb collisions (zerometrics={len(zm)} files, zeroagent={len(za)} files)")
+          PY
           sh -n scripts/install.sh
+          bash -n scripts/install.sh
           sh scripts/install.sh --from-tar dist/zerometrics-*-linux-${{ matrix.arch }}.tar.gz --dir /tmp/zm-smoke-bin
           /tmp/zm-smoke-bin/zerometrics --version
           /tmp/zm-smoke-bin/zm-storage --version
           /tmp/zm-smoke-bin/zm-insert --version
           /tmp/zm-smoke-bin/zm-select --version
           /tmp/zm-smoke-bin/zm-ops --version
+          /tmp/zm-smoke-bin/zeroagent --version
           /tmp/zm-smoke-bin/zmmigrate export -help >/dev/null 2>&1 || true
+          sh scripts/install.sh --component zeroagent --from-tar dist/zeroagent-*-linux-${{ matrix.arch }}.tar.gz --dir /tmp/za-smoke-bin
+          /tmp/za-smoke-bin/zeroagent --version
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -131,7 +166,7 @@ jobs:
           if-no-files-found: error
 
   build-helm:
-    name: Lint & Package Helm Chart
+    name: Lint & Package Helm Charts (ZeroMetrics + ZeroAgent)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -142,7 +177,7 @@ jobs:
         with:
           version: "v3.17.0"
 
-      - name: Lint, template-verify, and package Helm chart
+      - name: Lint, template-verify, and package Helm charts
         run: |
           set -euo pipefail
           helm lint deploy/helm/zerometrics
@@ -151,11 +186,22 @@ jobs:
             --set mode=cluster \
             --set serviceMonitor.enabled=true \
             --set networkPolicy.enabled=true >/dev/null
+          helm lint deploy/helm/zeroagent
+          helm template smoke deploy/helm/zeroagent >/dev/null
+          helm template smoke deploy/helm/zeroagent \
+            --set mode=daemonset \
+            --set otlpGrpc.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set networkPolicy.enabled=true >/dev/null
+          helm template smoke deploy/helm/zeroagent \
+            --set mode=deployment \
+            --set hotReload.enabled=true >/dev/null
           mkdir -p dist
           helm package deploy/helm/zerometrics -d dist
-          (cd dist && for f in zerometrics-*.tgz; do sha256sum "$f" > "$f.sha256"; done)
+          helm package deploy/helm/zeroagent -d dist
+          (cd dist && for f in zerometrics-*.tgz zeroagent-*.tgz; do sha256sum "$f" > "$f.sha256"; done)
 
-      - name: Upload Helm chart artifact
+      - name: Upload Helm chart artifacts
         uses: actions/upload-artifact@v4
         with:
           name: zerometrics-helm
@@ -179,13 +225,24 @@ jobs:
       - name: Include PDF reports and generate unified SHA256SUMS
         run: |
           set -euo pipefail
+          shopt -s nullglob
           for pdf in docs/*.pdf; do
-            [ -f "$pdf" ] && cp "$pdf" release-assets/
+            cp "$pdf" release-assets/
           done
           cd release-assets
           sha256sum -c ./*.sha256
-          LC_ALL=C ls -1 zerometrics-*.tar.gz zerometrics_*.deb zerometrics-*.rpm zerometrics-*.tgz *.pdf \
-            | xargs sha256sum > SHA256SUMS
+          assets=(
+            zerometrics-*.tar.gz
+            zeroagent-*.tar.gz
+            zerometrics_*.deb
+            zeroagent_*.deb
+            zerometrics-*.rpm
+            zeroagent-*.rpm
+            zerometrics-*.tgz
+            zeroagent-*.tgz
+            *.pdf
+          )
+          LC_ALL=C printf '%s\n' "${assets[@]}" | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release (non-clobbering)
@@ -196,6 +253,7 @@ jobs:
           RELEASE_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release ${RELEASE_TAG} already exists; refusing to clobber existing assets."
             exit 0
@@ -207,14 +265,24 @@ jobs:
           case "$RELEASE_TAG" in
             *-*) flags+=(--prerelease) ;;
           esac
-          gh release create "$RELEASE_TAG" "${flags[@]}" \
-            release-assets/zerometrics-*.tar.gz \
-            release-assets/zerometrics-*.tar.gz.sha256 \
-            release-assets/zerometrics_*.deb \
-            release-assets/zerometrics_*.deb.sha256 \
-            release-assets/zerometrics-*.rpm \
-            release-assets/zerometrics-*.rpm.sha256 \
-            release-assets/zerometrics-*.tgz \
-            release-assets/zerometrics-*.tgz.sha256 \
-            release-assets/*.pdf \
+          files=(
+            release-assets/zerometrics-*.tar.gz
+            release-assets/zerometrics-*.tar.gz.sha256
+            release-assets/zeroagent-*.tar.gz
+            release-assets/zeroagent-*.tar.gz.sha256
+            release-assets/zerometrics_*.deb
+            release-assets/zerometrics_*.deb.sha256
+            release-assets/zeroagent_*.deb
+            release-assets/zeroagent_*.deb.sha256
+            release-assets/zerometrics-*.rpm
+            release-assets/zerometrics-*.rpm.sha256
+            release-assets/zeroagent-*.rpm
+            release-assets/zeroagent-*.rpm.sha256
+            release-assets/zerometrics-*.tgz
+            release-assets/zerometrics-*.tgz.sha256
+            release-assets/zeroagent-*.tgz
+            release-assets/zeroagent-*.tgz.sha256
+            release-assets/*.pdf
             release-assets/SHA256SUMS
+          )
+          gh release create "$RELEASE_TAG" "${flags[@]}" "${files[@]}"

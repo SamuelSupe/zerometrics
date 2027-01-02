@@ -1,4 +1,4 @@
-# ZeroAgent 0.7.0 production default configuration
+# ZeroAgent 0.8.0 production default configuration
 # Installed at /etc/zeroagent/zeroagent.yaml
 # Validate before reload/restart:
 #   zeroagent --check-config --config /etc/zeroagent/zeroagent.yaml

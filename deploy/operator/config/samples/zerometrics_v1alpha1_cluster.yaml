@@ -8,7 +8,7 @@ metadata:
 spec:
   # Container image repository and release tag
   image: ghcr.io/samuelsupe/zerometrics
-  version: "0.7.0"
+  version: "0.8.0"
 
   # 3-zone HA storage tier (minimum 3 replicas for RF3 durability)
   storage:

@@ -1,4 +1,5 @@
-# nFPM manifest for standalone ZeroAgent 0.7.0 lightweight collector package (deb & rpm)
+# nFPM manifest for standalone ZeroAgent 0.8.0 lightweight collector package (deb & rpm)
+# Co-installable alongside the `zerometrics` package with zero file collisions.
 # Example:
 #   ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm-zeroagent.yaml -p deb -t out/
 #   ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm-zeroagent.yaml -p rpm -t out/
@@ -6,7 +7,7 @@
 name: zeroagent
 arch: "${ZM_ARCH:-amd64}"
 platform: linux
-version: "0.7.0"
+version: "0.8.0"
 release: "1"
 section: utils
 priority: optional
@@ -68,10 +69,13 @@ contents:
     file_info:
       mode: 0644
 
-# Ensures the non-root `zerometrics` system user/group exists and reloads systemd;
-# zeroagent.service uses StateDirectory=zeroagent for /var/lib/zeroagent ownership.
+# Dedicated lifecycle scripts create the shared `zerometrics` system user/group,
+# set /etc/zeroagent and /var/lib/zeroagent ownership, and manage only zeroagent.service
+# without touching or colliding with the core `zerometrics` package.
 scripts:
-  postinstall: packaging/deb/postinst
+  postinstall: packaging/deb/zeroagent-postinst
+  preremove: packaging/deb/zeroagent-prerm
+  postremove: packaging/deb/zeroagent-postrm
 
 overrides:
   deb:

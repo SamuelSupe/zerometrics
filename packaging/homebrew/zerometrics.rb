@@ -2,23 +2,25 @@
 # frozen_string_literal: true
 
 class Zerometrics < Formula
-  desc "High-performance Prometheus & OTLP time-series database with io_uring and Zerolang kernels"
+  desc "High-performance Prometheus & OTLP TSDB and ZeroAgent collector with io_uring"
   homepage "https://github.com/SamuelSupe/zerometrics"
-  version "0.7.0"
+  version "0.8.0"
   license "Apache-2.0"
 
   on_linux do
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.7.0/zerometrics-0.7.0-linux-aarch64.tar.gz"
-      sha256 "47ab35f1db66f9702ab44da59a2637e27301b750e7e32a3312ae28dfde033165"
+      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zerometrics-0.8.0-linux-aarch64.tar.gz"
+      # Updated by Wave 2 after building final v0.8.0 release tarballs
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
-      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.7.0/zerometrics-0.7.0-linux-x86_64.tar.gz"
-      sha256 "10742d2488437ebbb42479553ef9b67dd5134d6f5de8462c556b35e81fab4134"
+      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zerometrics-0.8.0-linux-x86_64.tar.gz"
+      # Updated by Wave 2 after building final v0.8.0 release tarballs
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   def install
-    %w[zerometrics zm-storage zm-insert zm-select zm-ops zmmigrate].each do |binary|
+    %w[zerometrics zm-storage zm-insert zm-select zm-ops zeroagent zmmigrate].each do |binary|
       bin.install binary if File.exist?(binary)
     end
 
@@ -26,19 +28,25 @@ class Zerometrics < Formula
       (etc/"zerometrics").install "packaging/systemd/zerometrics.yaml" => "zerometrics.yaml.example"
     end
 
+    if File.exist?("packaging/systemd/zeroagent.yaml")
+      (etc/"zeroagent").install "packaging/systemd/zeroagent.yaml" => "zeroagent.yaml.example"
+    end
+
     pkgshare.install "examples" if Dir.exist?("examples")
     pkgshare.install "docs" if Dir.exist?("docs")
     pkgshare.install "packaging" if Dir.exist?("packaging")
     doc.install "README.md" if File.exist?("README.md")
+    doc.install "LICENSE" if File.exist?("LICENSE")
   end
 
   def caveats
     <<~EOS
       ZeroMetrics binaries installed:
-        zerometrics, zm-storage, zm-insert, zm-select, zm-ops, zmmigrate
+        zerometrics, zm-storage, zm-insert, zm-select, zm-ops, zeroagent, zmmigrate
 
       Example configuration:
         #{etc}/zerometrics/zerometrics.yaml.example
+        #{etc}/zeroagent/zeroagent.yaml.example
         #{pkgshare}/examples/
 
       For native Linux io_uring I/O, ensure memlock ulimit is unlimited
@@ -52,6 +60,7 @@ class Zerometrics < Formula
     assert_match version.to_s, shell_output("#{bin}/zm-insert --version")
     assert_match version.to_s, shell_output("#{bin}/zm-select --version")
     assert_match version.to_s, shell_output("#{bin}/zm-ops --version")
+    assert_match version.to_s, shell_output("#{bin}/zeroagent --version")
     system "#{bin}/zmmigrate", "export", "-help"
   end
 end

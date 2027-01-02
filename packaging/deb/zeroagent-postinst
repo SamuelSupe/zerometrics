@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+
+case "${1:-configure}" in
+    configure)
+        if ! getent group zerometrics >/dev/null 2>&1; then
+            if command -v addgroup >/dev/null 2>&1; then
+                addgroup --system --quiet zerometrics
+            else
+                groupadd --system zerometrics
+            fi
+        fi
+
+        if ! getent passwd zerometrics >/dev/null 2>&1; then
+            nologin="/usr/sbin/nologin"
+            [ -x "$nologin" ] || nologin="/sbin/nologin"
+            [ -x "$nologin" ] || nologin="/bin/false"
+            if command -v adduser >/dev/null 2>&1; then
+                adduser --system --quiet --ingroup zerometrics \
+                    --home /var/lib/zeroagent --no-create-home \
+                    --shell "$nologin" --gecos "ZeroMetrics daemon" zerometrics
+            else
+                useradd --system --gid zerometrics \
+                    --home-dir /var/lib/zeroagent --no-create-home \
+                    --shell "$nologin" --comment "ZeroMetrics daemon" zerometrics
+            fi
+        fi
+
+        install -d -m 0750 -o zerometrics -g zerometrics /var/lib/zeroagent
+        install -d -m 0750 -o zerometrics -g zerometrics /var/lib/zeroagent/spool
+        install -d -m 0750 -o root -g zerometrics /etc/zeroagent
+
+        if [ -f /etc/zeroagent/zeroagent.yaml ]; then
+            chown root:zerometrics /etc/zeroagent/zeroagent.yaml
+            chmod 0640 /etc/zeroagent/zeroagent.yaml
+        fi
+
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

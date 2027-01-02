@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7
 # Fast prebuilt release image packager for CI and air-gapped operations.
 # Expects release tarballs under ${TARBALL_DIR} (default: out/), e.g.:
-#   out/zerometrics-0.7.0-linux-aarch64.tar.gz
-#   out/zerometrics-0.7.0-linux-x86_64.tar.gz
+#   out/zerometrics-0.8.0-linux-aarch64.tar.gz
+#   out/zerometrics-0.8.0-linux-x86_64.tar.gz
 #
 # Build example:
-#   docker build -f deploy/docker/Dockerfile.release --build-arg VERSION=0.7.0 -t zerometrics:0.7.0 .
+#   docker build -f deploy/docker/Dockerfile.release --build-arg VERSION=0.8.0 -t zerometrics:0.8.0 .
 
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUNTIME_IMAGE} AS extractor
-ARG VERSION=0.7.0
+ARG VERSION=0.8.0
 ARG TARGETARCH
 ARG TARBALL_DIR=out
 
@@ -27,21 +27,24 @@ RUN set -eu; \
     if [ -f "${TARBALL}.sha256" ]; then \
         (cd /tmp/release && sha256sum -c "$(basename "${TARBALL}.sha256")"); \
     fi; \
-    mkdir -p /tmp/extract /out/bin /out/etc; \
+    mkdir -p /tmp/extract /out/bin /out/etc /out/etc-zeroagent; \
     tar -xzf "${TARBALL}" -C /tmp/extract; \
     SRC="/tmp/extract/zerometrics-${VERSION}-linux-${ARCH}"; \
-    for b in zerometrics zm-storage zm-insert zm-select zm-ops zmmigrate; do \
+    for b in zerometrics zm-storage zm-insert zm-select zm-ops zeroagent zmmigrate; do \
         if [ -f "${SRC}/${b}" ]; then \
             install -m 0755 "${SRC}/${b}" "/out/bin/${b}"; \
         fi; \
     done; \
-    install -m 0640 "${SRC}/packaging/systemd/zerometrics.yaml" /out/etc/zerometrics.yaml
+    install -m 0640 "${SRC}/packaging/systemd/zerometrics.yaml" /out/etc/zerometrics.yaml; \
+    if [ -f "${SRC}/packaging/systemd/zeroagent.yaml" ]; then \
+        install -m 0640 "${SRC}/packaging/systemd/zeroagent.yaml" /out/etc-zeroagent/zeroagent.yaml; \
+    fi
 
 FROM ${RUNTIME_IMAGE} AS runtime
-ARG VERSION=0.7.0
+ARG VERSION=0.8.0
 
 LABEL org.opencontainers.image.title="ZeroMetrics" \
-      org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database (prebuilt release image)" \
+      org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database + ZeroAgent (prebuilt release image)" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
       org.opencontainers.image.licenses="Apache-2.0"
@@ -59,12 +62,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         /var/lib/zerometrics \
         /var/lib/zerometrics/state \
         /var/log/zerometrics \
+        /var/lib/zeroagent \
+        /var/lib/zeroagent/spool \
     && install -d -m 0750 -o zerometrics -g zerometrics \
         /etc/zerometrics \
-        /etc/zerometrics/auth
+        /etc/zerometrics/auth \
+        /etc/zeroagent
 
 COPY --from=extractor --chmod=0755 /out/bin/* /usr/bin/
 COPY --from=extractor --chown=zerometrics:zerometrics /out/etc/zerometrics.yaml /etc/zerometrics/zerometrics.yaml
+COPY --from=extractor --chown=zerometrics:zerometrics /out/etc-zeroagent/ /etc/zeroagent/
 
 ENV ZM_IO_ENGINE=auto \
     RUST_LOG=info

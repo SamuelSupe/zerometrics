@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage source build for ZeroMetrics 0.7.0 (Rust + Zerolang kernels + Go zmmigrate)
+# Multi-stage source build for ZeroMetrics 0.8.0 (Rust + Zerolang kernels + ZeroAgent + Go zmmigrate)
 
 ARG RUST_IMAGE=rust:1.95-bookworm
 ARG GO_IMAGE=golang:1.24-bookworm
@@ -42,13 +42,15 @@ RUN cargo build --release --locked \
         --bin zm-storage \
         --bin zm-insert \
         --bin zm-select \
-        --bin zm-ops && \
+        --bin zm-ops \
+        --bin zeroagent && \
     mkdir -p /out/bin && \
     cp target/release/zerometrics \
        target/release/zm-storage \
        target/release/zm-insert \
        target/release/zm-select \
        target/release/zm-ops \
+       target/release/zeroagent \
        /out/bin/
 
 FROM ${GO_IMAGE} AS go-builder
@@ -62,8 +64,8 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="ZeroMetrics" \
-      org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database with native Linux io_uring and Zerolang kernels" \
-      org.opencontainers.image.version="0.7.0" \
+      org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database with native Linux io_uring, Zerolang kernels, and ZeroAgent" \
+      org.opencontainers.image.version="0.8.0" \
       org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -80,13 +82,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         /var/lib/zerometrics \
         /var/lib/zerometrics/state \
         /var/log/zerometrics \
+        /var/lib/zeroagent \
+        /var/lib/zeroagent/spool \
     && install -d -m 0750 -o zerometrics -g zerometrics \
         /etc/zerometrics \
-        /etc/zerometrics/auth
+        /etc/zerometrics/auth \
+        /etc/zeroagent
 
 COPY --from=rust-builder --chmod=0755 /out/bin/* /usr/bin/
 COPY --from=go-builder --chmod=0755 /out/zmmigrate /usr/bin/zmmigrate
 COPY --chown=zerometrics:zerometrics packaging/systemd/zerometrics.yaml /etc/zerometrics/zerometrics.yaml
+COPY --chown=zerometrics:zerometrics packaging/systemd/zeroagent.yaml /etc/zeroagent/zeroagent.yaml
 
 ENV ZM_IO_ENGINE=auto \
     RUST_LOG=info

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+case "${1:-}" in
+    purge)
+        rmdir --ignore-fail-on-non-empty /etc/zeroagent 2>/dev/null || true
+        if [ "${ZA_PURGE_DATA:-0}" = "1" ]; then
+            rm -rf /var/lib/zeroagent
+        else
+            rmdir --ignore-fail-on-non-empty /var/lib/zeroagent/spool 2>/dev/null || true
+            rmdir --ignore-fail-on-non-empty /var/lib/zeroagent 2>/dev/null || true
+        fi
+        ;;
+    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

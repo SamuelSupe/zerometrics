@@ -2,8 +2,8 @@ apiVersion: v2
 name: zeroagent
 description: Lightweight Prometheus, OTLP & multi-protocol metric collector with io_uring disk spool and Remote Write v2/Zstd
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 home: https://github.com/SamuelSupe/zerometrics
 sources:
   - https://github.com/SamuelSupe/zerometrics
@@ -20,3 +20,5 @@ keywords:
 maintainers:
   - name: ZeroMetrics Maintainers
     url: https://github.com/SamuelSupe/zerometrics
+annotations:
+  artifacthub.io/license: Apache-2.0

@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove|deconfigure)
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            if systemctl is-active --quiet zeroagent.service 2>/dev/null; then
+                systemctl stop zeroagent.service >/dev/null 2>&1 || true
+            fi
+            if systemctl is-enabled --quiet zeroagent.service 2>/dev/null; then
+                systemctl disable zeroagent.service >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        ;;
+esac
+
+exit 0
