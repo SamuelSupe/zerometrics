@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 /// 4-byte frame magic (`"ZMS1"`).
@@ -120,6 +121,8 @@ struct SpoolInner {
 pub struct DiskSpool {
     inner: Arc<Mutex<SpoolInner>>,
     notify: Arc<Notify>,
+    pending_frames_atomic: Arc<AtomicU64>,
+    ready_to_pop: Arc<AtomicBool>,
 }
 
 /// A popped spool item holding an explicit ack/nack lease.
@@ -354,10 +357,25 @@ impl DiskSpool {
             let _ = inner.enforce_quota_for(0)?;
         }
 
+        let initial_pending = inner.pending_frames;
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             notify: Arc::new(Notify::new()),
+            pending_frames_atomic: Arc::new(AtomicU64::new(initial_pending)),
+            ready_to_pop: Arc::new(AtomicBool::new(initial_pending > 0)),
         })
+    }
+
+    /// Lock-free check whether any unacknowledged frames currently reside in the disk spool.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending_frames_atomic.load(Ordering::Acquire) > 0
+    }
+
+    /// Lock-free hint whether the spool currently has at least one poppable frame ready.
+    #[inline]
+    pub fn has_ready_item(&self) -> bool {
+        self.ready_to_pop.load(Ordering::Acquire)
     }
 
     /// Append a binary payload frame into the spool.
@@ -375,6 +393,8 @@ impl DiskSpool {
                 bail!("spool is closed");
             }
             if st.opts.max_disk_usage > 0 && !st.enforce_quota_for(frame_bytes)? {
+                self.pending_frames_atomic
+                    .store(st.pending_frames, Ordering::Release);
                 return Ok(PushOutcome::DroppedOverQuota);
             }
 
@@ -405,6 +425,9 @@ impl DiskSpool {
             st.disk_bytes = st.disk_bytes.saturating_add(frame_bytes);
             st.pending_frames = st.pending_frames.saturating_add(1);
             st.total_pushed_frames = st.total_pushed_frames.saturating_add(1);
+            self.pending_frames_atomic
+                .store(st.pending_frames, Ordering::Release);
+            self.ready_to_pop.store(true, Ordering::Release);
             PushOutcome::Stored
         };
 
@@ -414,6 +437,10 @@ impl DiskSpool {
 
     /// Pop the next available item (prioritizing nacked retry items, then FIFO on disk).
     pub fn pop(&self) -> Result<Option<SpoolItem>> {
+        // Lock-free fast path: in steady-state (empty spool), skip mutex acquisition entirely.
+        if !self.ready_to_pop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut st = self.inner.lock();
         if let Some(retry) = st.retry_queue.pop_front() {
             if let Some(inflight) = st.in_flight.get_mut(&retry.seq) {
@@ -437,6 +464,7 @@ impl DiskSpool {
                     st.read_offset = 0;
                     continue;
                 }
+                self.ready_to_pop.store(false, Ordering::Release);
                 return Ok(None);
             };
             let seg_size = seg.size;
@@ -450,6 +478,7 @@ impl DiskSpool {
                     st.read_offset = 0;
                     continue;
                 }
+                self.ready_to_pop.store(false, Ordering::Release);
                 return Ok(None);
             }
 
@@ -575,6 +604,8 @@ impl DiskSpool {
             _ => return,
         };
         st.pending_frames = st.pending_frames.saturating_sub(1);
+        self.pending_frames_atomic
+            .store(st.pending_frames, Ordering::Release);
         st.total_acked_frames = st.total_acked_frames.saturating_add(1);
         if let Some(seg) = st.segments.get_mut(&seg_id) {
             seg.acked_frames = seg.acked_frames.saturating_add(1);
@@ -640,7 +671,7 @@ impl DiskSpool {
         }
 
         st.acks_since_cursor_sync = st.acks_since_cursor_sync.saturating_add(1);
-        if advanced_segment || st.acks_since_cursor_sync >= 64 || st.in_flight.is_empty() {
+        if advanced_segment || st.acks_since_cursor_sync >= 64 || st.pending_frames == 0 {
             st.acks_since_cursor_sync = 0;
             let _ = write_cursor_meta_atomic(&st.dir, st.acked_seg_id, st.acked_offset);
         }
@@ -658,6 +689,7 @@ impl DiskSpool {
             }
             entry.retrying = true;
             st.retry_queue.push_back(RetryEntry { seq, payload });
+            self.ready_to_pop.store(true, Ordering::Release);
         }
         self.notify.notify_one();
     }

@@ -8,7 +8,8 @@ use crate::http_util::{
     HttpAuth, build_http_client, now_ms, read_bounded_response, sanitize_reqwest_error,
 };
 use crate::model::{
-    AgentBatch, Label, STALE_NAN, SeriesSample, fingerprint, get_label, normalize_labels, set_label,
+    AgentBatch, FingerprintBuildHasher, Label, STALE_NAN, SeriesSample, fingerprint_canonical,
+    get_label, is_canonical, normalize_labels, set_label,
 };
 use crate::relabel::CompiledRelabelConfig;
 use crate::scrape::parser_proto::parse_proto_exposition;
@@ -18,7 +19,7 @@ use crate::scrape::parser_text::{
 use crate::sd::{DiscoveredTarget, TargetDiff};
 use crate::stats::AgentStats;
 use anyhow::{Result, ensure};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -266,6 +267,123 @@ fn compile_jobs(cfg: &AgentConfig) -> Result<HashMap<String, Arc<CompiledJobRunt
     Ok(map)
 }
 
+struct TrackedSeries {
+    labels: Vec<Label>,
+    last_seen_gen: u64,
+}
+
+/// Generation-stamped staleness tracker indexing series by 64-bit fingerprint so steady-state
+/// scrapes perform zero `Vec<Label>` / `String` clones and skip vanished-series scans when
+/// all previous series remain active.
+#[derive(Default)]
+struct StalenessTracker {
+    generation: u64,
+    series: HashMap<u64, TrackedSeries, FingerprintBuildHasher>,
+}
+
+impl StalenessTracker {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+
+    /// Record all series in `batch`, emitting `STALE_NAN` for vanished series if `track_staleness`
+    /// is enabled, and return the count of newly discovered series (`scrape_series_added`).
+    fn observe_scrape(
+        &mut self,
+        batch: &mut AgentBatch,
+        scrape_ts_ms: i64,
+        track_staleness: bool,
+    ) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        let cur_gen = self.generation;
+        let prev_len = self.series.len();
+        if prev_len == 0 {
+            self.series
+                .reserve(batch.samples.len().saturating_add(batch.histograms.len()));
+        }
+
+        let mut seen_from_prev = 0usize;
+        let mut series_added = 0u64;
+
+        for s in &batch.samples {
+            let fp = fingerprint_canonical(&s.labels);
+            if let Some(entry) = self.series.get_mut(&fp) {
+                if entry.last_seen_gen != cur_gen {
+                    entry.last_seen_gen = cur_gen;
+                    seen_from_prev += 1;
+                }
+            } else {
+                series_added += 1;
+                self.series.insert(
+                    fp,
+                    TrackedSeries {
+                        labels: s.labels.clone(),
+                        last_seen_gen: cur_gen,
+                    },
+                );
+            }
+        }
+        for h in &batch.histograms {
+            let fp = fingerprint_canonical(&h.labels);
+            if let Some(entry) = self.series.get_mut(&fp) {
+                if entry.last_seen_gen != cur_gen {
+                    entry.last_seen_gen = cur_gen;
+                    seen_from_prev += 1;
+                }
+            } else {
+                series_added += 1;
+                self.series.insert(
+                    fp,
+                    TrackedSeries {
+                        labels: h.labels.clone(),
+                        last_seen_gen: cur_gen,
+                    },
+                );
+            }
+        }
+
+        // Only scan the tracker when at least one previously active series did not reappear!
+        if seen_from_prev < prev_len {
+            self.series.retain(|_, entry| {
+                if entry.last_seen_gen != cur_gen {
+                    if track_staleness {
+                        batch.samples.push(SeriesSample {
+                            labels: std::mem::take(&mut entry.labels),
+                            value: STALE_NAN,
+                            ts_ms: scrape_ts_ms,
+                            start_ts_ms: 0,
+                        });
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        series_added
+    }
+
+    fn drain_stale_into(&mut self, batch: &mut AgentBatch, ts_ms: i64) {
+        if self.series.is_empty() {
+            return;
+        }
+        batch.samples.reserve(self.series.len());
+        for (_, entry) in self.series.drain() {
+            batch.samples.push(SeriesSample {
+                labels: entry.labels,
+                value: STALE_NAN,
+                ts_ms,
+                start_ts_ms: 0,
+            });
+        }
+    }
+}
+
 async fn target_scrape_loop(
     target: DiscoveredTarget,
     jobs: Arc<RwLock<HashMap<String, Arc<CompiledJobRuntime>>>>,
@@ -284,38 +402,30 @@ async fn target_scrape_loop(
         return;
     }
 
-    let mut prev_series: HashMap<u64, Vec<Label>> = HashMap::new();
+    let mut tracker = StalenessTracker::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let sig = *signal_rx.borrow();
         if sig != TargetSignal::Running {
-            if sig == TargetSignal::Removed && !prev_series.is_empty() {
-                emit_staleness_for_all(&prev_series, now_ms(), &pipeline);
+            if sig == TargetSignal::Removed && !tracker.is_empty() {
+                emit_staleness_for_all(&mut tracker, now_ms(), &pipeline);
             }
             return;
         }
 
         let job_opt = jobs.read().get(&target.job_name).cloned();
         if let Some(job) = job_opt {
-            execute_single_scrape(
-                &target,
-                &job,
-                &statuses,
-                &pipeline,
-                &stats,
-                &mut prev_series,
-            )
-            .await;
+            execute_single_scrape(&target, &job, &statuses, &pipeline, &stats, &mut tracker).await;
         }
 
         tokio::select! {
             biased;
             _ = wait_signal_change(&mut signal_rx) => {
                 let next = *signal_rx.borrow();
-                if next == TargetSignal::Removed && !prev_series.is_empty() {
-                    emit_staleness_for_all(&prev_series, now_ms(), &pipeline);
+                if next == TargetSignal::Removed && !tracker.is_empty() {
+                    emit_staleness_for_all(&mut tracker, now_ms(), &pipeline);
                 }
                 if next != TargetSignal::Running {
                     return;
@@ -332,7 +442,7 @@ async fn execute_single_scrape(
     statuses: &Arc<RwLock<HashMap<u64, TargetStatus>>>,
     pipeline: &Arc<RwLock<Arc<AgentPipeline>>>,
     stats: &Arc<AgentStats>,
-    prev_series: &mut HashMap<u64, Vec<Label>>,
+    tracker: &mut StalenessTracker,
 ) {
     let start = Instant::now();
     let scrape_ts_ms = now_ms();
@@ -346,37 +456,41 @@ async fn execute_single_scrape(
             let samples_scraped = (batch.samples.len() + batch.histograms.len()) as u64;
             let mut relabel_dropped = 0u64;
 
-            // Attach target labels (`honor_labels`) and run `metric_relabel_configs`.
-            let mut kept_samples = Vec::with_capacity(batch.samples.len());
-            for mut s in batch.samples.drain(..) {
-                merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
-                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut s.labels) {
-                    kept_samples.push(s);
-                } else {
-                    relabel_dropped += 1;
+            // Attach target labels (`honor_labels`) and run `metric_relabel_configs` in-place.
+            if job.metric_relabel.is_empty() {
+                for s in &mut batch.samples {
+                    merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
                 }
-            }
-            batch.samples = kept_samples;
-
-            let mut kept_hists = Vec::with_capacity(batch.histograms.len());
-            for mut h in batch.histograms.drain(..) {
-                merge_target_labels(&mut h.labels, &target.labels, job.cfg.honor_labels);
-                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut h.labels) {
-                    kept_hists.push(h);
-                } else {
-                    relabel_dropped += 1;
+                for h in &mut batch.histograms {
+                    merge_target_labels(&mut h.labels, &target.labels, job.cfg.honor_labels);
                 }
-            }
-            batch.histograms = kept_hists;
-
-            let mut kept_exemplars = Vec::with_capacity(batch.exemplars.len());
-            for mut e in batch.exemplars.drain(..) {
-                merge_target_labels(&mut e.series_labels, &target.labels, job.cfg.honor_labels);
-                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut e.series_labels) {
-                    kept_exemplars.push(e);
+                for e in &mut batch.exemplars {
+                    merge_target_labels(&mut e.series_labels, &target.labels, job.cfg.honor_labels);
                 }
+            } else {
+                batch.samples.retain_mut(|s| {
+                    merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
+                    if job.metric_relabel.apply(&mut s.labels) {
+                        true
+                    } else {
+                        relabel_dropped += 1;
+                        false
+                    }
+                });
+                batch.histograms.retain_mut(|h| {
+                    merge_target_labels(&mut h.labels, &target.labels, job.cfg.honor_labels);
+                    if job.metric_relabel.apply(&mut h.labels) {
+                        true
+                    } else {
+                        relabel_dropped += 1;
+                        false
+                    }
+                });
+                batch.exemplars.retain_mut(|e| {
+                    merge_target_labels(&mut e.series_labels, &target.labels, job.cfg.honor_labels);
+                    job.metric_relabel.apply(&mut e.series_labels)
+                });
             }
-            batch.exemplars = kept_exemplars;
 
             if relabel_dropped > 0 {
                 stats
@@ -386,46 +500,12 @@ async fn execute_single_scrape(
 
             let samples_post_relabel = (batch.samples.len() + batch.histograms.len()) as u64;
 
-            // Track current active series for `scrape_series_added` and Staleness (`STALE_NAN`).
-            let mut cur_series: HashMap<u64, Vec<Label>> =
-                HashMap::with_capacity(batch.samples.len() + batch.histograms.len());
-            let mut cur_seen: HashSet<u64> =
-                HashSet::with_capacity(batch.samples.len() + batch.histograms.len());
-            let mut series_added = 0u64;
-
-            for s in &batch.samples {
-                let fp = fingerprint(&s.labels);
-                if cur_seen.insert(fp) {
-                    if !prev_series.contains_key(&fp) {
-                        series_added += 1;
-                    }
-                    cur_series.insert(fp, s.labels.clone());
-                }
-            }
-            for h in &batch.histograms {
-                let fp = fingerprint(&h.labels);
-                if cur_seen.insert(fp) {
-                    if !prev_series.contains_key(&fp) {
-                        series_added += 1;
-                    }
-                    cur_series.insert(fp, h.labels.clone());
-                }
-            }
-
-            // Emit STALE_NAN for any series present in the previous scrape that vanished!
-            if job.cfg.track_timestamps_staleness {
-                for (old_fp, old_labels) in prev_series.drain() {
-                    if !cur_seen.contains(&old_fp) {
-                        batch.samples.push(SeriesSample {
-                            labels: old_labels,
-                            value: STALE_NAN,
-                            ts_ms: scrape_ts_ms,
-                            start_ts_ms: 0,
-                        });
-                    }
-                }
-            }
-            *prev_series = cur_series;
+            // Track active series in-place by fingerprint (zero cloning on steady state!).
+            let series_added = tracker.observe_scrape(
+                &mut batch,
+                scrape_ts_ms,
+                job.cfg.track_timestamps_staleness,
+            );
 
             // Append Prometheus automatic scrape meta-metrics.
             append_scrape_meta_metrics(
@@ -444,7 +524,7 @@ async fn execute_single_scrape(
                 .fetch_add(samples_post_relabel, Ordering::Relaxed);
 
             let pipe = Arc::clone(&*pipeline.read());
-            pipe.ingest(batch);
+            pipe.ingest_owned(batch);
 
             if let Some(st) = statuses.write().get_mut(&target.target_hash) {
                 st.health = TargetHealth::Up;
@@ -461,15 +541,8 @@ async fn execute_single_scrape(
             let mut batch = AgentBatch::new();
 
             // Failed scrape after a previously healthy scrape -> mark prior series stale!
-            if job.cfg.track_timestamps_staleness && !prev_series.is_empty() {
-                for (_, old_labels) in prev_series.drain() {
-                    batch.samples.push(SeriesSample {
-                        labels: old_labels,
-                        value: STALE_NAN,
-                        ts_ms: scrape_ts_ms,
-                        start_ts_ms: 0,
-                    });
-                }
+            if job.cfg.track_timestamps_staleness && !tracker.is_empty() {
+                tracker.drain_stale_into(&mut batch, scrape_ts_ms);
             }
 
             append_scrape_meta_metrics(
@@ -483,7 +556,7 @@ async fn execute_single_scrape(
                 0,
             );
             let pipe = Arc::clone(&*pipeline.read());
-            pipe.ingest(batch);
+            pipe.ingest_owned(batch);
 
             if let Some(st) = statuses.write().get_mut(&target.target_hash) {
                 st.health = TargetHealth::Down;
@@ -499,23 +572,15 @@ async fn execute_single_scrape(
 }
 
 fn emit_staleness_for_all(
-    prev_series: &HashMap<u64, Vec<Label>>,
+    tracker: &mut StalenessTracker,
     ts_ms: i64,
     pipeline: &Arc<RwLock<Arc<AgentPipeline>>>,
 ) {
     let mut batch = AgentBatch::new();
-    batch.samples.reserve(prev_series.len());
-    for labels in prev_series.values() {
-        batch.samples.push(SeriesSample {
-            labels: labels.clone(),
-            value: STALE_NAN,
-            ts_ms,
-            start_ts_ms: 0,
-        });
-    }
+    tracker.drain_stale_into(&mut batch, ts_ms);
     if !batch.is_empty() {
         let pipe = Arc::clone(&*pipeline.read());
-        pipe.ingest(batch);
+        pipe.ingest_owned(batch);
     }
 }
 
@@ -590,7 +655,53 @@ async fn scrape_and_parse(
 }
 
 /// Merge target labels onto a scraped sample's labels honoring Prometheus `honor_labels` semantics.
+///
+/// When `sample_labels` is already canonical (the common case from `parser_text` / `parser_proto`),
+/// inserts target labels in sorted position via binary search so no trailing `sort_by` is needed.
 pub fn merge_target_labels(sample_labels: &mut Vec<Label>, target_labels: &[Label], honor: bool) {
+    if target_labels.is_empty() {
+        return;
+    }
+    if is_canonical(sample_labels) {
+        sample_labels.reserve(target_labels.len());
+        for tl in target_labels {
+            if tl.name.is_empty() || tl.value.is_empty() {
+                continue;
+            }
+            match sample_labels.binary_search_by(|l| l.name.as_str().cmp(tl.name.as_str())) {
+                Ok(pos) => {
+                    if !honor {
+                        // Rename colliding scraped label to `exported_<name>` and apply target label!
+                        let existing =
+                            std::mem::replace(&mut sample_labels[pos].value, tl.value.clone());
+                        let exported_name = format!("exported_{}", tl.name);
+                        if let Err(exp_pos) = sample_labels
+                            .binary_search_by(|l| l.name.as_str().cmp(exported_name.as_str()))
+                        {
+                            sample_labels.insert(
+                                exp_pos,
+                                Label {
+                                    name: exported_name,
+                                    value: existing,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(pos) => {
+                    sample_labels.insert(
+                        pos,
+                        Label {
+                            name: tl.name.clone(),
+                            value: tl.value.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        return;
+    }
+
     for tl in target_labels {
         if tl.name.is_empty() || tl.value.is_empty() {
             continue;
@@ -886,5 +997,47 @@ mod tests {
         pipeline.shutdown().await;
         exp_handle.abort();
         rw_handle.abort();
+    }
+
+    #[test]
+    fn staleness_tracker_steady_state_duplicates_and_vanish() {
+        let mut tracker = StalenessTracker::default();
+        let mk = |id: &str, v: f64| SeriesSample {
+            labels: vec![Label::new("__name__", "demo_metric"), Label::new("id", id)],
+            value: v,
+            ts_ms: 1_000,
+            start_ts_ms: 0,
+        };
+
+        // Scrape 1: 2 new series.
+        let mut b1 = AgentBatch::new();
+        b1.samples.push(mk("a", 1.0));
+        b1.samples.push(mk("b", 2.0));
+        let added1 = tracker.observe_scrape(&mut b1, 1_000, true);
+        assert_eq!(added1, 2);
+        assert_eq!(b1.samples.len(), 2);
+
+        // Scrape 2: steady-state with duplicate sample for "a" -> 0 added, 0 stale!
+        let mut b2 = AgentBatch::new();
+        b2.samples.push(mk("a", 1.1));
+        b2.samples.push(mk("a", 1.2));
+        b2.samples.push(mk("b", 2.1));
+        let added2 = tracker.observe_scrape(&mut b2, 2_000, true);
+        assert_eq!(added2, 0);
+        assert_eq!(b2.samples.len(), 3);
+
+        // Scrape 3: "b" vanishes, "c" appears -> 1 added, 1 STALE_NAN emitted for "b".
+        let mut b3 = AgentBatch::new();
+        b3.samples.push(mk("a", 1.3));
+        b3.samples.push(mk("c", 3.0));
+        let added3 = tracker.observe_scrape(&mut b3, 3_000, true);
+        assert_eq!(added3, 1);
+        assert_eq!(b3.samples.len(), 3);
+        let stale = b3
+            .samples
+            .iter()
+            .find(|s| is_stale_nan(s.value))
+            .expect("expected STALE_NAN for vanished series b");
+        assert_eq!(get_label(&stale.labels, "id"), Some("b"));
     }
 }

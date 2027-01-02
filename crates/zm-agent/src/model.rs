@@ -2,8 +2,33 @@
 
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+
+/// Zero-overhead identity hasher for pre-hashed 64-bit `xxh3` series fingerprints.
+#[derive(Default)]
+pub struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = xxh3_64(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// [`BuildHasherDefault`] alias for maps keyed by pre-hashed 64-bit series fingerprints.
+pub type FingerprintBuildHasher = BuildHasherDefault<IdentityU64Hasher>;
 
 /// Exact IEEE-754 bit pattern for Prometheus `StaleNaN`.
 pub const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
@@ -230,20 +255,47 @@ pub fn normalize_labels(labels: &mut Vec<Label>) {
     }
 }
 
+/// Fast 64-bit `xxh3` series fingerprint for an already-canonical (sorted, deduplicated,
+/// non-empty) label slice. Produces the exact same digest as [`fingerprint`].
+#[inline]
+pub fn fingerprint_canonical(labels: &[Label]) -> u64 {
+    let mut stack = [0u8; 512];
+    let mut pos = 0usize;
+    for (idx, l) in labels.iter().enumerate() {
+        let name = l.name.as_bytes();
+        let val = l.value.as_bytes();
+        let need = 8usize.saturating_add(name.len()).saturating_add(val.len());
+        if pos.saturating_add(need) > stack.len() {
+            let mut hasher = Xxh3::new();
+            hasher.update(&stack[..pos]);
+            for rem in &labels[idx..] {
+                hash_pair(&mut hasher, rem.name.as_bytes(), rem.value.as_bytes());
+            }
+            return hasher.digest();
+        }
+        stack[pos..pos + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        pos += 4;
+        stack[pos..pos + name.len()].copy_from_slice(name);
+        pos += name.len();
+        stack[pos..pos + 4].copy_from_slice(&(val.len() as u32).to_le_bytes());
+        pos += 4;
+        stack[pos..pos + val.len()].copy_from_slice(val);
+        pos += val.len();
+    }
+    xxh3_64(&stack[..pos])
+}
+
 /// Fast order-independent 64-bit `xxh3` series fingerprint over canonical `(name, value)` pairs.
 ///
 /// Empty label names/values are ignored; duplicate label names follow last-wins semantics
 /// consistent with [`normalize_labels`]. Length-prefixed hashing prevents boundary collisions.
 pub fn fingerprint(labels: &[Label]) -> u64 {
-    let mut hasher = Xxh3::new();
     if is_canonical(labels) {
-        for l in labels {
-            hash_pair(&mut hasher, l.name.as_bytes(), l.value.as_bytes());
-        }
-        return hasher.digest();
+        return fingerprint_canonical(labels);
     }
 
     // Slow path for unnormalized input: sort indices without cloning Strings.
+    let mut hasher = Xxh3::new();
     let mut order: SmallVec<[usize; 16]> = (0..labels.len()).collect();
     order.sort_by(|&a, &b| labels[a].name.cmp(&labels[b].name).then_with(|| a.cmp(&b)));
 
@@ -285,6 +337,22 @@ pub fn get_label<'a>(labels: &'a [Label], name: &str) -> Option<&'a str> {
 #[inline]
 pub fn metric_name(labels: &[Label]) -> Option<&str> {
     get_label(labels, "__name__")
+}
+
+/// Fast `__name__` lookup on an already-canonical (strictly sorted, non-empty) label slice.
+///
+/// O(1) when all label names are standard lowercase ASCII (`'_' < 'a'`), O(log L) otherwise.
+#[inline]
+pub fn metric_name_canonical(labels: &[Label]) -> Option<&str> {
+    if let Some(first) = labels.first()
+        && first.name == "__name__"
+    {
+        return Some(first.value.as_str());
+    }
+    labels
+        .binary_search_by(|l| l.name.as_str().cmp("__name__"))
+        .ok()
+        .map(|idx| labels[idx].value.as_str())
 }
 
 /// Insert or update a label. Setting `value` to an empty string deletes the label.
@@ -332,6 +400,31 @@ pub fn apply_external_labels(
     override_existing: bool,
 ) {
     if external_labels.is_empty() {
+        return;
+    }
+    if is_canonical(labels) {
+        labels.reserve(external_labels.len());
+        for (k, v) in external_labels {
+            if k.is_empty() || v.is_empty() {
+                continue;
+            }
+            match labels.binary_search_by(|l| l.name.as_str().cmp(k.as_str())) {
+                Ok(pos) => {
+                    if override_existing {
+                        labels[pos].value.clone_from(v);
+                    }
+                }
+                Err(pos) => {
+                    labels.insert(
+                        pos,
+                        Label {
+                            name: k.clone(),
+                            value: v.clone(),
+                        },
+                    );
+                }
+            }
+        }
         return;
     }
     for (k, v) in external_labels {
@@ -430,5 +523,36 @@ mod tests {
         });
         assert!(batch.estimate_bytes() > empty);
         assert_eq!(batch.observation_count(), 1);
+    }
+
+    #[test]
+    fn fingerprint_canonical_matches_streaming_short_and_long() {
+        let short = vec![
+            Label::new("__name__", "http_requests_total"),
+            Label::new("job", "api"),
+            Label::new("status", "200"),
+        ];
+        let mut hasher_short = Xxh3::new();
+        for l in &short {
+            hash_pair(&mut hasher_short, l.name.as_bytes(), l.value.as_bytes());
+        }
+        assert_eq!(fingerprint_canonical(&short), hasher_short.digest());
+        assert_eq!(fingerprint(&short), hasher_short.digest());
+
+        // > 512 bytes forces spill from stack buffer to streaming Xxh3.
+        let mut long = Vec::new();
+        for i in 0..32 {
+            long.push(Label::new(
+                format!("label_{i:02}"),
+                format!("value_padding_for_long_series_fingerprint_{i:04}"),
+            ));
+        }
+        normalize_labels(&mut long);
+        let mut hasher_long = Xxh3::new();
+        for l in &long {
+            hash_pair(&mut hasher_long, l.name.as_bytes(), l.value.as_bytes());
+        }
+        assert_eq!(fingerprint_canonical(&long), hasher_long.digest());
+        assert_eq!(fingerprint(&long), hasher_long.digest());
     }
 }

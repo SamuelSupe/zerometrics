@@ -6,26 +6,30 @@ use crate::config::{
     ensure_no_control_chars, sanitize_url,
 };
 use crate::model::{
-    AgentBatch, Label, SeriesExemplar, SeriesHistogram, SeriesMetadata, SeriesSample, fingerprint,
-    get_label, metric_name, normalize_labels,
+    AgentBatch, FingerprintBuildHasher, Label, SeriesExemplar, SeriesHistogram, SeriesMetadata,
+    SeriesSample, fingerprint, fingerprint_canonical, get_label, is_canonical,
+    metric_name_canonical, normalize_labels,
 };
 use crate::relabel::CompiledRelabelConfig;
 use crate::spool::{DiskSpool, DiskSpoolOptions, PushOutcome};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
+use bytes::Bytes;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use prost::Message as _;
+use prost::encoding::{encode_varint, encoded_len_varint};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -148,6 +152,9 @@ struct WireWriteRequestV2 {
     timeseries: Vec<WireTimeSeriesV2>,
 }
 
+const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RETAINED_SCRATCH_ITEMS: usize = 32_768;
+
 #[inline]
 fn encode_sample_exact(value: f64, timestamp: i64, start_timestamp: i64) -> WireSample {
     WireSample {
@@ -158,6 +165,888 @@ fn encode_sample_exact(value: f64, timestamp: i64, start_timestamp: i64) -> Wire
     }
 }
 
+#[derive(Clone, Copy)]
+struct SampleGroup {
+    label_sample_idx: u32,
+    first_sample: u32,
+    last_sample: u32,
+}
+
+struct EncodeScratch {
+    raw_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+    snappy: snap::raw::Encoder,
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+    series_map: HashMap<u64, usize, FingerprintBuildHasher>,
+    groups: Vec<SampleGroup>,
+    next_sample: Vec<u32>,
+    refs_flat: Vec<u32>,
+    group_refs: Vec<(u32, u32)>,
+    group_meta: Vec<Option<(i32, u32, u32)>>,
+}
+
+impl EncodeScratch {
+    fn new() -> Self {
+        Self {
+            raw_buf: Vec::new(),
+            comp_buf: Vec::new(),
+            snappy: snap::raw::Encoder::new(),
+            zstd: None,
+            series_map: HashMap::with_hasher(FingerprintBuildHasher::default()),
+            groups: Vec::new(),
+            next_sample: Vec::new(),
+            refs_flat: Vec::new(),
+            group_refs: Vec::new(),
+            group_meta: Vec::new(),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.raw_buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.raw_buf.clear();
+            self.raw_buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+        }
+        if self.comp_buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.comp_buf.clear();
+            self.comp_buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+        }
+        if self.series_map.capacity() > MAX_RETAINED_SCRATCH_ITEMS {
+            self.series_map.clear();
+            self.series_map.shrink_to(MAX_RETAINED_SCRATCH_ITEMS);
+        }
+        if self.groups.capacity() > MAX_RETAINED_SCRATCH_ITEMS {
+            self.groups.clear();
+            self.groups.shrink_to(MAX_RETAINED_SCRATCH_ITEMS);
+        }
+        if self.next_sample.capacity() > MAX_RETAINED_SCRATCH_ITEMS {
+            self.next_sample.clear();
+            self.next_sample.shrink_to(MAX_RETAINED_SCRATCH_ITEMS);
+        }
+        if self.refs_flat.capacity() > MAX_RETAINED_SCRATCH_ITEMS * 16 {
+            self.refs_flat.clear();
+            self.refs_flat.shrink_to(MAX_RETAINED_SCRATCH_ITEMS * 16);
+        }
+        if self.group_refs.capacity() > MAX_RETAINED_SCRATCH_ITEMS {
+            self.group_refs.clear();
+            self.group_refs.shrink_to(MAX_RETAINED_SCRATCH_ITEMS);
+        }
+        if self.group_meta.capacity() > MAX_RETAINED_SCRATCH_ITEMS {
+            self.group_meta.clear();
+            self.group_meta.shrink_to(MAX_RETAINED_SCRATCH_ITEMS);
+        }
+    }
+
+    fn compress_raw_buf(&mut self, compression: Compression) -> Result<Bytes> {
+        let out = match compression {
+            Compression::Snappy => {
+                let max_len = snap::raw::max_compress_len(self.raw_buf.len());
+                if self.comp_buf.len() < max_len {
+                    self.comp_buf.resize(max_len, 0);
+                }
+                let written = self
+                    .snappy
+                    .compress(&self.raw_buf, &mut self.comp_buf[..max_len])
+                    .context("snappy compression failed")?;
+                Bytes::copy_from_slice(&self.comp_buf[..written])
+            }
+            Compression::Zstd => {
+                let max_len = self
+                    .raw_buf
+                    .len()
+                    .saturating_add(self.raw_buf.len() / 64)
+                    .saturating_add(1024);
+                if self.comp_buf.len() < max_len {
+                    self.comp_buf.resize(max_len, 0);
+                }
+                if self.zstd.is_none() {
+                    self.zstd = Some(
+                        zstd::bulk::Compressor::new(3)
+                            .context("failed to initialize zstd compressor")?,
+                    );
+                }
+                let Some(ref mut comp) = self.zstd else {
+                    bail!("zstd compressor unavailable");
+                };
+                let written = comp
+                    .compress_to_buffer(&self.raw_buf, &mut self.comp_buf[..max_len])
+                    .context("zstd compression failed")?;
+                Bytes::copy_from_slice(&self.comp_buf[..written])
+            }
+        };
+        Ok(out)
+    }
+
+    fn compress_to_bytes(&mut self, raw: &[u8], compression: Compression) -> Result<Bytes> {
+        let out = match compression {
+            Compression::Snappy => {
+                let max_len = snap::raw::max_compress_len(raw.len());
+                if self.comp_buf.len() < max_len {
+                    self.comp_buf.resize(max_len, 0);
+                }
+                let written = self
+                    .snappy
+                    .compress(raw, &mut self.comp_buf[..max_len])
+                    .context("snappy compression failed")?;
+                Bytes::copy_from_slice(&self.comp_buf[..written])
+            }
+            Compression::Zstd => {
+                // Always >= ZSTD_compressBound(raw.len()) without depending on C bindings.
+                let max_len = raw
+                    .len()
+                    .saturating_add(raw.len() / 64)
+                    .saturating_add(1024);
+                if self.comp_buf.len() < max_len {
+                    self.comp_buf.resize(max_len, 0);
+                }
+                if self.zstd.is_none() {
+                    self.zstd = Some(
+                        zstd::bulk::Compressor::new(3)
+                            .context("failed to initialize zstd compressor")?,
+                    );
+                }
+                let Some(ref mut comp) = self.zstd else {
+                    bail!("zstd compressor unavailable");
+                };
+                let written = comp
+                    .compress_to_buffer(raw, &mut self.comp_buf[..max_len])
+                    .context("zstd compression failed")?;
+                Bytes::copy_from_slice(&self.comp_buf[..written])
+            }
+        };
+        Ok(out)
+    }
+}
+
+thread_local! {
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch::new());
+}
+
+#[inline]
+fn str_field_len(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        1 + encoded_len_varint(s.len() as u64) + s.len()
+    }
+}
+
+#[inline]
+fn write_str_field(tag: u8, s: &str, out: &mut Vec<u8>) {
+    if !s.is_empty() {
+        out.push(tag);
+        encode_varint(s.len() as u64, out);
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+#[inline]
+fn write_repeated_str_field(tag: u8, s: &str, out: &mut Vec<u8>) {
+    out.push(tag);
+    encode_varint(s.len() as u64, out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[inline]
+fn label_msg_len(l: &Label) -> usize {
+    str_field_len(&l.name) + str_field_len(&l.value)
+}
+
+#[inline]
+fn write_label_field(tag: u8, l: &Label, out: &mut Vec<u8>) {
+    let len = label_msg_len(l);
+    out.push(tag);
+    encode_varint(len as u64, out);
+    write_str_field(0x0a, &l.name, out);
+    write_str_field(0x12, &l.value, out);
+}
+
+#[inline]
+fn wire_sample_len(value: f64, ts_ms: i64, start_ts_ms: i64) -> usize {
+    let v_len = if value.to_bits() != 0 { 9 } else { 0 };
+    let ts_len = if ts_ms != 0 {
+        1 + encoded_len_varint(ts_ms as u64)
+    } else {
+        0
+    };
+    let st_len = if start_ts_ms != 0 {
+        1 + encoded_len_varint(start_ts_ms as u64)
+    } else {
+        0
+    };
+    v_len + ts_len + st_len
+}
+
+#[inline]
+fn write_wire_sample_field(tag: u8, value: f64, ts_ms: i64, start_ts_ms: i64, out: &mut Vec<u8>) {
+    let len = wire_sample_len(value, ts_ms, start_ts_ms);
+    out.push(tag);
+    encode_varint(len as u64, out);
+    if value.to_bits() != 0 {
+        out.push(0x09); // tag 1, WireType::SixtyFourBit
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    if ts_ms != 0 {
+        out.push(0x10); // tag 2, WireType::Varint
+        encode_varint(ts_ms as u64, out);
+    }
+    if start_ts_ms != 0 {
+        out.push(0x18); // tag 3, WireType::Varint
+        encode_varint(start_ts_ms as u64, out);
+    }
+}
+
+#[inline]
+fn metadata_v2_msg_len(kind: i32, help_ref: u32, unit_ref: u32) -> usize {
+    let k = if kind != 0 {
+        1 + encoded_len_varint(kind as i64 as u64)
+    } else {
+        0
+    };
+    let h = if help_ref != 0 {
+        1 + encoded_len_varint(u64::from(help_ref))
+    } else {
+        0
+    };
+    let u = if unit_ref != 0 {
+        1 + encoded_len_varint(u64::from(unit_ref))
+    } else {
+        0
+    };
+    k + h + u
+}
+
+#[inline]
+fn write_metadata_v2_field(tag: u8, kind: i32, help_ref: u32, unit_ref: u32, out: &mut Vec<u8>) {
+    let len = metadata_v2_msg_len(kind, help_ref, unit_ref);
+    out.push(tag);
+    encode_varint(len as u64, out);
+    if kind != 0 {
+        out.push(0x08); // tag 1, int32
+        encode_varint(kind as i64 as u64, out);
+    }
+    if help_ref != 0 {
+        out.push(0x18); // tag 3, uint32
+        encode_varint(u64::from(help_ref), out);
+    }
+    if unit_ref != 0 {
+        out.push(0x20); // tag 4, uint32
+        encode_varint(u64::from(unit_ref), out);
+    }
+}
+
+#[inline]
+fn write_metric_metadata_field(tag: u8, m: &SeriesMetadata, out: &mut Vec<u8>) {
+    let k = if m.kind != 0 {
+        1 + encoded_len_varint(m.kind as i64 as u64)
+    } else {
+        0
+    };
+    let len = k + str_field_len(&m.metric_family) + str_field_len(&m.help) + str_field_len(&m.unit);
+    out.push(tag);
+    encode_varint(len as u64, out);
+    if m.kind != 0 {
+        out.push(0x08); // tag 1, int32 kind
+        encode_varint(m.kind as i64 as u64, out);
+    }
+    write_str_field(0x12, &m.metric_family, out); // tag 2
+    write_str_field(0x22, &m.help, out); // tag 4
+    write_str_field(0x2a, &m.unit, out); // tag 5
+}
+
+/// Fast zero-clone RW v1 protobuf writer for the common samples (+ optional metadata) case.
+fn encode_rw_v1_samples_fast(
+    samples: &mut [SeriesSample],
+    metadata: &[SeriesMetadata],
+    send_metadata: bool,
+    scratch: &mut EncodeScratch,
+) {
+    scratch.raw_buf.clear();
+    scratch.series_map.clear();
+    scratch.groups.clear();
+    let n = samples.len();
+    scratch.next_sample.clear();
+    scratch.next_sample.resize(n, u32::MAX);
+    scratch.series_map.reserve(n);
+    scratch.groups.reserve(n);
+
+    for (i, s) in samples.iter_mut().enumerate() {
+        normalize_labels(&mut s.labels);
+        let fp = fingerprint_canonical(&s.labels);
+        if let Some(&g) = scratch.series_map.get(&fp) {
+            let last = scratch.groups[g].last_sample as usize;
+            scratch.next_sample[last] = i as u32;
+            scratch.groups[g].last_sample = i as u32;
+        } else {
+            let g = scratch.groups.len();
+            let idx = i as u32;
+            scratch.groups.push(SampleGroup {
+                label_sample_idx: idx,
+                first_sample: idx,
+                last_sample: idx,
+            });
+            scratch.series_map.insert(fp, g);
+        }
+    }
+
+    // Estimate wire size (~96 bytes per series + ~20 bytes per sample) to avoid reallocations.
+    let est = scratch
+        .groups
+        .len()
+        .saturating_mul(96)
+        .saturating_add(n.saturating_mul(20));
+    scratch.raw_buf.reserve(est);
+
+    for g in &scratch.groups {
+        let labels = &samples[g.label_sample_idx as usize].labels;
+        let mut ts_len = 0usize;
+        for l in labels {
+            let l_len = label_msg_len(l);
+            ts_len += 1 + encoded_len_varint(l_len as u64) + l_len;
+        }
+        let mut cur = g.first_sample;
+        while cur != u32::MAX {
+            let s = &samples[cur as usize];
+            let s_len = wire_sample_len(s.value, s.ts_ms, 0);
+            ts_len += 1 + encoded_len_varint(s_len as u64) + s_len;
+            cur = scratch.next_sample[cur as usize];
+        }
+
+        scratch.raw_buf.push(0x0a); // WriteRequest.timeseries (tag 1)
+        encode_varint(ts_len as u64, &mut scratch.raw_buf);
+        for l in labels {
+            write_label_field(0x0a, l, &mut scratch.raw_buf);
+        }
+        let mut cur = g.first_sample;
+        while cur != u32::MAX {
+            let s = &samples[cur as usize];
+            write_wire_sample_field(0x12, s.value, s.ts_ms, 0, &mut scratch.raw_buf);
+            cur = scratch.next_sample[cur as usize];
+        }
+    }
+
+    if send_metadata {
+        for m in metadata {
+            write_metric_metadata_field(0x1a, m, &mut scratch.raw_buf);
+        }
+    }
+}
+
+/// Fast zero-clone RW v2 protobuf writer for the common samples (+ optional metadata) case.
+fn encode_rw_v2_samples_fast(
+    samples: &mut [SeriesSample],
+    metadata: &[SeriesMetadata],
+    send_metadata: bool,
+    scratch: &mut EncodeScratch,
+) {
+    scratch.raw_buf.clear();
+    scratch.series_map.clear();
+    scratch.groups.clear();
+    scratch.refs_flat.clear();
+    scratch.group_refs.clear();
+    scratch.group_meta.clear();
+
+    let n = samples.len();
+    scratch.next_sample.clear();
+    scratch.next_sample.resize(n, u32::MAX);
+    scratch.series_map.reserve(n);
+    scratch.groups.reserve(n);
+
+    for (i, s) in samples.iter_mut().enumerate() {
+        normalize_labels(&mut s.labels);
+        let fp = fingerprint_canonical(&s.labels);
+        if let Some(&g) = scratch.series_map.get(&fp) {
+            let last = scratch.groups[g].last_sample as usize;
+            scratch.next_sample[last] = i as u32;
+            scratch.groups[g].last_sample = i as u32;
+        } else {
+            let g = scratch.groups.len();
+            let idx = i as u32;
+            scratch.groups.push(SampleGroup {
+                label_sample_idx: idx,
+                first_sample: idx,
+                last_sample: idx,
+            });
+            scratch.series_map.insert(fp, g);
+        }
+    }
+
+    let mut meta_by_family: HashMap<&str, &SeriesMetadata> = HashMap::new();
+    if send_metadata && !metadata.is_empty() {
+        meta_by_family.reserve(metadata.len());
+        for m in metadata {
+            meta_by_family.insert(m.metric_family.as_str(), m);
+        }
+    }
+
+    // Borrow symbol strings directly from `samples` and `metadata`: ZERO String clones!
+    let mut syms: Vec<&str> = Vec::with_capacity(scratch.groups.len().min(4096) + 16);
+    syms.push(""); // Mandatory RW v2 invariant: symbols[0] == ""
+    let mut sym_idx: HashMap<&str, u32> =
+        HashMap::with_capacity(scratch.groups.len().min(4096) + 16);
+    sym_idx.insert("", 0);
+    // Tiny L1-resident cache for repeated label names (usually 4-20 distinct names per block)
+    // avoiding cold lookups in the large `sym_idx` map.
+    let mut name_cache: HashMap<&str, u32> = HashMap::with_capacity(32);
+
+    #[inline]
+    fn intern_ref<'a>(
+        s: &'a str,
+        syms: &mut Vec<&'a str>,
+        idx_map: &mut HashMap<&'a str, u32>,
+    ) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = idx_map.get(s) {
+            return id;
+        }
+        let id = syms.len() as u32;
+        syms.push(s);
+        idx_map.insert(s, id);
+        id
+    }
+
+    #[inline]
+    fn intern_label_name<'a>(
+        s: &'a str,
+        syms: &mut Vec<&'a str>,
+        idx_map: &mut HashMap<&'a str, u32>,
+        name_cache: &mut HashMap<&'a str, u32>,
+    ) -> u32 {
+        if let Some(&id) = name_cache.get(s) {
+            return id;
+        }
+        let id = intern_ref(s, syms, idx_map);
+        if name_cache.len() < 64 {
+            name_cache.insert(s, id);
+        }
+        id
+    }
+
+    scratch.group_refs.reserve(scratch.groups.len());
+    if !meta_by_family.is_empty() {
+        scratch.group_meta.reserve(scratch.groups.len());
+    }
+
+    for g in &scratch.groups {
+        let labels = &samples[g.label_sample_idx as usize].labels;
+        let start = scratch.refs_flat.len() as u32;
+        for l in labels {
+            scratch.refs_flat.push(intern_label_name(
+                &l.name,
+                &mut syms,
+                &mut sym_idx,
+                &mut name_cache,
+            ));
+            scratch
+                .refs_flat
+                .push(intern_ref(&l.value, &mut syms, &mut sym_idx));
+        }
+        let count = (scratch.refs_flat.len() as u32) - start;
+        scratch.group_refs.push((start, count));
+
+        if !meta_by_family.is_empty() {
+            let md = metric_name_canonical(labels)
+                .and_then(|mn| meta_by_family.get(mn).copied())
+                .map(|m| {
+                    (
+                        m.kind,
+                        intern_ref(&m.help, &mut syms, &mut sym_idx),
+                        intern_ref(&m.unit, &mut syms, &mut sym_idx),
+                    )
+                });
+            scratch.group_meta.push(md);
+        }
+    }
+
+    // Reserve estimated wire buffer.
+    let est = syms
+        .len()
+        .saturating_mul(16)
+        .saturating_add(scratch.groups.len().saturating_mul(32))
+        .saturating_add(n.saturating_mul(22));
+    scratch.raw_buf.reserve(est);
+
+    // Emit WriteRequestV2.symbols (field 4, tag 0x22).
+    for s in &syms {
+        write_repeated_str_field(0x22, s, &mut scratch.raw_buf);
+    }
+
+    // Emit WriteRequestV2.timeseries (field 5, tag 0x2a).
+    let has_meta = !scratch.group_meta.is_empty();
+    for (g_idx, g) in scratch.groups.iter().enumerate() {
+        let (refs_start, refs_len) = scratch.group_refs[g_idx];
+        let refs = &scratch.refs_flat[refs_start as usize..(refs_start + refs_len) as usize];
+
+        let mut refs_byte_len = 0usize;
+        for &r in refs {
+            refs_byte_len += encoded_len_varint(u64::from(r));
+        }
+        let mut ts_len = if refs_byte_len > 0 {
+            1 + encoded_len_varint(refs_byte_len as u64) + refs_byte_len
+        } else {
+            0
+        };
+
+        let mut cur = g.first_sample;
+        while cur != u32::MAX {
+            let s = &samples[cur as usize];
+            let s_len = wire_sample_len(s.value, s.ts_ms, s.start_ts_ms);
+            ts_len += 1 + encoded_len_varint(s_len as u64) + s_len;
+            cur = scratch.next_sample[cur as usize];
+        }
+
+        let md_opt = if has_meta {
+            scratch.group_meta[g_idx]
+        } else {
+            None
+        };
+        if let Some((kind, help_ref, unit_ref)) = md_opt {
+            let md_len = metadata_v2_msg_len(kind, help_ref, unit_ref);
+            ts_len += 1 + encoded_len_varint(md_len as u64) + md_len;
+        }
+
+        scratch.raw_buf.push(0x2a); // WriteRequestV2.timeseries (tag 5)
+        encode_varint(ts_len as u64, &mut scratch.raw_buf);
+
+        if refs_byte_len > 0 {
+            scratch.raw_buf.push(0x0a); // TimeSeriesV2.labels_refs (tag 1, packed)
+            encode_varint(refs_byte_len as u64, &mut scratch.raw_buf);
+            for &r in refs {
+                encode_varint(u64::from(r), &mut scratch.raw_buf);
+            }
+        }
+
+        let mut cur = g.first_sample;
+        while cur != u32::MAX {
+            let s = &samples[cur as usize];
+            write_wire_sample_field(0x12, s.value, s.ts_ms, s.start_ts_ms, &mut scratch.raw_buf);
+            cur = scratch.next_sample[cur as usize];
+        }
+
+        if let Some((kind, help_ref, unit_ref)) = md_opt {
+            write_metadata_v2_field(0x2a, kind, help_ref, unit_ref, &mut scratch.raw_buf);
+        }
+    }
+}
+
+/// Owned zero-clone general RW v1 encoder handling histograms, exemplars, and metadata.
+fn encode_rw_v1_owned_general(
+    batch: AgentBatch,
+    send_exemplars: bool,
+    send_histograms: bool,
+    send_metadata: bool,
+    out: &mut Vec<u8>,
+) {
+    let cap = batch.samples.len() + batch.histograms.len();
+    let mut series_map: HashMap<u64, usize> = HashMap::with_capacity(cap);
+    let mut timeseries: Vec<WireTimeSeries> = Vec::with_capacity(cap);
+
+    let get_or_insert = |mut labels: Vec<Label>,
+                         map: &mut HashMap<u64, usize>,
+                         ts_out: &mut Vec<WireTimeSeries>|
+     -> usize {
+        normalize_labels(&mut labels);
+        let fp = fingerprint_canonical(&labels);
+        if let Some(&idx) = map.get(&fp) {
+            return idx;
+        }
+        let idx = ts_out.len();
+        ts_out.push(WireTimeSeries {
+            labels: labels
+                .into_iter()
+                .map(|l| zm_core::wire::Label {
+                    name: l.name,
+                    value: l.value,
+                })
+                .collect(),
+            samples: Vec::new(),
+            exemplars: Vec::new(),
+            histograms: Vec::new(),
+        });
+        map.insert(fp, idx);
+        idx
+    };
+
+    for s in batch.samples {
+        let idx = get_or_insert(s.labels, &mut series_map, &mut timeseries);
+        timeseries[idx]
+            .samples
+            .push(encode_sample_exact(s.value, s.ts_ms, 0));
+    }
+
+    if send_histograms {
+        for h in batch.histograms {
+            if h.histogram.schema == -53 {
+                continue;
+            }
+            let idx = get_or_insert(h.labels, &mut series_map, &mut timeseries);
+            timeseries[idx].histograms.push(h.histogram);
+        }
+    }
+
+    if send_exemplars {
+        for mut e in batch.exemplars {
+            let idx = get_or_insert(e.series_labels, &mut series_map, &mut timeseries);
+            normalize_labels(&mut e.exemplar_labels);
+            timeseries[idx].exemplars.push(zm_core::wire::Exemplar {
+                labels: e
+                    .exemplar_labels
+                    .into_iter()
+                    .map(|l| zm_core::wire::Label {
+                        name: l.name,
+                        value: l.value,
+                    })
+                    .collect(),
+                value: e.value,
+                timestamp: e.ts_ms,
+            });
+        }
+    }
+
+    let metadata = if send_metadata {
+        batch
+            .metadata
+            .into_iter()
+            .map(|m| zm_core::wire::MetricMetadata {
+                kind: m.kind,
+                metric_family_name: m.metric_family,
+                help: m.help,
+                unit: m.unit,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let req = WireWriteRequest {
+        timeseries,
+        metadata,
+    };
+    out.clear();
+    out.reserve(req.encoded_len());
+    let _ = req.encode(out);
+}
+
+/// Owned zero-clone general RW v2 encoder handling histograms, exemplars, and metadata.
+fn encode_rw_v2_owned_general(
+    batch: AgentBatch,
+    send_exemplars: bool,
+    send_histograms: bool,
+    send_metadata: bool,
+    out: &mut Vec<u8>,
+) {
+    let mut symbols: Vec<String> = vec![String::new()];
+    let mut sym_index: HashMap<String, u32> = HashMap::new();
+    sym_index.insert(String::new(), 0);
+
+    let intern_owned =
+        |s: String, syms: &mut Vec<String>, idx_map: &mut HashMap<String, u32>| -> u32 {
+            if s.is_empty() {
+                return 0;
+            }
+            if let Some(&id) = idx_map.get(s.as_str()) {
+                return id;
+            }
+            let id = syms.len() as u32;
+            syms.push(s.clone());
+            idx_map.insert(s, id);
+            id
+        };
+
+    let intern_str = |s: &str, syms: &mut Vec<String>, idx_map: &mut HashMap<String, u32>| -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = idx_map.get(s) {
+            return id;
+        }
+        let id = syms.len() as u32;
+        let owned = s.to_owned();
+        syms.push(owned.clone());
+        idx_map.insert(owned, id);
+        id
+    };
+
+    let mut meta_by_family: HashMap<&str, &SeriesMetadata> = HashMap::new();
+    if send_metadata {
+        for m in &batch.metadata {
+            meta_by_family.insert(m.metric_family.as_str(), m);
+        }
+    }
+
+    let cap = batch.samples.len() + batch.histograms.len();
+    let mut series_map: HashMap<u64, usize> = HashMap::with_capacity(cap);
+    let mut timeseries: Vec<WireTimeSeriesV2> = Vec::with_capacity(cap);
+
+    let get_or_insert = |mut labels: Vec<Label>,
+                         map: &mut HashMap<u64, usize>,
+                         ts_out: &mut Vec<WireTimeSeriesV2>,
+                         syms: &mut Vec<String>,
+                         sym_idx: &mut HashMap<String, u32>|
+     -> usize {
+        normalize_labels(&mut labels);
+        let fp = fingerprint_canonical(&labels);
+        if let Some(&idx) = map.get(&fp) {
+            return idx;
+        }
+        let metadata = if send_metadata && !meta_by_family.is_empty() {
+            metric_name_canonical(&labels)
+                .and_then(|mn| meta_by_family.get(mn).copied())
+                .map(|m| zm_core::wire::MetadataV2 {
+                    kind: m.kind,
+                    help_ref: intern_str(&m.help, syms, sym_idx),
+                    unit_ref: intern_str(&m.unit, syms, sym_idx),
+                })
+        } else {
+            None
+        };
+        let mut refs = Vec::with_capacity(labels.len() * 2);
+        for l in labels {
+            refs.push(intern_owned(l.name, syms, sym_idx));
+            refs.push(intern_owned(l.value, syms, sym_idx));
+        }
+        let idx = ts_out.len();
+        ts_out.push(WireTimeSeriesV2 {
+            labels_refs: refs,
+            samples: Vec::new(),
+            histograms: Vec::new(),
+            exemplars: Vec::new(),
+            metadata,
+        });
+        map.insert(fp, idx);
+        idx
+    };
+
+    for s in batch.samples {
+        let idx = get_or_insert(
+            s.labels,
+            &mut series_map,
+            &mut timeseries,
+            &mut symbols,
+            &mut sym_index,
+        );
+        timeseries[idx]
+            .samples
+            .push(encode_sample_exact(s.value, s.ts_ms, s.start_ts_ms));
+    }
+
+    if send_histograms {
+        for h in batch.histograms {
+            let idx = get_or_insert(
+                h.labels,
+                &mut series_map,
+                &mut timeseries,
+                &mut symbols,
+                &mut sym_index,
+            );
+            timeseries[idx].histograms.push(h.histogram);
+        }
+    }
+
+    if send_exemplars {
+        for mut e in batch.exemplars {
+            let idx = get_or_insert(
+                e.series_labels,
+                &mut series_map,
+                &mut timeseries,
+                &mut symbols,
+                &mut sym_index,
+            );
+            normalize_labels(&mut e.exemplar_labels);
+            let mut ex_refs = Vec::with_capacity(e.exemplar_labels.len() * 2);
+            for l in e.exemplar_labels {
+                ex_refs.push(intern_owned(l.name, &mut symbols, &mut sym_index));
+                ex_refs.push(intern_owned(l.value, &mut symbols, &mut sym_index));
+            }
+            timeseries[idx].exemplars.push(zm_core::wire::ExemplarV2 {
+                labels_refs: ex_refs,
+                value: e.value,
+                timestamp: e.ts_ms,
+            });
+        }
+    }
+
+    let req = WireWriteRequestV2 {
+        symbols,
+        timeseries,
+    };
+    out.clear();
+    out.reserve(req.encoded_len());
+    let _ = req.encode(out);
+}
+
+/// Encode an owned [`AgentBatch`] into uncompressed Prometheus Remote Write v1 protobuf
+/// (`WriteRequest`) with zero `Label`/`String` cloning.
+pub fn encode_rw_v1_owned(
+    mut batch: AgentBatch,
+    send_exemplars: bool,
+    send_histograms: bool,
+    send_metadata: bool,
+) -> Vec<u8> {
+    let has_hist = send_histograms && !batch.histograms.is_empty();
+    let has_ex = send_exemplars && !batch.exemplars.is_empty();
+    if !has_hist && !has_ex {
+        return ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            encode_rw_v1_samples_fast(
+                &mut batch.samples,
+                &batch.metadata,
+                send_metadata,
+                &mut scratch,
+            );
+            let out = scratch.raw_buf.clone();
+            scratch.trim_oversized();
+            out
+        });
+    }
+    let mut out = Vec::new();
+    encode_rw_v1_owned_general(
+        batch,
+        send_exemplars,
+        send_histograms,
+        send_metadata,
+        &mut out,
+    );
+    out
+}
+
+/// Encode an owned [`AgentBatch`] into uncompressed Prometheus Remote Write v2 protobuf
+/// (`WriteRequestV2`) with a deduplicated `symbols` table (`symbols[0] == ""`) and zero
+/// `Label`/`String` cloning on the scalar hot path.
+pub fn encode_rw_v2_owned(
+    mut batch: AgentBatch,
+    send_exemplars: bool,
+    send_histograms: bool,
+    send_metadata: bool,
+) -> Vec<u8> {
+    let has_hist = send_histograms && !batch.histograms.is_empty();
+    let has_ex = send_exemplars && !batch.exemplars.is_empty();
+    if !has_hist && !has_ex {
+        return ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            encode_rw_v2_samples_fast(
+                &mut batch.samples,
+                &batch.metadata,
+                send_metadata,
+                &mut scratch,
+            );
+            let out = scratch.raw_buf.clone();
+            scratch.trim_oversized();
+            out
+        });
+    }
+    let mut out = Vec::new();
+    encode_rw_v2_owned_general(
+        batch,
+        send_exemplars,
+        send_histograms,
+        send_metadata,
+        &mut out,
+    );
+    out
+}
+
 /// Encode an [`AgentBatch`] into uncompressed Prometheus Remote Write v1 protobuf (`WriteRequest`).
 pub fn encode_rw_v1(
     batch: &AgentBatch,
@@ -165,8 +1054,10 @@ pub fn encode_rw_v1(
     send_histograms: bool,
     send_metadata: bool,
 ) -> Vec<u8> {
-    let mut series_map: HashMap<u64, usize> = HashMap::new();
-    let mut timeseries: Vec<WireTimeSeries> = Vec::new();
+    let mut series_map: HashMap<u64, usize> =
+        HashMap::with_capacity(batch.samples.len() + batch.histograms.len());
+    let mut timeseries: Vec<WireTimeSeries> =
+        Vec::with_capacity(batch.samples.len() + batch.histograms.len());
 
     let get_or_insert =
         |labels: &[Label], map: &mut HashMap<u64, usize>, out: &mut Vec<WireTimeSeries>| -> usize {
@@ -174,17 +1065,28 @@ pub fn encode_rw_v1(
             if let Some(&idx) = map.get(&fp) {
                 return idx;
             }
-            let mut canon = labels.to_vec();
-            normalize_labels(&mut canon);
-            let idx = out.len();
-            out.push(WireTimeSeries {
-                labels: canon
+            let wire_labels = if is_canonical(labels) {
+                labels
+                    .iter()
+                    .map(|l| zm_core::wire::Label {
+                        name: l.name.clone(),
+                        value: l.value.clone(),
+                    })
+                    .collect()
+            } else {
+                let mut canon = labels.to_vec();
+                normalize_labels(&mut canon);
+                canon
                     .into_iter()
                     .map(|l| zm_core::wire::Label {
                         name: l.name,
                         value: l.value,
                     })
-                    .collect(),
+                    .collect()
+            };
+            let idx = out.len();
+            out.push(WireTimeSeries {
+                labels: wire_labels,
                 samples: Vec::new(),
                 exemplars: Vec::new(),
                 histograms: Vec::new(),
@@ -285,8 +1187,10 @@ pub fn encode_rw_v2(
         }
     }
 
-    let mut series_map: HashMap<u64, usize> = HashMap::new();
-    let mut timeseries: Vec<WireTimeSeriesV2> = Vec::new();
+    let mut series_map: HashMap<u64, usize> =
+        HashMap::with_capacity(batch.samples.len() + batch.histograms.len());
+    let mut timeseries: Vec<WireTimeSeriesV2> =
+        Vec::with_capacity(batch.samples.len() + batch.histograms.len());
 
     let get_or_insert = |labels: &[Label],
                          map: &mut HashMap<u64, usize>,
@@ -298,15 +1202,22 @@ pub fn encode_rw_v2(
         if let Some(&idx) = map.get(&fp) {
             return idx;
         }
-        let mut canon = labels.to_vec();
-        normalize_labels(&mut canon);
+        let owned_canon;
+        let canon: &[Label] = if is_canonical(labels) {
+            labels
+        } else {
+            let mut c = labels.to_vec();
+            normalize_labels(&mut c);
+            owned_canon = c;
+            &owned_canon
+        };
         let mut refs = Vec::with_capacity(canon.len() * 2);
-        for l in &canon {
+        for l in canon {
             refs.push(intern(&l.name, syms, sym_idx));
             refs.push(intern(&l.value, syms, sym_idx));
         }
         let metadata = if send_metadata {
-            metric_name(&canon)
+            metric_name_canonical(canon)
                 .and_then(|mn| meta_by_family.get(mn).copied())
                 .map(|m| zm_core::wire::MetadataV2 {
                     kind: m.kind,
@@ -385,14 +1296,14 @@ pub fn encode_rw_v2(
     req.encode_to_vec()
 }
 
-/// Compress a protobuf payload using Snappy block compression or Zstd.
+/// Compress a protobuf payload using Snappy block compression or Zstd (reusing thread-local encoders).
 pub fn compress_payload(raw: &[u8], compression: Compression) -> Result<Vec<u8>> {
-    match compression {
-        Compression::Snappy => snap::raw::Encoder::new()
-            .compress_vec(raw)
-            .context("snappy compression failed"),
-        Compression::Zstd => zstd::bulk::compress(raw, 3).context("zstd compression failed"),
-    }
+    ENCODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let bytes = scratch.compress_to_bytes(raw, compression)?;
+        scratch.trim_oversized();
+        Ok(bytes.to_vec())
+    })
 }
 
 /// Decompress a Snappy or Zstd Remote Write payload with a strict decoded size cap.
@@ -428,7 +1339,7 @@ struct QueuedBlock {
     histograms: u32,
     exemplars: u32,
     tenant: Option<String>,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 impl QueuedBlock {
@@ -486,7 +1397,7 @@ impl QueuedBlock {
             histograms,
             exemplars,
             tenant,
-            payload: raw[payload_start..].to_vec(),
+            payload: Bytes::copy_from_slice(&raw[payload_start..]),
         })
     }
 
@@ -507,7 +1418,12 @@ impl QueuedBlock {
             WireComp::Snappy => Compression::Snappy,
             WireComp::Zstd => Compression::Zstd,
         };
-        let compressed = compress_payload(&converted_proto, target_comp)?;
+        let compressed = ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let b = scratch.compress_to_bytes(&converted_proto, target_comp)?;
+            scratch.trim_oversized();
+            Ok::<Bytes, anyhow::Error>(b)
+        })?;
         Ok(Self {
             proto: new_proto,
             comp: new_comp,
@@ -768,10 +1684,50 @@ pub struct RemoteWriteOptions {
 impl Default for RemoteWriteOptions {
     fn default() -> Self {
         Self {
-            retry_min_backoff: Duration::from_millis(100),
-            retry_max_backoff: Duration::from_secs(30),
+            retry_min_backoff: Duration::from_millis(50),
+            retry_max_backoff: Duration::from_millis(500),
             shutdown_grace: Duration::from_secs(10),
         }
+    }
+}
+
+struct MemQueue {
+    capacity: usize,
+    queue: Mutex<VecDeque<QueuedBlock>>,
+}
+
+impl MemQueue {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            queue: Mutex::new(VecDeque::with_capacity(cap.min(256))),
+        }
+    }
+
+    #[inline]
+    fn try_push(&self, block: QueuedBlock) -> std::result::Result<(), QueuedBlock> {
+        let mut q = self.queue.lock();
+        if q.len() >= self.capacity {
+            return Err(block);
+        }
+        q.push_back(block);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_pop(&self) -> Option<QueuedBlock> {
+        self.queue.lock().pop_front()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.queue.lock().is_empty()
+    }
+
+    fn drain_all(&self) -> Vec<QueuedBlock> {
+        let mut q = self.queue.lock();
+        q.drain(..).collect()
     }
 }
 
@@ -786,7 +1742,11 @@ struct TargetShared {
     static_headers: HeaderMap,
     auth: AuthResolver,
     rate_limiter: Option<TokenBucketRateLimiter>,
+    mem_queue: MemQueue,
     spool: DiskSpool,
+    work_notify: Notify,
+    recovery_notify: Notify,
+    sleeping_workers: AtomicUsize,
     metrics: TargetMetrics,
     active_proto: AtomicU8,
     active_comp: AtomicU8,
@@ -801,6 +1761,118 @@ impl TargetShared {
 
     fn current_comp(&self) -> WireComp {
         WireComp::from_u8(self.active_comp.load(Ordering::Relaxed)).unwrap_or(WireComp::Snappy)
+    }
+
+    fn encode_samples_slice(
+        &self,
+        tenant: Option<String>,
+        samples: &mut [SeriesSample],
+        metadata: &[SeriesMetadata],
+    ) -> Result<QueuedBlock> {
+        let proto = self.current_proto();
+        let comp = self.current_comp();
+        let sample_count = samples.len().min(u32::MAX as usize) as u32;
+        let target_comp = match comp {
+            WireComp::Snappy => Compression::Snappy,
+            WireComp::Zstd => Compression::Zstd,
+        };
+        let payload = ENCODE_SCRATCH.with(|cell| -> Result<Bytes> {
+            let mut scratch = cell.borrow_mut();
+            match proto {
+                WireProto::V1 => encode_rw_v1_samples_fast(
+                    samples,
+                    metadata,
+                    self.cfg.send_metadata,
+                    &mut scratch,
+                ),
+                WireProto::V2 => encode_rw_v2_samples_fast(
+                    samples,
+                    metadata,
+                    self.cfg.send_metadata,
+                    &mut scratch,
+                ),
+            }
+            let compressed = scratch.compress_raw_buf(target_comp)?;
+            scratch.trim_oversized();
+            Ok(compressed)
+        })?;
+        Ok(QueuedBlock {
+            proto,
+            comp,
+            samples: sample_count,
+            histograms: 0,
+            exemplars: 0,
+            tenant,
+            payload,
+        })
+    }
+
+    fn encode_batch_owned(
+        &self,
+        tenant: Option<String>,
+        mut batch: AgentBatch,
+    ) -> Result<QueuedBlock> {
+        let proto = self.current_proto();
+        let comp = self.current_comp();
+        let samples = batch.samples.len().min(u32::MAX as usize) as u32;
+        let histograms = batch.histograms.len().min(u32::MAX as usize) as u32;
+        let exemplars = batch.exemplars.len().min(u32::MAX as usize) as u32;
+        let target_comp = match comp {
+            WireComp::Snappy => Compression::Snappy,
+            WireComp::Zstd => Compression::Zstd,
+        };
+        let has_hist = self.cfg.send_native_histograms && !batch.histograms.is_empty();
+        let has_ex = self.cfg.send_exemplars && !batch.exemplars.is_empty();
+
+        let payload = ENCODE_SCRATCH.with(|cell| -> Result<Bytes> {
+            let mut scratch = cell.borrow_mut();
+            if !has_hist && !has_ex {
+                match proto {
+                    WireProto::V1 => encode_rw_v1_samples_fast(
+                        &mut batch.samples,
+                        &batch.metadata,
+                        self.cfg.send_metadata,
+                        &mut scratch,
+                    ),
+                    WireProto::V2 => encode_rw_v2_samples_fast(
+                        &mut batch.samples,
+                        &batch.metadata,
+                        self.cfg.send_metadata,
+                        &mut scratch,
+                    ),
+                }
+            } else {
+                match proto {
+                    WireProto::V1 => encode_rw_v1_owned_general(
+                        batch,
+                        self.cfg.send_exemplars,
+                        self.cfg.send_native_histograms,
+                        self.cfg.send_metadata,
+                        &mut scratch.raw_buf,
+                    ),
+                    WireProto::V2 => encode_rw_v2_owned_general(
+                        batch,
+                        self.cfg.send_exemplars,
+                        self.cfg.send_native_histograms,
+                        self.cfg.send_metadata,
+                        &mut scratch.raw_buf,
+                    ),
+                }
+            }
+            let compressed = scratch.compress_raw_buf(target_comp)?;
+            scratch.trim_oversized();
+            Ok(compressed)
+        })?;
+
+        Ok(QueuedBlock {
+            proto,
+            comp,
+            samples,
+            histograms,
+            exemplars,
+            tenant,
+            payload,
+        })
     }
 
     fn encode_batch(&self, tenant: Option<String>, batch: &AgentBatch) -> Result<QueuedBlock> {
@@ -824,7 +1896,12 @@ impl TargetShared {
             WireComp::Snappy => Compression::Snappy,
             WireComp::Zstd => Compression::Zstd,
         };
-        let payload = compress_payload(&raw, target_comp)?;
+        let payload = ENCODE_SCRATCH.with(|cell| -> Result<Bytes> {
+            let mut scratch = cell.borrow_mut();
+            let compressed = scratch.compress_to_bytes(&raw, target_comp)?;
+            scratch.trim_oversized();
+            Ok(compressed)
+        })?;
         Ok(QueuedBlock {
             proto,
             comp,
@@ -913,8 +1990,60 @@ enum SendOutcome {
     NonRetryable(String),
 }
 
+#[derive(Default)]
+struct BatchAccumulator {
+    batch: AgentBatch,
+    est_bytes: usize,
+}
+
+impl BatchAccumulator {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.batch.is_empty()
+    }
+
+    #[inline]
+    fn push_sample(&mut self, sample: SeriesSample) {
+        self.est_bytes = self.est_bytes.saturating_add(sample.estimate_bytes());
+        self.batch.samples.push(sample);
+    }
+
+    #[inline]
+    fn push_histogram(&mut self, hist: SeriesHistogram) {
+        self.est_bytes = self.est_bytes.saturating_add(hist.estimate_bytes());
+        self.batch.histograms.push(hist);
+    }
+
+    #[inline]
+    fn push_exemplar(&mut self, ex: SeriesExemplar) {
+        self.est_bytes = self.est_bytes.saturating_add(ex.estimate_bytes());
+        self.batch.exemplars.push(ex);
+    }
+
+    #[inline]
+    fn push_metadata(&mut self, meta: SeriesMetadata) {
+        self.est_bytes = self.est_bytes.saturating_add(meta.estimate_bytes());
+        self.batch.metadata.push(meta);
+    }
+
+    #[inline]
+    fn should_flush(&self, cfg: &RemoteWriteConfig) -> bool {
+        self.batch.observation_count() >= cfg.max_block_samples
+            || (self
+                .est_bytes
+                .saturating_add(std::mem::size_of::<AgentBatch>()) as u64)
+                >= cfg.max_block_bytes
+    }
+
+    #[inline]
+    fn take(&mut self) -> AgentBatch {
+        self.est_bytes = 0;
+        std::mem::take(&mut self.batch)
+    }
+}
+
 struct PendingBuffers {
-    by_tenant: BTreeMap<Option<String>, AgentBatch>,
+    by_tenant: BTreeMap<Option<String>, BatchAccumulator>,
 }
 
 /// An isolated Remote Write destination worker pool with its own relabeling, batching,
@@ -922,7 +2051,6 @@ struct PendingBuffers {
 pub struct RemoteWriteTarget {
     shared: Arc<TargetShared>,
     buffers: Arc<Mutex<PendingBuffers>>,
-    mem_tx: mpsc::Sender<QueuedBlock>,
     flush_task: Mutex<Option<JoinHandle<()>>>,
     sender_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -967,6 +2095,7 @@ impl RemoteWriteTarget {
         let init_comp = WireComp::from_compression(cfg.effective_compression());
         let sanitized_url = sanitize_url(&cfg.url);
         let name = cfg.name.clone().unwrap_or_else(|| format!("rw-{index}"));
+        let has_initial_spool = spool.has_ready_item();
 
         let (shutdown_tx, _) = watch::channel(false);
         let shared = Arc::new(TargetShared {
@@ -980,7 +2109,11 @@ impl RemoteWriteTarget {
             static_headers,
             auth,
             rate_limiter,
+            mem_queue: MemQueue::new(cfg.max_inmemory_blocks),
             spool,
+            work_notify: Notify::new(),
+            recovery_notify: Notify::new(),
+            sleeping_workers: AtomicUsize::new(0),
             metrics: TargetMetrics::default(),
             active_proto: AtomicU8::new(init_proto as u8),
             active_comp: AtomicU8::new(init_comp as u8),
@@ -991,13 +2124,10 @@ impl RemoteWriteTarget {
         let buffers = Arc::new(Mutex::new(PendingBuffers {
             by_tenant: BTreeMap::new(),
         }));
-        let (mem_tx, mem_rx) = mpsc::channel::<QueuedBlock>(cfg.max_inmemory_blocks.max(1));
-        let mem_rx = Arc::new(tokio::sync::Mutex::new(mem_rx));
 
         // Periodic flush timer draining partial per-tenant batch buffers.
         let flush_shared = Arc::clone(&shared);
         let flush_buffers = Arc::clone(&buffers);
-        let flush_tx = mem_tx.clone();
         let flush_interval = cfg.flush_interval;
         let mut flush_shutdown_rx = shared.shutdown_tx.subscribe();
         let flush_task = tokio::spawn(async move {
@@ -1005,137 +2135,365 @@ impl RemoteWriteTarget {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 if *flush_shutdown_rx.borrow() {
-                    flush_pending_buffers(&flush_shared, &flush_buffers, &flush_tx);
+                    flush_pending_buffers(&flush_shared, &flush_buffers);
                     break;
                 }
                 tokio::select! {
                     biased;
                     _ = wait_shutdown(&mut flush_shutdown_rx) => {
-                        flush_pending_buffers(&flush_shared, &flush_buffers, &flush_tx);
+                        flush_pending_buffers(&flush_shared, &flush_buffers);
                         break;
                     }
                     _ = interval.tick() => {
-                        flush_pending_buffers(&flush_shared, &flush_buffers, &flush_tx);
+                        flush_pending_buffers(&flush_shared, &flush_buffers);
                     }
                 }
             }
         });
 
-        // Concurrent HTTP sender workers draining memory queue & disk spool.
+        // Concurrent HTTP sender workers draining memory queue & disk spool without lock contention.
         let mut sender_tasks = Vec::with_capacity(cfg.queues);
         for _ in 0..cfg.queues {
             let w_shared = Arc::clone(&shared);
-            let w_rx = Arc::clone(&mem_rx);
             let w_shutdown_rx = shared.shutdown_tx.subscribe();
             sender_tasks.push(tokio::spawn(async move {
-                sender_worker_loop(w_shared, w_rx, w_shutdown_rx).await;
+                sender_worker_loop(w_shared, w_shutdown_rx).await;
             }));
+        }
+        if has_initial_spool {
+            shared.work_notify.notify_waiters();
         }
 
         Ok(Arc::new(Self {
             shared,
             buffers,
-            mem_tx,
             flush_task: Mutex::new(Some(flush_task)),
             sender_tasks: Mutex::new(sender_tasks),
         }))
     }
 
-    /// Push a batch into this target (non-blocking: applies `write_relabel_configs`,
-    /// splits by `tenant_label`, batches, and enqueues to memory or spills to `ZMSPOOL1`).
-    pub fn push(&self, batch: &AgentBatch) {
+    /// Push an owned batch into this target with zero `Label`/`String` cloning.
+    ///
+    /// Large batches without relabeling or tenant splitting are encoded and compressed
+    /// directly on the caller task outside `buffers.lock()` for linear multi-core scaling.
+    pub fn push_owned(&self, mut batch: AgentBatch) {
         if batch.is_empty() || self.shared.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        let tenant_label = self.shared.cfg.tenant_label.as_deref();
+        let cfg = &self.shared.cfg;
+        if !cfg.send_native_histograms {
+            batch.histograms.clear();
+        }
+        if !cfg.send_exemplars {
+            batch.exemplars.clear();
+        }
+        if !cfg.send_metadata {
+            batch.metadata.clear();
+        }
+        if batch.is_empty() {
+            return;
+        }
+
         let relabel = &self.shared.relabel;
+        let tenant_label = cfg.tenant_label.as_deref();
+
+        // Lock-free direct encode fast path for sizable batches with no relabel or tenant routing:
+        // scales linearly across concurrent push/scrape tasks without touching `buffers.lock()`.
+        if relabel.is_empty() && tenant_label.is_none() {
+            let direct_threshold = direct_encode_threshold(cfg);
+            let obs = batch.observation_count();
+            if obs >= direct_threshold {
+                push_direct_owned(&self.shared, &self.buffers, batch, direct_threshold);
+                return;
+            }
+        }
+
+        // Run write_relabel_configs in-place OUTSIDE `buffers.lock()`.
+        if !relabel.is_empty() {
+            batch.samples.retain_mut(|s| relabel.apply(&mut s.labels));
+            batch
+                .histograms
+                .retain_mut(|h| relabel.apply(&mut h.labels));
+            batch
+                .exemplars
+                .retain_mut(|e| relabel.apply(&mut e.series_labels));
+            if batch.is_empty() {
+                return;
+            }
+        }
 
         let mut ready_blocks: Vec<(Option<String>, AgentBatch)> = Vec::new();
         {
             let mut bufs = self.buffers.lock();
 
-            for s in &batch.samples {
-                let mut labels = s.labels.clone();
-                if !relabel.is_empty() && !relabel.apply(&mut labels) {
-                    continue;
-                }
-                let tenant = extract_tenant(&labels, tenant_label);
-                let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
-                acc.samples.push(SeriesSample {
-                    labels,
-                    value: s.value,
-                    ts_ms: s.ts_ms,
-                    start_ts_ms: s.start_ts_ms,
-                });
-                if should_flush_batch(acc, &self.shared.cfg) {
-                    let full = std::mem::take(acc);
-                    ready_blocks.push((tenant, full));
-                }
-            }
-
-            if self.shared.cfg.send_native_histograms {
-                for h in &batch.histograms {
-                    let mut labels = h.labels.clone();
-                    if !relabel.is_empty() && !relabel.apply(&mut labels) {
-                        continue;
+            if tenant_label.is_none() {
+                let acc = bufs.by_tenant.entry(None).or_default();
+                for s in batch.samples {
+                    acc.push_sample(s);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((None, acc.take()));
                     }
-                    let tenant = extract_tenant(&labels, tenant_label);
+                }
+                for h in batch.histograms {
+                    acc.push_histogram(h);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((None, acc.take()));
+                    }
+                }
+                for e in batch.exemplars {
+                    acc.push_exemplar(e);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((None, acc.take()));
+                    }
+                }
+                if !batch.metadata.is_empty() {
+                    for m in batch.metadata {
+                        acc.push_metadata(m);
+                    }
+                }
+            } else {
+                for s in batch.samples {
+                    let tenant = extract_tenant(&s.labels, tenant_label);
                     let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
-                    acc.histograms.push(SeriesHistogram {
-                        labels,
-                        histogram: h.histogram.clone(),
-                    });
-                    if should_flush_batch(acc, &self.shared.cfg) {
-                        let full = std::mem::take(acc);
-                        ready_blocks.push((tenant, full));
+                    acc.push_sample(s);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((tenant, acc.take()));
                     }
                 }
-            }
-
-            if self.shared.cfg.send_exemplars {
-                for e in &batch.exemplars {
-                    let mut labels = e.series_labels.clone();
-                    if !relabel.is_empty() && !relabel.apply(&mut labels) {
-                        continue;
-                    }
-                    let tenant = extract_tenant(&labels, tenant_label);
+                for h in batch.histograms {
+                    let tenant = extract_tenant(&h.labels, tenant_label);
                     let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
-                    acc.exemplars.push(SeriesExemplar {
-                        series_labels: labels,
-                        exemplar_labels: e.exemplar_labels.clone(),
-                        value: e.value,
-                        ts_ms: e.ts_ms,
-                    });
-                    if should_flush_batch(acc, &self.shared.cfg) {
-                        let full = std::mem::take(acc);
-                        ready_blocks.push((tenant, full));
+                    acc.push_histogram(h);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((tenant, acc.take()));
                     }
                 }
-            }
-
-            if self.shared.cfg.send_metadata && !batch.metadata.is_empty() {
-                if bufs.by_tenant.is_empty() {
-                    bufs.by_tenant
-                        .entry(None)
-                        .or_default()
-                        .metadata
-                        .extend(batch.metadata.iter().cloned());
-                } else {
-                    for acc in bufs.by_tenant.values_mut() {
-                        acc.metadata.extend(batch.metadata.iter().cloned());
+                for e in batch.exemplars {
+                    let tenant = extract_tenant(&e.series_labels, tenant_label);
+                    let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+                    acc.push_exemplar(e);
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((tenant, acc.take()));
+                    }
+                }
+                if !batch.metadata.is_empty() {
+                    if bufs.by_tenant.is_empty() {
+                        let acc = bufs.by_tenant.entry(None).or_default();
+                        for m in batch.metadata {
+                            acc.push_metadata(m);
+                        }
+                    } else {
+                        for acc in bufs.by_tenant.values_mut() {
+                            for m in &batch.metadata {
+                                acc.push_metadata(m.clone());
+                            }
+                        }
                     }
                 }
             }
         }
 
         for (tenant, full_batch) in ready_blocks {
-            enqueue_or_spill(&self.shared, &self.mem_tx, tenant, full_batch);
+            enqueue_or_spill_owned(&self.shared, tenant, full_batch);
+        }
+    }
+
+    /// Push a borrowed batch into this target (non-blocking: applies `write_relabel_configs`,
+    /// splits by `tenant_label`, batches with O(1) byte accounting, and encodes outside locks).
+    pub fn push(&self, batch: &AgentBatch) {
+        if batch.is_empty() || self.shared.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let cfg = &self.shared.cfg;
+        let relabel = &self.shared.relabel;
+        let tenant_label = cfg.tenant_label.as_deref();
+
+        // Direct borrowed fast path when no relabel/tenant routing and the batch fits in one block.
+        if relabel.is_empty() && tenant_label.is_none() {
+            let obs = batch.samples.len()
+                + if cfg.send_native_histograms {
+                    batch.histograms.len()
+                } else {
+                    0
+                }
+                + if cfg.send_exemplars {
+                    batch.exemplars.len()
+                } else {
+                    0
+                };
+            let direct_threshold = direct_encode_threshold(cfg);
+            if obs >= direct_threshold
+                && obs <= cfg.max_block_samples
+                && (batch.estimate_bytes() as u64) <= cfg.max_block_bytes
+            {
+                enqueue_or_spill_borrowed(&self.shared, None, batch);
+                return;
+            }
+        }
+
+        // Run write_relabel_configs outside `buffers.lock()` when configured.
+        if !relabel.is_empty() {
+            let mut owned = AgentBatch {
+                samples: Vec::with_capacity(batch.samples.len()),
+                histograms: if cfg.send_native_histograms {
+                    Vec::with_capacity(batch.histograms.len())
+                } else {
+                    Vec::new()
+                },
+                exemplars: if cfg.send_exemplars {
+                    Vec::with_capacity(batch.exemplars.len())
+                } else {
+                    Vec::new()
+                },
+                metadata: if cfg.send_metadata {
+                    batch.metadata.clone()
+                } else {
+                    Vec::new()
+                },
+            };
+            for s in &batch.samples {
+                let mut labels = s.labels.clone();
+                if relabel.apply(&mut labels) {
+                    owned.samples.push(SeriesSample {
+                        labels,
+                        value: s.value,
+                        ts_ms: s.ts_ms,
+                        start_ts_ms: s.start_ts_ms,
+                    });
+                }
+            }
+            if cfg.send_native_histograms {
+                for h in &batch.histograms {
+                    let mut labels = h.labels.clone();
+                    if relabel.apply(&mut labels) {
+                        owned.histograms.push(SeriesHistogram {
+                            labels,
+                            histogram: h.histogram.clone(),
+                        });
+                    }
+                }
+            }
+            if cfg.send_exemplars {
+                for e in &batch.exemplars {
+                    let mut labels = e.series_labels.clone();
+                    if relabel.apply(&mut labels) {
+                        owned.exemplars.push(SeriesExemplar {
+                            series_labels: labels,
+                            exemplar_labels: e.exemplar_labels.clone(),
+                            value: e.value,
+                            ts_ms: e.ts_ms,
+                        });
+                    }
+                }
+            }
+            if owned.is_empty() {
+                return;
+            }
+            // Relabeling already completed above; push into tenant buffers directly.
+            let mut ready_blocks: Vec<(Option<String>, AgentBatch)> = Vec::new();
+            {
+                let mut bufs = self.buffers.lock();
+                accumulate_owned_into_buffers(
+                    &mut bufs,
+                    owned,
+                    tenant_label,
+                    cfg,
+                    &mut ready_blocks,
+                );
+            }
+            for (tenant, full_batch) in ready_blocks {
+                enqueue_or_spill_owned(&self.shared, tenant, full_batch);
+            }
+            return;
+        }
+
+        let mut ready_blocks: Vec<(Option<String>, AgentBatch)> = Vec::new();
+        {
+            let mut bufs = self.buffers.lock();
+
+            if tenant_label.is_none() {
+                let acc = bufs.by_tenant.entry(None).or_default();
+                for s in &batch.samples {
+                    acc.push_sample(s.clone());
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((None, acc.take()));
+                    }
+                }
+                if cfg.send_native_histograms {
+                    for h in &batch.histograms {
+                        acc.push_histogram(h.clone());
+                        if acc.should_flush(cfg) {
+                            ready_blocks.push((None, acc.take()));
+                        }
+                    }
+                }
+                if cfg.send_exemplars {
+                    for e in &batch.exemplars {
+                        acc.push_exemplar(e.clone());
+                        if acc.should_flush(cfg) {
+                            ready_blocks.push((None, acc.take()));
+                        }
+                    }
+                }
+                if cfg.send_metadata && !batch.metadata.is_empty() {
+                    for m in &batch.metadata {
+                        acc.push_metadata(m.clone());
+                    }
+                }
+            } else {
+                for s in &batch.samples {
+                    let tenant = extract_tenant(&s.labels, tenant_label);
+                    let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+                    acc.push_sample(s.clone());
+                    if acc.should_flush(cfg) {
+                        ready_blocks.push((tenant, acc.take()));
+                    }
+                }
+                if cfg.send_native_histograms {
+                    for h in &batch.histograms {
+                        let tenant = extract_tenant(&h.labels, tenant_label);
+                        let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+                        acc.push_histogram(h.clone());
+                        if acc.should_flush(cfg) {
+                            ready_blocks.push((tenant, acc.take()));
+                        }
+                    }
+                }
+                if cfg.send_exemplars {
+                    for e in &batch.exemplars {
+                        let tenant = extract_tenant(&e.series_labels, tenant_label);
+                        let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+                        acc.push_exemplar(e.clone());
+                        if acc.should_flush(cfg) {
+                            ready_blocks.push((tenant, acc.take()));
+                        }
+                    }
+                }
+                if cfg.send_metadata && !batch.metadata.is_empty() {
+                    if bufs.by_tenant.is_empty() {
+                        let acc = bufs.by_tenant.entry(None).or_default();
+                        for m in &batch.metadata {
+                            acc.push_metadata(m.clone());
+                        }
+                    } else {
+                        for acc in bufs.by_tenant.values_mut() {
+                            for m in &batch.metadata {
+                                acc.push_metadata(m.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (tenant, full_batch) in ready_blocks {
+            enqueue_or_spill_owned(&self.shared, tenant, full_batch);
         }
     }
 
     /// Immediately flush any buffered partial blocks into the dispatch queue / spool.
     pub fn flush(&self) {
-        flush_pending_buffers(&self.shared, &self.buffers, &self.mem_tx);
+        flush_pending_buffers(&self.shared, &self.buffers);
     }
 
     /// Return a live observability snapshot for this target.
@@ -1147,8 +2505,10 @@ impl RemoteWriteTarget {
     /// and persist any undelivered memory blocks into `ZMSPOOL1` before exiting.
     pub async fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        flush_pending_buffers(&self.shared, &self.buffers, &self.mem_tx);
+        flush_pending_buffers(&self.shared, &self.buffers);
         let _ = self.shared.shutdown_tx.send(true);
+        self.shared.work_notify.notify_waiters();
+        self.shared.recovery_notify.notify_waiters();
 
         let flush_handle = self.flush_task.lock().take();
         if let Some(h) = flush_handle {
@@ -1162,6 +2522,14 @@ impl RemoteWriteTarget {
             }
         })
         .await;
+        // Spill any undelivered in-memory blocks before closing spool for zero data loss.
+        for rem in self.shared.mem_queue.drain_all() {
+            self.shared
+                .metrics
+                .pending_inmemory_blocks
+                .fetch_sub(1, Ordering::Relaxed);
+            self.shared.spill_to_spool(&rem);
+        }
         self.shared.spool.close();
         let _ = self.shared.spool.sync();
     }
@@ -1204,7 +2572,25 @@ impl RemoteWriteFanout {
         self.targets.len()
     }
 
-    /// Fan out a batch to every isolated Remote Write destination without blocking.
+    /// Fan out an owned batch to every isolated Remote Write destination without blocking.
+    ///
+    /// When `targets.len() == 1`, moves `batch` directly with zero `Vec<Label>` / `String` cloning.
+    pub fn push_owned(&self, batch: AgentBatch) {
+        if batch.is_empty() || self.targets.is_empty() {
+            return;
+        }
+        if self.targets.len() == 1 {
+            self.targets[0].push_owned(batch);
+            return;
+        }
+        let last_idx = self.targets.len() - 1;
+        for target in &self.targets[..last_idx] {
+            target.push(&batch);
+        }
+        self.targets[last_idx].push_owned(batch);
+    }
+
+    /// Fan out a borrowed batch to every isolated Remote Write destination without blocking.
     pub fn push(&self, batch: &AgentBatch) {
         if batch.is_empty() {
             return;
@@ -1234,9 +2620,228 @@ impl RemoteWriteFanout {
     }
 }
 
-fn should_flush_batch(batch: &AgentBatch, cfg: &RemoteWriteConfig) -> bool {
-    batch.observation_count() >= cfg.max_block_samples
-        || (batch.estimate_bytes() as u64) >= cfg.max_block_bytes
+#[inline]
+fn direct_encode_threshold(cfg: &RemoteWriteConfig) -> usize {
+    let quarter = (cfg.max_block_samples / 4).max(1);
+    let floor = cfg.max_block_samples.clamp(1, 64);
+    quarter.min(1024).max(floor)
+}
+
+fn accumulate_owned_into_buffers(
+    bufs: &mut PendingBuffers,
+    batch: AgentBatch,
+    tenant_label: Option<&str>,
+    cfg: &RemoteWriteConfig,
+    ready_blocks: &mut Vec<(Option<String>, AgentBatch)>,
+) {
+    if tenant_label.is_none() {
+        let acc = bufs.by_tenant.entry(None).or_default();
+        for s in batch.samples {
+            acc.push_sample(s);
+            if acc.should_flush(cfg) {
+                ready_blocks.push((None, acc.take()));
+            }
+        }
+        for h in batch.histograms {
+            acc.push_histogram(h);
+            if acc.should_flush(cfg) {
+                ready_blocks.push((None, acc.take()));
+            }
+        }
+        for e in batch.exemplars {
+            acc.push_exemplar(e);
+            if acc.should_flush(cfg) {
+                ready_blocks.push((None, acc.take()));
+            }
+        }
+        for m in batch.metadata {
+            acc.push_metadata(m);
+        }
+        return;
+    }
+
+    for s in batch.samples {
+        let tenant = extract_tenant(&s.labels, tenant_label);
+        let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+        acc.push_sample(s);
+        if acc.should_flush(cfg) {
+            ready_blocks.push((tenant, acc.take()));
+        }
+    }
+    for h in batch.histograms {
+        let tenant = extract_tenant(&h.labels, tenant_label);
+        let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+        acc.push_histogram(h);
+        if acc.should_flush(cfg) {
+            ready_blocks.push((tenant, acc.take()));
+        }
+    }
+    for e in batch.exemplars {
+        let tenant = extract_tenant(&e.series_labels, tenant_label);
+        let acc = bufs.by_tenant.entry(tenant.clone()).or_default();
+        acc.push_exemplar(e);
+        if acc.should_flush(cfg) {
+            ready_blocks.push((tenant, acc.take()));
+        }
+    }
+    if !batch.metadata.is_empty() {
+        if bufs.by_tenant.is_empty() {
+            let acc = bufs.by_tenant.entry(None).or_default();
+            for m in batch.metadata {
+                acc.push_metadata(m);
+            }
+        } else {
+            for acc in bufs.by_tenant.values_mut() {
+                for m in &batch.metadata {
+                    acc.push_metadata(m.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Encode & enqueue a sizable owned batch directly outside `buffers.lock()`, splitting
+/// oversized batches into block-sized chunks while coalescing tiny remainders into `buffers`.
+fn push_direct_owned(
+    shared: &Arc<TargetShared>,
+    buffers: &Arc<Mutex<PendingBuffers>>,
+    mut batch: AgentBatch,
+    direct_threshold: usize,
+) {
+    let cfg = &shared.cfg;
+    let obs = batch.observation_count();
+    if obs <= cfg.max_block_samples && (batch.estimate_bytes() as u64) <= cfg.max_block_bytes {
+        enqueue_or_spill_owned(shared, None, batch);
+        return;
+    }
+
+    // Fast zero-copy slice chunking when the batch only contains scalar samples (+ optional metadata):
+    // avoids allocating intermediate chunk Vec<SeriesSample>s (e.g. 50k-series scrapes split into 5 x 10k).
+    if batch.histograms.is_empty() && batch.exemplars.is_empty() {
+        let max_samples = cfg.max_block_samples.max(1);
+        let max_bytes = cfg.max_block_bytes;
+        let base_overhead = std::mem::size_of::<AgentBatch>() as u64;
+        let total = batch.samples.len();
+        let mut start = 0usize;
+
+        while start < total {
+            let mut end = start;
+            let mut est_bytes = base_overhead;
+            while end < total && (end - start) < max_samples {
+                let s_bytes = batch.samples[end].estimate_bytes() as u64;
+                if end > start && est_bytes.saturating_add(s_bytes) > max_bytes {
+                    break;
+                }
+                est_bytes = est_bytes.saturating_add(s_bytes);
+                end += 1;
+                if est_bytes >= max_bytes {
+                    break;
+                }
+            }
+            let chunk_len = end - start;
+            let is_full_chunk = chunk_len >= max_samples || est_bytes >= max_bytes;
+            if is_full_chunk || chunk_len >= direct_threshold {
+                match shared.encode_samples_slice(
+                    None,
+                    &mut batch.samples[start..end],
+                    &batch.metadata,
+                ) {
+                    Ok(block) => enqueue_block(shared, block),
+                    Err(err) => {
+                        shared
+                            .metrics
+                            .dropped_samples
+                            .fetch_add(chunk_len as u64, Ordering::Relaxed);
+                        shared.metrics.set_error(format!("encode failed: {err}"));
+                    }
+                }
+                start = end;
+            } else {
+                break;
+            }
+        }
+
+        if start < total {
+            let rem = AgentBatch {
+                samples: batch.samples.split_off(start),
+                histograms: Vec::new(),
+                exemplars: Vec::new(),
+                metadata: batch.metadata,
+            };
+            if rem.samples.len() >= direct_threshold {
+                enqueue_or_spill_owned(shared, None, rem);
+            } else {
+                let mut ready_blocks = Vec::new();
+                {
+                    let mut bufs = buffers.lock();
+                    accumulate_owned_into_buffers(&mut bufs, rem, None, cfg, &mut ready_blocks);
+                }
+                for (tenant, full_batch) in ready_blocks {
+                    enqueue_or_spill_owned(shared, tenant, full_batch);
+                }
+            }
+        }
+        return;
+    }
+
+    let metadata = batch.metadata;
+    let mut acc = BatchAccumulator::default();
+    let max_samples = cfg.max_block_samples.max(1);
+    acc.batch
+        .samples
+        .reserve(batch.samples.len().min(max_samples));
+
+    for s in batch.samples {
+        acc.push_sample(s);
+        if acc.should_flush(cfg) {
+            let mut chunk = acc.take();
+            if !metadata.is_empty() {
+                chunk.metadata.clone_from(&metadata);
+            }
+            enqueue_or_spill_owned(shared, None, chunk);
+            acc.batch.samples.reserve(max_samples.min(4096));
+        }
+    }
+    for h in batch.histograms {
+        acc.push_histogram(h);
+        if acc.should_flush(cfg) {
+            let mut chunk = acc.take();
+            if !metadata.is_empty() {
+                chunk.metadata.clone_from(&metadata);
+            }
+            enqueue_or_spill_owned(shared, None, chunk);
+        }
+    }
+    for e in batch.exemplars {
+        acc.push_exemplar(e);
+        if acc.should_flush(cfg) {
+            let mut chunk = acc.take();
+            if !metadata.is_empty() {
+                chunk.metadata.clone_from(&metadata);
+            }
+            enqueue_or_spill_owned(shared, None, chunk);
+        }
+    }
+
+    let mut rem = acc.take();
+    if !metadata.is_empty() {
+        rem.metadata = metadata;
+    }
+    if rem.is_empty() {
+        return;
+    }
+    if rem.observation_count() >= direct_threshold {
+        enqueue_or_spill_owned(shared, None, rem);
+    } else {
+        let mut ready_blocks = Vec::new();
+        {
+            let mut bufs = buffers.lock();
+            accumulate_owned_into_buffers(&mut bufs, rem, None, cfg, &mut ready_blocks);
+        }
+        for (tenant, full_batch) in ready_blocks {
+            enqueue_or_spill_owned(shared, tenant, full_batch);
+        }
+    }
 }
 
 fn extract_tenant(labels: &[Label], tenant_label: Option<&str>) -> Option<String> {
@@ -1248,33 +2853,76 @@ fn extract_tenant(labels: &[Label], tenant_label: Option<&str>) -> Option<String
     Some(val.to_owned())
 }
 
-fn flush_pending_buffers(
-    shared: &Arc<TargetShared>,
-    buffers: &Arc<Mutex<PendingBuffers>>,
-    mem_tx: &mpsc::Sender<QueuedBlock>,
-) {
+fn flush_pending_buffers(shared: &Arc<TargetShared>, buffers: &Arc<Mutex<PendingBuffers>>) {
     let drained: Vec<(Option<String>, AgentBatch)> = {
         let mut guard = buffers.lock();
         std::mem::take(&mut guard.by_tenant)
             .into_iter()
-            .filter(|(_, b)| !b.is_empty())
+            .filter_map(|(tenant, mut acc)| {
+                if acc.is_empty() {
+                    None
+                } else {
+                    Some((tenant, acc.take()))
+                }
+            })
             .collect()
     };
     for (tenant, batch) in drained {
-        enqueue_or_spill(shared, mem_tx, tenant, batch);
+        enqueue_or_spill_owned(shared, tenant, batch);
     }
 }
 
-fn enqueue_or_spill(
+fn enqueue_block(shared: &Arc<TargetShared>, block: QueuedBlock) {
+    // If spool already has backlog, preserve FIFO order by spilling directly to spool.
+    if shared.spool.has_pending() {
+        shared.spill_to_spool(&block);
+        shared.work_notify.notify_one();
+        return;
+    }
+
+    match shared.mem_queue.try_push(block) {
+        Ok(()) => {
+            shared
+                .metrics
+                .pending_inmemory_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            shared.work_notify.notify_one();
+        }
+        Err(blk) => {
+            shared.spill_to_spool(&blk);
+            shared.work_notify.notify_one();
+        }
+    }
+}
+
+fn enqueue_or_spill_owned(shared: &Arc<TargetShared>, tenant: Option<String>, batch: AgentBatch) {
+    if batch.is_empty() {
+        return;
+    }
+    let sample_count = batch.samples.len() as u64;
+    let block = match shared.encode_batch_owned(tenant, batch) {
+        Ok(b) => b,
+        Err(err) => {
+            shared
+                .metrics
+                .dropped_samples
+                .fetch_add(sample_count, Ordering::Relaxed);
+            shared.metrics.set_error(format!("encode failed: {err}"));
+            return;
+        }
+    };
+    enqueue_block(shared, block);
+}
+
+fn enqueue_or_spill_borrowed(
     shared: &Arc<TargetShared>,
-    mem_tx: &mpsc::Sender<QueuedBlock>,
     tenant: Option<String>,
-    batch: AgentBatch,
+    batch: &AgentBatch,
 ) {
     if batch.is_empty() {
         return;
     }
-    let block = match shared.encode_batch(tenant, &batch) {
+    let block = match shared.encode_batch(tenant, batch) {
         Ok(b) => b,
         Err(err) => {
             shared
@@ -1285,36 +2933,14 @@ fn enqueue_or_spill(
             return;
         }
     };
-
-    // If spool already has backlog, preserve FIFO order by spilling directly to spool.
-    if shared.spool.stats().pending_frames > 0 {
-        shared.spill_to_spool(&block);
-        return;
-    }
-
-    match mem_tx.try_send(block) {
-        Ok(()) => {
-            shared
-                .metrics
-                .pending_inmemory_blocks
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        Err(mpsc::error::TrySendError::Full(blk)) | Err(mpsc::error::TrySendError::Closed(blk)) => {
-            shared.spill_to_spool(&blk);
-        }
-    }
+    enqueue_block(shared, block);
 }
 
-async fn sender_worker_loop(
-    shared: Arc<TargetShared>,
-    mem_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<QueuedBlock>>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+async fn sender_worker_loop(shared: Arc<TargetShared>, mut shutdown_rx: watch::Receiver<bool>) {
     let mut backoff = Duration::ZERO;
     loop {
         if *shutdown_rx.borrow() {
-            let mut rx = mem_rx.lock().await;
-            while let Ok(rem) = rx.try_recv() {
+            for rem in shared.mem_queue.drain_all() {
                 shared
                     .metrics
                     .pending_inmemory_blocks
@@ -1341,6 +2967,7 @@ async fn sender_worker_loop(
                     SendOutcome::Success => {
                         spool_item.ack();
                         backoff = Duration::ZERO;
+                        notify_recovery_and_spool(&shared);
                     }
                     SendOutcome::NonRetryable(msg) => {
                         shared
@@ -1362,7 +2989,9 @@ async fn sender_worker_loop(
                             break;
                         }
                         backoff = next_backoff(backoff, retry_after, &shared.opts);
-                        sleep_or_shutdown(&mut shutdown_rx, backoff).await;
+                        if sleep_or_recover_or_shutdown(&mut shutdown_rx, &shared, backoff).await {
+                            backoff = Duration::ZERO;
+                        }
                     }
                     SendOutcome::DowngradeAndRetry(_) => {
                         spool_item.nack();
@@ -1376,74 +3005,88 @@ async fn sender_worker_loop(
             }
         }
 
-        // Next try receiving from the fast in-memory channel.
-        let maybe_block = {
-            let mut rx = mem_rx.lock().await;
-            tokio::select! {
-                biased;
-                _ = wait_shutdown(&mut shutdown_rx) => {
-                    while let Ok(rem) = rx.try_recv() {
-                        shared
-                            .metrics
-                            .pending_inmemory_blocks
-                            .fetch_sub(1, Ordering::Relaxed);
-                        shared.spill_to_spool(&rem);
-                    }
-                    break;
+        // Next pop from the non-contending bounded in-memory queue (no async mutex across .await).
+        if let Some(block) = shared.mem_queue.try_pop() {
+            shared
+                .metrics
+                .pending_inmemory_blocks
+                .fetch_sub(1, Ordering::Relaxed);
+
+            if *shutdown_rx.borrow() {
+                shared.spill_to_spool(&block);
+                continue;
+            }
+
+            match deliver_with_downgrade(&shared, block).await {
+                (SendOutcome::Success, _) => {
+                    backoff = Duration::ZERO;
+                    notify_recovery_and_spool(&shared);
                 }
-                blk = rx.recv() => blk,
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                    continue;
+                (SendOutcome::NonRetryable(msg), _) => {
+                    shared
+                        .metrics
+                        .non_retryable_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    shared.metrics.set_error(msg);
+                    backoff = Duration::ZERO;
+                }
+                (
+                    SendOutcome::Retryable {
+                        retry_after,
+                        reason,
+                    },
+                    latest_block,
+                ) => {
+                    shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    shared.metrics.set_error(reason);
+                    // Persist failed in-memory block into ZMSPOOL1 immediately for crash safety!
+                    shared.spill_to_spool(&latest_block);
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    backoff = next_backoff(backoff, retry_after, &shared.opts);
+                    if sleep_or_recover_or_shutdown(&mut shutdown_rx, &shared, backoff).await {
+                        backoff = Duration::ZERO;
+                    }
+                }
+                (SendOutcome::DowngradeAndRetry(_), latest_block) => {
+                    shared.spill_to_spool(&latest_block);
                 }
             }
-        };
-
-        let Some(block) = maybe_block else {
-            break;
-        };
-        shared
-            .metrics
-            .pending_inmemory_blocks
-            .fetch_sub(1, Ordering::Relaxed);
-
-        if *shutdown_rx.borrow() {
-            shared.spill_to_spool(&block);
             continue;
         }
 
-        match deliver_with_downgrade(&shared, block).await {
-            (SendOutcome::Success, _) => {
-                backoff = Duration::ZERO;
-            }
-            (SendOutcome::NonRetryable(msg), _) => {
-                shared
-                    .metrics
-                    .non_retryable_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                shared.metrics.set_error(msg);
-                backoff = Duration::ZERO;
-            }
-            (
-                SendOutcome::Retryable {
-                    retry_after,
-                    reason,
-                },
-                latest_block,
-            ) => {
-                shared.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                shared.metrics.set_error(reason);
-                // Persist failed in-memory block into ZMSPOOL1 immediately for crash safety!
-                shared.spill_to_spool(&latest_block);
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                backoff = next_backoff(backoff, retry_after, &shared.opts);
-                sleep_or_shutdown(&mut shutdown_rx, backoff).await;
-            }
-            (SendOutcome::DowngradeAndRetry(_), latest_block) => {
-                shared.spill_to_spool(&latest_block);
-            }
+        // Both spool and memory queue are empty: park cleanly without holding any lock!
+        let notified = shared.work_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if shared.spool.has_ready_item() || !shared.mem_queue.is_empty() {
+            continue;
         }
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                for rem in shared.mem_queue.drain_all() {
+                    shared
+                        .metrics
+                        .pending_inmemory_blocks
+                        .fetch_sub(1, Ordering::Relaxed);
+                    shared.spill_to_spool(&rem);
+                }
+                break;
+            }
+            _ = &mut notified => {}
+        }
+    }
+}
+
+#[inline]
+fn notify_recovery_and_spool(shared: &TargetShared) {
+    if shared.sleeping_workers.load(Ordering::Acquire) > 0 {
+        shared.recovery_notify.notify_waiters();
+    }
+    if shared.spool.has_ready_item() {
+        shared.work_notify.notify_waiters();
     }
 }
 
@@ -1453,7 +3096,7 @@ async fn deliver_with_downgrade(
 ) -> (SendOutcome, QueuedBlock) {
     // At most two downgrades per block: Zstd -> Snappy, then (in Auto mode) V2 -> V1.
     for _ in 0..3 {
-        match deliver_block(shared, block.clone()).await {
+        match deliver_block(shared, &block).await {
             SendOutcome::DowngradeAndRetry(reencoded) => {
                 block = reencoded;
             }
@@ -1472,59 +3115,59 @@ async fn deliver_with_downgrade(
     )
 }
 
-async fn deliver_block(shared: &TargetShared, block: QueuedBlock) -> SendOutcome {
+async fn deliver_block(shared: &TargetShared, block: &QueuedBlock) -> SendOutcome {
     if let Some(ref rl) = shared.rate_limiter {
         rl.acquire(block.payload.len()).await;
     }
 
-    let mut headers = shared.static_headers.clone();
-    match block.proto {
-        WireProto::V1 => {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_RW_V1));
-            headers.insert(
-                HeaderName::from_static("x-prometheus-remote-write-version"),
-                HeaderValue::from_static("0.1.0"),
-            );
-        }
-        WireProto::V2 => {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_RW_V2));
-            headers.insert(
-                HeaderName::from_static("x-prometheus-remote-write-version"),
-                HeaderValue::from_static("2.0.0"),
-            );
-        }
-    }
-    headers.insert(
-        CONTENT_ENCODING,
-        HeaderValue::from_static(block.comp.as_header()),
-    );
-    if let Some(ref tenant) = block.tenant
-        && let Ok(hv) = HeaderValue::from_str(tenant)
-    {
-        headers.insert(HeaderName::from_static("x-scope-orgid"), hv);
-    }
-    match shared.auth.authorization_header() {
-        Ok(Some(auth_hv)) => {
-            headers.insert(AUTHORIZATION, auth_hv);
-        }
-        Ok(None) => {}
+    let (ct_val, rw_ver_val) = match block.proto {
+        WireProto::V1 => (
+            HeaderValue::from_static(CONTENT_TYPE_RW_V1),
+            HeaderValue::from_static("0.1.0"),
+        ),
+        WireProto::V2 => (
+            HeaderValue::from_static(CONTENT_TYPE_RW_V2),
+            HeaderValue::from_static("2.0.0"),
+        ),
+    };
+    let auth_hv = match shared.auth.authorization_header() {
+        Ok(v) => v,
         Err(err) => {
             return SendOutcome::Retryable {
                 retry_after: None,
                 reason: format!("auth header resolution failed: {err}"),
             };
         }
+    };
+
+    let mut req = shared
+        .client
+        .post(&shared.url)
+        .header(CONTENT_TYPE, ct_val)
+        .header(
+            HeaderName::from_static("x-prometheus-remote-write-version"),
+            rw_ver_val,
+        )
+        .header(
+            CONTENT_ENCODING,
+            HeaderValue::from_static(block.comp.as_header()),
+        );
+
+    if !shared.static_headers.is_empty() {
+        req = req.headers(shared.static_headers.clone());
+    }
+    if let Some(ref tenant) = block.tenant
+        && let Ok(hv) = HeaderValue::from_str(tenant)
+    {
+        req = req.header(HeaderName::from_static("x-scope-orgid"), hv);
+    }
+    if let Some(auth) = auth_hv {
+        req = req.header(AUTHORIZATION, auth);
     }
 
     let payload_len = block.payload.len() as u64;
-    let resp = match shared
-        .client
-        .post(&shared.url)
-        .headers(headers)
-        .body(block.payload.clone())
-        .send()
-        .await
-    {
+    // Bytes::clone is an O(1) refcount bump (zero byte copying).
+    let resp = match req.body(block.payload.clone()).send().await {
         Ok(r) => r,
         Err(err) => {
             return SendOutcome::Retryable {
@@ -1682,14 +3325,32 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn sleep_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, d: Duration) {
+/// Sleep for backoff `d`, waking immediately on shutdown or sibling recovery.
+/// Returns `true` if woken early by sibling delivery recovery.
+async fn sleep_or_recover_or_shutdown(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    shared: &TargetShared,
+    d: Duration,
+) -> bool {
     if *shutdown_rx.borrow() {
-        return;
+        return false;
     }
+    struct SleepGuard<'a>(&'a AtomicUsize);
+    impl Drop for SleepGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let recovered = shared.recovery_notify.notified();
+    tokio::pin!(recovered);
+    recovered.as_mut().enable();
+    shared.sleeping_workers.fetch_add(1, Ordering::AcqRel);
+    let _guard = SleepGuard(&shared.sleeping_workers);
     tokio::select! {
         biased;
-        _ = wait_shutdown(shutdown_rx) => {}
-        _ = tokio::time::sleep(d) => {}
+        _ = wait_shutdown(shutdown_rx) => false,
+        _ = &mut recovered => true,
+        _ = tokio::time::sleep(d) => false,
     }
 }
 
@@ -1711,6 +3372,9 @@ fn build_http_client(cfg: &RemoteWriteConfig) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(cfg.remote_timeout)
         .tls_backend_rustls()
+        .pool_max_idle_per_host(cfg.queues.max(16))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
         .user_agent(concat!("zeroagent/", env!("CARGO_PKG_VERSION")));
 
     if let Some(ref tls) = cfg.tls_config {
@@ -2413,5 +4077,238 @@ mod tests {
         fanout.shutdown().await;
         good_handle.abort();
         bad_handle.abort();
+    }
+
+    #[test]
+    fn encode_rw_v1_and_v2_owned_bit_exact_parity_with_borrowed() {
+        // 1. Samples-only (+ metadata) fast path with edge values: +0.0, -0.0, STALE_NAN, duplicate series, unsorted labels.
+        let mut samples_batch = AgentBatch::new();
+        samples_batch.samples.push(SeriesSample {
+            labels: vec![
+                Label::new("z", "1"),
+                Label::new("__name__", "edge_metric"),
+                Label::new("a", "2"),
+            ],
+            value: 0.0,
+            ts_ms: 0,
+            start_ts_ms: 0,
+        });
+        samples_batch.samples.push(SeriesSample {
+            labels: vec![
+                Label::new("__name__", "edge_metric"),
+                Label::new("a", "2"),
+                Label::new("z", "1"),
+            ],
+            value: -0.0,
+            ts_ms: 1_000,
+            start_ts_ms: 500,
+        });
+        samples_batch.samples.push(SeriesSample {
+            labels: vec![
+                Label::new("__name__", "edge_metric"),
+                Label::new("a", "2"),
+                Label::new("z", "1"),
+            ],
+            value: STALE_NAN,
+            ts_ms: 2_000,
+            start_ts_ms: 500,
+        });
+        samples_batch.samples.push(SeriesSample {
+            labels: vec![Label::new("__name__", "other_metric"), Label::new("a", "2")],
+            value: 42.25,
+            ts_ms: 3_000,
+            start_ts_ms: 0,
+        });
+        samples_batch.metadata.push(SeriesMetadata {
+            metric_family: "edge_metric".into(),
+            kind: 1,
+            help: "Edge test".into(),
+            unit: "items".into(),
+        });
+
+        let v1_borrowed = encode_rw_v1(&samples_batch, true, true, true);
+        let v1_owned = encode_rw_v1_owned(samples_batch.clone(), true, true, true);
+        assert_eq!(v1_owned, v1_borrowed);
+
+        let v2_borrowed = encode_rw_v2(&samples_batch, true, true, true);
+        let v2_owned = encode_rw_v2_owned(samples_batch.clone(), true, true, true);
+        assert_eq!(v2_owned, v2_borrowed);
+
+        // 2. General path (histograms + exemplars + metadata).
+        let mut full_batch = samples_batch;
+        full_batch.histograms.push(SeriesHistogram {
+            labels: vec![
+                Label::new("__name__", "hist_metric"),
+                Label::new("job", "api"),
+            ],
+            histogram: zm_core::wire::Histogram {
+                count: Some(zm_core::wire::Count::Int(5)),
+                sum: 12.5,
+                schema: 2,
+                timestamp: 3_000,
+                ..Default::default()
+            },
+        });
+        full_batch.exemplars.push(SeriesExemplar {
+            series_labels: vec![Label::new("__name__", "other_metric"), Label::new("a", "2")],
+            exemplar_labels: vec![Label::new("trace_id", "t1")],
+            value: 1.5,
+            ts_ms: 3_000,
+        });
+
+        let v1_full_b = encode_rw_v1(&full_batch, true, true, true);
+        let v1_full_o = encode_rw_v1_owned(full_batch.clone(), true, true, true);
+        assert_eq!(v1_full_o, v1_full_b);
+
+        let v2_full_b = encode_rw_v2(&full_batch, true, true, true);
+        let v2_full_o = encode_rw_v2_owned(full_batch, true, true, true);
+        let d2_b = zm_core::wire::WriteRequestV2::decode(v2_full_b.as_slice()).unwrap();
+        let d2_o = zm_core::wire::WriteRequestV2::decode(v2_full_o.as_slice()).unwrap();
+        assert_eq!(d2_o.timeseries.len(), d2_b.timeseries.len());
+        assert_eq!(d2_o.symbols[0], "");
+    }
+
+    #[test]
+    fn perf_10k_block_accumulation_and_encoding_is_linear() {
+        let cfg = RemoteWriteConfig {
+            max_block_samples: 10_000,
+            max_block_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut samples = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            samples.push(SeriesSample {
+                labels: vec![
+                    Label::new("__name__", "http_requests_total"),
+                    Label::new("cluster", "prod-us-east-1"),
+                    Label::new("instance", "10.0.0.1:9100"),
+                    Label::new("job", "api-gateway"),
+                    Label::new("pod", format!("api-{:05}", i)),
+                    Label::new("status", "200"),
+                ],
+                value: i as f64,
+                ts_ms: 1_700_000_000_000 + i as i64,
+                start_ts_ms: 1_699_000_000_000,
+            });
+        }
+
+        let t0 = Instant::now();
+        let mut acc = BatchAccumulator::default();
+        let mut flushed = None;
+        for s in samples {
+            acc.push_sample(s);
+            if acc.should_flush(&cfg) {
+                flushed = Some(acc.take());
+            }
+        }
+        let batch = flushed.expect("10k samples must trigger flush");
+        assert_eq!(batch.samples.len(), 10_000);
+        let acc_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        let raw_v1 = encode_rw_v1_owned(batch.clone(), false, false, false);
+        let comp_v1 = compress_payload(&raw_v1, Compression::Snappy).unwrap();
+        let enc_v1_elapsed = t1.elapsed();
+
+        let t2 = Instant::now();
+        let raw_v2 = encode_rw_v2_owned(batch, false, false, false);
+        let comp_v2 = compress_payload(&raw_v2, Compression::Zstd).unwrap();
+        let enc_v2_elapsed = t2.elapsed();
+
+        assert!(!comp_v1.is_empty());
+        assert!(!comp_v2.is_empty());
+        assert!(comp_v2.len() < comp_v1.len());
+
+        // Strict O(N) guardrail: in debug builds an O(N^2) regression takes >10s;
+        // in release builds this completes in < 10ms (budgeted < 50ms in release, < 500ms in debug).
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(50)
+        };
+        assert!(
+            acc_elapsed + enc_v1_elapsed < budget,
+            "10k accumulate ({acc_elapsed:?}) + RW v1 Snappy encode ({enc_v1_elapsed:?}) exceeded budget {budget:?}"
+        );
+        assert!(
+            acc_elapsed + enc_v2_elapsed < budget.saturating_mul(2),
+            "10k accumulate ({acc_elapsed:?}) + RW v2 Zstd encode ({enc_v2_elapsed:?}) exceeded budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn outage_recovery_drains_spooled_blocks_rapidly_with_parallel_workers() {
+        let (url, srv, server_handle) = spawn_mock_server(503).await;
+        let spool_dir = tempdir().unwrap();
+
+        let cfg = RemoteWriteConfig {
+            url,
+            protocol: RemoteWriteProtocol::V1,
+            compression: Some(Compression::Snappy),
+            flush_interval: Duration::from_millis(25),
+            max_block_samples: 50,
+            queues: 4,
+            max_inmemory_blocks: 4,
+            max_disk_usage: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        // Uses default backoff (50ms -> 500ms cap) + shared recovery_notify!
+        let fanout = RemoteWriteFanout::new(&[cfg], spool_dir.path()).unwrap();
+
+        // Push 100 blocks (5,000 samples) during active 503 outage -> all spill into ZMSPOOL1.
+        let total_samples = 5_000u64;
+        for blk in 0..100usize {
+            let mut b = AgentBatch::new();
+            b.samples.reserve(50);
+            for j in 0..50usize {
+                let id = blk * 50 + j;
+                b.samples.push(SeriesSample {
+                    labels: vec![
+                        Label::new("__name__", "recovery_test_metric"),
+                        Label::new("series", format!("s{id}")),
+                    ],
+                    value: id as f64,
+                    ts_ms: 1_700_000_000_000 + id as i64,
+                    start_ts_ms: 0,
+                });
+            }
+            fanout.push_owned(b);
+        }
+        fanout.flush();
+
+        // Let workers hit max backoff during a simulated 1.2s outage.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mid = fanout.statuses()[0].clone();
+        assert!(mid.spool_pending_frames > 0, "expected blocks in ZMSPOOL1");
+        assert!(mid.retries > 0, "expected retries during outage");
+
+        // Restore sink to 204 and time full drain across all 4 parallel workers.
+        let recover_start = Instant::now();
+        srv.status_code.store(204, Ordering::Release);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let st = fanout.statuses()[0].clone();
+                if st.sent_samples >= total_samples && st.spool_pending_frames == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outage recovery drain exceeded 2s budget");
+
+        let drain_elapsed = recover_start.elapsed();
+        let final_st = fanout.statuses()[0].clone();
+        assert_eq!(final_st.sent_samples, total_samples);
+        assert_eq!(final_st.dropped_samples, 0);
+        assert_eq!(final_st.spool_pending_frames, 0);
+        assert!(
+            drain_elapsed < Duration::from_secs(2),
+            "parallel outage drain took {drain_elapsed:?}, expected < 2s"
+        );
+
+        fanout.shutdown().await;
+        server_handle.abort();
     }
 }

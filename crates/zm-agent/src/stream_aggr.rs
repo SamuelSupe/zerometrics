@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
 use regex::Regex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -843,6 +844,7 @@ pub enum CardinalityDecision {
 /// Per-metric and per-label cardinality guard isolating runaway metrics without ever rejecting
 /// already-registered series or healthy sibling metrics.
 pub struct CardinalityGuard {
+    enabled: AtomicBool,
     max_series_per_metric: usize,
     max_values_per_label: usize,
     inner: Mutex<CardinalityInner>,
@@ -850,7 +852,9 @@ pub struct CardinalityGuard {
 
 impl CardinalityGuard {
     pub fn new(cfg: &AgentCardinalityConfig) -> Self {
+        let enabled = cfg.max_series_per_metric > 0 || cfg.max_values_per_label > 0;
         Self {
+            enabled: AtomicBool::new(enabled),
             max_series_per_metric: cfg.max_series_per_metric,
             max_values_per_label: cfg.max_values_per_label,
             inner: Mutex::new(CardinalityInner::default()),
@@ -859,22 +863,23 @@ impl CardinalityGuard {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.max_series_per_metric > 0 || self.max_values_per_label > 0
+        self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Check and register a single label set atomically (no state pollution on rejection).
-    pub fn check_and_record(&self, labels: &[Label]) -> CardinalityDecision {
-        if !self.is_enabled() {
-            return CardinalityDecision::Allowed;
-        }
+    #[inline]
+    fn check_and_record_locked(
+        &self,
+        st: &mut CardinalityInner,
+        labels: &[Label],
+    ) -> CardinalityDecision {
         let fp = fingerprint(labels);
-        let metric = metric_name(labels).unwrap_or("");
-        let mut st = self.inner.lock();
 
         // Already registered series are ALWAYS admitted (multi-tenant isolation mandate).
         if st.known_series.contains(&fp) {
             return CardinalityDecision::Allowed;
         }
+
+        let metric = metric_name(labels).unwrap_or("");
 
         // Phase 1: Pure validation before any mutation.
         if self.max_series_per_metric > 0 {
@@ -929,17 +934,28 @@ impl CardinalityGuard {
         CardinalityDecision::Allowed
     }
 
-    /// Filter an entire [`AgentBatch`] in-place, returning `(rejected_series, rejected_label_values)`.
-    pub fn filter_batch(&self, batch: &mut AgentBatch) -> (u64, u64) {
+    /// Check and register a single label set atomically (no state pollution on rejection).
+    pub fn check_and_record(&self, labels: &[Label]) -> CardinalityDecision {
         if !self.is_enabled() {
+            return CardinalityDecision::Allowed;
+        }
+        let mut st = self.inner.lock();
+        self.check_and_record_locked(&mut st, labels)
+    }
+
+    /// Filter an entire [`AgentBatch`] in-place under a single mutex acquisition,
+    /// returning `(rejected_series, rejected_label_values)`.
+    pub fn filter_batch(&self, batch: &mut AgentBatch) -> (u64, u64) {
+        if !self.is_enabled() || batch.is_empty() {
             return (0, 0);
         }
         let mut rej_series = 0u64;
         let mut rej_labels = 0u64;
+        let mut st = self.inner.lock();
 
         batch
             .samples
-            .retain(|s| match self.check_and_record(&s.labels) {
+            .retain(|s| match self.check_and_record_locked(&mut st, &s.labels) {
                 CardinalityDecision::Allowed => true,
                 CardinalityDecision::RejectedSeriesPerMetric => {
                     rej_series += 1;
@@ -952,7 +968,7 @@ impl CardinalityGuard {
             });
         batch
             .histograms
-            .retain(|h| match self.check_and_record(&h.labels) {
+            .retain(|h| match self.check_and_record_locked(&mut st, &h.labels) {
                 CardinalityDecision::Allowed => true,
                 CardinalityDecision::RejectedSeriesPerMetric => {
                     rej_series += 1;
@@ -963,9 +979,8 @@ impl CardinalityGuard {
                     false
                 }
             });
-        batch
-            .exemplars
-            .retain(|e| match self.check_and_record(&e.series_labels) {
+        batch.exemplars.retain(
+            |e| match self.check_and_record_locked(&mut st, &e.series_labels) {
                 CardinalityDecision::Allowed => true,
                 CardinalityDecision::RejectedSeriesPerMetric => {
                     rej_series += 1;
@@ -975,7 +990,8 @@ impl CardinalityGuard {
                     rej_labels += 1;
                     false
                 }
-            });
+            },
+        );
 
         (rej_series, rej_labels)
     }

@@ -31,7 +31,7 @@ use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Unified edge pipeline wiring `external_labels` -> [`CardinalityGuard`] -> [`Deduplicator`]
@@ -39,6 +39,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct AgentPipeline {
     spool_dir: PathBuf,
     rw_opts: RemoteWriteOptions,
+    has_external_labels: AtomicBool,
+    has_cardinality: AtomicBool,
+    has_dedup: AtomicBool,
+    has_stream_aggr: AtomicBool,
     external_labels: RwLock<BTreeMap<String, String>>,
     cardinality: RwLock<CardinalityGuard>,
     dedup: RwLock<Option<Deduplicator>>,
@@ -65,9 +69,17 @@ impl AgentPipeline {
         };
         let stream_aggr = StreamAggregator::new(&cfg.stream_aggr)?;
         let fanout = RemoteWriteFanout::with_options(&cfg.remote_write, &cfg.spool_dir, rw_opts)?;
+        let has_external_labels = !cfg.global.external_labels.is_empty();
+        let has_cardinality = cardinality.is_enabled();
+        let has_dedup = dedup.is_some();
+        let has_stream_aggr = !stream_aggr.is_empty();
         Ok(Self {
             spool_dir: cfg.spool_dir.clone(),
             rw_opts,
+            has_external_labels: AtomicBool::new(has_external_labels),
+            has_cardinality: AtomicBool::new(has_cardinality),
+            has_dedup: AtomicBool::new(has_dedup),
+            has_stream_aggr: AtomicBool::new(has_stream_aggr),
             external_labels: RwLock::new(cfg.global.external_labels.clone()),
             cardinality: RwLock::new(cardinality),
             dedup: RwLock::new(dedup),
@@ -78,12 +90,18 @@ impl AgentPipeline {
     }
 
     /// Process a collected batch through external labels, cardinality isolation, deduplication,
-    /// stream aggregation, and enqueue to all isolated Remote Write targets.
-    pub fn ingest(&self, mut batch: AgentBatch) {
+    /// stream aggregation, and enqueue to all isolated Remote Write targets (zero-clone owned move).
+    #[inline]
+    pub fn ingest(&self, batch: AgentBatch) {
+        self.ingest_owned(batch);
+    }
+
+    /// Owned zero-clone pipeline ingestion path moving `batch` directly into [`RemoteWriteFanout::push_owned`].
+    pub fn ingest_owned(&self, mut batch: AgentBatch) {
         if batch.is_empty() {
             return;
         }
-        {
+        if self.has_external_labels.load(Ordering::Acquire) {
             let ext = self.external_labels.read();
             if !ext.is_empty() {
                 for s in &mut batch.samples {
@@ -98,7 +116,7 @@ impl AgentPipeline {
             }
         }
 
-        {
+        if self.has_cardinality.load(Ordering::Acquire) {
             let card = self.cardinality.read();
             if card.is_enabled() {
                 let (rej_series, rej_labels) = card.filter_batch(&mut batch);
@@ -115,7 +133,7 @@ impl AgentPipeline {
             }
         }
 
-        {
+        if self.has_dedup.load(Ordering::Acquire) {
             let dedup = self.dedup.read();
             if let Some(ref d) = *dedup {
                 let (emitted, dropped) = d.ingest(batch);
@@ -128,7 +146,7 @@ impl AgentPipeline {
             }
         }
 
-        {
+        if self.has_stream_aggr.load(Ordering::Acquire) {
             let sa = self.stream_aggr.read();
             if !sa.is_empty() {
                 let (pass, sa_stats) = sa.ingest(batch);
@@ -148,21 +166,23 @@ impl AgentPipeline {
 
         if !batch.is_empty() {
             let fanout = Arc::clone(&*self.fanout.read());
-            fanout.push(&batch);
+            fanout.push_owned(batch);
         }
     }
 
     /// Periodic tick flushing completed dedup buckets and due stream_aggr windows.
     pub fn tick_flush(&self, now_ms: i64) {
         let fanout = Arc::clone(&*self.fanout.read());
-        let due_dedup = {
+        let due_dedup = if self.has_dedup.load(Ordering::Acquire) {
             let dedup = self.dedup.read();
             dedup.as_ref().map(|d| d.flush_due(now_ms))
+        } else {
+            None
         };
         if let Some(due) = due_dedup
             && !due.is_empty()
         {
-            let pass = {
+            let pass = if self.has_stream_aggr.load(Ordering::Acquire) {
                 let sa = self.stream_aggr.read();
                 if !sa.is_empty() {
                     let (p, sa_stats) = sa.ingest(due);
@@ -180,25 +200,29 @@ impl AgentPipeline {
                 } else {
                     due
                 }
+            } else {
+                due
             };
             if !pass.is_empty() {
-                fanout.push(&pass);
+                fanout.push_owned(pass);
             }
         }
 
-        let aggr_out = {
+        let aggr_out = if self.has_stream_aggr.load(Ordering::Acquire) {
             let sa = self.stream_aggr.read();
             if sa.is_empty() {
                 AgentBatch::new()
             } else {
                 sa.flush_due(now_ms)
             }
+        } else {
+            AgentBatch::new()
         };
         if !aggr_out.is_empty() {
             self.stats
                 .stream_aggr_output_samples_total
                 .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
-            fanout.push(&aggr_out);
+            fanout.push_owned(aggr_out);
         }
     }
 
@@ -218,11 +242,20 @@ impl AgentPipeline {
         };
         let next_sa = StreamAggregator::new(&next.stream_aggr)?;
 
-        // Swap edge stages cleanly.
+        let has_ext = !next.global.external_labels.is_empty();
+        let has_card = next_card.is_enabled();
+        let has_dedup = next_dedup.is_some();
+        let has_sa = !next_sa.is_empty();
+
+        // Swap edge stages cleanly and publish atomic fast-path flags with Release ordering.
         *self.external_labels.write() = next.global.external_labels.clone();
+        self.has_external_labels.store(has_ext, Ordering::Release);
         *self.cardinality.write() = next_card;
+        self.has_cardinality.store(has_card, Ordering::Release);
         *self.dedup.write() = next_dedup;
+        self.has_dedup.store(has_dedup, Ordering::Release);
         *self.stream_aggr.write() = next_sa;
+        self.has_stream_aggr.store(has_sa, Ordering::Release);
 
         if rebuild_fanout {
             // Shut down the previous fanout first so `ZMSPOOL1` flushes and releases `.spool.lock`.
@@ -304,7 +337,7 @@ impl AgentPipeline {
                 }
             };
             if !pass.is_empty() {
-                fanout.push(&pass);
+                fanout.push_owned(pass);
             }
         }
         let aggr_out = {
@@ -319,7 +352,7 @@ impl AgentPipeline {
             self.stats
                 .stream_aggr_output_samples_total
                 .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
-            fanout.push(&aggr_out);
+            fanout.push_owned(aggr_out);
         }
         fanout.flush();
         fanout.shutdown().await;

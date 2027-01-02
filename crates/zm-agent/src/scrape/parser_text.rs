@@ -4,8 +4,8 @@
 
 use crate::http_util::decompress_bounded;
 use crate::model::{
-    AgentBatch, Label, SeriesExemplar, SeriesMetadata, SeriesSample, fingerprint, metric_name,
-    normalize_labels,
+    AgentBatch, Label, SeriesExemplar, SeriesMetadata, SeriesSample, fingerprint,
+    metric_name_canonical, normalize_labels,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
@@ -81,15 +81,52 @@ pub fn parse_text_exposition(
     } else {
         max_decompressed_bytes
     };
-    let raw = decompress_bounded(body, content_encoding, cap)?;
-    let text = std::str::from_utf8(&raw).context("scrape payload is not valid UTF-8")?;
-    parse_text_str(
-        text,
-        is_openmetrics,
-        default_ts_ms,
-        honor_timestamps,
-        limits,
-    )
+    let enc = content_encoding
+        .map(|s| s.split(',').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+    match enc {
+        None => {
+            ensure!(
+                body.len() <= cap,
+                "payload size {} exceeds limit {cap}",
+                body.len()
+            );
+            let text = std::str::from_utf8(body).context("scrape payload is not valid UTF-8")?;
+            parse_text_str(
+                text,
+                is_openmetrics,
+                default_ts_ms,
+                honor_timestamps,
+                limits,
+            )
+        }
+        Some(e) if e.eq_ignore_ascii_case("identity") || e.eq_ignore_ascii_case("none") => {
+            ensure!(
+                body.len() <= cap,
+                "payload size {} exceeds limit {cap}",
+                body.len()
+            );
+            let text = std::str::from_utf8(body).context("scrape payload is not valid UTF-8")?;
+            parse_text_str(
+                text,
+                is_openmetrics,
+                default_ts_ms,
+                honor_timestamps,
+                limits,
+            )
+        }
+        Some(_) => {
+            let raw = decompress_bounded(body, content_encoding, cap)?;
+            let text = std::str::from_utf8(&raw).context("scrape payload is not valid UTF-8")?;
+            parse_text_str(
+                text,
+                is_openmetrics,
+                default_ts_ms,
+                honor_timestamps,
+                limits,
+            )
+        }
+    }
 }
 
 /// Parse an already-decompressed UTF-8 Prometheus Text / OpenMetrics exposition string.
@@ -101,24 +138,33 @@ pub fn parse_text_str(
     limits: &ScrapeParseLimits,
 ) -> Result<AgentBatch> {
     let mut batch = AgentBatch::new();
+    let est_samples = (text.len() / 72).clamp(16, 131_072);
+    let est_samples = if limits.sample_limit > 0 {
+        est_samples.min(limits.sample_limit)
+    } else {
+        est_samples
+    };
+    batch.samples.reserve(est_samples);
+
     let mut meta_map: BTreeMap<String, SeriesMetadata> = BTreeMap::new();
     let mut created_map: HashMap<(String, u64), i64> = HashMap::new();
     let max_exemplars = limits.effective_max_exemplars();
     let mut saw_eof = false;
 
     for (line_idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        let line = trim_ascii_whitespace(raw_line.strip_suffix('\r').unwrap_or(raw_line));
         if line.is_empty() {
             continue;
         }
+        let first_byte = line.as_bytes()[0];
         if saw_eof {
             // OpenMetrics forbids trailing metrics after `# EOF`, tolerate extra blank/comment lines safely.
-            if line.starts_with('#') {
+            if first_byte == b'#' {
                 continue;
             }
         }
-        if let Some(rest) = line.strip_prefix('#') {
-            let rest = rest.trim_start();
+        if first_byte == b'#' {
+            let rest = trim_ascii_start(&line[1..]);
             if rest == "EOF" {
                 saw_eof = true;
                 continue;
@@ -144,7 +190,8 @@ pub fn parse_text_str(
         }
 
         // Track OpenMetrics `_created` timestamps to attach as `start_ts_ms` on companion series.
-        if let Some(mn) = metric_name(&parsed.labels)
+        if let Some(mn) = metric_name_canonical(&parsed.labels)
+            && mn.len() > 8
             && let Some(base) = mn.strip_suffix("_created")
             && !base.is_empty()
             && parsed.value.is_finite()
@@ -172,7 +219,7 @@ pub fn parse_text_str(
     // Attach OpenMetrics `_created` start timestamps onto matching samples in this scrape.
     if !created_map.is_empty() {
         for s in &mut batch.samples {
-            if let Some(mn) = metric_name(&s.labels) {
+            if let Some(mn) = metric_name_canonical(&s.labels) {
                 if mn.ends_with("_created") {
                     continue;
                 }
@@ -191,6 +238,30 @@ pub fn parse_text_str(
 
     batch.metadata.extend(meta_map.into_values());
     Ok(batch)
+}
+
+#[inline]
+fn trim_ascii_start(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &s[i..]
+}
+
+#[inline]
+fn trim_ascii_whitespace(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &s[start..end]
 }
 
 fn strip_openmetrics_suffix(name: &str) -> &str {
@@ -333,6 +404,20 @@ struct ParsedLine {
     exemplar: Option<SeriesExemplar>,
 }
 
+#[inline]
+fn next_ascii_token(s: &str) -> Option<(&str, &str)> {
+    let s = trim_ascii_start(s);
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    Some((&s[..i], &s[i..]))
+}
+
 fn parse_sample_line(
     line: &str,
     is_openmetrics: bool,
@@ -341,48 +426,61 @@ fn parse_sample_line(
     limits: &ScrapeParseLimits,
 ) -> Result<ParsedLine> {
     let mut labels = Vec::with_capacity(8);
-    let mut rest = line.trim_start();
+    let mut rest = trim_ascii_start(line);
 
-    if rest.starts_with('{') {
+    if rest.as_bytes().first() == Some(&b'{') {
         // Prometheus 3.x UTF-8 quoted metric syntax: `{"my.metric", "my.label"="v"} 1.0`
-        let (parsed_labels, rem) = parse_label_block(rest, true)?;
-        labels = parsed_labels;
-        rest = rem;
+        rest = parse_label_block_into(rest, true, &mut labels)?;
     } else {
-        let end = rest
-            .find(|c: char| c == '{' || c.is_ascii_whitespace())
-            .unwrap_or(rest.len());
+        let bytes = rest.as_bytes();
+        let mut end = 0;
+        while end < bytes.len() && bytes[end] != b'{' && !bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
         ensure!(end > 0, "missing metric name");
         let name = &rest[..end];
-        labels.push(Label::new("__name__", name));
+        labels.push(Label {
+            name: "__name__".to_owned(),
+            value: name.to_owned(),
+        });
         rest = &rest[end..];
-        let trimmed = rest.trim_start();
-        if trimmed.starts_with('{') {
-            let (parsed_labels, rem) = parse_label_block(trimmed, false)?;
-            labels.extend(parsed_labels);
-            rest = rem;
+        let trimmed = trim_ascii_start(rest);
+        if trimmed.as_bytes().first() == Some(&b'{') {
+            rest = parse_label_block_into(trimmed, false, &mut labels)?;
         }
     }
 
+    normalize_labels(&mut labels);
     ensure!(
-        metric_name(&labels).is_some(),
+        metric_name_canonical(&labels).is_some(),
         "metric line missing __name__"
     );
-    normalize_labels(&mut labels);
-    limits.validate_labels(&labels)?;
+    if limits.label_limit > 0
+        || limits.label_name_length_limit > 0
+        || limits.label_value_length_limit > 0
+    {
+        limits.validate_labels(&labels)?;
+    }
 
     // Split optional trailing exemplar (`# {trace_id="..."} val [ts]`).
-    let (val_ts_part, exemplar_part) = match rest.find('#') {
-        Some(hash_idx) => (&rest[..hash_idx], Some(rest[hash_idx + 1..].trim())),
+    let (val_ts_part, exemplar_part) = match rest.as_bytes().iter().position(|&b| b == b'#') {
+        Some(hash_idx) => (
+            &rest[..hash_idx],
+            Some(trim_ascii_whitespace(&rest[hash_idx + 1..])),
+        ),
         None => (rest, None),
     };
 
-    let mut tokens = val_ts_part.split_whitespace();
-    let val_tok = tokens.next().context("missing metric sample value")?;
+    let (val_tok, after_val) =
+        next_ascii_token(val_ts_part).context("missing metric sample value")?;
     let value = parse_prom_float(val_tok)?;
 
-    let ts_ms = match tokens.next() {
-        Some(ts_tok) => {
+    let ts_ms = match next_ascii_token(after_val) {
+        Some((ts_tok, after_ts)) => {
+            ensure!(
+                next_ascii_token(after_ts).is_none(),
+                "unexpected trailing tokens after sample timestamp"
+            );
             let parsed_ts = parse_prom_timestamp(ts_tok, is_openmetrics)?;
             if honor_timestamps {
                 parsed_ts
@@ -392,10 +490,6 @@ fn parse_sample_line(
         }
         None => default_ts_ms,
     };
-    ensure!(
-        tokens.next().is_none(),
-        "unexpected trailing tokens after sample timestamp"
-    );
 
     let exemplar = match exemplar_part {
         Some(ex_str) if !ex_str.is_empty() => {
@@ -412,80 +506,117 @@ fn parse_sample_line(
     })
 }
 
-/// Parse `{...}` label block. When `allow_quoted_metric_name` is true, supports Prometheus 3.x
-/// leading quoted metric name `{"my.metric", "my.label"="v"}` or `{"my.metric"}`.
-fn parse_label_block(input: &str, allow_quoted_metric_name: bool) -> Result<(Vec<Label>, &str)> {
+/// Parse `{...}` label block directly into `labels` without allocating an intermediate `Vec`.
+/// When `allow_quoted_metric_name` is true, supports Prometheus 3.x leading quoted metric name
+/// `{"my.metric", "my.label"="v"}` or `{"my.metric"}`.
+fn parse_label_block_into<'a>(
+    input: &'a str,
+    allow_quoted_metric_name: bool,
+    labels: &mut Vec<Label>,
+) -> Result<&'a str> {
     let mut s = input
         .strip_prefix('{')
         .context("expected '{' starting label block")?;
-    let mut labels = Vec::new();
     let mut first = true;
 
     loop {
-        s = s.trim_start();
-        if let Some(after) = s.strip_prefix('}') {
-            return Ok((labels, after));
+        s = trim_ascii_start(s);
+        let bytes = s.as_bytes();
+        let Some(&b0) = bytes.first() else {
+            bail!("unterminated label block (missing '}}')");
+        };
+        if b0 == b'}' {
+            return Ok(&s[1..]);
         }
-        ensure!(!s.is_empty(), "unterminated label block (missing '}}')");
 
-        let (key, after_key, was_quoted) = if s.starts_with('"') {
+        let (key, after_key, was_quoted) = if b0 == b'"' {
             let (k, r) = parse_quoted_string(s)?;
             (k, r, true)
         } else {
-            let end = s
-                .find(|c: char| c == '=' || c == ',' || c == '}' || c.is_ascii_whitespace())
-                .unwrap_or(s.len());
+            let mut end = 0;
+            while end < bytes.len()
+                && !matches!(bytes[end], b'=' | b',' | b'}')
+                && !bytes[end].is_ascii_whitespace()
+            {
+                end += 1;
+            }
             ensure!(end > 0, "empty label name");
             (s[..end].to_owned(), &s[end..], false)
         };
 
-        let after_key = after_key.trim_start();
-        if first && allow_quoted_metric_name && was_quoted && !after_key.starts_with('=') {
+        let after_key = trim_ascii_start(after_key);
+        let ak_first = after_key.as_bytes().first().copied();
+        if first && allow_quoted_metric_name && was_quoted && ak_first != Some(b'=') {
             // Prometheus 3.x syntax: `{"my.metric"}` or `{"my.metric", k="v"}`.
-            labels.push(Label::new("__name__", key));
+            labels.push(Label {
+                name: "__name__".to_owned(),
+                value: key,
+            });
             first = false;
-            if let Some(rem) = after_key.strip_prefix(',') {
-                s = rem;
+            if ak_first == Some(b',') {
+                s = &after_key[1..];
                 continue;
             }
-            if let Some(rem) = after_key.strip_prefix('}') {
-                return Ok((labels, rem));
+            if ak_first == Some(b'}') {
+                return Ok(&after_key[1..]);
             }
             bail!("expected ',' or '}}' after UTF-8 metric name");
         }
         first = false;
 
-        let after_eq = after_key
-            .strip_prefix('=')
-            .context("expected '=' after label name")?
-            .trim_start();
+        ensure!(ak_first == Some(b'='), "expected '=' after label name");
+        let after_eq = trim_ascii_start(&after_key[1..]);
         let (val, after_val) = parse_quoted_string(after_eq)?;
         ensure!(!key.is_empty(), "empty label name");
-        labels.push(Label::new(key, val));
+        labels.push(Label {
+            name: key,
+            value: val,
+        });
 
-        let after_val = after_val.trim_start();
-        if let Some(rem) = after_val.strip_prefix(',') {
-            s = rem;
-            continue;
+        let after_val = trim_ascii_start(after_val);
+        match after_val.as_bytes().first().copied() {
+            Some(b',') => {
+                s = &after_val[1..];
+            }
+            Some(b'}') => {
+                return Ok(&after_val[1..]);
+            }
+            _ => bail!("expected ',' or '}}' after label value"),
         }
-        if let Some(rem) = after_val.strip_prefix('}') {
-            return Ok((labels, rem));
-        }
-        bail!("expected ',' or '}}' after label value");
     }
 }
 
 /// Parse a double-quoted string with `\"`, `\\`, and `\n` escapes.
+/// Uses a zero-escape byte-scan fast path allocating the exact output size in one copy.
+#[inline]
 fn parse_quoted_string(input: &str) -> Result<(String, &str)> {
     let rest = input
         .strip_prefix('"')
         .context("expected opening '\"' for quoted string")?;
-    let mut out = String::new();
-    let mut iter = rest.char_indices();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return Ok((rest[..i].to_owned(), &rest[i + 1..]));
+            }
+            b'\\' => break,
+            b'\n' => bail!("unescaped newline inside quoted string"),
+            _ => i += 1,
+        }
+    }
+    if i >= bytes.len() {
+        bail!("unterminated quoted string");
+    }
+
+    // Escape slow path: copy verified prefix and process escapes char-by-char.
+    let mut out = String::with_capacity(i.saturating_add(16));
+    out.push_str(&rest[..i]);
+    let mut iter = rest[i..].char_indices();
     while let Some((idx, ch)) = iter.next() {
         match ch {
             '"' => {
-                return Ok((out, &rest[idx + 1..]));
+                return Ok((out, &rest[i + idx + 1..]));
             }
             '\\' => match iter.next() {
                 Some((_, 'n')) => out.push('\n'),
@@ -507,7 +638,16 @@ fn parse_quoted_string(input: &str) -> Result<(String, &str)> {
 }
 
 /// Parse Prometheus/OpenMetrics float (`+Inf`, `-Inf`, `Inf`, `NaN`, `-0.0`, finite numbers).
+#[inline]
 pub fn parse_prom_float(tok: &str) -> Result<f64> {
+    let b = tok.as_bytes();
+    if let Some(&first) = b.first()
+        && (first.is_ascii_digit() || (first == b'-' && b.get(1).is_some_and(u8::is_ascii_digit)))
+    {
+        return tok
+            .parse::<f64>()
+            .with_context(|| format!("invalid float value {tok:?}"));
+    }
     match tok {
         "+Inf" | "Inf" | "+inf" | "inf" | "+INF" | "INF" => Ok(f64::INFINITY),
         "-Inf" | "-inf" | "-INF" => Ok(f64::NEG_INFINITY),
@@ -542,12 +682,13 @@ fn parse_exemplar_tail(
     fallback_ts_ms: i64,
     honor_timestamps: bool,
 ) -> Result<Option<SeriesExemplar>> {
-    let s = ex_str.trim_start();
+    let s = trim_ascii_start(ex_str);
     if !s.starts_with('{') {
         // Plain inline comment rather than an exemplar.
         return Ok(None);
     }
-    let (mut ex_labels, rem) = parse_label_block(s, false)?;
+    let mut ex_labels = Vec::with_capacity(4);
+    let rem = parse_label_block_into(s, false, &mut ex_labels)?;
     normalize_labels(&mut ex_labels);
     if ex_labels.is_empty() || ex_labels.len() > MAX_EXEMPLAR_LABELS {
         return Ok(None);
@@ -577,7 +718,7 @@ fn parse_exemplar_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::get_label;
+    use crate::model::{get_label, metric_name};
     use flate2::{Compression as GzLevel, write::GzEncoder};
     use std::io::Write as _;
     use zm_core::prop::Rng;
