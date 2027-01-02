@@ -2,7 +2,7 @@
 
 ## Strictly Acyclic Workspace and Process Responsibilities
 
-ZeroMetrics 0.6.0 is organized as a strictly acyclic 6-crate Cargo workspace that compiles both into the unified `zerometrics` binary and into dedicated role binaries (`zm-storage`, `zm-insert`, `zm-select`, `zm-ops`):
+ZeroMetrics v0.7.0+ is organized as a strictly acyclic 6-crate Cargo workspace that compiles both into the unified `zerometrics` binary and into dedicated role binaries (`zm-storage`, `zm-insert`, `zm-select`, `zm-ops`):
 
 | Crate / Module | Dependency Boundary | Scope & Responsibilities |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ PromQL syntax parsing, static type checking, evaluation, native histogram arithm
 
 ## Tenant and Version Boundaries
 
-Every user-facing endpoint in 0.6.0 validates caller identity, single tenant ID, required scopes, and current `auth_epoch` up front. Standalone splits its directory into low-frequency metadata (`directory/TENANTS`), append-only audit history (`directory/AUDIT.log`), and per-tenant shard-locked quota ledgers (`directory/LEDGER.snap` + `directory/LEDGER.log`), storing each tenant's data under `shards/0000/tenants/<id>`. Clusters shard by routing version (`ROUTING_VERSION = 5`), tenant ID, and canonical routing labels. Within each physical slot, every tenant occupies an isolated partition, and WAL operations and snapshots carry explicit tenant scope. Read/write tickets bind gateway, purpose, request, tenant epoch, dictionary, policy, and deadline. Gateways authorize locally from signed configuration and reject business traffic whenever fresh storage majority witnesses are absent. Ingest gateways never reuse query tickets.
+Every user-facing endpoint in v0.7.0+ validates caller identity, single tenant ID, required scopes, and current `auth_epoch` up front. Standalone splits its directory into low-frequency metadata (`directory/TENANTS`), append-only audit history (`directory/AUDIT.log`), and per-tenant shard-locked quota ledgers (`directory/LEDGER.snap` + `directory/LEDGER.log`), storing each tenant's data under `shards/0000/tenants/<id>`. Clusters shard by routing version (`ROUTING_VERSION = 5`), tenant ID, and canonical routing labels. Within each physical slot, every tenant occupies an isolated partition, and WAL operations and snapshots carry explicit tenant scope. Read/write tickets bind gateway, purpose, request, tenant epoch, dictionary, policy, and deadline. Gateways authorize locally from signed configuration and reject business traffic whenever fresh storage majority witnesses are absent. Ingest gateways never reuse query tickets.
 
 Raw segments and materialized rollups may stay local or upload via OpenDAL. Object manifests record source digests, policy versions, and binding versions, referencing exactly one active generation per window. Cluster replicas upload independently and publish references atomically via their local WAL with isolated prefixes and manifests. Queries pin manifests, prefer valid local windows, and locate remote column blocks via label postings. Range coalescing merges only adjacent needed blocks; each block independently verifies checksums and dictionaries before entering the exact same column decoding, window statistics, and cross-shard merge path as local data. See [Multi-Tenancy and Tiered Storage](tenancy.md) for fault handling and administration.
 
@@ -39,13 +39,14 @@ The table below describes files inside each standalone tenant directory. On clus
 | --- | --- |
 | `LOCK` | Exclusive directory lock |
 | `series.log` | Authoritative series definitions and metric metadata; validated on startup to rebuild IDs, hash index, and label bytes |
-| `postings.idx` | Rebuildable inverted index snapshot containing format version, covered series count, ordered key-prefix checksum, and file checksum |
+| `postings.idx` | Rebuildable `ZMPS0003` lazy-mmap inverted & trigram index snapshot supporting zero-hydration live write overlays, format version, covered series count, ordered key-prefix checksum, and file checksum |
 | `wal-*.log` | WAL segments; every frame carries format magic, length, sequence number, and header/payload checksums |
-| `latest-*.idx` | Checkpointed latest timestamps, sub-millisecond timing details, and type flags |
-| `part-*.zms`, `retained-*.zms` | Immutable pages indexed by series ID and timestamp, separating in-order and out-of-order writes |
+| `latest-*.idx` | `ZMLAST03` checkpointed latest timestamps, sub-millisecond timing details, and type flags |
+| `part-*.zms`, `retained-*.zms` | `ZMSEG007` immutable columnar segments (Standard pages + dual-read `MINI`/`MIN2` MiniBlock short-series pages, LZ4/Zstd compression, and optional coarse-tiered clustering), separating in-order and out-of-order writes |
+| `exemplars.bin` | `ZMEX0001` atomic snapshot persisting the bounded exemplar circular buffer across restarts (corrupt or missing files degrade safely to empty) |
 | `prefix-*.zms` | Counter, histogram predecessor, and Delta accumulation anchors at expiration boundaries |
 | `tier-*.zms` | Materialized rollup window results |
-| `MANIFEST` | Format version, checksum, covered WAL watermark, series count, retention bounds, live segments, and rollup versions |
+| `MANIFEST` | Format version (v3+), checksum, covered WAL watermark, series count, retention bounds, live segments, and rollup versions |
 
 A single WAL frame can mix three record types. Individual float points occupy 20 bytes; late points, native histograms, and nanosecond-tagged records use the per-point format with optional detail trailers. Two or more ordinary float samples sharing the same millisecond timestamp with strictly consecutive ascending series IDs share a single 20-byte header containing a reserved tag, starting ID, count, and millisecond timestamp (with the low 30 bits of the tag exceeding any valid ID):
 
@@ -64,7 +65,13 @@ Checkpointing freezes the active head and rotates the WAL. Background workers em
 
 Background workers attempt to persist `postings.idx` on the first non-empty checkpoint, and again whenever newly added label sets reach one-eighth of the prior snapshot size and at least 1,024 new series. Snapshots cap at 128 MiB and 1,000,000 distinct label name-value pairs while keeping the full dictionary intact. On restart, a snapshot is reused only if its prefix matches the dictionary, rebuilding only newer entries from `series.log`; missing, truncated, corrupted, or mismatched snapshots fall back to full rebuild without relaxing dictionary, WAL, or segment checksum checks.
 
-Timestamps use fixed-step or variable-delta encoding. Float values are encoded from raw IEEE-754 bits, preferring constant, affine, or fixed-width XOR windows and falling back to neighbor XOR. Pages compress with LZ4 and carry CRCs. Startup validates file sizes, indexes, and compressed pages, and reads re-verify target pages. Routine compaction merges six inputs matching level and out-of-order flag. Open snapshots retain file descriptors, and old rollup files reclaim only after the last referencing snapshot drops.
+Timestamps use fixed-step or variable-delta encoding. Float values are encoded from raw IEEE-754 bits, preferring constant, affine, or fixed-width XOR windows and falling back to neighbor XOR. Short plain-float series (`<= 64` points and `<= 512 B` estimated per-series budget) pack into `MIN2` MiniBlock pages while preserving permanent lossless read compatibility for legacy v0.7.0 `MINI` (`<= 16` points) pages; background compaction transparently upgrades legacy `MINI` segments into `MIN2` on disk (see [Upgrade Compatibility](upgrade.md)). Pages compress with LZ4 (low-latency L0) or Zstd (high-density L1+) and carry CRCs. Startup validates file sizes and indexes (plus all data pages under `verify_segments: full`), and reads re-verify target pages. Compaction merges inputs matching level and out-of-order flag, including idle and age-based L0 consolidation/Zstd transcoding. Open snapshots retain file descriptors, and old rollup files reclaim only after the last referencing snapshot drops.
+
+## Exemplars and Runtime Cardinality Controls
+
+The storage engine embeds a thread-safe bounded circular `ExemplarStore` with a per-series index, TTL eviction, and atomic `exemplars.bin` persistence across checkpoints and restarts. Remote Write v1/v2 and OTLP (`Gauge`, `Sum`, `Histogram`, and `ExponentialHistogram`) ingest exemplars natively under `exemplars.mode: store` by default (configurable to `drop` or `reject`), exposing Prometheus-spec `/api/v1/query_exemplars` results from `Snapshot::query_exemplars`.
+
+New series registration enforces hot-reloadable `CardinalityConfig` (`max_series_per_metric`, `max_values_per_label`, `max_label_names_per_series`, `max_label_value_len`, plus explicit `metric_limits` and `label_limits` overrides) with strict per-series isolation: when a batch mixes a runaway metric or label explosion with healthy metrics, only the offending new series are rejected (with per-dimension rejection counters and top-offender diagnostics) while healthy metrics and already-registered series continue ingesting undisturbed. Active limits (`RuntimeControls`) live behind an in-memory `RwLock` for atomic live reload without restart, paired with full Prometheus `/api/v1/status/tsdb` statistics (`headStats`, `seriesCountByMetricName`, `labelValueCountByLabelName`, `memoryInBytesByLabelName`, and `seriesCountByLabelValuePair`).
 
 ## Float Query Path
 

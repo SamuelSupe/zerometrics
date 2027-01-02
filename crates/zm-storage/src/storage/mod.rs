@@ -3,6 +3,7 @@ pub use checkpoint::Pacer;
 mod codec;
 pub use codec::transfer::Columns;
 mod dictionary;
+pub mod exemplars;
 pub mod floats;
 pub mod head;
 pub mod journal;
@@ -27,8 +28,11 @@ mod tests;
 pub mod trials;
 mod writer;
 
+pub use exemplars::{
+    ExemplarInput, ExemplarItem, ExemplarSeries, ExemplarStore, ExemplarWriteOutcome,
+};
 pub use rollup::{Contribution, TierStatus};
-pub use stats::{Overview, Stats, SyncBuckets};
+pub use stats::{CardinalityRejectionEvent, CardinalityStatus, Overview, Stats, SyncBuckets};
 pub use view::Snapshot;
 pub use writer::Outcome;
 
@@ -68,6 +72,9 @@ struct Core {
     replicated: bool,
     window_id: u64,
     config: Config,
+    controls: RwLock<crate::config::RuntimeControls>,
+    exemplars: exemplars::ExemplarStore,
+    cardinality_tracker: Mutex<stats::CardinalityTracker>,
     blocks: Arc<segment::cache::Blocks>,
     catalog: RwLock<Catalog>,
     manifest: Mutex<Manifest>,
@@ -99,9 +106,17 @@ impl Core {
         let (count, series) = (manifest.count, catalog.len());
         let (tiers, rollups) = rollup::Manager::open(&config, &mut manifest, !replicated)?;
         let metadata = Arc::new(catalog.metadata.clone());
+        let controls = crate::config::RuntimeControls::from_config(&config);
+        let exemplars =
+            exemplars::ExemplarStore::open(&config.data_dir, &config.exemplars, now_ms());
+        let stats = Stats::default();
+        stats.exemplars_stored.store(exemplars.len(), Relaxed);
         Ok(Arc::new(Core {
             replicated,
             window_id: segment::cache::next_id(),
+            controls: RwLock::new(controls),
+            exemplars,
+            cardinality_tracker: Mutex::new(stats::CardinalityTracker::default()),
             blocks: blocks.unwrap_or_else(|| {
                 Arc::new(segment::cache::Blocks::new(config.query_block_cache_mib))
             }),
@@ -127,7 +142,7 @@ impl Core {
             ordered: Mutex::new(()),
             sealed_before: AtomicI64::new(manifest.book.sealed_before),
             manifest: Mutex::new(manifest),
-            stats: Stats::default(),
+            stats,
             defs_sync_state: Mutex::new((0, 0)),
             space: Default::default(),
             failure: Mutex::new(None),
@@ -160,6 +175,17 @@ impl Core {
             .get_or_insert_with(|| format!("{error:#}"));
         tracing::error!("{error:#}");
     }
+    fn persist_exemplars(&self) {
+        if !self.exemplars.is_dirty() {
+            return;
+        }
+        if let Err(err) = self.exemplars.persist(&self.config.data_dir, now_ms()) {
+            tracing::warn!(%err, "failed to persist exemplars.bin snapshot");
+        }
+        self.stats
+            .exemplars_stored
+            .store(self.exemplars.len(), Relaxed);
+    }
     fn snapshot(self: &Arc<Self>) -> Snapshot {
         Snapshot {
             core: self.clone(),
@@ -187,6 +213,7 @@ impl Drop for Service {
         }
         if let Some(p) = &self.pooled {
             p.stop(&self.core);
+            self.core.persist_exemplars();
             return;
         }
         let _ = self.tx.send(Command::Shutdown);
@@ -196,6 +223,7 @@ impl Drop for Service {
                 tracing::error!("storage worker panicked during shutdown");
             }
         }
+        self.core.persist_exemplars();
     }
 }
 
@@ -487,6 +515,91 @@ impl Database {
 
     pub fn config(&self) -> &Config {
         &self.inner.core.config
+    }
+    pub fn runtime_controls(&self) -> crate::config::RuntimeControls {
+        self.inner.core.controls.read().clone()
+    }
+    pub fn exemplar_config(&self) -> crate::config::ExemplarConfig {
+        self.inner.core.controls.read().exemplars.clone()
+    }
+    pub fn update_runtime_config(&self, next: crate::config::RuntimeControls) -> Result<()> {
+        next.validate()?;
+        let ex_cfg = next.exemplars.clone();
+        *self.inner.core.controls.write() = next;
+        let live = self.inner.core.exemplars.update_config(&ex_cfg, now_ms());
+        self.inner.core.stats.exemplars_stored.store(live, Relaxed);
+        Ok(())
+    }
+    pub fn update_cardinality_config(
+        &self,
+        cardinality: crate::config::CardinalityConfig,
+    ) -> Result<()> {
+        let mut next = self.runtime_controls();
+        next.cardinality = cardinality;
+        self.update_runtime_config(next)
+    }
+    pub fn update_exemplar_config(&self, exemplars: crate::config::ExemplarConfig) -> Result<()> {
+        let mut next = self.runtime_controls();
+        next.exemplars = exemplars;
+        self.update_runtime_config(next)
+    }
+    pub fn record_exemplars(&self, items: &[ExemplarInput]) -> Result<ExemplarWriteOutcome> {
+        self.record_exemplars_at(items, now_ms())
+    }
+    pub fn record_exemplars_at(
+        &self,
+        items: &[ExemplarInput],
+        at_ms: i64,
+    ) -> Result<ExemplarWriteOutcome> {
+        if items.is_empty() {
+            return Ok(ExemplarWriteOutcome::default());
+        }
+        match self.inner.core.exemplars.record(items, at_ms) {
+            Ok(out) => {
+                let s = &self.inner.core.stats;
+                if out.stored > 0 {
+                    s.exemplars_ingested.fetch_add(out.stored as u64, Relaxed);
+                }
+                if out.dropped > 0 {
+                    s.exemplars_dropped.fetch_add(out.dropped as u64, Relaxed);
+                }
+                s.exemplars_stored
+                    .store(self.inner.core.exemplars.len(), Relaxed);
+                Ok(out)
+            }
+            Err(err) => {
+                self.inner
+                    .core
+                    .stats
+                    .exemplars_rejected
+                    .fetch_add(items.len() as u64, Relaxed);
+                Err(err)
+            }
+        }
+    }
+    pub fn record_dropped_exemplars(&self, count: usize) {
+        if count > 0 {
+            self.inner
+                .core
+                .stats
+                .exemplars_dropped
+                .fetch_add(count as u64, Relaxed);
+        }
+    }
+    pub fn record_rejected_exemplars(&self, count: usize) {
+        if count > 0 {
+            self.inner
+                .core
+                .stats
+                .exemplars_rejected
+                .fetch_add(count as u64, Relaxed);
+        }
+    }
+    pub fn cardinality_status(&self) -> CardinalityStatus {
+        self.snapshot().cardinality_status()
+    }
+    pub fn tsdb_status(&self, top_n: usize) -> crate::catalog::TsdbStatus {
+        self.snapshot().tsdb_status(top_n)
     }
     pub fn with_budget(mut self, budget: Arc<object::Budget>) -> Self {
         self.request_budget = Some(budget);

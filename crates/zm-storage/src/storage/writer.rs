@@ -9,12 +9,14 @@ use super::{
     wal,
 };
 use crate::{
-    config::WalMode,
-    model::{Batch, HISTOGRAM, Point, SampleRef, SeriesId},
+    config::{CardinalityConfig, WalMode},
+    model::{Batch, HISTOGRAM, NAME, Point, SampleRef, SeriesId},
 };
 use anyhow::{Result, bail, ensure};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use hashbrown::{HashMap, HashSet};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use smallvec::SmallVec;
 use std::{
     sync::{
         Arc,
@@ -33,6 +35,8 @@ pub struct Outcome {
     pub floats: usize,
     pub histograms: usize,
     pub late: usize,
+    #[serde(default)]
+    pub exemplars_written: usize,
     pub first_error: Option<String>,
 }
 impl Outcome {
@@ -44,6 +48,150 @@ impl Outcome {
         self.rejected += 1;
         self.first_error.get_or_insert_with(|| reason.into());
     }
+}
+
+#[derive(Clone)]
+enum CardinalityReject {
+    Metric {
+        metric: String,
+        reason: &'static str,
+    },
+    Label {
+        label: String,
+        reason: &'static str,
+    },
+    Shape {
+        metric: String,
+        reason: &'static str,
+    },
+}
+impl CardinalityReject {
+    #[inline]
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Metric { reason, .. }
+            | Self::Label { reason, .. }
+            | Self::Shape { reason, .. } => reason,
+        }
+    }
+    fn record(&self, core: &Core, ts_ms: i64) {
+        match self {
+            Self::Metric { metric, reason } => {
+                core.stats.cardinality_rejected_metric.fetch_add(1, Relaxed);
+                core.cardinality_tracker
+                    .lock()
+                    .record_metric(metric, reason, ts_ms);
+            }
+            Self::Label { label, reason } => {
+                core.stats.cardinality_rejected_label.fetch_add(1, Relaxed);
+                core.cardinality_tracker
+                    .lock()
+                    .record_label(label, reason, ts_ms);
+            }
+            Self::Shape { metric, reason } => {
+                core.stats.cardinality_rejected_shape.fetch_add(1, Relaxed);
+                core.cardinality_tracker
+                    .lock()
+                    .record_shape(metric, reason, ts_ms);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingCardinality<'a> {
+    metric_added: HashMap<&'a str, usize>,
+    label_new_vals: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+fn check_series_cardinality<'a>(
+    cat: &crate::catalog::Catalog,
+    key: &'a [u8],
+    cfg: &CardinalityConfig,
+    pending: Option<&mut PendingCardinality<'a>>,
+) -> std::result::Result<(), CardinalityReject> {
+    if !cfg.is_active() {
+        return Ok(());
+    }
+    let pairs: SmallVec<[(&'a str, &'a str); 16]> = crate::model::labels(key).collect();
+    let metric = pairs
+        .iter()
+        .find_map(|&(k, v)| (k == NAME).then_some(v))
+        .unwrap_or("");
+    if let Some(max_labels) = cfg.max_label_names_per_series
+        && pairs.len() > max_labels
+    {
+        return Err(CardinalityReject::Shape {
+            metric: metric.to_owned(),
+            reason: "series exceeds max_label_names_per_series",
+        });
+    }
+    if let Some(max_vlen) = cfg.max_label_value_len
+        && pairs.iter().any(|&(_, v)| v.len() > max_vlen)
+    {
+        return Err(CardinalityReject::Shape {
+            metric: metric.to_owned(),
+            reason: "label value exceeds max_label_value_len",
+        });
+    }
+    let metric_lim = cfg.limit_for_metric(metric);
+    if let Some(lim) = metric_lim {
+        let added = pending
+            .as_deref()
+            .and_then(|p| p.metric_added.get(metric).copied())
+            .unwrap_or(0);
+        if cat.metric_series_count(metric).saturating_add(added) >= lim {
+            return Err(CardinalityReject::Metric {
+                metric: metric.to_owned(),
+                reason: "per-metric series cardinality limit reached",
+            });
+        }
+    }
+    let mut new_label_vals: SmallVec<[(&'a str, &'a str); 8]> = SmallVec::new();
+    for &(k, v) in &pairs {
+        let Some(lim) = cfg.limit_for_label(k) else {
+            continue;
+        };
+        if cat.has_label_value(k, v)
+            || pending
+                .as_deref()
+                .and_then(|p| p.label_new_vals.get(k))
+                .is_some_and(|set| set.contains(v))
+        {
+            continue;
+        }
+        let added = pending
+            .as_deref()
+            .and_then(|p| p.label_new_vals.get(k).map(HashSet::len))
+            .unwrap_or(0);
+        if cat.label_value_count(k).saturating_add(added) >= lim {
+            return Err(CardinalityReject::Label {
+                label: k.to_owned(),
+                reason: "per-label value cardinality limit reached",
+            });
+        }
+        new_label_vals.push((k, v));
+    }
+    if let Some(p) = pending {
+        if metric_lim.is_some() {
+            *p.metric_added.entry(metric).or_insert(0) += 1;
+        }
+        for (k, v) in new_label_vals {
+            p.label_new_vals.entry(k).or_default().insert(v);
+        }
+    }
+    Ok(())
+}
+
+enum PreSlot {
+    Unresolved,
+    Resolved(SeriesId),
+    Rejected(CardinalityReject),
+}
+
+enum SummaryReject {
+    Message(&'static str),
+    Cardinality(CardinalityReject),
 }
 
 pub(super) struct Write<B = Batch, R = oneshot::Sender<Result<Outcome, String>>> {
@@ -314,6 +462,7 @@ impl Writer {
     fn rotate(&mut self, explicit: bool) -> Result<u64> {
         let start = Instant::now();
         self.sync()?;
+        self.core.persist_exemplars();
         if explicit {
             self.maybe_compact_series_log()?;
         }
@@ -456,16 +605,20 @@ impl Writer {
         range: std::ops::Range<usize>,
         cutoff: i64,
         limit: usize,
-    ) -> Result<Option<&'static str>> {
-        let (mut needed, mut seen_new, mut seen_ex) = (
+        cardinality: &CardinalityConfig,
+    ) -> Result<Option<SummaryReject>> {
+        let (mut needed, mut seen_new, mut seen_ex, mut pending_card) = (
             cat.len(),
             smallvec::SmallVec::<[(u64, &[u8], SampleRef<'_>); 8]>::new(),
             smallvec::SmallVec::<[(SeriesId, SampleRef<'_>); 8]>::new(),
+            PendingCardinality::default(),
         );
         for member in &batch.points[range] {
             let point = batch.sample(member);
             if point.ts < cutoff {
-                return Ok(Some("sample is outside the backfill window"));
+                return Ok(Some(SummaryReject::Message(
+                    "sample is outside the backfill window",
+                )));
             }
             let key_bytes = batch.key_bytes(member.key);
             if let Some(id) = member
@@ -479,7 +632,7 @@ impl Writer {
                         .filter_map(|&(sid, prev)| (sid == id).then_some(prev)),
                     point,
                 ) {
-                    return Ok(Some(msg));
+                    return Ok(Some(SummaryReject::Message(msg)));
                 }
                 seen_ex.push((id, point));
                 let last = self.resolve_last(snapshot, head, id, point)?;
@@ -492,7 +645,7 @@ impl Writer {
                     &mut self.scratch,
                     &mut self.overlap,
                 )? {
-                    return Ok(Some(msg));
+                    return Ok(Some(SummaryReject::Message(msg)));
                 }
             } else {
                 let mut key_seen = false;
@@ -500,15 +653,25 @@ impl Writer {
                     if h == member.key.hash && bytes == key_bytes {
                         key_seen = true;
                         if let Some(msg) = check_intra_batch(std::iter::once(prev), point) {
-                            return Ok(Some(msg));
+                            return Ok(Some(SummaryReject::Message(msg)));
                         }
                     }
                 }
-                needed += usize::from(!key_seen);
+                if !key_seen {
+                    if let Err(rej) = check_series_cardinality(
+                        cat,
+                        key_bytes,
+                        cardinality,
+                        Some(&mut pending_card),
+                    ) {
+                        return Ok(Some(SummaryReject::Cardinality(rej)));
+                    }
+                    needed += 1;
+                }
                 seen_new.push((member.key.hash, key_bytes, point));
             }
         }
-        Ok((needed > limit).then_some("active series limit reached"))
+        Ok((needed > limit).then_some(SummaryReject::Message("active series limit reached")))
     }
 
     fn preregister_batch<const REPLICATED: bool>(
@@ -517,8 +680,9 @@ impl Writer {
         batch: &Batch,
         cutoff: i64,
         limit: usize,
+        cardinality: &CardinalityConfig,
         created: &mut Vec<usize>,
-    ) -> Result<Vec<Option<SeriesId>>> {
+    ) -> Result<Vec<PreSlot>> {
         let (mut uniq, mut pt_slot, mut last_ptr) = (
             Vec::<(usize, u64, &[u8])>::new(),
             Vec::with_capacity(batch.points.len()),
@@ -547,12 +711,29 @@ impl Writer {
             hashbrown::HashTable::<usize>::new(),
             vec![None; uniq.len()],
         );
+        let mut card_pending = PendingCardinality::default();
+        let mut rej_unique: Vec<(u64, &[u8], CardinalityReject)> = Vec::new();
+        let mut rej_idx = hashbrown::HashTable::<usize>::new();
+        let mut rej_map: Vec<Option<usize>> = vec![None; uniq.len()];
+        let enforce_card = cardinality.is_active();
         for (u, (&(pt_i, h, k), slot)) in uniq.iter().zip(&resolved).enumerate() {
             if slot.is_some() {
                 continue;
             }
             if let Some(&m) = idx.find(h, |&m| missing[m].1 == h && missing[m].2 == k) {
                 mmap[u] = Some(m);
+            } else if enforce_card
+                && let Some(&r) = rej_idx.find(h, |&r| rej_unique[r].0 == h && rej_unique[r].1 == k)
+            {
+                rej_map[u] = Some(r);
+            } else if enforce_card
+                && let Err(rej) =
+                    check_series_cardinality(cat, k, cardinality, Some(&mut card_pending))
+            {
+                let r = rej_unique.len();
+                rej_unique.push((h, k, rej));
+                rej_idx.insert_unique(h, r, |&r| rej_unique[r].0);
+                rej_map[u] = Some(r);
             } else if missing.len() < avail {
                 let m = missing.len();
                 missing.push((pt_i, h, k));
@@ -581,7 +762,19 @@ impl Writer {
         }
         Ok(pt_slot
             .into_iter()
-            .map(|u| (u != u32::MAX).then(|| resolved[u as usize]).flatten())
+            .map(|u| {
+                if u == u32::MAX {
+                    return PreSlot::Unresolved;
+                }
+                let ui = u as usize;
+                if let Some(id) = resolved[ui] {
+                    PreSlot::Resolved(id)
+                } else if let Some(r) = rej_map[ui] {
+                    PreSlot::Rejected(rej_unique[r].2.clone())
+                } else {
+                    PreSlot::Unresolved
+                }
+            })
             .collect())
     }
 
@@ -709,6 +902,7 @@ impl Writer {
         let _order = (!core.config.tiers.is_empty()).then(|| core.ordered.lock());
         let rate = core.config.quotas.new_series_per_second;
         let mut births = rate.map(|_| core.manifest.lock().births);
+        let cardinality = core.controls.read().cardinality.clone();
         let (mut cat, mut head) = (core.catalog.upgradable_read(), snapshot.state.head.write());
         let window = core.config.backfill_window.as_millis() as i64;
         let maximum = core
@@ -730,7 +924,14 @@ impl Writer {
                 .max(snapshot.state.retained_from)
                 .max(core.sealed_before.load(Relaxed));
             let pre = if batch.summaries.is_empty() {
-                self.preregister_batch::<REPLICATED>(&mut cat, batch, cutoff, limit, created)?
+                self.preregister_batch::<REPLICATED>(
+                    &mut cat,
+                    batch,
+                    cutoff,
+                    limit,
+                    &cardinality,
+                    created,
+                )?
             } else {
                 Vec::new()
             };
@@ -748,7 +949,7 @@ impl Writer {
                     continue;
                 }
                 if let Some(range) = summaries.next_if(|r| r.start == i)
-                    && let Some(msg) = self.validate_summary(
+                    && let Some(rej) = self.validate_summary(
                         &snapshot,
                         &cat,
                         &head,
@@ -756,9 +957,16 @@ impl Writer {
                         range.clone(),
                         cutoff,
                         limit,
+                        &cardinality,
                     )?
                 {
-                    result.reject(i, msg);
+                    match rej {
+                        SummaryReject::Message(msg) => result.reject(i, msg),
+                        SummaryReject::Cardinality(crej) => {
+                            crej.record(core, request.received);
+                            result.reject(i, crej.reason());
+                        }
+                    }
                     skip = range.end;
                     continue;
                 }
@@ -790,8 +998,12 @@ impl Writer {
                         }
                     }
                     id
-                } else if let Some(&Some(id)) = pre.get(i) {
-                    id
+                } else if let Some(PreSlot::Resolved(id)) = pre.get(i) {
+                    *id
+                } else if let Some(PreSlot::Rejected(rej)) = pre.get(i) {
+                    rej.record(core, request.received);
+                    result.reject(i, rej.reason());
+                    continue;
                 } else {
                     let key = batch.key_bytes(item.key);
                     let id = if let Some((prior, id)) = cached
@@ -801,6 +1013,11 @@ impl Writer {
                     } else if let Some(id) = cat.find(item.key.hash, key) {
                         id
                     } else {
+                        if let Err(rej) = check_series_cardinality(&cat, key, &cardinality, None) {
+                            rej.record(core, request.received);
+                            result.reject(i, rej.reason());
+                            continue;
+                        }
                         if cat.len() >= limit {
                             result.reject(i, "active series limit reached");
                             continue;

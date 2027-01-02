@@ -1,11 +1,12 @@
 //! OTLP/HTTP and OTLP/gRPC conversion and acknowledgement path.
 use crate::{
+    config::ExemplarMode,
     ingest::Destination,
     kernel::STALE_BITS,
     model::{
         self, Batch, DELTA, HISTOGRAM, Key, Labels, MAX_SERIES_BYTES, Metadata, MetricKind, NAME,
     },
-    storage::WriteError,
+    storage::{Database, ExemplarInput, WriteError},
     wire::{self, Count, Span, ZeroCount},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +18,8 @@ use opentelemetry_proto::tonic::{
     collector::metrics::v1::ExportMetricsPartialSuccess,
     common::v1::{AnyValue, KeyValue, any_value::Value},
     metrics::v1::{
-        ExponentialHistogramDataPoint, HistogramDataPoint, NumberDataPoint, SummaryDataPoint,
+        Exemplar as OtlpExemplar, ExponentialHistogramDataPoint, HistogramDataPoint,
+        NumberDataPoint, SummaryDataPoint, exemplar as otlp_exemplar,
         exponential_histogram_data_point::Buckets, metric::Data, number_data_point,
     },
 };
@@ -27,6 +29,9 @@ use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 #[derive(Default)]
 pub struct Converted {
     pub batch: Batch,
+    pub exemplars: Vec<ExemplarInput>,
+    pub exemplars_dropped: usize,
+    pub exemplars_rejected: usize,
     pub rejected: i64,
     pub error: Option<String>,
 }
@@ -174,14 +179,90 @@ fn attributes(attrs: &[KeyValue]) -> Result<BTreeMap<&str, Cow<'_, str>>> {
     Ok(out)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 struct Stream<'a> {
     name: &'a str,
     common: &'a [(String, String)],
     empty_key: Option<Key>,
     hist_buf: Vec<u8>,
+    exemplar_mode: ExemplarMode,
+    exemplars: Vec<ExemplarInput>,
+    exemplars_dropped: usize,
+    exemplars_rejected: usize,
 }
 
 impl Stream<'_> {
+    fn collect_exemplars(
+        &mut self,
+        b: &Batch,
+        key: Key,
+        fallback_ts_ms: i64,
+        raw: Vec<OtlpExemplar>,
+    ) {
+        if raw.is_empty() {
+            return;
+        }
+        match self.exemplar_mode {
+            ExemplarMode::Drop => {
+                self.exemplars_dropped += raw.len();
+                return;
+            }
+            ExemplarMode::Reject => {
+                self.exemplars_rejected += raw.len();
+                return;
+            }
+            ExemplarMode::Store => {}
+        }
+        let series_labels: Vec<(String, String)> = model::labels(b.key_bytes(key))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        for ex in raw {
+            let Some(val) = ex.value.map(|v| match v {
+                otlp_exemplar::Value::AsDouble(d) => d,
+                otlp_exemplar::Value::AsInt(n) => n as f64,
+            }) else {
+                continue;
+            };
+            let ts_ms = if ex.time_unix_nano > 0 {
+                (ex.time_unix_nano / 1_000_000) as i64
+            } else {
+                fallback_ts_ms
+            };
+            let mut ex_labels = Vec::with_capacity(ex.filtered_attributes.len() + 2);
+            for kv in &ex.filtered_attributes {
+                if kv.key.is_empty() || kv.key == NAME {
+                    continue;
+                }
+                if let Some(av) = kv.value.as_ref()
+                    && let Ok(v) = any(av, 0)
+                    && !v.is_empty()
+                {
+                    ex_labels.push((kv.key.clone(), v.into_owned()));
+                }
+            }
+            if !ex.trace_id.is_empty() && ex.trace_id.iter().any(|&b| b != 0) {
+                ex_labels.push(("trace_id".into(), hex_encode(&ex.trace_id)));
+            }
+            if !ex.span_id.is_empty() && ex.span_id.iter().any(|&b| b != 0) {
+                ex_labels.push(("span_id".into(), hex_encode(&ex.span_id)));
+            }
+            self.exemplars.push(ExemplarInput {
+                series_labels: series_labels.clone(),
+                exemplar_labels: ex_labels,
+                value: val,
+                ts_ms,
+            });
+        }
+    }
     fn key(
         &self,
         b: &mut Batch,
@@ -231,8 +312,11 @@ impl Stream<'_> {
             }
         };
         let key = self.metric_key(b, &p.attributes)?;
-        b.push_timed(key, ts, v, p.start_time_unix_nano, sub, flags, &[])
+        b.push_timed(key, ts, v, p.start_time_unix_nano, sub, flags, &[])?;
+        self.collect_exemplars(b, key, ts, p.exemplars);
+        Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn push_hist(
         &mut self,
         b: &mut Batch,
@@ -241,6 +325,7 @@ impl Stream<'_> {
         end: u64,
         temp: i32,
         h: wire::Histogram,
+        raw_exemplars: Vec<OtlpExemplar>,
     ) -> Result<()> {
         let (ts, sub, flags) = time(start, end, temp)?;
         super::histogram::validate(&h)?;
@@ -255,7 +340,9 @@ impl Stream<'_> {
             sub,
             flags | HISTOGRAM,
             &self.hist_buf,
-        )
+        )?;
+        self.collect_exemplars(b, key, ts, raw_exemplars);
+        Ok(())
     }
     fn histogram(&mut self, b: &mut Batch, p: HistogramDataPoint, temp: i32) -> Result<()> {
         let stale = p.flags & 1 != 0;
@@ -281,6 +368,7 @@ impl Stream<'_> {
                 custom_values: p.explicit_bounds,
                 ..Default::default()
             },
+            p.exemplars,
         )
     }
     fn exponential(
@@ -315,6 +403,7 @@ impl Stream<'_> {
                 negative_deltas: nd,
                 ..Default::default()
             },
+            p.exemplars,
         )
     }
     fn summary(&self, b: &mut Batch, p: SummaryDataPoint) -> Result<()> {
@@ -429,6 +518,10 @@ fn exp_side(side: Option<Buckets>, scale: i32) -> Result<(Vec<Span>, Vec<i64>)> 
 }
 
 pub fn convert(req: Request) -> Result<Converted> {
+    convert_with_mode(req, ExemplarMode::Store)
+}
+
+pub fn convert_with_mode(req: Request, exemplar_mode: ExemplarMode) -> Result<Converted> {
     let (mut out, mut hist_buf) = (Converted::default(), Vec::new());
     let push_nonempty = |dst: &mut Vec<(String, String)>, k: &str, v: String| {
         if !v.is_empty() {
@@ -483,6 +576,10 @@ pub fn convert(req: Request) -> Result<Converted> {
                     common: &common,
                     empty_key: None,
                     hist_buf: std::mem::take(&mut hist_buf),
+                    exemplar_mode,
+                    exemplars: std::mem::take(&mut out.exemplars),
+                    exemplars_dropped: out.exemplars_dropped,
+                    exemplars_rejected: out.exemplars_rejected,
                 };
                 let n = out.batch.len();
                 macro_rules! ingest {($m:ident, $vals:expr $(,$t:expr)?) => {{
@@ -502,6 +599,9 @@ pub fn convert(req: Request) -> Result<Converted> {
                     Data::Summary(s) => ingest!(summary, s.data_points),
                 }
                 hist_buf = stream.hist_buf;
+                out.exemplars = stream.exemplars;
+                out.exemplars_dropped = stream.exemplars_dropped;
+                out.exemplars_rejected = stream.exemplars_rejected;
                 if out.batch.len() > n {
                     out.batch.metadata.insert(
                         metric.name,
@@ -524,11 +624,16 @@ pub async fn submit(
     decoded_bytes: usize,
     received: i64,
 ) -> Result<Response, ExportError> {
+    let local_db = (db as &dyn std::any::Any).downcast_ref::<Database>();
+    let mode = local_db.map_or_else(|| db.config().exemplars.mode, |d| d.exemplar_config().mode);
     let Converted {
         batch,
+        exemplars,
+        exemplars_dropped,
+        exemplars_rejected,
         mut rejected,
         mut error,
-    } = convert(req).map_err(|e| ExportError::Invalid(e.to_string()))?;
+    } = convert_with_mode(req, mode).map_err(|e| ExportError::Invalid(e.to_string()))?;
     if !batch.is_empty() {
         let res = db
             .write_decoded(batch, received, decoded_bytes)
@@ -542,6 +647,17 @@ pub async fn submit(
         rejected += res.rejected as i64;
         error = error.or(res.first_error);
     }
+    if let Some(local) = local_db {
+        if !exemplars.is_empty() {
+            let _ = local.record_exemplars_at(&exemplars, received);
+        }
+        if exemplars_dropped > 0 {
+            local.record_dropped_exemplars(exemplars_dropped);
+        }
+        if exemplars_rejected > 0 {
+            local.record_rejected_exemplars(exemplars_rejected);
+        }
+    }
     Ok(Response {
         partial_success: (rejected != 0).then(|| ExportMetricsPartialSuccess {
             rejected_data_points: rejected,
@@ -549,6 +665,7 @@ pub async fn submit(
         }),
     })
 }
+#[derive(Debug)]
 pub enum ExportError {
     Invalid(String),
     Write(WriteError),
@@ -643,5 +760,122 @@ mod tests {
             assert_eq!(sr.ts, 1_700_000_000_000 + (i as i64) * 15_000);
             assert_eq!(sr.bits, (i as f64 * 1.5).to_bits());
         }
+    }
+
+    #[test]
+    fn otlp_extracts_exemplars_from_gauge_sum_and_histogram_without_rejecting_metrics() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Histogram as OtlpHistogram, Metric, ResourceMetrics, ScopeMetrics, Sum,
+        };
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let make_ex = |v: f64, trace: Vec<u8>, span: Vec<u8>| OtlpExemplar {
+            filtered_attributes: vec![KeyValue {
+                key: "http.route".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("/checkout".into())),
+                }),
+                ..Default::default()
+            }],
+            time_unix_nano: base_ns + 500_000_000,
+            span_id: span,
+            trace_id: trace,
+            value: Some(otlp_exemplar::Value::AsDouble(v)),
+        };
+        let req = Request {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![
+                        Metric {
+                            name: "otlp_ex_gauge".into(),
+                            data: Some(Data::Gauge(Gauge {
+                                data_points: vec![NumberDataPoint {
+                                    time_unix_nano: base_ns,
+                                    value: Some(number_data_point::Value::AsDouble(10.0)),
+                                    exemplars: vec![make_ex(
+                                        10.0,
+                                        vec![0xab, 0xcd],
+                                        vec![0x12, 0x34],
+                                    )],
+                                    ..Default::default()
+                                }],
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            name: "otlp_ex_sum".into(),
+                            data: Some(Data::Sum(Sum {
+                                aggregation_temporality: 2,
+                                is_monotonic: true,
+                                data_points: vec![NumberDataPoint {
+                                    time_unix_nano: base_ns,
+                                    value: Some(number_data_point::Value::AsInt(5)),
+                                    exemplars: vec![make_ex(5.0, vec![0x01, 0x02], vec![])],
+                                    ..Default::default()
+                                }],
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            name: "otlp_ex_hist".into(),
+                            data: Some(Data::Histogram(OtlpHistogram {
+                                aggregation_temporality: 2,
+                                data_points: vec![HistogramDataPoint {
+                                    time_unix_nano: base_ns,
+                                    count: 2,
+                                    sum: Some(1.5),
+                                    bucket_counts: vec![1, 1],
+                                    explicit_bounds: vec![1.0],
+                                    exemplars: vec![make_ex(
+                                        0.8,
+                                        vec![0xde, 0xad, 0xbe, 0xef],
+                                        vec![0xca, 0xfe],
+                                    )],
+                                    ..Default::default()
+                                }],
+                            })),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        // Store mode extracts all 3 exemplars with trace_id, span_id, filtered attributes.
+        let stored = convert_with_mode(req.clone(), ExemplarMode::Store).unwrap();
+        assert_eq!(stored.rejected, 0);
+        assert_eq!(stored.batch.len(), 3);
+        assert_eq!(stored.exemplars.len(), 3);
+        assert!(
+            stored.exemplars[0]
+                .exemplar_labels
+                .contains(&("trace_id".into(), "abcd".into()))
+        );
+        assert!(
+            stored.exemplars[0]
+                .exemplar_labels
+                .contains(&("span_id".into(), "1234".into()))
+        );
+        assert!(
+            stored.exemplars[0]
+                .exemplar_labels
+                .contains(&("http.route".into(), "/checkout".into()))
+        );
+        assert_eq!(stored.exemplars[0].ts_ms, 1_700_000_000_500);
+
+        // Drop mode drops exemplars without rejecting any metric.
+        let dropped = convert_with_mode(req.clone(), ExemplarMode::Drop).unwrap();
+        assert_eq!(dropped.rejected, 0);
+        assert_eq!(dropped.batch.len(), 3);
+        assert!(dropped.exemplars.is_empty());
+        assert_eq!(dropped.exemplars_dropped, 3);
+
+        // Reject mode counts rejected exemplars without rejecting valid metrics.
+        let rejected = convert_with_mode(req, ExemplarMode::Reject).unwrap();
+        assert_eq!(rejected.rejected, 0);
+        assert_eq!(rejected.batch.len(), 3);
+        assert!(rejected.exemplars.is_empty());
+        assert_eq!(rejected.exemplars_rejected, 3);
     }
 }

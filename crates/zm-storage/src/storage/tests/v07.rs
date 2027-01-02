@@ -1790,3 +1790,425 @@ async fn min2_byte_budgeted_pages_and_standard_overflow_preserve_exact_parity() 
         assert_eq!(sp.len(), want.len());
     }
 }
+
+#[tokio::test]
+async fn exemplars_end_to_end_remote_write_otlp_hot_reload_and_restart_persistence() {
+    use crate::{
+        catalog::Matcher,
+        config::{ExemplarConfig, ExemplarMode},
+        ingest::{otlp, remote},
+        wire,
+    };
+    use opentelemetry_proto::tonic::{
+        common::v1::{AnyValue, KeyValue, any_value},
+        metrics::v1::{
+            Exemplar as OtlpExemplar, Gauge, Metric, NumberDataPoint, ResourceMetrics,
+            ScopeMetrics, exemplar as otlp_exemplar, metric::Data, number_data_point,
+        },
+    };
+    use prost::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        expected_series: 64,
+        ..Default::default()
+    };
+    assert_eq!(cfg.exemplars.mode, ExemplarMode::Store);
+    let now = super::super::now_ms();
+    let base_ts = now - 60_000;
+
+    {
+        let db = Database::open(cfg.clone()).unwrap();
+
+        // 1. Remote Write v1 with exemplars (Store mode by default — never 400!).
+        let rw1 = wire::WriteRequest {
+            timeseries: vec![wire::TimeSeries {
+                labels: vec![
+                    wire::Label {
+                        name: NAME.into(),
+                        value: "http_duration_seconds".into(),
+                    },
+                    wire::Label {
+                        name: "service".into(),
+                        value: "checkout".into(),
+                    },
+                ],
+                samples: vec![wire::Sample {
+                    value: 0.42,
+                    timestamp: base_ts,
+                    ..Default::default()
+                }],
+                exemplars: vec![wire::Exemplar {
+                    labels: vec![
+                        wire::Label {
+                            name: "trace_id".into(),
+                            value: "tr-v1-001".into(),
+                        },
+                        wire::Label {
+                            name: "span_id".into(),
+                            value: "sp-v1-001".into(),
+                        },
+                    ],
+                    value: 0.42,
+                    timestamp: base_ts + 50,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let out1 = remote::write_protobuf(&db, &rw1, remote::Version::V1, now)
+            .await
+            .unwrap();
+        assert_eq!(out1.inserted, 1);
+        assert_eq!(out1.exemplars_written, 1);
+
+        // 2. Remote Write v2 with symbol-referenced exemplars.
+        let rw2 = wire::WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "http_duration_seconds".into(),
+                "service".into(),
+                "payments".into(),
+                "trace_id".into(),
+                "tr-v2-002".into(),
+            ],
+            timeseries: vec![wire::TimeSeriesV2 {
+                labels_refs: vec![1, 2, 3, 4],
+                samples: vec![wire::Sample {
+                    value: 0.88,
+                    timestamp: base_ts + 1_000,
+                    ..Default::default()
+                }],
+                exemplars: vec![wire::ExemplarV2 {
+                    labels_refs: vec![5, 6],
+                    value: 0.88,
+                    timestamp: base_ts + 1_050,
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let compressed = snap::raw::Encoder::new().compress_vec(&rw2).unwrap();
+        let out2 = remote::write_remote(&db, &compressed, remote::Version::V2, 1 << 20, now)
+            .await
+            .unwrap();
+        assert_eq!(out2.inserted, 1);
+        assert_eq!(out2.exemplars_written, 1);
+
+        // 3. OTLP submit with exemplar (trace_id, span_id, filtered_attributes).
+        let otlp_req = otlp::Request {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "otlp_latency".into(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![KeyValue {
+                                    key: "service".into(),
+                                    value: Some(AnyValue {
+                                        value: Some(any_value::Value::StringValue("search".into())),
+                                    }),
+                                    ..Default::default()
+                                }],
+                                time_unix_nano: ((base_ts + 2_000) as u64) * 1_000_000,
+                                value: Some(number_data_point::Value::AsDouble(1.25)),
+                                exemplars: vec![OtlpExemplar {
+                                    filtered_attributes: vec![KeyValue {
+                                        key: "region".into(),
+                                        value: Some(AnyValue {
+                                            value: Some(any_value::Value::StringValue(
+                                                "us-east".into(),
+                                            )),
+                                        }),
+                                        ..Default::default()
+                                    }],
+                                    time_unix_nano: ((base_ts + 2_100) as u64) * 1_000_000,
+                                    trace_id: vec![0x0a, 0x0b, 0x0c, 0x0d],
+                                    span_id: vec![0x11, 0x22],
+                                    value: Some(otlp_exemplar::Value::AsDouble(1.25)),
+                                }],
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let otlp_resp = otlp::submit(&db, otlp_req.clone(), 256, now).await.unwrap();
+        assert!(otlp_resp.partial_success.is_none());
+
+        // Query exemplars by selector, regex, and limit.
+        let snap = db.snapshot();
+        let m_all = [Matcher {
+            name: "service".into(),
+            op: 2,
+            value: "checkout|search".into(),
+        }];
+        let res = snap
+            .query_exemplars(
+                &[(&m_all[..], |_, v| matches!(v, "checkout" | "search"))],
+                base_ts,
+                base_ts + 10_000,
+                0,
+            )
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].series_labels["service"], "checkout");
+        assert_eq!(res[0].exemplars[0].labels["trace_id"], "tr-v1-001");
+        assert_eq!(res[1].series_labels["service"], "search");
+        assert_eq!(res[1].exemplars[0].labels["trace_id"], "0a0b0c0d");
+        assert_eq!(res[1].exemplars[0].labels["span_id"], "1122");
+        assert_eq!(res[1].exemplars[0].labels["region"], "us-east");
+
+        assert_eq!(db.stats().exemplars_ingested.load(Relaxed), 3);
+        assert_eq!(db.stats().exemplars_stored.load(Relaxed), 3);
+        assert_eq!(db.overview().exemplars_stored, 3);
+
+        // 4. Hot-reload to Drop mode, then Reject mode!
+        db.update_exemplar_config(ExemplarConfig {
+            mode: ExemplarMode::Drop,
+            max_entries: 100,
+            retention: Duration::from_secs(3600),
+        })
+        .unwrap();
+        let drop_out = remote::write_protobuf(&db, &rw1, remote::Version::V1, now)
+            .await
+            .unwrap();
+        assert_eq!(drop_out.exemplars_written, 0);
+        assert_eq!(db.stats().exemplars_dropped.load(Relaxed), 1);
+
+        db.update_exemplar_config(ExemplarConfig {
+            mode: ExemplarMode::Reject,
+            max_entries: 100,
+            retention: Duration::from_secs(3600),
+        })
+        .unwrap();
+        assert!(
+            remote::write_protobuf(&db, &rw1, remote::Version::V1, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.stats().exemplars_rejected.load(Relaxed), 1);
+        // OTLP never rejects valid metric samples even in Reject mode!
+        let mut otlp_req2 = otlp_req;
+        if let Some(Data::Gauge(ref mut g)) =
+            otlp_req2.resource_metrics[0].scope_metrics[0].metrics[0].data
+        {
+            g.data_points[0].time_unix_nano = ((base_ts + 5_000) as u64) * 1_000_000;
+        }
+        let otlp_rej_resp = otlp::submit(&db, otlp_req2, 256, now).await.unwrap();
+        assert!(otlp_rej_resp.partial_success.is_none());
+        assert_eq!(db.stats().exemplars_rejected.load(Relaxed), 2);
+
+        // Switch back to Store and checkpoint to persist exemplars.bin.
+        db.update_exemplar_config(ExemplarConfig::default())
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        assert!(dir.path().join("exemplars.bin").exists());
+    }
+
+    // 5. Reopen and verify all 3 persisted exemplars survive restart!
+    {
+        let reopened = Database::open(cfg.clone()).unwrap();
+        assert_eq!(reopened.stats().exemplars_stored.load(Relaxed), 3);
+        let all = reopened
+            .snapshot()
+            .query_exemplars::<fn(usize, &str) -> bool>(&[], base_ts, base_ts + 10_000, 0)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+    }
+
+    // 6. Corrupt exemplars.bin must NEVER prevent database startup!
+    std::fs::write(dir.path().join("exemplars.bin"), b"ZMEX0001corruptdata").unwrap();
+    let recovered = Database::open(cfg).unwrap();
+    assert_eq!(recovered.stats().exemplars_stored.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn cardinality_limiter_isolates_runaway_metrics_supports_hot_reload_and_tsdb_status() {
+    use crate::config::CardinalityConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let mut card = CardinalityConfig {
+        max_series_per_metric: Some(3),
+        max_values_per_label: Some(2),
+        max_label_names_per_series: Some(4),
+        max_label_value_len: Some(16),
+        ..Default::default()
+    };
+    card.metric_limits.insert("vip_metric".into(), 5);
+    card.label_limits.insert("env".into(), 10);
+
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        expected_series: 64,
+        cardinality: card,
+        ..Default::default()
+    };
+    let db = Database::open(cfg).unwrap();
+
+    // 1. CRITICAL ISOLATION: One mixed batch contains:
+    //    - 5 new series for `bad_metric` (limit=3 => 3 accepted, 2 rejected on metric limit!)
+    //    - 3 new series for `good_metric` (limit=3 => ALL 3 accepted untouched!)
+    //    - 4 new series for `vip_metric` (explicit metric_limits override=5 => ALL 4 accepted!)
+    //    - 1 series with 5 labels (> max_label_names_per_series=4 => rejected on shape!)
+    //    - 1 series with 20-char label value (> max_label_value_len=16 => rejected on shape!)
+    //    - 3 new series for `label_burst` with distinct `user_id` values u0, u1, u2
+    //      (max_values_per_label=2 => u0, u1 accepted; u2 rejected on label limit!)
+    let mut b = Batch::default();
+    for i in 0..5 {
+        let e = format!("e{i}");
+        let k = b.key(&mut [(NAME, "bad_metric"), ("env", &e)]).unwrap();
+        b.push(k, SampleRef::float(base_ts, i as f64)).unwrap();
+    }
+    for i in 0..3 {
+        let e = format!("e{i}");
+        let k = b.key(&mut [(NAME, "good_metric"), ("env", &e)]).unwrap();
+        b.push(k, SampleRef::float(base_ts, 100.0 + i as f64))
+            .unwrap();
+    }
+    for i in 0..4 {
+        let e = format!("e{i}");
+        let k = b.key(&mut [(NAME, "vip_metric"), ("env", &e)]).unwrap();
+        b.push(k, SampleRef::float(base_ts, 200.0 + i as f64))
+            .unwrap();
+    }
+    {
+        let k_many = b
+            .key(&mut [
+                (NAME, "shape_metric"),
+                ("a", "1"),
+                ("b", "2"),
+                ("c", "3"),
+                ("d", "4"),
+            ])
+            .unwrap();
+        b.push(k_many, SampleRef::float(base_ts, 1.0)).unwrap();
+
+        let k_long = b
+            .key(&mut [(NAME, "shape_metric"), ("env", "01234567890123456789")])
+            .unwrap();
+        b.push(k_long, SampleRef::float(base_ts, 2.0)).unwrap();
+    }
+    for i in 0..3 {
+        let u = format!("u{i}");
+        let k = b
+            .key(&mut [(NAME, "label_burst"), ("user_id", &u)])
+            .unwrap();
+        b.push(k, SampleRef::float(base_ts, i as f64)).unwrap();
+    }
+
+    let out = db.write_at(b, base_ts + 60_000).await.unwrap();
+    // Accepted: 3 bad_metric + 3 good_metric + 4 vip_metric + 2 label_burst = 12
+    // Rejected: 2 bad_metric (metric) + 2 shape_metric (shape) + 1 label_burst (label) = 5
+    assert_eq!(out.inserted, 12);
+    assert_eq!(out.rejected, 5);
+    assert_eq!(db.snapshot().series_count(), 12);
+    assert_eq!(db.catalog(|c| c.metric_series_count("bad_metric")), 3);
+    assert_eq!(db.catalog(|c| c.metric_series_count("good_metric")), 3);
+    assert_eq!(db.catalog(|c| c.metric_series_count("vip_metric")), 4);
+    assert_eq!(db.catalog(|c| c.metric_series_count("label_burst")), 2);
+    assert_eq!(db.catalog(|c| c.label_value_count("user_id")), 2);
+
+    // 2. Existing already-registered series of `bad_metric` AND `label_burst` MUST continue
+    //    accepting new samples even though both limits are saturated!
+    let mut b2 = Batch::default();
+    let k_existing_bad = b2.key(&mut [(NAME, "bad_metric"), ("env", "e0")]).unwrap();
+    b2.push(k_existing_bad, SampleRef::float(base_ts + 15_000, 99.0))
+        .unwrap();
+    let k_existing_lbl = b2
+        .key(&mut [(NAME, "label_burst"), ("user_id", "u0")])
+        .unwrap();
+    b2.push(k_existing_lbl, SampleRef::float(base_ts + 15_000, 88.0))
+        .unwrap();
+    // A new series reusing an EXISTING label value `user_id="u0"` (not a new distinct value!)
+    // on a metric under its series limit MUST also succeed!
+    let k_reuse_val = b2
+        .key(&mut [(NAME, "reuse_metric"), ("user_id", "u0")])
+        .unwrap();
+    b2.push(k_reuse_val, SampleRef::float(base_ts + 15_000, 77.0))
+        .unwrap();
+    let out2 = db.write_at(b2, base_ts + 60_000).await.unwrap();
+    assert_eq!(out2.inserted, 3);
+    assert_eq!(out2.rejected, 0);
+
+    // 3. Verify cardinality_status() reports exact counters & top offenders.
+    let cstat = db.cardinality_status();
+    assert_eq!(cstat.rejected_metric, 2);
+    assert_eq!(cstat.rejected_label, 1);
+    assert_eq!(cstat.rejected_shape, 2);
+    assert_eq!(cstat.rejected_total, 5);
+    assert!(
+        cstat
+            .top_offending_metrics
+            .iter()
+            .any(|e| e.name == "bad_metric" && e.value == 2)
+    );
+    assert!(
+        cstat
+            .top_offending_labels
+            .iter()
+            .any(|e| e.name == "user_id" && e.value == 1)
+    );
+
+    // 4. Hot-reload via update_runtime_config raises limits atomically in-place without restart!
+    let mut controls = db.runtime_controls();
+    controls.cardinality.max_series_per_metric = Some(10);
+    controls.cardinality.max_values_per_label = Some(5);
+    controls.query_timeout_ms = 45_000;
+    db.update_runtime_config(controls).unwrap();
+    assert_eq!(db.runtime_controls().query_timeout_ms, 45_000);
+
+    let mut b3 = Batch::default();
+    let k_unblocked_metric = b3.key(&mut [(NAME, "bad_metric"), ("env", "e9")]).unwrap();
+    b3.push(k_unblocked_metric, SampleRef::float(base_ts + 30_000, 5.0))
+        .unwrap();
+    let k_unblocked_label = b3
+        .key(&mut [(NAME, "label_burst"), ("user_id", "u2")])
+        .unwrap();
+    b3.push(k_unblocked_label, SampleRef::float(base_ts + 30_000, 6.0))
+        .unwrap();
+    let out3 = db.write_at(b3, base_ts + 60_000).await.unwrap();
+    assert_eq!(out3.inserted, 2);
+    assert_eq!(out3.rejected, 0);
+    assert_eq!(db.catalog(|c| c.metric_series_count("bad_metric")), 4);
+    assert_eq!(db.catalog(|c| c.label_value_count("user_id")), 3);
+
+    // 5. Verify Prometheus-spec TSDB status (`Catalog::tsdb_status` + `Snapshot::tsdb_status`).
+    let tsdb = db.tsdb_status(10);
+    assert_eq!(tsdb.head_stats.num_series, 15);
+    assert!(tsdb.head_stats.num_label_pairs > 0);
+    assert_eq!(tsdb.head_stats.min_time, base_ts);
+    assert_eq!(tsdb.head_stats.max_time, base_ts + 30_000);
+    assert!(tsdb.head_stats.chunk_count >= 1);
+    assert_eq!(tsdb.series_count_by_metric_name[0].value, 4);
+    assert!(
+        tsdb.label_value_count_by_label_name
+            .iter()
+            .any(|e| e.name == "__name__" && e.value == 5)
+    );
+    assert!(
+        tsdb.memory_in_bytes_by_label_name
+            .iter()
+            .all(|e| e.value > 0)
+    );
+    assert!(
+        tsdb.series_count_by_label_value_pair
+            .iter()
+            .any(|e| e.name.contains('='))
+    );
+    // Verify Prometheus JSON field names (camelCase).
+    let j = serde_json::to_value(&tsdb).unwrap();
+    assert_eq!(j["headStats"]["numSeries"], 15);
+    assert!(j["seriesCountByMetricName"].is_array());
+    assert!(j["labelValueCountByLabelName"].is_array());
+    assert!(j["memoryInBytesByLabelName"].is_array());
+    assert!(j["seriesCountByLabelValuePair"].is_array());
+}

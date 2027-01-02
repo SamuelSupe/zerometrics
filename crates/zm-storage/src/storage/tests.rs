@@ -5,6 +5,7 @@ use std::time::Duration;
 mod hardening;
 mod prop;
 mod runs;
+mod upgrade_compat;
 mod v07;
 
 fn config(dir: &tempfile::TempDir) -> Config {

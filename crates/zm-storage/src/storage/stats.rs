@@ -1,5 +1,13 @@
-use serde::Serialize;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use crate::{catalog::StatEntry, config::CardinalityConfig};
+use hashbrown::HashMap;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+
+const MAX_TRACKED_OFFENDERS: usize = 256;
+const MAX_RECENT_EVENTS: usize = 64;
 
 const SYNC_MS: [u64; 12] = [1, 2, 4, 8, 16, 32, 50, 100, 250, 500, 1000, 2000];
 
@@ -44,9 +52,11 @@ define_stats! {
         commit_max_ns, rotation_max_ns, checkpoint, checkpoint_count, merges, busy, write_errors,
         queries, batch_queries, batch_fallbacks, query_block_hits, query_block_misses,
         query_errors, query_ns, startup_ms,
+        exemplars_ingested, exemplars_dropped, exemplars_rejected,
+        cardinality_rejected_metric, cardinality_rejected_label, cardinality_rejected_shape,
     ],
     i64: [last_write_ms],
-    usize: [queued, queued_bytes, active_batch],
+    usize: [queued, queued_bytes, active_batch, exemplars_stored],
 }
 
 impl Stats {
@@ -58,6 +68,114 @@ impl Stats {
     }
     pub fn wal_sync_histogram(&self) -> impl Iterator<Item = (Option<u64>, u64)> + '_ {
         self.wal_sync_buckets.cumulative()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardinalityRejectionEvent {
+    pub kind: String,
+    pub target: String,
+    pub reason: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardinalityStatus {
+    pub limits: CardinalityConfig,
+    pub rejected_metric: u64,
+    pub rejected_label: u64,
+    pub rejected_shape: u64,
+    pub rejected_total: u64,
+    pub top_offending_metrics: Vec<StatEntry>,
+    pub top_offending_labels: Vec<StatEntry>,
+    pub recent_rejections: Vec<CardinalityRejectionEvent>,
+}
+
+#[derive(Default)]
+pub(super) struct CardinalityTracker {
+    offending_metrics: HashMap<String, u64>,
+    offending_labels: HashMap<String, u64>,
+    recent: VecDeque<CardinalityRejectionEvent>,
+}
+
+impl CardinalityTracker {
+    fn bump_bounded(map: &mut HashMap<String, u64>, key: &str) {
+        if let Some(cnt) = map.get_mut(key) {
+            *cnt = cnt.saturating_add(1);
+            return;
+        }
+        if map.len() >= MAX_TRACKED_OFFENDERS
+            && let Some(evict) = map.iter().min_by_key(|&(_, &c)| c).map(|(k, _)| k.clone())
+        {
+            map.remove(&evict);
+        }
+        map.insert(key.to_owned(), 1);
+    }
+
+    pub(super) fn record_metric(&mut self, metric: &str, reason: &str, ts_ms: i64) {
+        Self::bump_bounded(&mut self.offending_metrics, metric);
+        self.push_event("metric", metric, reason, ts_ms);
+    }
+
+    pub(super) fn record_label(&mut self, label: &str, reason: &str, ts_ms: i64) {
+        Self::bump_bounded(&mut self.offending_labels, label);
+        self.push_event("label", label, reason, ts_ms);
+    }
+
+    pub(super) fn record_shape(&mut self, metric: &str, reason: &str, ts_ms: i64) {
+        if !metric.is_empty() {
+            Self::bump_bounded(&mut self.offending_metrics, metric);
+        }
+        self.push_event("shape", metric, reason, ts_ms);
+    }
+
+    fn push_event(&mut self, kind: &str, target: &str, reason: &str, ts_ms: i64) {
+        if self.recent.len() >= MAX_RECENT_EVENTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(CardinalityRejectionEvent {
+            kind: kind.to_owned(),
+            target: target.to_owned(),
+            reason: reason.to_owned(),
+            timestamp_ms: ts_ms,
+        });
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        limits: CardinalityConfig,
+        stats: &Stats,
+        top_n: usize,
+    ) -> CardinalityStatus {
+        let top = |map: &HashMap<String, u64>| -> Vec<StatEntry> {
+            let mut v: Vec<StatEntry> = map
+                .iter()
+                .map(|(k, &val)| StatEntry {
+                    name: k.clone(),
+                    value: val,
+                })
+                .collect();
+            v.sort_unstable_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
+            v.truncate(top_n);
+            v
+        };
+        let rejected_metric = stats.cardinality_rejected_metric.load(Relaxed);
+        let rejected_label = stats.cardinality_rejected_label.load(Relaxed);
+        let rejected_shape = stats.cardinality_rejected_shape.load(Relaxed);
+        CardinalityStatus {
+            limits,
+            rejected_metric,
+            rejected_label,
+            rejected_shape,
+            rejected_total: rejected_metric
+                .saturating_add(rejected_label)
+                .saturating_add(rejected_shape),
+            top_offending_metrics: top(&self.offending_metrics),
+            top_offending_labels: top(&self.offending_labels),
+            recent_rejections: self.recent.iter().cloned().collect(),
+        }
     }
 }
 
@@ -73,7 +191,9 @@ define_overview!(
     duplicates: u64, late: u64, queued: usize, queued_bytes: usize, wal_bytes: u64,
     checkpoint: u64, head_points: usize, head_bytes: usize, pending_checkpoints: usize,
     blocks: usize, block_bytes: u64, block_points: u64, merges: u64, merge_pending_bytes: u64,
-    merge_oldest_ms: u64, startup_ms: u64, error: Option<String>,
+    merge_oldest_ms: u64, startup_ms: u64, exemplars_stored: usize, exemplars_ingested: u64,
+    exemplars_dropped: u64, exemplars_rejected: u64, cardinality_rejected: u64,
+    error: Option<String>,
 );
 
 impl super::Database {
@@ -89,6 +209,9 @@ impl super::Database {
                 s.$f.load(Relaxed)
             };
         }
+        let cardinality_rejected = load!(cardinality_rejected_metric)
+            .saturating_add(load!(cardinality_rejected_label))
+            .saturating_add(load!(cardinality_rejected_shape));
         Overview {
             merge_pending_bytes,
             merge_oldest_ms,
@@ -112,6 +235,11 @@ impl super::Database {
             block_points: v.segments.iter().map(|p| p.part.count).sum(),
             merges: load!(merges),
             startup_ms: load!(startup_ms),
+            exemplars_stored: load!(exemplars_stored),
+            exemplars_ingested: load!(exemplars_ingested),
+            exemplars_dropped: load!(exemplars_dropped),
+            exemplars_rejected: load!(exemplars_rejected),
+            cardinality_rejected,
             error: core.failure.lock().clone(),
         }
     }

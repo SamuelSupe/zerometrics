@@ -136,6 +136,68 @@ impl Snapshot {
     pub fn config(&self) -> &crate::config::Config {
         &self.core.config
     }
+    pub fn runtime_controls(&self) -> crate::config::RuntimeControls {
+        self.core.controls.read().clone()
+    }
+    pub fn query_exemplars<F>(
+        &self,
+        selectors: &[(&[Matcher], F)],
+        lo_ms: i64,
+        hi_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<super::exemplars::ExemplarSeries>>
+    where
+        F: Fn(usize, &str) -> bool,
+    {
+        self.core
+            .exemplars
+            .query(selectors, lo_ms, hi_ms, limit, self.now)
+    }
+    pub fn cardinality_status(&self) -> super::CardinalityStatus {
+        let limits = self.core.controls.read().cardinality.clone();
+        self.core
+            .cardinality_tracker
+            .lock()
+            .snapshot(limits, &self.core.stats, 20)
+    }
+    pub fn tsdb_status(&self, top_n: usize) -> crate::catalog::TsdbStatus {
+        let mut status = self.core.catalog.read().tsdb_status(top_n);
+        status.head_stats.num_series = self.state.series;
+        let mut min_t = i64::MAX;
+        let mut max_t = i64::MIN;
+        let mut chunks = self.state.segments.len();
+        for seg in &self.state.segments {
+            if seg.part.count > 0 {
+                min_t = min_t.min(seg.part.min);
+                max_t = max_t.max(seg.part.max);
+            }
+        }
+        for (_, h) in &self.state.frozen {
+            let g = h.read();
+            if !g.is_empty() {
+                chunks += 1;
+                min_t = min_t.min(g.min);
+                max_t = max_t.max(g.max);
+            }
+        }
+        if self.state.limit > 0 {
+            let g = self.state.head.read();
+            if !g.is_empty() {
+                chunks += 1;
+                min_t = min_t.min(g.min);
+                max_t = max_t.max(g.max);
+            }
+        }
+        status.head_stats.chunk_count = chunks;
+        if min_t <= max_t {
+            status.head_stats.min_time = min_t;
+            status.head_stats.max_time = max_t;
+        } else {
+            status.head_stats.min_time = 0;
+            status.head_stats.max_time = 0;
+        }
+        status
+    }
     #[doc(hidden)]
     pub fn rollup_window_count(&self, tier: &str) -> usize {
         self.state.rollups.get(tier).map_or(0, |m| m.len())

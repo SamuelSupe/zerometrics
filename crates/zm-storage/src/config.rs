@@ -2,7 +2,7 @@ use crate::model::MetricKind;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -129,6 +129,131 @@ impl Statistic {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ExemplarMode {
+    #[default]
+    Store,
+    Drop,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExemplarConfig {
+    pub mode: ExemplarMode,
+    pub max_entries: usize,
+    #[serde(with = "duration")]
+    pub retention: Duration,
+}
+impl Default for ExemplarConfig {
+    fn default() -> Self {
+        Self {
+            mode: ExemplarMode::Store,
+            max_entries: 100_000,
+            retention: Duration::from_secs(6 * 3600),
+        }
+    }
+}
+impl ExemplarConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            whole_ms(self.retention),
+            "invalid millisecond duration in exemplars.retention"
+        );
+        ensure!(
+            self.max_entries <= 10_000_000,
+            "exemplars.max_entries exceeds 10,000,000"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CardinalityConfig {
+    pub max_series_per_metric: Option<usize>,
+    pub max_values_per_label: Option<usize>,
+    pub max_label_names_per_series: Option<usize>,
+    pub max_label_value_len: Option<usize>,
+    pub metric_limits: BTreeMap<String, usize>,
+    pub label_limits: BTreeMap<String, usize>,
+}
+impl CardinalityConfig {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.max_series_per_metric.is_some()
+            || self.max_values_per_label.is_some()
+            || self.max_label_names_per_series.is_some()
+            || self.max_label_value_len.is_some()
+            || !self.metric_limits.is_empty()
+            || !self.label_limits.is_empty()
+    }
+    #[inline]
+    pub fn limit_for_metric(&self, metric: &str) -> Option<usize> {
+        self.metric_limits
+            .get(metric)
+            .copied()
+            .or(self.max_series_per_metric)
+    }
+    #[inline]
+    pub fn limit_for_label(&self, label: &str) -> Option<usize> {
+        self.label_limits.get(label).copied().or_else(|| {
+            (label != crate::model::NAME)
+                .then_some(self.max_values_per_label)
+                .flatten()
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.metric_limits.keys().all(|k| !k.is_empty()),
+            "empty metric name in cardinality.metric_limits"
+        );
+        ensure!(
+            self.label_limits.keys().all(|k| !k.is_empty()),
+            "empty label name in cardinality.label_limits"
+        );
+        Ok(())
+    }
+}
+
+/// Live-reloadable operational controls held inside storage `Core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeControls {
+    pub cardinality: CardinalityConfig,
+    pub exemplars: ExemplarConfig,
+    pub query_timeout_ms: u64,
+    pub slow_query_ms: u64,
+    pub query_memory_mib: usize,
+    pub query_max_series: usize,
+    pub query_concurrency: usize,
+}
+impl RuntimeControls {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            cardinality: cfg.cardinality.clone(),
+            exemplars: cfg.exemplars.clone(),
+            query_timeout_ms: cfg.platform.node_resources.query_timeout_ms,
+            slow_query_ms: cfg.platform.node_resources.slow_query_ms,
+            query_memory_mib: cfg.query_memory_mib,
+            query_max_series: cfg.query_max_series,
+            query_concurrency: cfg.query_concurrency,
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.cardinality.validate()?;
+        self.exemplars.validate()?;
+        ensure!(
+            self.query_timeout_ms > 0
+                && self.query_memory_mib > 0
+                && self.query_max_series > 0
+                && self.query_concurrency > 0,
+            "runtime query limits must be positive"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -214,6 +339,8 @@ config_struct! {
         max_request_mib: usize = 32,
         max_ingest_mib: usize = 512,
         zerolang: bool = true,
+        exemplars: ExemplarConfig = ExemplarConfig::default(),
+        cardinality: CardinalityConfig = CardinalityConfig::default(),
         tiers: Vec<Tier> = Vec::new(),
     ],
 }
@@ -299,6 +426,8 @@ impl Config {
         ] {
             ensure!(ok, "{msg}");
         }
+        self.exemplars.validate()?;
+        self.cardinality.validate()?;
         let mut names = HashSet::new();
         for tier in &self.tiers {
             let ta = tier.storage.evict_after;
@@ -407,5 +536,46 @@ mod tests {
             let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
             assert_eq!(cfg.io_engine, want, "yaml={yaml}");
         }
+    }
+
+    #[test]
+    fn exemplars_and_cardinality_config_defaults_and_yaml_parsing() {
+        let def: Config = serde_yaml_ng::from_str("{}").unwrap();
+        assert_eq!(def.exemplars.mode, ExemplarMode::Store);
+        assert_eq!(def.exemplars.max_entries, 100_000);
+        assert_eq!(def.exemplars.retention, Duration::from_secs(6 * 3600));
+        assert!(!def.cardinality.is_active());
+        def.validate().unwrap();
+
+        let yaml = r#"
+exemplars:
+  mode: drop
+  max_entries: 5000
+  retention: 30m
+cardinality:
+  max_series_per_metric: 1000
+  max_values_per_label: 500
+  max_label_names_per_series: 32
+  max_label_value_len: 256
+  metric_limits:
+    noisy_metric: 50
+  label_limits:
+    user_id: 25
+"#;
+        let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.exemplars.mode, ExemplarMode::Drop);
+        assert_eq!(cfg.exemplars.max_entries, 5000);
+        assert_eq!(cfg.exemplars.retention, Duration::from_secs(1800));
+        assert!(cfg.cardinality.is_active());
+        assert_eq!(cfg.cardinality.limit_for_metric("noisy_metric"), Some(50));
+        assert_eq!(cfg.cardinality.limit_for_metric("other"), Some(1000));
+        assert_eq!(cfg.cardinality.limit_for_label("user_id"), Some(25));
+        assert_eq!(cfg.cardinality.limit_for_label("host"), Some(500));
+        assert_eq!(cfg.cardinality.limit_for_label("__name__"), None);
+
+        // Unknown fields in exemplars or cardinality must be rejected.
+        assert!(serde_yaml_ng::from_str::<Config>("exemplars:\n  bogus: 1").is_err());
+        assert!(serde_yaml_ng::from_str::<Config>("cardinality:\n  bogus: 1").is_err());
     }
 }

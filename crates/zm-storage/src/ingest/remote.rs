@@ -1,10 +1,28 @@
 use super::histogram::validate;
 use crate::{
+    config::ExemplarMode,
     model::{Batch, HISTOGRAM, Key, Labels, MAX_LABELS, Metadata, MetricKind, NAME, SampleRef},
+    storage::{Database, ExemplarInput, Outcome, WriteError},
     wire::{self, Histogram, Sample},
 };
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
+
+#[derive(Default)]
+pub struct DecodedRemote {
+    pub batch: Batch,
+    pub exemplars: Vec<ExemplarInput>,
+    pub exemplars_dropped: usize,
+    pub decoded_bytes: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteWriteError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Write(#[from] WriteError),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
@@ -45,12 +63,104 @@ pub fn decode(input: &[u8], ver: Version, max: usize) -> Result<Batch> {
     decode_sized(input, ver, max).map(|(b, _)| b)
 }
 pub fn decode_sized(input: &[u8], ver: Version, max: usize) -> Result<(Batch, usize)> {
+    let decoded = decode_with_exemplars(input, ver, max, ExemplarMode::Store)?;
+    Ok((decoded.batch, decoded.decoded_bytes))
+}
+pub fn decode_with_exemplars(
+    input: &[u8],
+    ver: Version,
+    max: usize,
+    mode: ExemplarMode,
+) -> Result<DecodedRemote> {
     ensure!(
         snap::raw::decompress_len(input)? <= max,
         "uncompressed request too large"
     );
     let bytes = snap::raw::Decoder::new().decompress_vec(input)?;
-    Ok((decode_protobuf(&bytes, ver)?, bytes.len()))
+    let (batch, exemplars, exemplars_dropped) = decode_protobuf_with_exemplars(&bytes, ver, mode)?;
+    Ok(DecodedRemote {
+        batch,
+        exemplars,
+        exemplars_dropped,
+        decoded_bytes: bytes.len(),
+    })
+}
+
+/// Decode Snappy-compressed Remote Write v1/v2 payload and write both samples and exemplars
+/// into `db` according to the active runtime `ExemplarMode`.
+pub async fn write_remote(
+    db: &Database,
+    input: &[u8],
+    ver: Version,
+    max: usize,
+    received: i64,
+) -> Result<Outcome, RemoteWriteError> {
+    let mode = db.exemplar_config().mode;
+    let decoded = match decode_with_exemplars(input, ver, max, mode) {
+        Ok(d) => d,
+        Err(e) => {
+            if mode == ExemplarMode::Reject && e.to_string().contains("exemplars are rejected") {
+                db.record_rejected_exemplars(1);
+            }
+            return Err(RemoteWriteError::Invalid(e.to_string()));
+        }
+    };
+    apply_decoded(db, decoded, received).await
+}
+
+/// Decode uncompressed Remote Write v1/v2 protobuf payload and write both samples and exemplars
+/// into `db` according to the active runtime `ExemplarMode`.
+pub async fn write_protobuf(
+    db: &Database,
+    data: &[u8],
+    ver: Version,
+    received: i64,
+) -> Result<Outcome, RemoteWriteError> {
+    let mode = db.exemplar_config().mode;
+    let (batch, exemplars, exemplars_dropped) =
+        match decode_protobuf_with_exemplars(data, ver, mode) {
+            Ok(d) => d,
+            Err(e) => {
+                if mode == ExemplarMode::Reject && e.to_string().contains("exemplars are rejected")
+                {
+                    db.record_rejected_exemplars(1);
+                }
+                return Err(RemoteWriteError::Invalid(e.to_string()));
+            }
+        };
+    apply_decoded(
+        db,
+        DecodedRemote {
+            batch,
+            exemplars,
+            exemplars_dropped,
+            decoded_bytes: data.len(),
+        },
+        received,
+    )
+    .await
+}
+
+async fn apply_decoded(
+    db: &Database,
+    decoded: DecodedRemote,
+    received: i64,
+) -> Result<Outcome, RemoteWriteError> {
+    let mut outcome = if decoded.batch.is_empty() {
+        Outcome::default()
+    } else {
+        db.write_at(decoded.batch, received).await?
+    };
+    if decoded.exemplars_dropped > 0 {
+        db.record_dropped_exemplars(decoded.exemplars_dropped);
+    }
+    if !decoded.exemplars.is_empty() {
+        let ex_out = db
+            .record_exemplars_at(&decoded.exemplars, received)
+            .map_err(|e| RemoteWriteError::Invalid(e.to_string()))?;
+        outcome.exemplars_written = ex_out.stored;
+    }
+    Ok(outcome)
 }
 
 #[inline]
@@ -169,14 +279,57 @@ fn push_v1_meta(batch: &mut Batch, m: wire::MetricMetadata) -> Result<()> {
     Ok(())
 }
 
-fn add_v1_series(batch: &mut Batch, ts: wire::TimeSeries) -> Result<()> {
-    ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
+fn validate_series_labels(labels: &mut Labels<'_>) -> Result<Vec<(String, String)>> {
+    let mut tmp = Vec::new();
+    crate::model::encode_key(labels, &mut tmp)?;
+    Ok(crate::model::labels(&tmp)
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect())
+}
+
+fn add_v1_series(
+    batch: &mut Batch,
+    exemplars: &mut Vec<ExemplarInput>,
+    dropped: &mut usize,
+    mode: ExemplarMode,
+    ts: wire::TimeSeries,
+) -> Result<()> {
     let mut l: Labels = ts
         .labels
         .iter()
         .map(|x| (x.name.as_str(), x.value.as_str()))
         .collect();
-    add_series(batch, &mut l, ts.samples, ts.histograms, Version::V1)
+    if !ts.exemplars.is_empty() {
+        match mode {
+            ExemplarMode::Reject => bail!("exemplars are rejected by configuration"),
+            ExemplarMode::Drop => *dropped += ts.exemplars.len(),
+            ExemplarMode::Store => {
+                let series_labels = validate_series_labels(&mut l)?;
+                for ex in ts.exemplars {
+                    ensure!(ex.labels.len() <= MAX_LABELS, "too many exemplar labels");
+                    let mut ex_labels = Vec::with_capacity(ex.labels.len());
+                    for lbl in ex.labels {
+                        ensure!(!lbl.name.is_empty(), "empty exemplar label name");
+                        if !lbl.value.is_empty() {
+                            ex_labels.push((lbl.name, lbl.value));
+                        }
+                    }
+                    exemplars.push(ExemplarInput {
+                        series_labels: series_labels.clone(),
+                        exemplar_labels: ex_labels,
+                        value: ex.value,
+                        ts_ms: ex.timestamp,
+                    });
+                }
+            }
+        }
+    }
+    if !ts.samples.is_empty() || !ts.histograms.is_empty() {
+        add_series(batch, &mut l, ts.samples, ts.histograms, Version::V1)?;
+    } else {
+        let _ = validate_series_labels(&mut l)?;
+    }
+    Ok(())
 }
 
 fn parse_v1_labels<'a>(
@@ -249,10 +402,14 @@ fn parse_v2_labels<'a>(
     true
 }
 
-fn decode_v1_stream(mut data: &[u8]) -> Option<Result<Batch>> {
-    let (mut batch, mut labels) = (
+type DecodedParts = (Batch, Vec<ExemplarInput>, usize);
+
+fn decode_v1_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<DecodedParts>> {
+    let (mut batch, mut labels, mut exemplars, mut dropped) = (
         Batch::with_capacity((data.len() / 120).min(32768)),
         smallvec::SmallVec::new(),
+        Vec::new(),
+        0usize,
     );
     while !data.is_empty() {
         match *data.first()? {
@@ -271,7 +428,7 @@ fn decode_v1_stream(mut data: &[u8]) -> Option<Result<Batch>> {
                 }
                 let res = wire::TimeSeries::decode(raw_ts)
                     .map_err(Into::into)
-                    .and_then(|d| add_v1_series(&mut batch, d));
+                    .and_then(|d| add_v1_series(&mut batch, &mut exemplars, &mut dropped, mode, d));
                 if let Err(e) = res {
                     return Some(Err(e));
                 }
@@ -288,10 +445,10 @@ fn decode_v1_stream(mut data: &[u8]) -> Option<Result<Batch>> {
             _ => return None,
         }
     }
-    Some(Ok(batch))
+    Some(Ok((batch, exemplars, dropped)))
 }
 
-fn decode_v2_stream(mut data: &[u8]) -> Option<Result<Batch>> {
+fn decode_v2_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<DecodedParts>> {
     let mut syms: Vec<&[u8]> = Vec::new();
     while tag(&mut data, 34).is_some() {
         let s = bytes(&mut data)?;
@@ -303,9 +460,11 @@ fn decode_v2_stream(mut data: &[u8]) -> Option<Result<Batch>> {
     if syms.first().is_none_or(|s| !s.is_empty()) {
         return None;
     }
-    let (mut batch, mut labels) = (
+    let (mut batch, mut labels, mut exemplars, mut dropped) = (
         Batch::with_capacity((data.len() / 64).min(32768)),
         smallvec::SmallVec::new(),
+        Vec::new(),
+        0usize,
     );
     while !data.is_empty() {
         tag(&mut data, 42)?;
@@ -322,23 +481,33 @@ fn decode_v2_stream(mut data: &[u8]) -> Option<Result<Batch>> {
         }
         if wire::TimeSeriesV2::decode(raw_ts)
             .map_err(Into::into)
-            .and_then(|d| add_v2_series(&mut batch, &syms, d))
+            .and_then(|d| add_v2_series(&mut batch, &mut exemplars, &mut dropped, mode, &syms, d))
             .is_err()
         {
             return None;
         }
     }
-    Some(Ok(batch))
+    Some(Ok((batch, exemplars, dropped)))
 }
 
-fn add_v2_series(batch: &mut Batch, symbols: &[&[u8]], ts: wire::TimeSeriesV2) -> Result<()> {
-    ensure!(ts.exemplars.is_empty(), "exemplar storage is not enabled");
+fn add_v2_series(
+    batch: &mut Batch,
+    exemplars: &mut Vec<ExemplarInput>,
+    dropped: &mut usize,
+    mode: ExemplarMode,
+    symbols: &[&[u8]],
+    ts: wire::TimeSeriesV2,
+) -> Result<()> {
     ensure!(
         ts.labels_refs.len().is_multiple_of(2) && ts.labels_refs.len() <= 2 * MAX_LABELS,
         "invalid v2 label refs"
     );
     ensure!(
-        ts.samples.is_empty() != ts.histograms.is_empty(),
+        !ts.samples.is_empty() || !ts.histograms.is_empty() || !ts.exemplars.is_empty(),
+        "v2 series requires either samples or histograms"
+    );
+    ensure!(
+        ts.samples.is_empty() || ts.histograms.is_empty(),
         "v2 series requires either samples or histograms"
     );
     let get = |i: u32| -> Result<&str> {
@@ -370,14 +539,57 @@ fn add_v2_series(batch: &mut Batch, symbols: &[&[u8]], ts: wire::TimeSeriesV2) -
             (m.help, m.unit) = (get(meta.help_ref)?.into(), get(meta.unit_ref)?.into());
         }
     }
-    add_series(batch, &mut labels, ts.samples, ts.histograms, Version::V2)
+    if !ts.exemplars.is_empty() {
+        match mode {
+            ExemplarMode::Reject => bail!("exemplars are rejected by configuration"),
+            ExemplarMode::Drop => *dropped += ts.exemplars.len(),
+            ExemplarMode::Store => {
+                let series_labels = validate_series_labels(&mut labels)?;
+                for ex in ts.exemplars {
+                    ensure!(
+                        ex.labels_refs.len().is_multiple_of(2)
+                            && ex.labels_refs.len() <= 2 * MAX_LABELS,
+                        "invalid v2 exemplar label refs"
+                    );
+                    let mut ex_labels = Vec::with_capacity(ex.labels_refs.len() / 2);
+                    for &[k_ref, v_ref] in ex.labels_refs.as_chunks::<2>().0 {
+                        let (k, v) = (get(k_ref)?, get(v_ref)?);
+                        ensure!(!k.is_empty(), "empty exemplar label name");
+                        if !v.is_empty() {
+                            ex_labels.push((k.to_owned(), v.to_owned()));
+                        }
+                    }
+                    exemplars.push(ExemplarInput {
+                        series_labels: series_labels.clone(),
+                        exemplar_labels: ex_labels,
+                        value: ex.value,
+                        ts_ms: ex.timestamp,
+                    });
+                }
+            }
+        }
+    }
+    if !ts.samples.is_empty() || !ts.histograms.is_empty() {
+        add_series(batch, &mut labels, ts.samples, ts.histograms, Version::V2)?;
+    } else {
+        let _ = validate_series_labels(&mut labels)?;
+    }
+    Ok(())
 }
 
 pub fn decode_protobuf(data: &[u8], ver: Version) -> Result<Batch> {
+    Ok(decode_protobuf_with_exemplars(data, ver, ExemplarMode::Store)?.0)
+}
+
+pub fn decode_protobuf_with_exemplars(
+    data: &[u8],
+    ver: Version,
+    mode: ExemplarMode,
+) -> Result<(Batch, Vec<ExemplarInput>, usize)> {
     match ver {
         Version::V1 => {
             if !data.is_empty()
-                && let Some(b) = decode_v1_stream(data)
+                && let Some(b) = decode_v1_stream(data, mode)
             {
                 return b;
             }
@@ -387,16 +599,18 @@ pub fn decode_protobuf(data: &[u8], ver: Version) -> Result<Batch> {
                 "no Remote Write v1 fields"
             );
             let mut batch = Batch::with_capacity(req.timeseries.len());
+            let mut exemplars = Vec::new();
+            let mut dropped = 0usize;
             for m in req.metadata {
                 push_v1_meta(&mut batch, m)?;
             }
             for ts in req.timeseries {
-                add_v1_series(&mut batch, ts)?;
+                add_v1_series(&mut batch, &mut exemplars, &mut dropped, mode, ts)?;
             }
-            Ok(batch)
+            Ok((batch, exemplars, dropped))
         }
         Version::V2 => {
-            if let Some(b) = decode_v2_stream(data) {
+            if let Some(b) = decode_v2_stream(data, mode) {
                 return b;
             }
             let req = wire::WriteRequestV2::decode(data)?;
@@ -406,10 +620,12 @@ pub fn decode_protobuf(data: &[u8], ver: Version) -> Result<Batch> {
             );
             let syms: Vec<_> = req.symbols.iter().map(String::as_bytes).collect();
             let mut batch = Batch::with_capacity(req.timeseries.len());
+            let mut exemplars = Vec::new();
+            let mut dropped = 0usize;
             for ts in req.timeseries {
-                add_v2_series(&mut batch, &syms, ts)?;
+                add_v2_series(&mut batch, &mut exemplars, &mut dropped, mode, &syms, ts)?;
             }
-            Ok(batch)
+            Ok((batch, exemplars, dropped))
         }
     }
 }
@@ -458,10 +674,10 @@ fn start_nanos(ms: i64) -> Result<u64> {
 mod tests {
     use super::*;
     fn float_v1(data: &[u8]) -> Option<Result<Batch>> {
-        decode_v1_stream(data)
+        decode_v1_stream(data, ExemplarMode::Store).map(|r| r.map(|(b, _, _)| b))
     }
     fn float_v2(data: &[u8]) -> Option<Result<Batch>> {
-        decode_v2_stream(data)
+        decode_v2_stream(data, ExemplarMode::Store).map(|r| r.map(|(b, _, _)| b))
     }
     #[test]
     fn borrowed_v1_labels_preserve_utf8_order_and_reject_invalid_boundaries() {
@@ -735,6 +951,130 @@ mod tests {
         assert_eq!(
             crate::model::label(batch.key_bytes(batch.points[0].key), NAME),
             "interleaved_v2"
+        );
+    }
+
+    #[test]
+    fn remote_write_v1_and_v2_exemplars_respect_store_drop_and_reject_modes() {
+        use wire::*;
+        let v1_body = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label {
+                        name: NAME.into(),
+                        value: "http_request_duration_seconds_bucket".into(),
+                    },
+                    Label {
+                        name: "le".into(),
+                        value: "0.5".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 42.0,
+                    timestamp: 1_700_000_000_000,
+                    ..Default::default()
+                }],
+                exemplars: vec![Exemplar {
+                    labels: vec![
+                        Label {
+                            name: "trace_id".into(),
+                            value: "abc123".into(),
+                        },
+                        Label {
+                            name: "span_id".into(),
+                            value: "def456".into(),
+                        },
+                    ],
+                    value: 0.412,
+                    timestamp: 1_700_000_000_100,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        // Store mode (default) extracts labels, value, and timestamp.
+        let (batch, exs, dropped) =
+            decode_protobuf_with_exemplars(&v1_body, Version::V1, ExemplarMode::Store).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(dropped, 0);
+        assert_eq!(exs.len(), 1);
+        assert_eq!(exs[0].ts_ms, 1_700_000_000_100);
+        assert_eq!(exs[0].value, 0.412);
+        assert!(
+            exs[0]
+                .exemplar_labels
+                .contains(&("trace_id".into(), "abc123".into()))
+        );
+        assert!(
+            exs[0]
+                .exemplar_labels
+                .contains(&("span_id".into(), "def456".into()))
+        );
+        // Default decode_protobuf never rejects exemplars.
+        assert_eq!(decode_protobuf(&v1_body, Version::V1).unwrap().len(), 1);
+
+        // Drop mode keeps samples and drops exemplars cleanly.
+        let (batch_d, exs_d, dropped_d) =
+            decode_protobuf_with_exemplars(&v1_body, Version::V1, ExemplarMode::Drop).unwrap();
+        assert_eq!(batch_d.len(), 1);
+        assert!(exs_d.is_empty());
+        assert_eq!(dropped_d, 1);
+
+        // Reject mode errors.
+        assert!(
+            decode_protobuf_with_exemplars(&v1_body, Version::V1, ExemplarMode::Reject).is_err()
+        );
+
+        // Remote Write v2 with symbol table references in ExemplarV2.
+        let v2_body = WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "rpc_latency_seconds".into(),
+                "method".into(),
+                "GET".into(),
+                "trace_id".into(),
+                "0123456789abcdef".into(),
+            ],
+            timeseries: vec![TimeSeriesV2 {
+                labels_refs: vec![1, 2, 3, 4],
+                samples: vec![Sample {
+                    value: 9.0,
+                    timestamp: 1_700_000_005_000,
+                    ..Default::default()
+                }],
+                exemplars: vec![ExemplarV2 {
+                    labels_refs: vec![5, 6],
+                    value: 0.25,
+                    timestamp: 1_700_000_005_050,
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let (b2, ex2, d2) =
+            decode_protobuf_with_exemplars(&v2_body, Version::V2, ExemplarMode::Store).unwrap();
+        assert_eq!(b2.len(), 1);
+        assert_eq!(d2, 0);
+        assert_eq!(ex2.len(), 1);
+        assert_eq!(
+            ex2[0].exemplar_labels,
+            vec![("trace_id".into(), "0123456789abcdef".into())]
+        );
+        assert_eq!(ex2[0].value, 0.25);
+        assert_eq!(ex2[0].ts_ms, 1_700_000_005_050);
+
+        let (b2d, ex2d, d2d) =
+            decode_protobuf_with_exemplars(&v2_body, Version::V2, ExemplarMode::Drop).unwrap();
+        assert_eq!(b2d.len(), 1);
+        assert!(ex2d.is_empty());
+        assert_eq!(d2d, 1);
+
+        assert!(
+            decode_protobuf_with_exemplars(&v2_body, Version::V2, ExemplarMode::Reject).is_err()
         );
     }
 }

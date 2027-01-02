@@ -1,11 +1,24 @@
-# ZeroMetrics 0.6 Cluster Rolling Upgrades and Rollback
+# ZeroMetrics v0.7.0+ Storage Upgrade Compatibility & Cluster Rolling Upgrades
 
-`scripts/cluster_upgrade.py` orchestrates rolling transitions between two compatible 0.6.x builds sharing the same architecture, layout, and protocol v6. Actual binary replacement and service restarts are performed by an operator-supplied executable hook. Versions 0.5 and earlier cannot upgrade in place to 0.6; see [Data Migration](migration.md).
+## Permanent On-Disk Storage Compatibility Guarantee (v0.7.0+ Onward)
+
+Starting with **v0.7.0**, every future ZeroMetrics release permanently guarantees seamless in-place on-disk read compatibility for all storage artifacts written by prior released versions (`>= v0.7.0`):
+
+- **Immutable Segments (`ZMSEG007`+)**: Readers transparently handle both legacy v0.7.0 `MINI` (`0x4D49_4E49`, up to 16 points/series) and newer `MIN2` (`0x4D49_4E32`, up to 64 points/series, 512 B per-series budget) MiniBlock pages alongside Standard column pages, clustered/unclustered indexes, and LZ4/Zstd compressed pages.
+- **Transparent Compaction Upgrade**: New checkpoints and writes emit `MIN2`, while background L0->L1 and leveled compaction transparently re-encode legacy `MINI` segments into `MIN2` without downtime, manual migration, or data loss.
+- **Full Auxiliary & Metadata Compatibility**: `MANIFEST` (format v3+), `series.log`, `postings.idx` (`ZMPS0003`+ lazy-mmap postings and trigram snapshots), `wal-*.log`, `latest-*.idx` (`ZMLAST03`+), rollup/boundary segments, and exemplar snapshots (`exemplars.bin`, `ZMEX0001`+) remain backward-readable across upgrades.
+- **Automated Golden Binary Upgrade Gate**: Every storage format change must pass `crates/zm-storage/src/storage/tests/upgrade_compat.rs`, verifying live open, bit-exact queries, new writes, compaction upgrade, and clean restart parity.
+
+Standalone instances upgrading from `>= v0.7.0` can drain traffic, stop the previous binary, install the new binary, and start directly on the existing `data_dir`. Versions 0.5 and earlier still require [Data Migration](migration.md).
+
+## Cluster Rolling Upgrades and Rollback
+
+`scripts/cluster_upgrade.py` orchestrates rolling transitions between two compatible `v0.7.0+` builds sharing the same architecture, layout, and protocol v6. Actual binary replacement and service restarts are performed by an operator-supplied executable hook. Versions 0.5 and earlier cannot upgrade in place; see [Data Migration](migration.md).
 
 ## Preparation
 
 1. Stage two immutable binaries using the same deployment config and admin credentials. Verify SHA-256 digests for both release archives and retain the previous archive plus an independent data backup. Requires Python 3.11+.
-2. Both builds must report identical cluster ID, layout, nodes, architecture, replication mode, protocol version (`6`), and on-disk format version (`6`). The candidate patch version cannot decrease; different builds of the same version are allowed. You cannot simulate an upgrade using the exact same file.
+2. Both builds must report identical cluster ID, layout, nodes, architecture, replication mode, protocol version (`6`), and cluster volume format version (`6`), while local/replica storage engines maintain full `>= v0.7.0` on-disk read compatibility. The candidate version cannot decrease; different builds of the same version are allowed. You cannot simulate an upgrade using the exact same file.
 3. Recover any failed members first and let migrations, backups, restores, and deletions finish. Ensure signature validity spans the full maintenance window. `all` maintains W3 during single-node restarts only when complete dynamic handoff coverage is present; `async` requires 3 background applies, and `fast` queries require all 3 primary replicas. The upgrade script never alters `W`, `R`, or flush modes.
 4. The hook must drain traffic from the target node, replace the binary atomically, and restart only the named service with its existing identity, config, volume, and launch flags (never `--bootstrap`). Exit only after the service reports ready. The hook must be idempotent when invoked on an already-stopped node.
 

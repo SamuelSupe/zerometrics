@@ -228,6 +228,62 @@ impl LabelIndex {
         ))
     }
     #[inline]
+    pub(super) fn contains_value(&self, val_id: ValueId, pool: &StringPool) -> bool {
+        if self.find_entry(val_id).is_some() {
+            return true;
+        }
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.find_by_bytes(pool.get_bytes(val_id), pool).is_some())
+    }
+    #[inline]
+    pub(super) fn value_series_count(&self, val_id: ValueId, pool: &StringPool) -> usize {
+        if let Some(l) = self.find_entry(val_id) {
+            return self.entries[l].many.as_deref().map_or(1, Postings::len);
+        }
+        let Some(base) = &self.base else {
+            return 0;
+        };
+        let Some((sh, loc)) = base.find_by_bytes(pool.get_bytes(val_id), pool) else {
+            return 0;
+        };
+        let slot = (sh.base_slot + loc) as u32;
+        sh.posting_len(base.backing.as_slice(), loc)
+            + self.base_deltas.get(&slot).map_or(0, Postings::len)
+    }
+    pub(super) fn memory_bytes(&self, name_len: usize, pool: &StringPool) -> u64 {
+        let mut total = 0u64;
+        if let Some(base) = &self.base {
+            let d = base.backing.as_slice();
+            for sh in &base.shards {
+                for l in 0..sh.value_count {
+                    let vid = sh.val_id(d, l);
+                    total = total.saturating_add((name_len + pool.get_bytes(vid).len()) as u64);
+                }
+            }
+        }
+        for e in &self.entries {
+            total = total.saturating_add((name_len + pool.get_bytes(e.val_id).len()) as u64);
+        }
+        total
+    }
+    pub(super) fn for_each_value_count(&self, mut f: impl FnMut(ValueId, usize)) {
+        if let Some(base) = &self.base {
+            let d = base.backing.as_slice();
+            for sh in &base.shards {
+                for l in 0..sh.value_count {
+                    let slot = (sh.base_slot + l) as u32;
+                    let cnt =
+                        sh.posting_len(d, l) + self.base_deltas.get(&slot).map_or(0, Postings::len);
+                    f(sh.val_id(d, l), cnt);
+                }
+            }
+        }
+        for e in &self.entries {
+            f(e.val_id, e.many.as_deref().map_or(1, Postings::len));
+        }
+    }
+    #[inline]
     pub(super) fn slot_val_id(&self, slot: u32) -> ValueId {
         let b = self.base_len();
         if (slot as usize) < b {

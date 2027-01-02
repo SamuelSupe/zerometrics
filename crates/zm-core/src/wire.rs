@@ -14,9 +14,10 @@ proto_msg! {
     struct Label { #[prost(string, tag = "1")] name: String, #[prost(string, tag = "2")] value: String }
     struct Sample { #[prost(double, tag = "1")] value: f64, #[prost(int64, tag = "2")] timestamp: i64, #[prost(int64, tag = "3")] start_timestamp: i64 }
     struct MetricMetadata { #[prost(int32, tag = "1")] kind: i32, #[prost(string, tag = "2")] metric_family_name: String, #[prost(string, tag = "4")] help: String, #[prost(string, tag = "5")] unit: String }
-    struct Exemplar { #[prost(double, tag = "2")] value: f64, #[prost(int64, tag = "3")] timestamp: i64 }
+    struct Exemplar { #[prost(message, repeated, tag = "1")] labels: Vec<Label>, #[prost(double, tag = "2")] value: f64, #[prost(int64, tag = "3")] timestamp: i64 }
+    struct ExemplarV2 { #[prost(uint32, repeated, tag = "1")] labels_refs: Vec<u32>, #[prost(double, tag = "2")] value: f64, #[prost(int64, tag = "3")] timestamp: i64 }
     struct WriteRequestV2 { #[prost(string, repeated, tag = "4")] symbols: Vec<String>, #[prost(message, repeated, tag = "5")] timeseries: Vec<TimeSeriesV2> }
-    struct TimeSeriesV2 { #[prost(uint32, repeated, tag = "1")] labels_refs: Vec<u32>, #[prost(message, repeated, tag = "2")] samples: Vec<Sample>, #[prost(message, repeated, tag = "3")] histograms: Vec<Histogram>, #[prost(message, repeated, tag = "4")] exemplars: Vec<Exemplar>, #[prost(message, optional, tag = "5")] metadata: Option<MetadataV2> }
+    struct TimeSeriesV2 { #[prost(uint32, repeated, tag = "1")] labels_refs: Vec<u32>, #[prost(message, repeated, tag = "2")] samples: Vec<Sample>, #[prost(message, repeated, tag = "3")] histograms: Vec<Histogram>, #[prost(message, repeated, tag = "4")] exemplars: Vec<ExemplarV2>, #[prost(message, optional, tag = "5")] metadata: Option<MetadataV2> }
     struct MetadataV2 { #[prost(int32, tag = "1")] kind: i32, #[prost(uint32, tag = "3")] help_ref: u32, #[prost(uint32, tag = "4")] unit_ref: u32 }
     #[derive(Copy)] struct Span { #[prost(sint32, tag = "1")] offset: i32, #[prost(uint32, tag = "2")] length: u32 }
     struct Histogram {

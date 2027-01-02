@@ -3,9 +3,15 @@ use hashbrown::{HashMap, HashTable, hash_table::Entry};
 use rayon::prelude::*;
 use regex::Regex;
 use roaring::RoaringBitmap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, ops::ControlFlow, sync::Arc};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap},
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 use crate::model::{self, Metadata, SeriesId};
 
@@ -34,6 +40,32 @@ pub type ValueId = u32;
 #[inline]
 pub fn id_shard_index(hash: u64) -> usize {
     (hash >> 58) as usize
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatEntry {
+    pub name: String,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadStats {
+    pub num_series: usize,
+    pub num_label_pairs: usize,
+    pub chunk_count: usize,
+    pub min_time: i64,
+    pub max_time: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TsdbStatus {
+    pub head_stats: HeadStats,
+    pub series_count_by_metric_name: Vec<StatEntry>,
+    pub label_value_count_by_label_name: Vec<StatEntry>,
+    pub memory_in_bytes_by_label_name: Vec<StatEntry>,
+    pub series_count_by_label_value_pair: Vec<StatEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -796,6 +828,18 @@ impl Catalog {
             .get(name)
             .map_or(0, |n| self.postings[n as usize].len())
     }
+    pub fn has_label_value(&self, name: &str, value: &str) -> bool {
+        let (Some(nid), Some(vid)) = (self.names.get(name), self.values.get(value)) else {
+            return false;
+        };
+        self.postings[nid as usize].contains_value(vid, &self.values)
+    }
+    pub fn metric_series_count(&self, metric: &str) -> usize {
+        let (Some(nid), Some(vid)) = (self.metric_name_id, self.values.get(metric)) else {
+            return 0;
+        };
+        self.postings[nid as usize].value_series_count(vid, &self.values)
+    }
     pub fn try_for_each_label_value_sorted<'a, B>(
         &'a self,
         name: &str,
@@ -828,9 +872,120 @@ impl Catalog {
             .metric_name_id
             .map(|m| self.postings[m as usize].collect_value_counts(&self.values))
             .unwrap_or_default();
-        ms.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+        ms.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         ms.truncate(n);
         ms
+    }
+    pub fn tsdb_status(&self, top_n: usize) -> TsdbStatus {
+        let head_stats = HeadStats {
+            num_series: self.len(),
+            num_label_pairs: self.label_pairs(),
+            chunk_count: 0,
+            min_time: 0,
+            max_time: 0,
+        };
+        if top_n == 0 {
+            return TsdbStatus {
+                head_stats,
+                ..TsdbStatus::default()
+            };
+        }
+
+        let series_count_by_metric_name: Vec<StatEntry> = self
+            .top_metrics(top_n)
+            .into_iter()
+            .map(|(name, value)| StatEntry {
+                name: name.to_owned(),
+                value: value as u64,
+            })
+            .collect();
+
+        #[derive(Eq, PartialEq)]
+        struct WorstFirst<'a> {
+            count: u64,
+            name: &'a str,
+            value: &'a str,
+        }
+        impl Ord for WorstFirst<'_> {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .count
+                    .cmp(&self.count)
+                    .then_with(|| (self.name, self.value).cmp(&(other.name, other.value)))
+            }
+        }
+        impl PartialOrd for WorstFirst<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut label_counts: Vec<(&str, u64)> = Vec::with_capacity(self.name_order.len());
+        let mut label_mem: Vec<(&str, u64)> = Vec::with_capacity(self.name_order.len());
+        let mut pair_heap: BinaryHeap<WorstFirst<'_>> =
+            BinaryHeap::with_capacity(top_n.saturating_add(1));
+
+        for &nid in &self.name_order {
+            let li = &self.postings[nid as usize];
+            if li.is_empty() {
+                continue;
+            }
+            let name = self.names.get_str(nid);
+            label_counts.push((name, li.len() as u64));
+            label_mem.push((name, li.memory_bytes(name.len(), &self.values)));
+            li.for_each_value_count(|vid, cnt| {
+                let cand = WorstFirst {
+                    count: cnt as u64,
+                    name,
+                    value: self.values.get_str(vid),
+                };
+                if pair_heap.len() < top_n {
+                    pair_heap.push(cand);
+                } else if let Some(worst) = pair_heap.peek()
+                    && cand < *worst
+                {
+                    pair_heap.pop();
+                    pair_heap.push(cand);
+                }
+            });
+        }
+
+        label_counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        label_counts.truncate(top_n);
+        let label_value_count_by_label_name = label_counts
+            .into_iter()
+            .map(|(name, value)| StatEntry {
+                name: name.to_owned(),
+                value,
+            })
+            .collect();
+
+        label_mem.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        label_mem.truncate(top_n);
+        let memory_in_bytes_by_label_name = label_mem
+            .into_iter()
+            .map(|(name, value)| StatEntry {
+                name: name.to_owned(),
+                value,
+            })
+            .collect();
+
+        let mut pairs: Vec<StatEntry> = pair_heap
+            .into_iter()
+            .map(|entry| StatEntry {
+                name: format!("{}={}", entry.name, entry.value),
+                value: entry.count,
+            })
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
+
+        TsdbStatus {
+            head_stats,
+            series_count_by_metric_name,
+            label_value_count_by_label_name,
+            memory_in_bytes_by_label_name,
+            series_count_by_label_value_pair: pairs,
+        }
     }
 }
 
@@ -887,6 +1042,33 @@ mod tests {
             );
         }
         assert_eq!(restored.top_metrics(1), [("probe", 196)]);
+        assert_eq!(restored.metric_series_count("probe"), 196);
+        assert_eq!(restored.metric_series_count("missing"), 0);
+        assert!(restored.has_label_value("host", "主机65"));
+        assert!(!restored.has_label_value("host", "absent"));
+        let status = restored.tsdb_status(5);
+        assert_eq!(status.head_stats.num_series, 196);
+        assert_eq!(status.head_stats.num_label_pairs, restored.label_pairs());
+        assert_eq!(status.series_count_by_metric_name[0].name, "probe");
+        assert_eq!(status.series_count_by_metric_name[0].value, 196);
+        assert!(
+            status
+                .series_count_by_label_value_pair
+                .iter()
+                .any(|e| e.name == "__name__=probe" && e.value == 196)
+        );
+        assert!(
+            status
+                .series_count_by_label_value_pair
+                .iter()
+                .any(|e| e.name == "host=主机65" && e.value == 131)
+        );
+        assert!(
+            status
+                .memory_in_bytes_by_label_name
+                .iter()
+                .any(|e| e.name == "a" && e.value >= 65_001)
+        );
         Ok(())
     }
 
@@ -1535,6 +1717,18 @@ mod tests {
             "live writes must NOT hydrate lazy base"
         );
         assert_eq!(restored.key_crc_digest(), src.key_crc_digest());
+        assert_eq!(
+            restored.metric_series_count("m_one"),
+            src.metric_series_count("m_one")
+        );
+        assert_eq!(
+            restored.metric_series_count("m_two"),
+            src.metric_series_count("m_two")
+        );
+        assert!(restored.has_label_value("high", "pfx-deadbeef-002000"));
+        assert!(restored.has_label_value("high", "aaa-live-deadbeef"));
+        assert!(!restored.has_label_value("high", "nonexistent-val"));
+        assert_eq!(restored.tsdb_status(10), src.tsdb_status(10));
         for pat in [".*deadbeef.*", ".*-end", "pfx-deadbeef-002000", "aaa-.*"] {
             let f = [Matcher {
                 name: "high".into(),
