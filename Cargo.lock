@@ -2540,6 +2540,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3970,6 +3971,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tracing-subscriber",
+ "zm-agent",
  "zm-cluster",
  "zm-core",
  "zm-http",
@@ -4015,6 +4017,36 @@ name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
+
+[[package]]
+name = "zm-agent"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "crc32fast",
+ "fs2",
+ "hashbrown 0.17.2",
+ "humantime",
+ "libc",
+ "parking_lot",
+ "prost",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "smallvec",
+ "snap",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xxhash-rust",
+ "zm-core",
+ "zstd",
+]
 
 [[package]]
 name = "zm-cluster"

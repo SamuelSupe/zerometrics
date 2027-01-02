@@ -6,6 +6,7 @@ members = [
     "crates/zm-storage",
     "crates/zm-cluster",
     "crates/zm-http",
+    "crates/zm-agent",
 ]
 resolver = "3"
 
@@ -55,6 +56,7 @@ zerolang = [
     "zm-storage/zerolang",
     "zm-cluster/zerolang",
     "zm-http/zerolang",
+    "zm-agent/zerolang",
 ]
 profile-kernels = [
     "zerolang",
@@ -89,6 +91,7 @@ zm-core = { path = "crates/zm-core", default-features = false }
 zm-http = { path = "crates/zm-http", default-features = false }
 zm-promql = { path = "crates/zm-promql", default-features = false }
 zm-storage = { path = "crates/zm-storage", default-features = false }
+zm-agent = { path = "crates/zm-agent", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
