@@ -187,6 +187,21 @@ impl PagedLast {
         self.pages[p].as_deref_mut().unwrap()
     }
     #[inline]
+    pub fn might_need_segment_probe(&self, id: SeriesId, ts: i64) -> bool {
+        let idx = id as usize;
+        if idx >= self.len {
+            return false;
+        }
+        let (p, off) = (idx / LAST_PAGE, idx % LAST_PAGE);
+        if let Some(page) = self.pages[p].as_deref()
+            && !is_unresolved(page[off])
+        {
+            let l = page[off];
+            return !is_empty_last(l) && ts <= l.ts;
+        }
+        ts <= self.page_max_ts[p] || self.page_has_special[p]
+    }
+    #[inline]
     pub fn resolve<E>(
         &mut self,
         id: SeriesId,

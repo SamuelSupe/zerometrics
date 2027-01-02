@@ -2,11 +2,12 @@
 //! Writes `MIN2` (`0x4D49_4E32`) and maintains full backward read compatibility for v0.7.0 `MINI` (`0x4D49_4E49`).
 use super::Value;
 use crate::{
-    model::{SampleRef, SeriesId},
+    model::{Point, SampleRef, SeriesId},
     storage::journal::{le_u32, le_u64},
 };
 use anyhow::{Result, bail, ensure};
 use hashbrown::HashMap;
+use smallvec::SmallVec;
 
 pub(in crate::storage) const MINI_MAGIC_V1: u32 = 0x4D49_4E49; // "MINI" (v0.7.0)
 pub(in crate::storage) const MINI_MAGIC: u32 = 0x4D49_4E32; // "MIN2" (v0.8.0+)
@@ -696,6 +697,143 @@ impl<'a> MiniPageView<'a> {
         let mut times = [0i64; MINI_MAX_POINTS];
         let count = self.decode_times(idx, count_m1, meta, ts_off, &mut times)?;
         Ok(times[..count].iter().any(|&t| t >= lo && t <= hi))
+    }
+    /// Fast point-probe for sorted target timestamps on a MiniBlock series.
+    /// Avoids reading `val_planes` completely whenever no target timestamp matches.
+    pub(in crate::storage) fn probe_ts_sorted(
+        &self,
+        idx: usize,
+        cur: Option<&mut MiniCursor>,
+        targets: &[i64],
+        out: &mut Vec<Point>,
+    ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            idx < self.h.n_series,
+            "miniblock series index out of bounds"
+        );
+        let first_i128 = self.h.page_min_ts as i128
+            + Self::read_u32_plane(self.first_ts_planes, self.h.n_series, idx) as i128;
+        ensure!(
+            first_i128 <= i64::MAX as i128,
+            "miniblock timestamp overflow"
+        );
+        let first = first_i128 as i64;
+        let (t_min, t_max) = (targets[0], *targets.last().unwrap());
+        if first > t_max {
+            return Ok(());
+        }
+        let (count_m1, meta) = self.entry_meta(idx);
+        let count = count_m1 as usize + 1;
+        if count == 1 {
+            if targets.binary_search(&first).is_err() {
+                return Ok(());
+            }
+            let (_, val_off) = self.offsets_with_cursor(idx, cur)?;
+            let bits = Self::read_u64_plane(self.val_planes, self.h.n_values, val_off);
+            out.push(Point {
+                ts: first,
+                bits,
+                detail: Box::default(),
+            });
+            return Ok(());
+        }
+        let mut hits: SmallVec<[(usize, i64); 4]> = SmallVec::new();
+        let val_off = if meta & MINI_STEP_HINT != 0 {
+            self.check_meta(count_m1, meta)?;
+            let step = self.h.step_hint as u64;
+            for &t in targets {
+                if t < first {
+                    continue;
+                }
+                let diff = t.wrapping_sub(first) as u64;
+                if diff.is_multiple_of(step) {
+                    let k = (diff / step) as usize;
+                    if k < count {
+                        hits.push((k, t));
+                    }
+                }
+            }
+            if hits.is_empty() {
+                return Ok(());
+            }
+            self.offsets_with_cursor(idx, cur)?.1
+        } else {
+            let (ts_off, val_off) = self.offsets_with_cursor(idx, cur)?;
+            if meta & MINI_CUSTOM_STEP != 0 {
+                let step = Self::read_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off);
+                ensure!(step > 0, "invalid miniblock timestamp delta");
+                let step = step as u64;
+                for &t in targets {
+                    if t < first {
+                        continue;
+                    }
+                    let diff = t.wrapping_sub(first) as u64;
+                    if diff.is_multiple_of(step) {
+                        let k = (diff / step) as usize;
+                        if k < count {
+                            hits.push((k, t));
+                        }
+                    }
+                }
+            } else {
+                let mut times = [0i64; MINI_MAX_POINTS];
+                let c = self.decode_times(idx, count_m1, meta, ts_off, &mut times)?;
+                if times[c - 1] < t_min {
+                    return Ok(());
+                }
+                let (mut bi, mut ti) = (0usize, targets.partition_point(|&t| t < times[0]));
+                while bi < c && ti < targets.len() {
+                    match times[bi].cmp(&targets[ti]) {
+                        std::cmp::Ordering::Less => bi += 1,
+                        std::cmp::Ordering::Greater => ti += 1,
+                        std::cmp::Ordering::Equal => {
+                            hits.push((bi, times[bi]));
+                            bi += 1;
+                            ti += 1;
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                return Ok(());
+            }
+            val_off
+        };
+        let is_const = meta & MINI_CONST_VAL != 0;
+        let base_bits = Self::read_u64_plane(self.val_planes, self.h.n_values, val_off);
+        if is_const {
+            for &(_, ts) in &hits {
+                out.push(Point {
+                    ts,
+                    bits: base_bits,
+                    detail: Box::default(),
+                });
+            }
+            return Ok(());
+        }
+        let max_k = hits.last().unwrap().0;
+        let mut bits = base_bits;
+        let mut hi = 0usize;
+        for k in 0..=max_k {
+            if k > 0 {
+                bits ^= Self::read_u64_plane(self.val_planes, self.h.n_values, val_off + k);
+            }
+            if hits[hi].0 == k {
+                out.push(Point {
+                    ts: hits[hi].1,
+                    bits,
+                    detail: Box::default(),
+                });
+                hi += 1;
+                if hi == hits.len() {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
     pub(in crate::storage) fn decode_series_cursor<T: Value>(
         &self,

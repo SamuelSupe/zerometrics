@@ -33,9 +33,77 @@ use trigram::TRIGRAM_THRESHOLD;
 use values::LabelIndex;
 
 const SMALL_IDS: usize = 128;
+const PAR_REGEX_SLOTS: usize = 4_096;
+const PAR_REGEX_CHUNK: usize = 1_024;
+const PAR_REGEX_WAVE: usize = 65_536;
 pub const ID_SHARDS: usize = 64;
 pub type NameId = u32;
 pub type ValueId = u32;
+
+type RegexCacheState = (
+    HashMap<String, Arc<Regex>>,
+    std::collections::VecDeque<String>,
+);
+
+fn cached_regex(pattern: &str) -> Option<Arc<Regex>> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<RegexCacheState>> =
+        std::sync::OnceLock::new();
+    const MAX_CACHED_REGEX: usize = 256;
+    let lock = CACHE.get_or_init(|| {
+        parking_lot::Mutex::new((HashMap::new(), std::collections::VecDeque::new()))
+    });
+    if let Some(rx) = lock.lock().0.get(pattern).cloned() {
+        return Some(rx);
+    }
+    let compiled = Arc::new(Regex::new(&normalize_re2_pattern(pattern)).ok()?);
+    let mut g = lock.lock();
+    if let Some(rx) = g.0.get(pattern).cloned() {
+        return Some(rx);
+    }
+    if g.0.len() >= MAX_CACHED_REGEX
+        && let Some(old) = g.1.pop_front()
+    {
+        g.0.remove(&old);
+    }
+    g.1.push_back(pattern.to_owned());
+    g.0.insert(pattern.to_owned(), compiled.clone());
+    Some(compiled)
+}
+
+fn union_singles_and_multi<'a>(
+    mut singles: Vec<SeriesId>,
+    mut multi: Vec<Cow<'a, Postings>>,
+) -> Cow<'a, Postings> {
+    if singles.is_empty() {
+        return Postings::union(multi);
+    }
+    if singles.len() >= 8_192 {
+        singles.par_sort_unstable();
+    } else {
+        singles.sort_unstable();
+    }
+    singles.dedup();
+    if multi.is_empty() {
+        return Cow::Owned(Postings::from_sorted_ids(singles));
+    }
+    let multi_has_large = multi
+        .iter()
+        .any(|p| matches!(p.as_ref(), Postings::Large(_)));
+    let total_est = singles.len() + multi.iter().map(|p| p.len()).sum::<usize>();
+    if singles.len() > SMALL_IDS || multi_has_large || total_est > 8_192 {
+        let mut bits = RoaringBitmap::from_sorted_iter(singles).expect("sorted unique");
+        for p in multi {
+            match p.as_ref() {
+                Postings::Large(b) => bits |= b.as_ref(),
+                _ => bits.extend(p.iter()),
+            }
+        }
+        Cow::Owned(Postings::Large(Box::new(bits)))
+    } else {
+        multi.push(Cow::Owned(Postings::from_sorted_ids(singles)));
+        Postings::union(multi)
+    }
+}
 
 #[inline]
 pub fn id_shard_index(hash: u64) -> usize {
@@ -589,9 +657,11 @@ impl Catalog {
                 push_lits(ls, false, &mut exc);
                 continue;
             }
-            let mut sets = Vec::new();
+            let (mut singles, mut multi, mut matched_slots) = (Vec::new(), Vec::new(), 0usize);
             let count = if !inner_empty && let Some(ls) = exact_lits {
-                push_lits(ls, true, &mut sets)
+                let c = push_lits(ls, true, &mut multi);
+                matched_slots = multi.len();
+                c
             } else {
                 let narrowed = (!inner_empty && li.len() > 64 && bound > 64)
                     .then(|| self.narrow_slots(li, &plan))
@@ -600,34 +670,111 @@ impl Catalog {
                     res.push((i, nid, def, HashMap::with_hasher(Default::default())));
                     continue;
                 }
-                let slots: Box<dyn Iterator<Item = u32>> = match narrowed {
-                    Some(v) => Box::new(v.into_iter()),
-                    None => Box::new(0..li.len() as u32),
-                };
-                let mut c = 0;
-                for (j, slot) in slots.enumerate() {
-                    if j.is_multiple_of(512) {
+                let slot_count = narrowed.as_ref().map_or(li.len(), Vec::len);
+                let par_rx = (slot_count >= PAR_REGEX_SLOTS)
+                    .then(|| cached_regex(&m.value))
+                    .flatten()
+                    .filter(|rx| (rx.is_match("") ^ (m.op & 1 != 0)) == def);
+                if let Some(rx) = par_rx {
+                    let want_match = def ^ (m.op == 2);
+                    let mut c = 0usize;
+                    let mut over_budget = false;
+                    let eval_chunk = |slots_iter: &mut dyn Iterator<Item = u32>| {
+                        let mut loc_s = Vec::new();
+                        let mut loc_m = Vec::new();
+                        let (mut loc_c, mut loc_k) = (0usize, 0usize);
+                        for slot in slots_iter {
+                            if rx.is_match(self.values.get_str(li.slot_val_id(slot))) == want_match
+                            {
+                                loc_k += 1;
+                                let p = li.slot_postings(slot);
+                                if let Postings::One(id) = *p {
+                                    loc_s.push(id);
+                                    loc_c += 1;
+                                } else {
+                                    loc_c += p.len();
+                                    loc_m.push(p);
+                                }
+                            }
+                        }
+                        (loc_s, loc_m, loc_c, loc_k)
+                    };
+                    let mut off = 0usize;
+                    while off < slot_count {
                         check()?;
+                        let end = (off + PAR_REGEX_WAVE).min(slot_count);
+                        let parts: Vec<_> = match &narrowed {
+                            Some(v) => v[off..end]
+                                .par_chunks(PAR_REGEX_CHUNK)
+                                .map(|ch| eval_chunk(&mut ch.iter().copied()))
+                                .collect(),
+                            None => {
+                                let chunks = (end - off).div_ceil(PAR_REGEX_CHUNK);
+                                (0..chunks)
+                                    .into_par_iter()
+                                    .map(|ci| {
+                                        let s = off + ci * PAR_REGEX_CHUNK;
+                                        let e = (s + PAR_REGEX_CHUNK).min(end);
+                                        eval_chunk(&mut (s as u32..e as u32))
+                                    })
+                                    .collect()
+                            }
+                        };
+                        let extra_s: usize = parts.iter().map(|p| p.0.len()).sum();
+                        singles.reserve(extra_s);
+                        for (ls, lm, lc, lk) in parts {
+                            singles.extend(ls);
+                            multi.extend(lm);
+                            c += lc;
+                            matched_slots += lk;
+                        }
+                        if matched_slots > 1 && c > bound.saturating_mul(4) {
+                            over_budget = true;
+                            break;
+                        }
+                        off = end;
                     }
-                    if re(i, self.values.get_str(li.slot_val_id(slot))) != def {
-                        let (_, p) = li.slot_val_and_postings(slot);
-                        c += p.len();
-                        sets.push(p);
+                    if over_budget {
+                        res.push((i, nid, def, HashMap::with_hasher(Default::default())));
+                        continue;
                     }
+                    c
+                } else {
+                    let slots: Box<dyn Iterator<Item = u32>> = match narrowed {
+                        Some(v) => Box::new(v.into_iter()),
+                        None => Box::new(0..li.len() as u32),
+                    };
+                    let mut c = 0;
+                    for (j, slot) in slots.enumerate() {
+                        if j.is_multiple_of(512) {
+                            check()?;
+                        }
+                        if re(i, self.values.get_str(li.slot_val_id(slot))) != def {
+                            matched_slots += 1;
+                            let p = li.slot_postings(slot);
+                            if let Postings::One(id) = *p {
+                                singles.push(id);
+                                c += 1;
+                            } else {
+                                c += p.len();
+                                multi.push(p);
+                            }
+                        }
+                    }
+                    c
                 }
-                c
             };
             if count == 0 {
                 if !def {
                     return Ok(None);
                 }
-            } else if sets.len() > 1 && count > bound.saturating_mul(4) {
+            } else if matched_slots > 1 && count > bound.saturating_mul(4) {
                 res.push((i, nid, def, HashMap::with_hasher(Default::default())));
             } else if def {
-                exc.push(Postings::union(sets));
+                exc.push(union_singles_and_multi(singles, multi));
             } else {
                 bound = bound.min(count);
-                inc.push(Postings::union(sets));
+                inc.push(union_singles_and_multi(singles, multi));
             }
         }
         inc.sort_unstable_by_key(|s| s.len());
@@ -845,8 +992,16 @@ impl Catalog {
         name: &str,
         f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
+        self.try_for_each_label_value_sorted_from(name, None, f)
+    }
+    pub fn try_for_each_label_value_sorted_from<'a, B>(
+        &'a self,
+        name: &str,
+        after: Option<&[u8]>,
+        f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
+    ) -> Result<ControlFlow<B>> {
         match self.names.get(name) {
-            Some(n) => self.postings[n as usize].try_for_each_sorted(&self.values, f),
+            Some(n) => self.postings[n as usize].try_for_each_sorted_from(&self.values, after, f),
             None => Ok(ControlFlow::Continue(())),
         }
     }
@@ -2415,6 +2570,123 @@ mod tests {
             lin_q72_ms / q72_cold_ms.max(1e-6),
             lin_q72_ms / q72_warm_ms.max(1e-6),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_parallel_regex_parity() -> Result<()> {
+        let mut cat = Catalog::with_capacity(12_000);
+        let mut key_buf = Vec::new();
+        let n = 10_000usize;
+        for i in 0..n {
+            key_buf.clear();
+            let pod = if i % 5 == 0 {
+                format!("checkout-{i:08x}-pod")
+            } else if i % 7 == 0 {
+                format!("api-{i:06}-canary-0")
+            } else if i % 11 == 0 {
+                // Multi-series posting (shared pod value across multiple series)
+                format!("shared-pod-{}", i % 37)
+            } else {
+                format!("worker-{i:06}-prod")
+            };
+            let svc = format!("svc-{:02}", i % 20);
+            let seq = format!("s{i}");
+            model::encode_key(
+                &mut [
+                    (model::NAME, "http_requests_total"),
+                    ("pod", &pod),
+                    ("seq", &seq),
+                    ("service", &svc),
+                ],
+                &mut key_buf,
+            )?;
+            cat.insert(fingerprint(&key_buf), &key_buf)?;
+        }
+        // Also test ZMPS0003 mmap-restored catalog + live tail overlay!
+        let img = cat.index_image()?.expect("index image");
+        let (mut restored, _) = img.decode_catalog_speculative()?;
+        for i in n..n + 256 {
+            key_buf.clear();
+            let pod = format!("checkout-{i:08x}-pod");
+            model::encode_key(
+                &mut [
+                    (model::NAME, "http_requests_total"),
+                    ("pod", &pod),
+                    ("service", "svc-00"),
+                ],
+                &mut key_buf,
+            )?;
+            restored.insert(fingerprint(&key_buf), &key_buf)?;
+        }
+
+        let cases: &[&[(u8, &str, &str)]] = &[
+            &[(2, "pod", "checkout-[a-f0-9]{8}-.*")],
+            &[(3, "pod", ".*-canary-.*")],
+            &[(2, "pod", ".*-(pod|0)")],
+            &[(2, "pod", "shared-pod-[0-9]+")],
+            &[(2, "pod", ".*"), (3, "pod", ".*-canary-.*")],
+            &[
+                (0, "service", "svc-00"),
+                (2, "pod", "checkout-[a-f0-9]{8}-.*"),
+            ],
+            &[(2, "pod", "(checkout|worker)-.*-p.*")],
+            &[(3, "pod", "checkout-.*|worker-.*")],
+        ];
+        for target_cat in [&cat, &restored] {
+            for &spec in cases {
+                let filters: Vec<Filter> = spec
+                    .iter()
+                    .map(|&(op, name, val)| {
+                        Matcher {
+                            name: name.into(),
+                            op,
+                            value: val.into(),
+                        }
+                        .compile()
+                    })
+                    .collect::<Result<_>>()?;
+                let got = target_cat.matching(&filters, target_cat.len());
+                let expected: Vec<SeriesId> = (0..target_cat.len() as SeriesId)
+                    .filter(|&id| {
+                        let k = target_cat.key(id);
+                        filters.iter().all(|f| {
+                            let val = model::label(&k, &f.matcher.name);
+                            f.matches(val)
+                        })
+                    })
+                    .collect();
+                assert_eq!(got, expected, "parallel regex mismatch for spec={spec:?}");
+            }
+            // Verify try_for_each_label_value_sorted_from resume matches full sorted scan.
+            let mut full = Vec::new();
+            let _ = target_cat.try_for_each_label_value_sorted("pod", |v, _, _| {
+                full.push(v.to_owned());
+                Ok(ControlFlow::<()>::Continue(()))
+            })?;
+            let mut chunked = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut batch = Vec::new();
+                let _ = target_cat.try_for_each_label_value_sorted_from(
+                    "pod",
+                    after.as_deref().map(str::as_bytes),
+                    |v, _, _| {
+                        batch.push(v.to_owned());
+                        if batch.len() >= 137 {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                if batch.is_empty() {
+                    break;
+                }
+                after = batch.last().cloned();
+                chunked.extend(batch);
+            }
+            assert_eq!(chunked, full);
+        }
         Ok(())
     }
 }

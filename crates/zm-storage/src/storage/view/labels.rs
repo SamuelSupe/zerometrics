@@ -1022,6 +1022,93 @@ impl Snapshot {
         let mut partial_mask = (has_partial && !no_ha)
             .then(|| sources.build_partial_mask(matched_bmp.as_ref()))
             .transpose()?;
+        if has_partial
+            && no_ha
+            && limit > 0
+            && let MetaKind::Values(name) = kind
+        {
+            let all_vis = matched_bmp.is_none() && sources.all_visible(vis);
+            let hb = sources.head_bound();
+            let mut found = Vec::with_capacity(limit.min(4_096));
+            let mut resume_after: Option<String> = None;
+            let mut batch_cap = limit.saturating_mul(2).clamp(32, 4_096);
+            loop {
+                let (mut batch_found, mut batch_fast, mut batch_need) =
+                    (Vec::new(), Vec::new(), Vec::new());
+                let mut last_seen: Option<String> = None;
+                let hit_batch_cap = {
+                    let cat = self.core.catalog.read();
+                    let mut idx = 0usize;
+                    let flow = cat.try_for_each_label_value_sorted_from(
+                        name,
+                        resume_after.as_deref().map(str::as_bytes),
+                        |val, first, many| {
+                            if idx.is_multiple_of(1024) {
+                                check()?;
+                            }
+                            idx += 1;
+                            if (first as usize) >= vis {
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            if all_vis
+                                || Postings::value_intersects_bitmap(
+                                    first,
+                                    many,
+                                    &sources.contained,
+                                    vis,
+                                )
+                            {
+                                batch_found.push(val.to_owned());
+                                if found.len() + batch_found.len() >= limit
+                                    && batch_fast.is_empty()
+                                    && batch_need.is_empty()
+                                {
+                                    return Ok(ControlFlow::Break(false));
+                                }
+                            } else if matched_bmp.as_ref().is_none_or(|m| m.contains(first))
+                                && sources.first_in_partial(first, hb)
+                            {
+                                batch_fast.push((val.to_owned(), first, many.is_some()));
+                            } else if many.is_some() {
+                                batch_need.push(val.to_owned());
+                            }
+                            if batch_found.len() + batch_fast.len() + batch_need.len() >= batch_cap
+                            {
+                                last_seen = Some(val.to_owned());
+                                return Ok(ControlFlow::Break(true));
+                            }
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )?;
+                    matches!(flow, ControlFlow::Break(true))
+                };
+                found.extend(batch_found);
+                if !batch_fast.is_empty() || !batch_need.is_empty() {
+                    self.resolve_partial(
+                        &sources,
+                        kind,
+                        matched_bmp.as_ref(),
+                        &mut partial_mask,
+                        batch_fast,
+                        batch_need,
+                        Vec::new(),
+                        &mut found,
+                        check,
+                    )?;
+                }
+                if found.len() >= limit || !hit_batch_cap {
+                    break;
+                }
+                resume_after = last_seen;
+                batch_cap = batch_cap.saturating_mul(2).min(4_096);
+            }
+            found.sort_unstable();
+            found.dedup();
+            if found.len() > limit {
+                found.truncate(limit);
+            }
+            return Ok(found);
+        }
         let eff_limit = if limit == 0 { usize::MAX } else { limit };
         let (mut found, fast, need, pend) = self
             .scan_catalog_meta(

@@ -130,6 +130,7 @@ fn clipped_column_with_a_mutable_tail_keeps_late_points_and_rejects_duplicate_ti
             bounds: 1..4,
         }),
         rest: tail.iter().copied().map(pair).collect(),
+        ..Row::default()
     };
     for tail in [[8, 12, 16], [8, -2, 12], [-6, 10, 6]] {
         let mut expected = vec![-4, 0, 4];
@@ -314,4 +315,117 @@ fn packed_bins_neutralize_partial_vectors_and_preserve_clipped_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn multi_span_kway_merge_parity() {
+    let mk_span = |pts: &[(i64, f64)]| -> Span {
+        let pairs: Vec<[u64; 2]> = pts.iter().map(|&(t, v)| [t as u64, v.to_bits()]).collect();
+        let col = Arc::new(Column::new(&pairs).unwrap());
+        Span {
+            column: col,
+            bounds: 0..pts.len(),
+        }
+    };
+    let check_merge = |spans: Vec<Span>, rest: Vec<[u64; 2]>| {
+        let mut expected = Vec::new();
+        for sp in &spans {
+            sp.append_to(&mut expected);
+        }
+        expected.extend_from_slice(&rest);
+        expected.sort_unstable_by_key(|p| p[0] as i64);
+
+        let row_for_finish = Row {
+            base: spans.first().map(|s| Span {
+                column: s.column.clone(),
+                bounds: s.bounds.clone(),
+            }),
+            extra: spans[1..]
+                .iter()
+                .map(|s| Span {
+                    column: s.column.clone(),
+                    bounds: s.bounds.clone(),
+                })
+                .collect(),
+            rest: rest.clone(),
+            rest_runs: SmallVec::new(),
+        };
+        let merged_span = row_for_finish.finish().unwrap().unwrap();
+        let mut got_finish = Vec::new();
+        merged_span.append_to(&mut got_finish);
+        assert_eq!(got_finish, expected);
+
+        let row_for_input = Row {
+            base: spans.first().map(|s| Span {
+                column: s.column.clone(),
+                bounds: s.bounds.clone(),
+            }),
+            extra: spans[1..]
+                .iter()
+                .map(|s| Span {
+                    column: s.column.clone(),
+                    bounds: s.bounds.clone(),
+                })
+                .collect(),
+            rest,
+            rest_runs: SmallVec::new(),
+        };
+        let mut scratch = Vec::new();
+        let win = row_for_input.input(&mut scratch).unwrap();
+        assert_eq!(win.pairs(), expected.as_slice());
+    };
+
+    // 1. Disjoint contiguous regular spans (fast stride concat path).
+    let s1 = mk_span(
+        &(0..16)
+            .map(|i| (1000 + i * 10, i as f64))
+            .collect::<Vec<_>>(),
+    );
+    let s2 = mk_span(
+        &(16..32)
+            .map(|i| (1000 + i * 10, i as f64))
+            .collect::<Vec<_>>(),
+    );
+    let s3 = mk_span(
+        &(32..48)
+            .map(|i| (1000 + i * 10, i as f64))
+            .collect::<Vec<_>>(),
+    );
+    check_merge(vec![s2, s1, s3], vec![]);
+
+    // 2. 2-way overlapping interleaved spans (normal + late).
+    let a = mk_span(
+        &(0..40)
+            .map(|i| (1000 + i * 20, i as f64))
+            .collect::<Vec<_>>(),
+    );
+    let b = mk_span(
+        &(0..35)
+            .map(|i| (1007 + i * 20, 100.0 + i as f64))
+            .collect::<Vec<_>>(),
+    );
+    check_merge(vec![a, b], vec![]);
+
+    // 3. 5-way overlapping irregular spans + head tail.
+    let five: Vec<Span> = (0..5)
+        .map(|k| {
+            let pts: Vec<(i64, f64)> = (0..25)
+                .map(|i| (5000 + i * 100 + k * 13 + (i % 3), (k * 100 + i) as f64))
+                .collect();
+            mk_span(&pts)
+        })
+        .collect();
+    let head_tail = vec![[5002u64, 9.5f64.to_bits()], [7800u64, 19.5f64.to_bits()]];
+    check_merge(five, head_tail);
+
+    // 4. 12-way overlapping spans (exercises BinaryHeap path > 8 runs).
+    let twelve: Vec<Span> = (0..12)
+        .map(|k| {
+            let pts: Vec<(i64, f64)> = (0..10)
+                .map(|i| (10_000 + i * 200 + k * 11, (k * 10 + i) as f64))
+                .collect();
+            mk_span(&pts)
+        })
+        .collect();
+    check_merge(twelve, vec![]);
 }

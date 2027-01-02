@@ -7,9 +7,10 @@ use crate::{
     storage::journal::{le_u32, sync_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
@@ -151,6 +152,31 @@ struct PersistedSnapshot {
     entries: Vec<PersistedExemplar>,
 }
 
+struct PreparedExemplar {
+    series_map: BTreeMap<String, String>,
+    key_bytes: Vec<u8>,
+    ex_labels: Vec<(String, String)>,
+    value: f64,
+    ts_ms: i64,
+}
+
+fn prepare_exemplar(
+    series_labels: &[(String, String)],
+    exemplar_labels: &[(String, String)],
+    value: f64,
+    ts_ms: i64,
+) -> Option<PreparedExemplar> {
+    let (series_map, key_bytes) = canonicalize_series(series_labels)?;
+    let ex_labels = canonicalize_exemplar_labels(exemplar_labels)?;
+    Some(PreparedExemplar {
+        series_map,
+        key_bytes,
+        ex_labels,
+        value,
+        ts_ms,
+    })
+}
+
 struct Inner {
     config: ExemplarConfig,
     ring: VecDeque<RingEntry>,
@@ -160,6 +186,8 @@ struct Inner {
     next_series_id: u64,
     series: HashMap<u64, SeriesBucket>,
     series_by_key: HashMap<Vec<u8>, u64>,
+    by_metric: HashMap<String, HashSet<u64>>,
+    by_label: HashMap<String, HashMap<String, HashSet<u64>>>,
     version: u64,
     persisted_version: u64,
 }
@@ -175,8 +203,71 @@ impl Inner {
             next_series_id: 0,
             series: HashMap::new(),
             series_by_key: HashMap::new(),
+            by_metric: HashMap::new(),
+            by_label: HashMap::new(),
             version: 0,
             persisted_version: 0,
+        }
+    }
+
+    fn index_series(&mut self, sid: u64, labels: &BTreeMap<String, String>) {
+        for (k, v) in labels {
+            if k == NAME {
+                self.by_metric.entry(v.clone()).or_default().insert(sid);
+            } else {
+                self.by_label
+                    .entry(k.clone())
+                    .or_default()
+                    .entry(v.clone())
+                    .or_default()
+                    .insert(sid);
+            }
+        }
+    }
+
+    fn unindex_series(&mut self, sid: u64, labels: &BTreeMap<String, String>) {
+        for (k, v) in labels {
+            if k == NAME {
+                if let Some(set) = self.by_metric.get_mut(v.as_str()) {
+                    set.remove(&sid);
+                    if set.is_empty() {
+                        self.by_metric.remove(v.as_str());
+                    }
+                }
+            } else if let Some(vals) = self.by_label.get_mut(k.as_str()) {
+                if let Some(set) = vals.get_mut(v.as_str()) {
+                    set.remove(&sid);
+                    if set.is_empty() {
+                        vals.remove(v.as_str());
+                    }
+                }
+                if vals.is_empty() {
+                    self.by_label.remove(k.as_str());
+                }
+            }
+        }
+    }
+
+    fn clear_indexes(&mut self) {
+        self.by_metric.clear();
+        self.by_label.clear();
+    }
+
+    #[inline]
+    fn lookup_eq(&self, name: &str, value: &str) -> Option<&HashSet<u64>> {
+        if name == NAME {
+            self.by_metric.get(value)
+        } else {
+            self.by_label.get(name)?.get(value)
+        }
+    }
+
+    #[inline]
+    fn lookup_label_values(&self, name: &str) -> Option<&HashMap<String, HashSet<u64>>> {
+        if name == NAME {
+            Some(&self.by_metric)
+        } else {
+            self.by_label.get(name)
         }
     }
 
@@ -221,6 +312,8 @@ impl Inner {
             self.ring.shrink_to_fit();
             self.series.shrink_to_fit();
             self.series_by_key.shrink_to_fit();
+            self.by_metric.shrink_to_fit();
+            self.by_label.shrink_to_fit();
             return;
         }
         let threshold = cap.saturating_mul(4).max(64);
@@ -233,6 +326,14 @@ impl Inner {
         if self.series_by_key.capacity() > threshold {
             self.series_by_key
                 .shrink_to(self.series_by_key.len().max(cap.min(64)));
+        }
+        if self.by_metric.capacity() > threshold {
+            self.by_metric
+                .shrink_to(self.by_metric.len().max(cap.min(64)));
+        }
+        if self.by_label.capacity() > threshold {
+            self.by_label
+                .shrink_to(self.by_label.len().max(cap.min(64)));
         }
     }
 
@@ -252,6 +353,7 @@ impl Inner {
         }
         if remove_series && let Some(removed) = self.series.remove(&old.series_id) {
             self.series_by_key.remove(&removed.key_bytes);
+            self.unindex_series(old.series_id, &removed.labels);
         }
         true
     }
@@ -285,6 +387,7 @@ impl Inner {
                 self.ring.clear();
                 self.series.clear();
                 self.series_by_key.clear();
+                self.clear_indexes();
                 self.head_seq = self.next_seq;
                 self.max_ts = i64::MIN;
                 self.version += 1;
@@ -322,6 +425,7 @@ impl Inner {
         }
         self.series.clear();
         self.series_by_key.clear();
+        self.clear_indexes();
         self.head_seq = 0;
         self.next_seq = 0;
         self.max_ts = i64::MIN;
@@ -331,6 +435,7 @@ impl Inner {
                 Some(&id) => id,
                 None => {
                     let id = self.alloc_series_id();
+                    self.index_series(id, &labels);
                     self.series_by_key.insert(key_bytes.clone(), id);
                     self.series.insert(
                         id,
@@ -372,12 +477,23 @@ impl Inner {
         if self.config.max_entries == 0 {
             return false;
         }
-        let Some((series_map, key_bytes)) = canonicalize_series(series_labels) else {
+        let Some(prep) = prepare_exemplar(series_labels, exemplar_labels, value, ts_ms) else {
             return false;
         };
-        let Some(ex_labels) = canonicalize_exemplar_labels(exemplar_labels) else {
+        self.push_prepared(prep, ingested_ms)
+    }
+
+    fn push_prepared(&mut self, prep: PreparedExemplar, ingested_ms: i64) -> bool {
+        if self.config.max_entries == 0 {
             return false;
-        };
+        }
+        let PreparedExemplar {
+            series_map,
+            key_bytes,
+            ex_labels,
+            value,
+            ts_ms,
+        } = prep;
 
         // Reject future-poisoned exemplars beyond MAX_FUTURE_SKEW_MS and those older than retention.
         let ret = i64::try_from(self.config.retention.as_millis()).unwrap_or(i64::MAX);
@@ -418,6 +534,7 @@ impl Inner {
             Some(&id) => id,
             None => {
                 let id = self.alloc_series_id();
+                self.index_series(id, &series_map);
                 self.series_by_key.insert(key_bytes.clone(), id);
                 self.series.insert(
                     id,
@@ -763,10 +880,43 @@ impl ExemplarStore {
     }
 
     /// Record incoming exemplars according to the active `ExemplarMode`.
+    /// Pre-canonicalizes label sets OUTSIDE `inner.write()` to minimize write-lock hold time.
     pub fn record(&self, items: &[ExemplarInput], now_ms: i64) -> Result<ExemplarWriteOutcome> {
         if items.is_empty() {
             return Ok(ExemplarWriteOutcome::default());
         }
+        let (mode, max_entries) = {
+            let g = self.inner.read();
+            (g.config.mode, g.config.max_entries)
+        };
+        match mode {
+            ExemplarMode::Drop => {
+                return Ok(ExemplarWriteOutcome {
+                    stored: 0,
+                    dropped: items.len(),
+                    rejected: 0,
+                });
+            }
+            ExemplarMode::Reject => {
+                bail!("exemplars are rejected by configuration")
+            }
+            ExemplarMode::Store => {
+                if max_entries == 0 {
+                    return Ok(ExemplarWriteOutcome::default());
+                }
+            }
+        }
+        let prepared: Vec<PreparedExemplar> = items
+            .iter()
+            .filter_map(|item| {
+                prepare_exemplar(
+                    &item.series_labels,
+                    &item.exemplar_labels,
+                    item.value,
+                    item.ts_ms,
+                )
+            })
+            .collect();
         let mut inner = self.inner.write();
         match inner.config.mode {
             ExemplarMode::Drop => Ok(ExemplarWriteOutcome {
@@ -779,14 +929,8 @@ impl ExemplarStore {
             }
             ExemplarMode::Store => {
                 let mut stored = 0usize;
-                for item in items {
-                    if inner.push_one(
-                        &item.series_labels,
-                        &item.exemplar_labels,
-                        item.value,
-                        item.ts_ms,
-                        now_ms,
-                    ) {
+                for prep in prepared {
+                    if inner.push_prepared(prep, now_ms) {
                         stored += 1;
                     }
                 }
@@ -815,16 +959,12 @@ impl ExemplarStore {
             return Ok(Vec::new());
         }
         let inner = self.inner.read();
+        if inner.series.is_empty() {
+            return Ok(Vec::new());
+        }
         let cutoffs = inner.cutoffs(now_ms);
         let mut out = Vec::new();
-        for bucket in inner.series.values() {
-            let matched = selectors.is_empty()
-                || selectors
-                    .iter()
-                    .any(|(ms, f)| matches_series(&bucket.labels, ms, f));
-            if !matched {
-                continue;
-            }
+        let mut collect_bucket = |bucket: &SeriesBucket| {
             let mut items = Vec::new();
             for &seq in &bucket.seqs {
                 if seq < inner.head_seq {
@@ -851,6 +991,105 @@ impl ExemplarStore {
                     series_labels: (*bucket.labels).clone(),
                     exemplars: items,
                 });
+            }
+        };
+
+        if selectors.is_empty() {
+            for bucket in inner.series.values() {
+                collect_bucket(bucket);
+            }
+        } else {
+            let dedup_needed = selectors.len() > 1;
+            let mut seen = HashSet::<u64>::new();
+            let mut visit_sid = |sid: u64, ms: &[Matcher], f: &F| {
+                if dedup_needed && seen.contains(&sid) {
+                    return;
+                }
+                if let Some(bucket) = inner.series.get(&sid)
+                    && (ms.is_empty() || matches_series(&bucket.labels, ms, f))
+                {
+                    if dedup_needed {
+                        seen.insert(sid);
+                    }
+                    collect_bucket(bucket);
+                }
+            };
+            for (ms, f) in selectors {
+                if ms.is_empty() {
+                    for &sid in inner.series.keys() {
+                        visit_sid(sid, ms, f);
+                    }
+                    continue;
+                }
+                let mut eq_sets: SmallVec<[&HashSet<u64>; 4]> = SmallVec::new();
+                let mut impossible = false;
+                for m in *ms {
+                    if m.op == 0 && !m.value.is_empty() {
+                        match inner.lookup_eq(&m.name, &m.value) {
+                            Some(set) => eq_sets.push(set),
+                            None => {
+                                impossible = true;
+                                break;
+                            }
+                        }
+                    } else if m.op == 1
+                        && m.value.is_empty()
+                        && m.name != NAME
+                        && inner.lookup_label_values(&m.name).is_none()
+                    {
+                        impossible = true;
+                        break;
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+                if !eq_sets.is_empty() {
+                    eq_sets.sort_unstable_by_key(|s| s.len());
+                    let first = eq_sets[0];
+                    let rest = &eq_sets[1..];
+                    for &sid in first {
+                        if rest.iter().all(|s| s.contains(&sid)) {
+                            visit_sid(sid, ms, f);
+                        }
+                    }
+                    continue;
+                }
+                // No positive equality matcher: check if a selective regex/non-empty matcher can narrow via by_label/by_metric.
+                let mut best_map: Option<(usize, &HashMap<String, HashSet<u64>>)> = None;
+                for (mi, m) in ms.iter().enumerate() {
+                    if m.op >= 2 && !f(mi, "") {
+                        match inner.lookup_label_values(&m.name) {
+                            None => {
+                                impossible = true;
+                                break;
+                            }
+                            Some(vmap) => {
+                                if best_map.is_none_or(|(_, cur)| vmap.len() < cur.len()) {
+                                    best_map = Some((mi, vmap));
+                                }
+                            }
+                        }
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+                if let Some((mi, vmap)) = best_map
+                    && vmap.len().saturating_mul(2) < inner.series.len()
+                {
+                    for (val, sids) in vmap {
+                        if f(mi, val) {
+                            for &sid in sids {
+                                visit_sid(sid, ms, f);
+                            }
+                        }
+                    }
+                } else {
+                    for &sid in inner.series.keys() {
+                        visit_sid(sid, ms, f);
+                    }
+                }
             }
         }
         out.sort_by(|a, b| a.series_labels.cmp(&b.series_labels));
@@ -1273,5 +1512,259 @@ mod tests {
             t.join().unwrap();
         }
         assert!(store.len() <= store.config().max_entries);
+    }
+
+    #[test]
+    fn exemplars_indexed_query_and_eviction_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ExemplarConfig {
+            mode: ExemplarMode::Store,
+            max_entries: 4_000,
+            retention: Duration::from_secs(300),
+        };
+        let store = ExemplarStore::new(cfg.clone());
+        let base = 1_700_000_000_000i64;
+
+        // Seed 3,000 series across 6 metrics, 20 services, 5 zones (some without optional label).
+        let mut batch = Vec::with_capacity(3_000);
+        for i in 0..3_000usize {
+            let metric = format!("w7_metric_{}", i % 6);
+            let svc = format!("svc-{:02}", i % 20);
+            let pod = format!("pod-{i:05}");
+            let mut sl = vec![
+                (NAME.into(), metric),
+                ("service".into(), svc),
+                ("pod".into(), pod),
+            ];
+            if i % 3 == 0 {
+                sl.push(("zone".into(), format!("z-{}", i % 5)));
+            }
+            batch.push(ExemplarInput {
+                series_labels: sl,
+                exemplar_labels: vec![("trace_id".into(), format!("tr-{i:05}"))],
+                value: (i as f64) * 0.5,
+                ts_ms: base + (i as i64) * 10,
+            });
+        }
+        let out = store.record(&batch, base + 40_000).unwrap();
+        assert_eq!(out.stored, 3_000);
+
+        // Reference brute-force linear scan over inner.series for exact parity check.
+        type SelSpec<'a> = (&'a [Matcher], fn(usize, &str) -> bool);
+        let verify_selectors = |store: &ExemplarStore,
+                                sels: &[SelSpec<'_>],
+                                lo: i64,
+                                hi: i64,
+                                lim: usize,
+                                now: i64| {
+            let got = store.query(sels, lo, hi, lim, now).unwrap();
+            let inner = store.inner.read();
+            let cutoffs = inner.cutoffs(now);
+            let mut expected = Vec::new();
+            for bucket in inner.series.values() {
+                let matched = sels.is_empty()
+                    || sels
+                        .iter()
+                        .any(|(ms, f)| matches_series(&bucket.labels, ms, f));
+                if !matched {
+                    continue;
+                }
+                let mut items = Vec::new();
+                for &seq in &bucket.seqs {
+                    if seq < inner.head_seq {
+                        continue;
+                    }
+                    if let Some(entry) = inner.ring.get((seq - inner.head_seq) as usize)
+                        && entry.ts_ms >= lo
+                        && entry.ts_ms <= hi
+                        && !Inner::is_expired(entry, cutoffs)
+                    {
+                        items.push(ExemplarItem {
+                            labels: entry.exemplar_labels.iter().cloned().collect(),
+                            value: entry.value,
+                            ts_ms: entry.ts_ms,
+                        });
+                    }
+                }
+                if !items.is_empty() {
+                    items.sort_by_key(|e| e.ts_ms);
+                    expected.push(ExemplarSeries {
+                        series_labels: (*bucket.labels).clone(),
+                        exemplars: items,
+                    });
+                }
+            }
+            expected.sort_by(|a, b| a.series_labels.cmp(&b.series_labels));
+            if lim > 0 {
+                let mut rem = lim;
+                expected.retain_mut(|s| {
+                    if rem == 0 {
+                        return false;
+                    }
+                    if s.exemplars.len() > rem {
+                        s.exemplars.truncate(rem);
+                    }
+                    rem -= s.exemplars.len();
+                    !s.exemplars.is_empty()
+                });
+            }
+            assert_eq!(got, expected);
+            // Also verify inverted index has zero stale series_ids.
+            let live_sids: HashSet<u64> = inner.series.keys().copied().collect();
+            for sids in inner.by_metric.values() {
+                assert!(!sids.is_empty());
+                assert!(sids.iter().all(|id| live_sids.contains(id)));
+            }
+            for vmap in inner.by_label.values() {
+                assert!(!vmap.is_empty());
+                for sids in vmap.values() {
+                    assert!(!sids.is_empty());
+                    assert!(sids.iter().all(|id| live_sids.contains(id)));
+                }
+            }
+        };
+
+        let now = base + 40_000;
+        let m_eq = [
+            Matcher {
+                name: NAME.into(),
+                op: 0,
+                value: "w7_metric_2".into(),
+            },
+            Matcher {
+                name: "service".into(),
+                op: 0,
+                value: "svc-04".into(),
+            },
+        ];
+        let m_miss = [
+            Matcher {
+                name: NAME.into(),
+                op: 0,
+                value: "w7_metric_2".into(),
+            },
+            Matcher {
+                name: "service".into(),
+                op: 0,
+                value: "svc-99".into(),
+            },
+        ];
+        let m_empty_eq = [
+            Matcher {
+                name: NAME.into(),
+                op: 0,
+                value: "w7_metric_0".into(),
+            },
+            Matcher {
+                name: "zone".into(),
+                op: 0,
+                value: String::new(),
+            },
+        ];
+        let m_neq_empty = [Matcher {
+            name: "zone".into(),
+            op: 1,
+            value: String::new(),
+        }];
+        let m_regex = [Matcher {
+            name: "service".into(),
+            op: 2,
+            value: "svc-0[12]".into(),
+        }];
+        let m_neg = [
+            Matcher {
+                name: "service".into(),
+                op: 1,
+                value: "svc-00".into(),
+            },
+            Matcher {
+                name: "zone".into(),
+                op: 0,
+                value: "z-1".into(),
+            },
+        ];
+        let m_alt = [
+            Matcher {
+                name: NAME.into(),
+                op: 0,
+                value: "w7_metric_1".into(),
+            },
+            Matcher {
+                name: "service".into(),
+                op: 0,
+                value: "svc-05".into(),
+            },
+        ];
+        let no_re: fn(usize, &str) -> bool = |_, _| false;
+        let svc_01_02: fn(usize, &str) -> bool = |_, v| v == "svc-01" || v == "svc-02";
+        verify_selectors(&store, &[(&m_eq, no_re)], base, now, 0, now);
+        verify_selectors(&store, &[(&m_miss, no_re)], base, now, 0, now);
+        verify_selectors(&store, &[(&m_empty_eq, no_re)], base, now, 0, now);
+        verify_selectors(&store, &[(&m_neq_empty, no_re)], base, now, 50, now);
+        verify_selectors(&store, &[(&m_regex, svc_01_02)], base, now, 0, now);
+        verify_selectors(&store, &[(&m_neg, no_re)], base, now, 0, now);
+        // Multi-selector union + dedup.
+        verify_selectors(
+            &store,
+            &[(&m_eq, no_re), (&m_alt, no_re)],
+            base,
+            now,
+            0,
+            now,
+        );
+
+        // Trigger FIFO ring eviction by overflowing max_entries, then verify index parity.
+        let mut overflow = Vec::with_capacity(2_500);
+        for i in 3_000..5_500usize {
+            overflow.push(ExemplarInput {
+                series_labels: vec![
+                    (NAME.into(), format!("w7_metric_{}", i % 6)),
+                    ("service".into(), format!("svc-{:02}", i % 20)),
+                    ("pod".into(), format!("pod-{i:05}")),
+                ],
+                exemplar_labels: vec![("trace_id".into(), format!("tr-{i:05}"))],
+                value: i as f64,
+                ts_ms: base + (i as i64) * 10,
+            });
+        }
+        store.record(&overflow, base + 60_000).unwrap();
+        assert_eq!(store.len(), 4_000);
+        verify_selectors(
+            &store,
+            &[(&m_eq, no_re)],
+            base,
+            base + 60_000,
+            0,
+            base + 60_000,
+        );
+
+        // Trigger compact via shrink + persist + reopen and re-verify index parity.
+        assert!(store.persist(dir.path(), base + 60_000).unwrap());
+        let reopened = ExemplarStore::open(dir.path(), &cfg, base + 61_000);
+        verify_selectors(
+            &reopened,
+            &[(&m_eq, no_re)],
+            base,
+            base + 61_000,
+            0,
+            base + 61_000,
+        );
+        reopened.update_config(
+            &ExemplarConfig {
+                mode: ExemplarMode::Store,
+                max_entries: 500,
+                retention: Duration::from_secs(300),
+            },
+            base + 61_000,
+        );
+        assert_eq!(reopened.len(), 500);
+        verify_selectors(
+            &reopened,
+            &[(&m_eq, no_re)],
+            base,
+            base + 61_000,
+            0,
+            base + 61_000,
+        );
     }
 }

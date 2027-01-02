@@ -120,6 +120,8 @@ pub(super) fn checkpoint_paced(
 const L0_FAN_IN: usize = 4;
 const FAN_IN: usize = 6;
 const L0_COMPACT_ALL_CAP: usize = 16;
+const LATE_MERGE_CAP: usize = 12;
+const MAX_SEGMENT_COUNT: u64 = 1_000_000_000;
 const L0_SIZE_MERGE_BYTES: u64 = 512 * 1024 * 1024;
 const L0_IDLE_TRANSCODE_BYTES: u64 = 512 * 1024;
 const IDLE_COMPACT_MS: i64 = 3_000;
@@ -127,7 +129,87 @@ const L0_MAX_AGE_MS: i64 = 30_000;
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 fn eligible(s: &Segment, level: u8, late: bool) -> bool {
-    s.local() && s.part.level == level && s.part.late == late && s.part.count < 1_000_000_000
+    s.local() && s.part.level == level && s.part.late == late && s.part.count < MAX_SEGMENT_COUNT
+}
+fn can_overlap_merge(s: &Segment, allow_l0: bool, allow_age: bool, now_ms: i64) -> bool {
+    s.local()
+        && s.part.count > 0
+        && s.part.count < MAX_SEGMENT_COUNT
+        && (s.part.level >= 1
+            || allow_l0
+            || (allow_age && now_ms.saturating_sub(s.created_ms) >= L0_MAX_AGE_MS))
+}
+fn late_overlap_group(
+    parts: &[Arc<Segment>],
+    compact_l0: bool,
+    allow_age: bool,
+    now_ms: i64,
+) -> Option<Vec<Arc<Segment>>> {
+    let cap = if compact_l0 {
+        L0_COMPACT_ALL_CAP
+    } else {
+        LATE_MERGE_CAP
+    };
+    for ls in parts
+        .iter()
+        .filter(|s| s.part.late && can_overlap_merge(s, compact_l0, allow_age, now_ms))
+    {
+        let mut normals: Vec<&Arc<Segment>> = parts
+            .iter()
+            .filter(|ns| {
+                !ns.part.late
+                    && can_overlap_merge(ns, compact_l0, allow_age, now_ms)
+                    && ns.part.min <= ls.part.max
+                    && ns.part.max >= ls.part.min
+                    && ns.part.count.saturating_add(ls.part.count) < MAX_SEGMENT_COUNT
+            })
+            .collect();
+        if normals.is_empty() {
+            continue;
+        }
+        normals.sort_unstable_by(|a, b| {
+            a.part
+                .min
+                .cmp(&b.part.min)
+                .then_with(|| a.part.file.cmp(&b.part.file))
+        });
+        let mut group = Vec::with_capacity(cap.min(normals.len() + 2));
+        let mut total_count = normals[0].part.count + ls.part.count;
+        let (mut min_ts, mut max_ts) = (
+            normals[0].part.min.min(ls.part.min),
+            normals[0].part.max.max(ls.part.max),
+        );
+        group.push(normals[0].clone());
+        group.push(ls.clone());
+        for ns in &normals[1..] {
+            if group.len() >= cap {
+                break;
+            }
+            if total_count.saturating_add(ns.part.count) < MAX_SEGMENT_COUNT {
+                total_count += ns.part.count;
+                min_ts = min_ts.min(ns.part.min);
+                max_ts = max_ts.max(ns.part.max);
+                group.push((*ns).clone());
+            }
+        }
+        for other_ls in parts.iter().filter(|s| {
+            s.part.late
+                && s.part.file != ls.part.file
+                && can_overlap_merge(s, compact_l0, allow_age, now_ms)
+                && s.part.min <= max_ts
+                && s.part.max >= min_ts
+        }) {
+            if group.len() >= cap {
+                break;
+            }
+            if total_count.saturating_add(other_ls.part.count) < MAX_SEGMENT_COUNT {
+                total_count += other_ls.part.count;
+                group.push(other_ls.clone());
+            }
+        }
+        return Some(group);
+    }
+    None
 }
 fn should_compact_l0(
     count: usize,
@@ -192,6 +274,12 @@ fn backlog_for_at(core: &Core, state: &super::view::Published, now: i64) -> (u64
                 }
             }
         }
+    }
+    if bytes == 0
+        && let Some(ov) = late_overlap_group(parts, compact_l0, allow_age, now)
+    {
+        bytes += ov.iter().map(|s| s.part.size).sum::<u64>();
+        oldest = oldest.min(ov.iter().map(|s| s.created_ms).max().unwrap_or(now));
     }
     (bytes, now.saturating_sub(oldest) as u64)
 }
@@ -284,7 +372,7 @@ fn next_group_with(
             }
         }
     }
-    None
+    late_overlap_group(parts, compact_l0, allow_age, now_ms)
 }
 
 pub(super) fn compactions(core: Arc<Core>, rx: Receiver<()>) {
@@ -310,11 +398,15 @@ pub(super) fn compactions(core: Arc<Core>, rx: Receiver<()>) {
 }
 
 pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Result<()> {
-    let (start, dir, level) = (
-        Instant::now(),
-        &core.config.data_dir,
-        group[0].part.level + 1,
-    );
+    let (start, dir) = (Instant::now(), &core.config.data_dir);
+    let late = group.iter().all(|s| s.part.late);
+    let level = group
+        .iter()
+        .map(|s| s.part.level)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(4);
     let first = group[0]
         .part
         .file
@@ -322,10 +414,18 @@ pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Resul
         .split('-')
         .nth(1)
         .context("invalid segment filename")?;
-    let file = format!(
-        "part-{first}-{:x}-{level:x}.zms",
-        u8::from(group[0].part.late)
-    );
+    let mut file = format!("part-{first}-{:x}-{level:x}.zms", u8::from(late));
+    if group.iter().any(|s| s.part.file == file) || dir.join(&file).exists() {
+        let mut salt = core.stats.merges.load(Relaxed).wrapping_add(1);
+        loop {
+            let cand = format!("part-{first}-{:x}-{level:x}-{salt:x}.zms", u8::from(late));
+            if !group.iter().any(|s| s.part.file == cand) && !dir.join(&cand).exists() {
+                file = cand;
+                break;
+            }
+            salt = salt.wrapping_add(1);
+        }
+    }
     let merged = segment::merge(
         dir,
         file,
@@ -358,9 +458,10 @@ pub(super) fn compact(core: &Core, group: &[Arc<Segment>], rate: usize) -> Resul
         state.segments.retain(|p| !old(&p.part.file));
         state.segments.push(merged);
     }
-    group
-        .iter()
-        .for_each(|p| checkpoint::remove(dir, &p.part.file));
+    for p in group {
+        core.blocks.evict_segment(p.cache_id);
+        checkpoint::remove(dir, &p.part.file);
+    }
     core.stats.merges.fetch_add(1, Relaxed);
     tracing::info!(
         level,

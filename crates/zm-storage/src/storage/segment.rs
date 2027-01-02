@@ -275,7 +275,7 @@ pub(super) fn run_uring_waves<W>(
     mut next_fn: impl FnMut(&W) -> Option<W>,
     mut after_submit: impl FnMut(&W),
     check: &impl Fn() -> Result<()>,
-    mut on_wave: impl FnMut(&W, &zm_core::io_uring::CompletedReads) -> Result<()>,
+    mut on_wave: impl FnMut(&mut W, &zm_core::io_uring::CompletedReads) -> Result<()>,
 ) -> Result<W> {
     let (mut a, mut b) = (std::mem::take(slabs.0), std::mem::take(slabs.1));
     let res = (|| -> Result<W> {
@@ -296,7 +296,7 @@ pub(super) fn run_uring_waves<W>(
                 }
                 None => None,
             };
-            on_wave(&cur, &done)?;
+            on_wave(&mut cur, &done)?;
             let recycled = done.into_slab();
             let Some(flight) = flight else {
                 a = recycled;
@@ -1126,7 +1126,7 @@ pub(super) fn validate_raw_page(raw: &[u8], kind: u8) -> Result<usize> {
 }
 
 #[inline]
-pub(super) fn row(data: &[u8], n: usize, i: usize) -> Result<&[u8]> {
+pub(super) fn row_range(data: &[u8], n: usize, i: usize) -> Result<std::ops::Range<usize>> {
     let a = le_u32(&data[8 + i * 8..]) as usize;
     let b = if i + 1 == n {
         data.len()
@@ -1137,7 +1137,13 @@ pub(super) fn row(data: &[u8], n: usize, i: usize) -> Result<&[u8]> {
         a >= 4 + 8 * n && a < b && b <= data.len(),
         "bad column offset"
     );
-    Ok(&data[a..b])
+    Ok(a..b)
+}
+
+#[inline]
+pub(super) fn row(data: &[u8], n: usize, i: usize) -> Result<&[u8]> {
+    let r = row_range(data, n, i)?;
+    Ok(&data[r])
 }
 
 pub(super) fn for_each_matching_col(

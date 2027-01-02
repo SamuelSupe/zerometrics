@@ -92,6 +92,22 @@ impl LazyMmapLabel {
             }
         }
     }
+    fn first_slot_after(&self, after: &[u8], pool: &StringPool) -> usize {
+        if self.shards.is_empty() {
+            return 0;
+        }
+        let d = self.backing.as_slice();
+        let at = |s: &LazyShardRef, i| pool.get_bytes(s.val_id(d, i));
+        let idx = self
+            .shards
+            .partition_point(|s| at(s, s.value_count - 1) <= after);
+        if idx >= self.shards.len() {
+            return self.total_values;
+        }
+        let sh = &self.shards[idx];
+        let l = lb(sh.value_count, |m| at(sh, m) <= after);
+        sh.base_slot + l
+    }
 }
 
 pub(super) struct LabelIndex {
@@ -303,6 +319,15 @@ impl LabelIndex {
             (e.val_id, e.postings())
         }
     }
+    #[inline]
+    pub(super) fn slot_postings(&self, slot: u32) -> Cow<'_, Postings> {
+        let b = self.base_len();
+        if (slot as usize) < b {
+            Cow::Owned(self.base_postings(slot).expect("validated slot").1)
+        } else {
+            self.entries[slot as usize - b].postings()
+        }
+    }
     pub(super) fn is_sorted_ready(&self) -> bool {
         let (n, k) = (self.entries.len(), self.sorted.read().len());
         n <= 2_048 || k == n || (k > 0 && n - k <= 1_024)
@@ -332,12 +357,28 @@ impl LabelIndex {
     pub(super) fn for_each_sorted_slot<B>(
         &self,
         pool: &StringPool,
+        f: impl FnMut(u32) -> Result<ControlFlow<B>>,
+    ) -> Result<ControlFlow<B>> {
+        self.for_each_sorted_slot_from(pool, None, f)
+    }
+    pub(super) fn for_each_sorted_slot_from<B>(
+        &self,
+        pool: &StringPool,
+        after: Option<&[u8]>,
         mut f: impl FnMut(u32) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
         let b = self.base_len();
         self.ensure_sorted(pool);
         let es = self.sorted.read();
-        let (mut bi, mut ei) = (0, 0);
+        let (mut bi, mut ei) = match after {
+            Some(a) => (
+                self.base
+                    .as_ref()
+                    .map_or(0, |base| base.first_slot_after(a, pool)),
+                lb(es.len(), |m| eb(&self.entries, es[m], pool) <= a),
+            ),
+            None => (0, 0),
+        };
         while bi < b || ei < es.len() {
             let slot = if bi < b
                 && (ei >= es.len()
@@ -354,12 +395,13 @@ impl LabelIndex {
         }
         Ok(ControlFlow::Continue(()))
     }
-    pub(super) fn try_for_each_sorted<'a, B>(
+    pub(super) fn try_for_each_sorted_from<'a, B>(
         &'a self,
         pool: &'a StringPool,
+        after: Option<&[u8]>,
         mut f: impl FnMut(&'a str, SeriesId, Option<&Postings>) -> Result<ControlFlow<B>>,
     ) -> Result<ControlFlow<B>> {
-        self.for_each_sorted_slot(pool, |s| {
+        self.for_each_sorted_slot_from(pool, after, |s| {
             let (v, p) = self.slot_val_and_postings(s);
             match p.as_ref() {
                 Postings::One(first) => f(pool.get_str(v), *first, None),

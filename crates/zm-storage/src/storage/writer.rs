@@ -1,11 +1,12 @@
 use super::{
     Core, Snapshot,
     checkpoint::wal_name,
+    codec::miniblock::MiniCursor,
     dictionary,
     head::{Head, Last, PagedLast, is_empty_last, is_unresolved, last_from_sample},
     journal::{Journal, WAL},
     maintenance::Seal,
-    segment::Buffers,
+    segment::{Buffers, PageRef, decode_raw_page_points, for_each_matching_col},
     wal,
 };
 use crate::{
@@ -619,6 +620,7 @@ impl Writer {
         cutoff: i64,
         limit: usize,
         cardinality: &CardinalityConfig,
+        preprobed: Option<&PreprobedLate>,
     ) -> Result<Option<SummaryReject>> {
         let (mut needed, mut seen_new, mut seen_ex, mut pending_card) = (
             cat.len(),
@@ -655,6 +657,7 @@ impl Writer {
                     id,
                     point,
                     &last,
+                    preprobed,
                     &mut self.scratch,
                     &mut self.overlap,
                 )? {
@@ -912,6 +915,130 @@ impl Writer {
         Ok(())
     }
 
+    /// Pre-probe immutable segments in ONE batched cached `visit_pages` pass per overlapping
+    /// segment BEFORE acquiring `head.write()`, eliminating per-sample uncached page reads.
+    fn preprobe_late_segments(
+        &mut self,
+        snapshot: &Snapshot,
+        writes: &[Write<impl std::borrow::Borrow<Batch>, impl Sized>],
+        window: i64,
+    ) -> Result<Option<PreprobedLate>> {
+        if snapshot.state.segments.is_empty() {
+            return Ok(None);
+        }
+        let (mut seg_min, mut seg_max) = (i64::MAX, i64::MIN);
+        for seg in &snapshot.state.segments {
+            if seg.part.count > 0 {
+                seg_min = seg_min.min(seg.part.min);
+                seg_max = seg_max.max(seg.part.max);
+            }
+        }
+        if seg_min > seg_max {
+            return Ok(None);
+        }
+        let core = &snapshot.core;
+        let floor_sealed = snapshot
+            .state
+            .retained_from
+            .max(core.sealed_before.load(Relaxed));
+        let vis = snapshot.state.series;
+        let mut probed: Vec<(SeriesId, i64)> = Vec::new();
+        {
+            let mut cat_guard = None;
+            for request in writes {
+                let cutoff = request.received.saturating_sub(window).max(floor_sealed);
+                if seg_max < cutoff {
+                    continue;
+                }
+                let batch = request.batch.borrow();
+                for item in &batch.points {
+                    if item.ts < cutoff || item.ts < seg_min || item.ts > seg_max {
+                        continue;
+                    }
+                    if batch.sample(item).is_delta() {
+                        continue;
+                    }
+                    let id = match item.key.resolved() {
+                        Some(id) => id,
+                        None => {
+                            let cat = cat_guard.get_or_insert_with(|| core.catalog.read());
+                            match cat.find(item.key.hash, batch.key_bytes(item.key)) {
+                                Some(id) => id,
+                                None => continue,
+                            }
+                        }
+                    };
+                    if (id as usize) < vis && self.last.might_need_segment_probe(id, item.ts) {
+                        probed.push((id, item.ts));
+                    }
+                }
+            }
+        }
+        if probed.is_empty() {
+            return Ok(None);
+        }
+        probed.sort_unstable();
+        probed.dedup();
+        let mut probe_ids = Vec::new();
+        let mut probe_ts = Vec::with_capacity(probed.len());
+        let mut id_ranges = Vec::new();
+        let (mut min_ts, mut max_ts) = (i64::MAX, i64::MIN);
+        let mut idx = 0usize;
+        while idx < probed.len() {
+            let sid = probed[idx].0;
+            let start = probe_ts.len();
+            while idx < probed.len() && probed[idx].0 == sid {
+                let t = probed[idx].1;
+                min_ts = min_ts.min(t);
+                max_ts = max_ts.max(t);
+                probe_ts.push(t);
+                idx += 1;
+            }
+            probe_ids.push(sid);
+            id_ranges.push((start, probe_ts.len()));
+        }
+        let mut hits: HashMap<(SeriesId, i64), SmallVec<[Point; 1]>> = HashMap::new();
+        let mut col_hits = Vec::new();
+        for seg in &snapshot.state.segments {
+            if seg.part.max < min_ts || seg.part.min > max_ts {
+                continue;
+            }
+            core.blocks.visit_pages(
+                seg,
+                &probe_ids,
+                (min_ts, max_ts),
+                &mut self.scratch,
+                &core.stats,
+                &|| Ok(()),
+                true,
+                |page, p_idx, ks, ks_len| {
+                    let mut mini_cur = MiniCursor::default();
+                    for_each_matching_col(
+                        PageRef::from_cached(page),
+                        &probe_ids,
+                        ks,
+                        ks_len,
+                        |k, col| {
+                            let (a, b) = id_ranges[k];
+                            let ts_slice = &probe_ts[a..b];
+                            if ts_slice[0] > p_idx.hi || *ts_slice.last().unwrap() < p_idx.lo {
+                                return Ok(());
+                            }
+                            col_hits.clear();
+                            page.probe_col_ts_sorted(col, &mut mini_cur, ts_slice, &mut col_hits)?;
+                            let sid = probe_ids[k];
+                            for pt in col_hits.drain(..) {
+                                hits.entry((sid, pt.ts)).or_default().push(pt);
+                            }
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
+        }
+        Ok(Some(PreprobedLate { probed, hits }))
+    }
+
     pub(super) fn commit<const REPLICATED: bool>(
         &mut self,
         writes: &mut [Write<impl std::borrow::Borrow<Batch>, impl Sized>],
@@ -920,11 +1047,12 @@ impl Writer {
         let snapshot = self.core.snapshot();
         let core = &snapshot.core;
         let _order = (!core.config.tiers.is_empty()).then(|| core.ordered.lock());
+        let window = core.config.backfill_window.as_millis() as i64;
+        let preprobed = self.preprobe_late_segments(&snapshot, writes, window)?;
         let rate = core.config.quotas.new_series_per_second;
         let mut births = rate.map(|_| core.manifest.lock().births);
         let cardinality = core.controls.read().cardinality.clone();
         let (mut cat, mut head) = (core.catalog.upgradable_read(), snapshot.state.head.write());
-        let window = core.config.backfill_window.as_millis() as i64;
         let maximum = core
             .config
             .series_reservation
@@ -978,6 +1106,7 @@ impl Writer {
                         cutoff,
                         limit,
                         &cardinality,
+                        preprobed.as_ref(),
                     )?
                 {
                     match rej {
@@ -1065,6 +1194,7 @@ impl Writer {
                     id,
                     p,
                     &last,
+                    preprobed.as_ref(),
                     &mut self.scratch,
                     &mut self.overlap,
                 )? {
@@ -1338,12 +1468,29 @@ fn check_intra_batch<'a>(
         .next()
 }
 
+struct PreprobedLate {
+    probed: Vec<(SeriesId, i64)>,
+    hits: HashMap<(SeriesId, i64), SmallVec<[Point; 1]>>,
+}
+impl PreprobedLate {
+    #[inline]
+    fn was_probed(&self, id: SeriesId, ts: i64) -> bool {
+        self.probed.binary_search(&(id, ts)).is_ok()
+    }
+    #[inline]
+    fn hits_for(&self, id: SeriesId, ts: i64) -> &[Point] {
+        self.hits.get(&(id, ts)).map_or(&[], SmallVec::as_slice)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_against_last(
     snapshot: &Snapshot,
     head: &Head,
     id: SeriesId,
     p: SampleRef<'_>,
     last: &Last,
+    preprobed: Option<&PreprobedLate>,
     buf: &mut Buffers,
     rows: &mut Vec<Point>,
 ) -> Result<Check> {
@@ -1381,14 +1528,85 @@ fn check_against_last(
         let f = frozen.read();
         f.collect(id, f.len(), lo, hi, rows);
     }
-    for seg in &snapshot.state.segments {
-        seg.collect(&[id], lo, hi, std::slice::from_mut(rows), buf)?;
-    }
-    if p.is_delta()
-        && lo < snapshot.state.retained_from
-        && let Some(prefix) = &snapshot.state.boundary
+    if !p.is_delta()
+        && let Some(pre) = preprobed
+        && pre.was_probed(id, p.ts)
     {
-        prefix.collect(&[id], lo, hi, std::slice::from_mut(rows), buf)?;
+        for v in rows.iter().chain(pre.hits_for(id, p.ts)) {
+            match check_sample_pair(v.as_ref(), p) {
+                Check::Accept => {}
+                other => return Ok(other),
+            }
+        }
+        return Ok(Check::Accept);
+    }
+    if (id as usize) < snapshot.state.series {
+        let target = [p.ts];
+        let ids = [id];
+        for seg in &snapshot.state.segments {
+            if seg.part.max < lo || seg.part.min > hi || !seg.has_overlapping_page(id, lo, hi) {
+                continue;
+            }
+            snapshot.core.blocks.visit_pages(
+                seg,
+                &ids,
+                (lo, hi),
+                buf,
+                &snapshot.core.stats,
+                &|| Ok(()),
+                false,
+                |page, _, ks, ks_len| {
+                    if !p.is_delta() {
+                        let mut mini_cur = MiniCursor::default();
+                        for_each_matching_col(
+                            PageRef::from_cached(page),
+                            &ids,
+                            ks,
+                            ks_len,
+                            |_, col| page.probe_col_ts_sorted(col, &mut mini_cur, &target, rows),
+                        )
+                    } else {
+                        decode_raw_page_points(
+                            PageRef::from_cached(page),
+                            &ids,
+                            ks,
+                            ks_len,
+                            (lo, hi),
+                            std::slice::from_mut(rows),
+                            false,
+                        )
+                    }
+                },
+            )?;
+        }
+        if p.is_delta()
+            && lo < snapshot.state.retained_from
+            && let Some(prefix) = &snapshot.state.boundary
+            && prefix.part.max >= lo
+            && prefix.part.min <= hi
+            && prefix.has_overlapping_page(id, lo, hi)
+        {
+            snapshot.core.blocks.visit_pages(
+                prefix,
+                &ids,
+                (lo, hi),
+                buf,
+                &snapshot.core.stats,
+                &|| Ok(()),
+                false,
+                |page, _, ks, ks_len| {
+                    decode_raw_page_points(
+                        PageRef::from_cached(page),
+                        &ids,
+                        ks,
+                        ks_len,
+                        (lo, hi),
+                        std::slice::from_mut(rows),
+                        false,
+                    )
+                },
+            )?;
+        }
     }
     for v in rows {
         match check_sample_pair(v.as_ref(), p) {

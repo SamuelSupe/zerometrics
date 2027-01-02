@@ -2212,3 +2212,600 @@ async fn cardinality_limiter_isolates_runaway_metrics_supports_hot_reload_and_ts
     assert!(j["memoryInBytesByLabelName"].is_array());
     assert!(j["seriesCountByLabelValuePair"].is_array());
 }
+
+#[tokio::test]
+async fn late_write_cached_batched_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 32,
+        expected_series: 512,
+        backfill_window: Duration::from_secs(7200),
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    // Write 300 series: half short (MiniBlock) and half long (Standard), 2 checkpoints.
+    for ck in 0..2i64 {
+        let mut b = Batch::default();
+        for s in 0..300u32 {
+            let pod = format!("pod-{s:04}");
+            let k = b
+                .key(&mut [(NAME, "late_test_total"), ("pod", &pod)])
+                .unwrap();
+            let pts = if s < 150 { 10 } else { 80 };
+            for p in 0..pts {
+                let ts = base_ts + ck * 2_000_000 + p * 15_000;
+                b.push(k, SampleRef::float(ts, (s as f64) + (p as f64) * 0.25))
+                    .unwrap();
+            }
+        }
+        db.write_at(b, base_ts + ck * 2_000_000 + 1_500_000)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+    }
+
+    // Wait for explicit-checkpoint L0->L1 compaction to settle so segments stay fixed across Batch 1 & 2.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = db.snapshot();
+        if !s.state.segments.is_empty() && s.state.segments.iter().all(|seg| seg.part.level >= 1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "L0->L1 compaction did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let seg_pages: u64 = db
+        .snapshot()
+        .state
+        .segments
+        .iter()
+        .map(|s| s.pages.len() as u64)
+        .sum();
+    assert!(seg_pages >= 2);
+    assert_eq!(db.stats().query_block_misses.load(Relaxed), 0);
+
+    // Batch 1 of out-of-order late writes: 100 fresh late timestamps, 100 exact duplicates, 100 conflicting timestamps!
+    let mut late1 = Batch::default();
+    for s in 0..300u32 {
+        let pod = format!("pod-{s:04}");
+        let k = late1
+            .key(&mut [(NAME, "late_test_total"), ("pod", &pod)])
+            .unwrap();
+        if s % 3 == 0 {
+            // Fresh late timestamp between ticks (accepted, late=1)
+            late1
+                .push(k, SampleRef::float(base_ts + 7_500, 123.5))
+                .unwrap();
+        } else if s % 3 == 1 {
+            // Exact duplicate of existing sample at p=3 (duplicate=1)
+            late1
+                .push(k, SampleRef::float(base_ts + 3 * 15_000, (s as f64) + 0.75))
+                .unwrap();
+        } else {
+            // Conflicting value at existing sample p=3 (rejected=1)
+            late1
+                .push(k, SampleRef::float(base_ts + 3 * 15_000, 9999.0))
+                .unwrap();
+        }
+    }
+    let out1 = db.write_at(late1, base_ts + 3_500_000).await.unwrap();
+    assert_eq!(
+        (out1.inserted, out1.late, out1.duplicate, out1.rejected),
+        (100, 100, 100, 100)
+    );
+    let misses_after_1 = db.stats().query_block_misses.load(Relaxed);
+    assert!(
+        misses_after_1 <= seg_pages,
+        "batched late probe must read at most seg_pages={seg_pages}, got misses={misses_after_1}"
+    );
+    assert!(
+        db.query_block_bytes() > 0,
+        "late probe must populate Blocks cache"
+    );
+
+    // Batch 2 of out-of-order late writes against the SAME segments -> 0 additional cache misses, hits > 0!
+    let hits_before_2 = db.stats().query_block_hits.load(Relaxed);
+    let mut late2 = Batch::default();
+    for s in 0..300u32 {
+        let pod = format!("pod-{s:04}");
+        let k = late2
+            .key(&mut [(NAME, "late_test_total"), ("pod", &pod)])
+            .unwrap();
+        if s % 3 == 0 {
+            // Duplicate of the fresh late sample written into head in Batch 1
+            late2
+                .push(k, SampleRef::float(base_ts + 7_500, 123.5))
+                .unwrap();
+        } else {
+            // Fresh late sample at another intermediate timestamp
+            late2
+                .push(k, SampleRef::float(base_ts + 22_500, 456.25))
+                .unwrap();
+        }
+    }
+    let out2 = db.write_at(late2, base_ts + 3_500_000).await.unwrap();
+    assert_eq!(
+        (out2.inserted, out2.late, out2.duplicate, out2.rejected),
+        (200, 200, 100, 0)
+    );
+    assert_eq!(
+        db.stats().query_block_misses.load(Relaxed),
+        misses_after_1,
+        "warm late batch must incur ZERO additional page misses"
+    );
+    assert!(
+        db.stats().query_block_hits.load(Relaxed) > hits_before_2,
+        "warm late batch must hit Blocks page cache"
+    );
+}
+
+#[tokio::test]
+async fn blocks_singleflight_cold_miss_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 64,
+        expected_series: 2_048,
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let mut b = Batch::default();
+    for s in 0..1_500u32 {
+        let pod = format!("pod-{s:05}");
+        let k = b.key(&mut [(NAME, "sf_metric"), ("pod", &pod)]).unwrap();
+        for p in 0..40i64 {
+            b.push(
+                k,
+                SampleRef::float(base_ts + p * 15_000, (s as f64) + (p as f64)),
+            )
+            .unwrap();
+        }
+    }
+    db.write_at(b, base_ts + 1_000_000).await.unwrap();
+    db.checkpoint().await.unwrap();
+    drop(db);
+
+    // Reopen fresh with completely cold Blocks cache.
+    let db = Database::open(cfg).unwrap();
+    let snap = db.snapshot();
+    let total_pages: u64 = snap
+        .state
+        .segments
+        .iter()
+        .map(|s| s.pages.len() as u64)
+        .sum();
+    assert!(total_pages >= 2);
+    let ids: Vec<u32> = (0..1_500u32).collect();
+
+    let n_threads = 16usize;
+    let barrier = Arc::new(std::sync::Barrier::new(n_threads));
+    let mut handles = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let sn = snap.clone();
+        let ids_c = ids.clone();
+        let bar = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            let mut rem = 64 << 20;
+            let spans = sn
+                .float_spans(&ids_c, base_ts, base_ts + 1_000_000, &mut rem, || Ok(()))
+                .unwrap();
+            assert_eq!(spans.len(), 1_500);
+            let mut checksum = 0u64;
+            for sp in spans.iter().flatten() {
+                assert_eq!(sp.len(), 40);
+                checksum = checksum.wrapping_add(sp.word(0)).wrapping_add(sp.word(39));
+            }
+            checksum
+        }));
+    }
+    let sums: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(sums.iter().all(|&s| s == sums[0]));
+    let misses = db.stats().query_block_misses.load(Relaxed);
+    let hits = db.stats().query_block_hits.load(Relaxed);
+    assert_eq!(
+        misses, total_pages,
+        "singleflight must coalesce 16 concurrent cold readers into exactly {total_pages} misses, got {misses}"
+    );
+    assert_eq!(
+        hits,
+        total_pages * (n_threads as u64 - 1),
+        "remaining 15 peers per page must resolve as coalesced hits"
+    );
+}
+
+#[tokio::test]
+async fn blocks_evict_segment_frees_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 32,
+        expected_series: 512,
+        ..Default::default()
+    };
+    let db = Database::open(cfg).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    // Create 4 L0 checkpoints so compaction merges them into L1.
+    for ck in 0..4i64 {
+        let mut b = Batch::default();
+        for s in 0..200u32 {
+            let pod = format!("p-{s:04}");
+            let k = b.key(&mut [(NAME, "evict_metric"), ("pod", &pod)]).unwrap();
+            for p in 0..20i64 {
+                b.push(
+                    k,
+                    SampleRef::float(base_ts + ck * 500_000 + p * 15_000, (ck * 100 + p) as f64),
+                )
+                .unwrap();
+            }
+        }
+        db.write_at(b, base_ts + ck * 500_000 + 400_000)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+    }
+    // Wait for background L0->L1 compaction of all 4 L0 checkpoints to finish so zm-merge is idle.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = db.snapshot();
+        if !s.state.segments.is_empty() && s.state.segments.iter().all(|seg| seg.part.level >= 1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "L0->L1 compaction did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ids: Vec<u32> = (0..200u32).collect();
+    let snap = db.snapshot();
+    let mut rem = 32 << 20;
+    let _ = snap
+        .float_spans(&ids, base_ts, base_ts + 3_000_000, &mut rem, || Ok(()))
+        .unwrap();
+    let warmed_bytes = db.query_block_bytes();
+    assert!(warmed_bytes > 0);
+
+    // Explicitly evict all current segments via Blocks::evict_segment and verify exact zeroing.
+    let seg_ids: Vec<u64> = snap.state.segments.iter().map(|s| s.cache_id).collect();
+    for cid in seg_ids {
+        db.inner.core.blocks.evict_segment(cid);
+    }
+    assert_eq!(
+        db.query_block_bytes(),
+        0,
+        "evicting all segments must free 100% of accounted cache bytes"
+    );
+
+    // Also verify maintenance::compact automatically evicts retired segments from Blocks cache.
+    let snap_before = db.snapshot();
+    let old_cids: std::collections::HashSet<u64> = snap_before
+        .state
+        .segments
+        .iter()
+        .map(|s| s.cache_id)
+        .collect();
+    let mut rem2 = 32 << 20;
+    let _ = snap_before
+        .float_spans(&ids, base_ts, base_ts + 3_000_000, &mut rem2, || Ok(()))
+        .unwrap();
+    assert!(db.query_block_bytes() > 0);
+
+    let group: Vec<_> = snap_before.state.segments.clone();
+    assert!(!group.is_empty());
+    maintenance::compact(&db.inner.core, &group, 0).unwrap();
+    assert_eq!(
+        db.query_block_bytes(),
+        0,
+        "maintenance::compact must evict all retired segments from Blocks cache"
+    );
+    let snap_after = db.snapshot();
+    assert!(
+        snap_after
+            .state
+            .segments
+            .iter()
+            .all(|s| !old_cids.contains(&s.cache_id))
+    );
+    let mut rem3 = 32 << 20;
+    let spans = snap_after
+        .float_spans(&ids, base_ts, base_ts + 3_000_000, &mut rem3, || Ok(()))
+        .unwrap();
+    assert_eq!(spans[0].as_ref().unwrap().len(), 80);
+}
+
+#[tokio::test]
+async fn detailed_column_cache_native_histogram_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 32,
+        expected_series: 128,
+        ..Default::default()
+    };
+    let db = Database::open(cfg).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let mut b = Batch::default();
+    for s in 0..32u32 {
+        let pod = format!("nh-{s:03}");
+        let k = b
+            .key(&mut [(NAME, "req_duration_hist"), ("pod", &pod)])
+            .unwrap();
+        for p in 0..30i64 {
+            let mut payload = vec![0x08u8, (p as u8) + 1, 0x10, (s as u8) + 1];
+            if p % 2 == 0 {
+                payload.extend_from_slice(&[0x18, 0x2a, 0x20, 0x07]);
+            }
+            b.push_timed(
+                k,
+                base_ts + p * 15_000,
+                0.0,
+                0,
+                0,
+                crate::model::HISTOGRAM,
+                &payload,
+            )
+            .unwrap();
+        }
+    }
+    db.write_at(b, base_ts + 1_000_000).await.unwrap();
+    db.checkpoint().await.unwrap();
+
+    let snap = db.snapshot();
+    let ids: Vec<u32> = (0..32u32).collect();
+    // 1. float_spans must fail with Unsupported without poisoning the Detailed column cache slot!
+    let mut rem = 8 << 20;
+    assert!(
+        snap.float_spans(&ids, base_ts, base_ts + 1_000_000, &mut rem, || Ok(()))
+            .is_err()
+    );
+    assert_eq!(db.decoded_block_columns(), 0);
+
+    // 2. First query_rows decodes & caches DetailedColumn in CachedPage.
+    let bytes_before = db.query_block_bytes();
+    let rows1 = snap
+        .query_rows(&ids, base_ts, base_ts + 1_000_000, 8 << 20, || Ok(()))
+        .unwrap();
+    assert_eq!(rows1.len(), 32);
+    assert_eq!(db.decoded_block_columns(), 32);
+    assert!(db.query_block_bytes() > bytes_before);
+
+    // 3. Warm query_rows (both full range and narrow sub-range) hits cached DetailedColumn with 0 misses.
+    let misses_before = db.stats().query_block_misses.load(Relaxed);
+    let rows2 = snap
+        .query_rows(&ids, base_ts, base_ts + 1_000_000, 8 << 20, || Ok(()))
+        .unwrap();
+    assert_eq!(db.stats().query_block_misses.load(Relaxed), misses_before);
+    for (r1, r2) in rows1.iter().zip(&rows2) {
+        match (r1, r2) {
+            (Selected::Detailed(a), Selected::Detailed(b)) => assert_eq!(a, b),
+            _ => panic!("expected Selected::Detailed"),
+        }
+    }
+    let sub = snap
+        .query_rows(
+            &ids,
+            base_ts + 5 * 15_000,
+            base_ts + 10 * 15_000,
+            8 << 20,
+            || Ok(()),
+        )
+        .unwrap();
+    for (full, narrow) in rows1.iter().zip(&sub) {
+        let Selected::Detailed(f) = full else {
+            panic!()
+        };
+        let Selected::Detailed(n) = narrow else {
+            panic!()
+        };
+        assert_eq!(n.as_slice(), &f[5..=10]);
+    }
+    // 4. Memory budget enforcement still works on cached DetailedColumn path.
+    assert!(
+        snap.query_rows(&ids, base_ts, base_ts + 1_000_000, 64, || Ok(()))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn late_merges_into_normal_on_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 32,
+        expected_series: 256,
+        backfill_window: Duration::from_secs(7200),
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+
+    // Create 2 normal checkpoints -> normal L1.
+    for ck in 0..2i64 {
+        let mut b = Batch::default();
+        for s in 0..64u32 {
+            let pod = format!("p-{s:03}");
+            let k = b.key(&mut [(NAME, "merge_late_m"), ("pod", &pod)]).unwrap();
+            for p in 0..10i64 {
+                let ts = base_ts + (ck * 10 + p) * 20_000;
+                b.push(k, SampleRef::float(ts, (s as f64) + (ck * 10 + p) as f64))
+                    .unwrap();
+            }
+        }
+        db.write_at(b, base_ts + 1_000_000).await.unwrap();
+        db.checkpoint().await.unwrap();
+    }
+
+    // Inject overlapping out-of-order late writes across 2 checkpoints -> late L1.
+    for ck in 0..2i64 {
+        let mut b = Batch::default();
+        for s in 0..64u32 {
+            let pod = format!("p-{s:03}");
+            let k = b.key(&mut [(NAME, "merge_late_m"), ("pod", &pod)]).unwrap();
+            for p in 0..5i64 {
+                let ts = base_ts + (ck * 10 + p) * 20_000 + 7_000;
+                b.push(k, SampleRef::float(ts, 500.0 + (ck * 5 + p) as f64))
+                    .unwrap();
+            }
+        }
+        let out = db.write_at(b, base_ts + 1_000_000).await.unwrap();
+        assert_eq!((out.inserted, out.late), (320, 320));
+        db.checkpoint().await.unwrap();
+    }
+
+    // Wait for background compaction to drain all overlapping late=true segments into late=false.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = db.snapshot();
+        if !snap.state.segments.is_empty() && snap.state.segments.iter().all(|s| !s.part.late) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "overlapping late=true segments failed to merge into late=false: {:?}",
+            snap.state
+                .segments
+                .iter()
+                .map(|s| (
+                    &s.part.file,
+                    s.part.level,
+                    s.part.late,
+                    s.part.min,
+                    s.part.max
+                ))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify 100% bit-exact parity of all 30 points (20 normal + 10 late) per series, across reopen!
+    drop(db);
+    let db = Database::open(cfg).unwrap();
+    let snap = db.snapshot();
+    assert!(snap.state.segments.iter().all(|s| !s.part.late));
+    let ids: Vec<u32> = (0..64u32).collect();
+    let mut rem = 8 << 20;
+    let spans = snap
+        .float_spans(&ids, base_ts, base_ts + 1_000_000, &mut rem, || Ok(()))
+        .unwrap();
+    for (s, sp) in spans.iter().enumerate() {
+        let sp = sp.as_ref().unwrap();
+        assert_eq!(
+            sp.len(),
+            30,
+            "series {s} must have 20 normal + 10 late points"
+        );
+        let mut pts = Vec::new();
+        sp.append_to(&mut pts);
+        assert!(pts.windows(2).all(|w| (w[0][0] as i64) < (w[1][0] as i64)));
+    }
+}
+
+#[tokio::test]
+async fn label_values_limit_early_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().into(),
+        query_block_cache_mib: 32,
+        expected_series: 8_192,
+        ..Default::default()
+    };
+    let db = Database::open(cfg.clone()).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    // Write 4,000 series across 20 services × 200 pods with 40 points each so the single segment
+    // spans many pages clustered by `service` (mirroring W2 Kubernetes `<service>-<pod>` layout).
+    // Only 1-in-4 pods are live in the tail window [base_ts + 900_000, base_ts + 1_100_000],
+    // forcing multi-batch streaming resumption via `try_for_each_label_value_sorted_from`.
+    let mut b = Batch::default();
+    for svc in 0..20u32 {
+        let svc_name = format!("svc-{svc:02}");
+        for i in 0..200u32 {
+            let pod = format!("{svc_name}-pod-{i:04}");
+            let k = b
+                .key(&mut [(NAME, "churn_total"), ("pod", &pod), ("service", &svc_name)])
+                .unwrap();
+            for p in 0..40i64 {
+                b.push(
+                    k,
+                    SampleRef::float(base_ts + p * 10_000, ((svc * 200 + i) as f64) + p as f64),
+                )
+                .unwrap();
+            }
+            if i % 4 == 3 {
+                b.push(k, SampleRef::float(base_ts + 1_000_000, 99.0))
+                    .unwrap();
+            }
+        }
+    }
+    db.write_at(b, base_ts + 1_100_000).await.unwrap();
+    db.checkpoint().await.unwrap();
+    drop(db);
+
+    // Reopen cold and run limit=50 on the partial tail window [base_ts + 900_000, base_ts + 1_100_000].
+    let db = Database::open(cfg).unwrap();
+    let snap = db.snapshot();
+    let total_pages: u64 = snap
+        .state
+        .segments
+        .iter()
+        .map(|s| s.pages.len() as u64)
+        .sum();
+    assert!(
+        total_pages >= 8,
+        "need multi-page segment, got {total_pages}"
+    );
+    let parse_list = |bytes: Vec<u8>| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let limited = parse_list(
+        snap.label_values_json(
+            "pod",
+            None,
+            base_ts + 900_000,
+            base_ts + 1_100_000,
+            50,
+            &[],
+            || Ok(()),
+        )
+        .unwrap(),
+    );
+    let misses_limited = db.stats().query_block_misses.load(Relaxed);
+    let all = parse_list(
+        snap.label_values_json(
+            "pod",
+            None,
+            base_ts + 900_000,
+            base_ts + 1_100_000,
+            0,
+            &[],
+            || Ok(()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(all.len(), 1_000);
+    assert_eq!(limited.len(), 50);
+    assert_eq!(
+        limited.as_slice(),
+        &all[..50],
+        "streaming limit=50 must return exact lexicographically smallest 50 live values"
+    );
+    assert!(
+        misses_limited * 2 < total_pages,
+        "limit=50 must exit early without reading half of {total_pages} pages (got {misses_limited} misses)"
+    );
+}

@@ -488,6 +488,7 @@ fn expire_raw(core: &Core, s: &Snapshot, limit: i64) -> Result<bool> {
         checkpoint::remove(dir, &p.file);
     }
     for p in inputs.iter().chain(&s.state.boundary) {
+        core.blocks.evict_segment(p.cache_id);
         checkpoint::remove(dir, &p.part.file);
     }
     tracing::info!(

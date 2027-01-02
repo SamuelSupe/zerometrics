@@ -295,12 +295,16 @@ fn apply(core: &Arc<Core>, op: &Operation) -> Result<bool> {
     core.sealed_before.store(m.book.sealed_before, Release);
     *old = m;
     if let Some((name, mut remote)) = seg {
-        let mut view = core.view.write();
-        let src = view.segments.iter_mut().find(|s| s.part.file == name);
-        let src = src.context("missing raw source")?;
-        remote.input_id = src.input_id;
-        *src = Arc::new(remote);
-        drop(view);
+        let old_cache_id = {
+            let mut view = core.view.write();
+            let src = view.segments.iter_mut().find(|s| s.part.file == name);
+            let src = src.context("missing raw source")?;
+            let old_id = src.cache_id;
+            remote.input_id = src.input_id;
+            *src = Arc::new(remote);
+            old_id
+        };
+        core.blocks.evict_segment(old_cache_id);
         crash("raw_before_eviction");
         crate::storage::checkpoint::remove(&core.config.data_dir, &name);
     }

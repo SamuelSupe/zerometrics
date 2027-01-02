@@ -7,6 +7,7 @@ use crate::{
     model::{Point, SampleRef, check_detail},
 };
 use anyhow::{Result, bail, ensure};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 
 const IRREGULAR: u8 = 1;
@@ -552,6 +553,135 @@ pub(super) fn decode_selected<T: Value>(
     }
 }
 
+/// Cached decoded detailed column referencing validated detail payloads inside `CachedPage::raw`.
+pub(in crate::storage) struct DetailedColumn {
+    pub(in crate::storage) times: Box<[i64]>,
+    pub(in crate::storage) bits: Box<[u64]>,
+    pub(in crate::storage) detail_spans: Box<[(u32, u32)]>,
+}
+impl DetailedColumn {
+    #[inline]
+    pub(in crate::storage) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + 32
+            + self.times.len() * (size_of::<i64>() + size_of::<u64>() + size_of::<(u32, u32)>())
+    }
+    #[inline]
+    pub(in crate::storage) fn slice_range(&self, lo: i64, hi: i64) -> std::ops::Range<usize> {
+        let s = self.times.partition_point(|&t| t < lo);
+        let e = self.times.partition_point(|&t| t <= hi);
+        s..e
+    }
+    pub(in crate::storage) fn probe_ts_sorted(
+        &self,
+        page_raw: &[u8],
+        targets: &[i64],
+        out: &mut Vec<Point>,
+    ) {
+        if targets.is_empty()
+            || self.times.is_empty()
+            || self.times[0] > *targets.last().unwrap()
+            || *self.times.last().unwrap() < targets[0]
+        {
+            return;
+        }
+        let mut lo = 0usize;
+        for &t in targets {
+            lo += self.times[lo..].partition_point(|&ts| ts < t);
+            if lo >= self.times.len() {
+                break;
+            }
+            if self.times[lo] == t {
+                let (off, len) = self.detail_spans[lo];
+                let detail = if len == 0 {
+                    Box::default()
+                } else {
+                    page_raw[off as usize..off as usize + len as usize].into()
+                };
+                out.push(Point {
+                    ts: t,
+                    bits: self.bits[lo],
+                    detail,
+                });
+                lo += 1;
+            }
+        }
+    }
+}
+
+struct SpanPoint {
+    ts: i64,
+    bits: u64,
+    detail_addr: usize,
+    detail_len: u32,
+}
+impl Value for SpanPoint {
+    #[inline]
+    fn pair(ts: i64, bits: u64) -> Self {
+        Self {
+            ts,
+            bits,
+            detail_addr: 0,
+            detail_len: 0,
+        }
+    }
+    #[inline]
+    fn set_detail(&mut self, data: &[u8]) -> Result<()> {
+        check_detail(data)?;
+        if !data.is_empty() {
+            self.detail_addr = data.as_ptr() as usize;
+            self.detail_len =
+                u32::try_from(data.len()).map_err(|_| anyhow::anyhow!("detail too large"))?;
+        }
+        Ok(())
+    }
+    fn series(out: &mut Vec<Self>, first: [u64; 2], slope: [u64; 2], count: usize) {
+        out.extend((0..count as u64).map(|i| {
+            Self::pair(
+                first[0].wrapping_add(i.wrapping_mul(slope[0])) as i64,
+                first[1].wrapping_add(i.wrapping_mul(slope[1])),
+            )
+        }));
+    }
+}
+
+pub(in crate::storage) fn decode_detailed_column(
+    page_raw: &[u8],
+    col_range: std::ops::Range<usize>,
+) -> Result<DetailedColumn> {
+    let col_slice = &page_raw[col_range.clone()];
+    let mut pts = Vec::<SpanPoint>::new();
+    decode_selected(col_slice, i64::MIN, i64::MAX, &mut pts, false)?;
+    let col_start = col_slice.as_ptr() as usize;
+    let col_end = col_start + col_slice.len();
+    let mut times = Vec::with_capacity(pts.len());
+    let mut bits = Vec::with_capacity(pts.len());
+    let mut detail_spans = Vec::with_capacity(pts.len());
+    for p in pts {
+        times.push(p.ts);
+        bits.push(p.bits);
+        if p.detail_len == 0 {
+            detail_spans.push((0, 0));
+        } else {
+            let len = p.detail_len as usize;
+            ensure!(
+                p.detail_addr >= col_start && p.detail_addr + len <= col_end,
+                "detail slice out of column bounds"
+            );
+            let off = col_range.start + (p.detail_addr - col_start);
+            detail_spans.push((
+                u32::try_from(off).map_err(|_| anyhow::anyhow!("page offset overflow"))?,
+                p.detail_len,
+            ));
+        }
+    }
+    Ok(DetailedColumn {
+        times: times.into_boxed_slice(),
+        bits: bits.into_boxed_slice(),
+        detail_spans: detail_spans.into_boxed_slice(),
+    })
+}
+
 pub(super) fn has_point_in(data: &[u8], lo: i64, hi: i64) -> Result<bool> {
     if lo > hi {
         return Ok(false);
@@ -592,6 +722,102 @@ pub(super) fn has_point_in(data: &[u8], lo: i64, hi: i64) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Fast point-probe for sorted target timestamps: checks timestamps first and avoids
+/// decoding float/detail payloads whenever no target timestamp exists in the column.
+pub(super) fn probe_ts_sorted(data: &[u8], targets: &[i64], out: &mut Vec<Point>) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let (flags, n, first, mut cur) = parse_prefix(data)?;
+    let (t_min, t_max) = (targets[0], *targets.last().unwrap());
+    if first > t_max || (n == 1 && first < t_min) {
+        return Ok(());
+    }
+    let mut hit_ts: SmallVec<[i64; 4]> = SmallVec::new();
+    if flags & IRREGULAR == 0 {
+        let stride = if n > 1 {
+            let s = read_var(&mut cur)?;
+            if validate_stride(first, n, s)? < t_min {
+                return Ok(());
+            }
+            s
+        } else {
+            0
+        };
+        for &t in targets {
+            if t < first {
+                continue;
+            }
+            if stride == 0 {
+                if t == first {
+                    hit_ts.push(t);
+                }
+                break;
+            }
+            let diff = t.wrapping_sub(first) as u64;
+            if diff.is_multiple_of(stride) && (diff / stride) < n as u64 {
+                hit_ts.push(t);
+            }
+        }
+    } else {
+        let mut ti = targets.partition_point(|&t| t < first);
+        if ti < targets.len() && targets[ti] == first {
+            hit_ts.push(first);
+            ti += 1;
+        }
+        let (mut ts, mut rem) = (first, n - 1);
+        if rem >= 32 {
+            let mut buf = [0i64; 64];
+            while rem > 0 && ti < targets.len() {
+                let k = rem.min(buf.len());
+                cur = &cur[kernel::codec::ts_delta_decode(cur, ts, &mut buf[..k])?..];
+                ts = buf[k - 1];
+                if ts >= targets[ti] {
+                    let mut bi = buf[..k].partition_point(|&t| t < targets[ti]);
+                    while bi < k && ti < targets.len() {
+                        match buf[bi].cmp(&targets[ti]) {
+                            std::cmp::Ordering::Less => bi += 1,
+                            std::cmp::Ordering::Greater => ti += 1,
+                            std::cmp::Ordering::Equal => {
+                                hit_ts.push(buf[bi]);
+                                bi += 1;
+                                ti += 1;
+                            }
+                        }
+                    }
+                }
+                if ts >= t_max {
+                    break;
+                }
+                rem -= k;
+            }
+        } else {
+            for _ in 0..rem {
+                if ti >= targets.len() {
+                    break;
+                }
+                let next = ts.wrapping_add(read_var(&mut cur)? as i64);
+                ensure!(next > ts, "invalid timestamp delta");
+                ts = next;
+                while ti < targets.len() && targets[ti] < ts {
+                    ti += 1;
+                }
+                if ti < targets.len() && targets[ti] == ts {
+                    hit_ts.push(ts);
+                    ti += 1;
+                }
+                if ts >= t_max {
+                    break;
+                }
+            }
+        }
+    }
+    for t in hit_ts {
+        decode_selected(data, t, t, out, false)?;
+    }
+    Ok(())
 }
 
 fn emit_decoded_words<T: Value>(
@@ -653,12 +879,12 @@ fn emit_decoded_words<T: Value>(
 
 fn read_details<'a, T: Value>(
     mut data: &'a [u8],
-    n: usize,
+    count: usize,
     skip: usize,
     start: usize,
     out: &mut [T],
 ) -> Result<&'a [u8]> {
-    for i in 0..n {
+    for i in 0..count {
         let len = read_var(&mut data)? as usize;
         ensure!(data.len() >= len, "truncated sample detail");
         if i >= skip && start + (i - skip) < out.len() {
@@ -678,6 +904,13 @@ fn decode_body<T: Value>(
 ) -> Result<()> {
     ensure!(h.data.len() >= 8, "truncated sample bits");
     let (mut bits, mut data) = (le_u64(h.data), &h.data[8..]);
+    let reg_bounds = (h.flags & IRREGULAR == 0)
+        .then(|| regular_bounds(h.first, h.stride, h.n, lo, hi, last_only));
+    if let Some((begin, end)) = reg_bounds
+        && begin >= end
+    {
+        return Ok(());
+    }
     let fast_xor = h.flags & (SCALED_DOD | CONSTANT | PACKED | AFFINE | FIXED_DETAIL | DETAIL) == 0
         && (!h.times.is_empty() || (h.flags & IRREGULAR == 0 && h.n >= 17 && kernel::enabled()));
     if h.flags & SCALED_DOD != 0 || fast_xor {
@@ -686,33 +919,85 @@ fn decode_body<T: Value>(
             !scaled || h.flags & (CONSTANT | PACKED | AFFINE | FIXED_DETAIL) == 0,
             "invalid scaled column flags"
         );
+        let has_detail = h.flags & DETAIL != 0;
+        let known_bounds = if let Some(b) = reg_bounds {
+            Some(b)
+        } else if !h.times.is_empty() {
+            let mut begin = h.times.partition_point(|&t| t < lo);
+            let end = h.times.partition_point(|&t| t <= hi);
+            if begin >= end {
+                return Ok(());
+            }
+            if last_only {
+                begin = end - 1;
+            }
+            Some((begin, end))
+        } else {
+            None
+        };
+        let decode_len = if !has_detail && let Some((_, end)) = known_bounds {
+            end
+        } else {
+            h.n
+        };
         let start = out.len();
         let (rest, skip) = DECODE_SCRATCH.with(|cell| -> Result<(&[u8], usize)> {
             let mut decoded = cell.borrow_mut();
             let rest = if scaled {
-                let r = decode_scaled_dod_words(data, h.n, &mut decoded)?;
+                let r = decode_scaled_dod_words(data, decode_len, &mut decoded)?;
                 ensure!(decoded[0] == bits, "scaled column base mismatch");
                 r
             } else {
-                decoded.resize(h.n, 0);
+                decoded.resize(decode_len, 0);
                 decoded[0] = bits;
-                &data[kernel::codec::xor_delta_decode(data, bits, &mut decoded[1..h.n])?..]
+                if decode_len > 1 {
+                    &data[kernel::codec::xor_delta_decode(
+                        data,
+                        bits,
+                        &mut decoded[1..decode_len],
+                    )?..]
+                } else {
+                    data
+                }
             };
-            Ok((
-                rest,
-                emit_decoded_words(&h, &decoded[..h.n], (lo, hi), last_only, out)?,
-            ))
+            let skip = if let Some((begin, end)) = known_bounds {
+                if h.flags & IRREGULAR == 0 {
+                    if h.n > 1 {
+                        validate_stride(h.first, h.n, h.stride)?;
+                    }
+                    out.extend(decoded[begin..end].iter().enumerate().map(|(o, &w)| {
+                        T::pair(
+                            h.first
+                                .wrapping_add(h.stride.wrapping_mul((begin + o) as u64) as i64),
+                            w,
+                        )
+                    }));
+                } else {
+                    out.extend((begin..end).map(|i| T::pair(h.times[i], decoded[i])));
+                }
+                begin
+            } else {
+                emit_decoded_words(&h, &decoded[..decode_len], (lo, hi), last_only, out)?
+            };
+            Ok((rest, skip))
         })?;
-        data = if h.flags & DETAIL != 0 {
-            read_details(rest, h.n, skip, start, out)?
-        } else {
-            rest
-        };
-        ensure!(data.is_empty(), "trailing column bytes");
+        if has_detail {
+            let detail_count = known_bounds.map_or(h.n, |(_, end)| end);
+            data = read_details(rest, detail_count, skip, start, out)?;
+            if detail_count == h.n {
+                ensure!(data.is_empty(), "trailing column bytes");
+            }
+        } else if decode_len == h.n {
+            ensure!(rest.is_empty(), "trailing column bytes");
+        }
         return Ok(());
     }
-    if h.flags == AFFINE || h.flags & (PACKED | FIXED_DETAIL) != 0 || h.flags & !STALE == CONSTANT {
-        let (mut begin, end) = regular_bounds(h.first, h.stride, h.n, lo, hi, last_only);
+    if h.flags == AFFINE
+        || h.flags & (PACKED | FIXED_DETAIL) != 0
+        || (h.flags & IRREGULAR == 0 && h.flags & CONSTANT != 0)
+    {
+        let (mut begin, end) =
+            reg_bounds.unwrap_or_else(|| regular_bounds(h.first, h.stride, h.n, lo, hi, last_only));
         if h.flags == AFFINE || h.flags & !STALE == CONSTANT {
             let delta = if h.flags == AFFINE {
                 ensure!(h.n >= 2 && data.len() == 8, "invalid affine column");
@@ -724,6 +1009,17 @@ fn decode_body<T: Value>(
             let ts = (h.first as u64).wrapping_add(h.stride.wrapping_mul(begin as u64));
             let val = bits.wrapping_add(delta.wrapping_mul(begin as u64));
             T::series(out, [ts, val], [h.stride, delta], end.saturating_sub(begin));
+            return Ok(());
+        }
+        if h.flags & (PACKED | FIXED_DETAIL) == 0 {
+            // Regular CONSTANT + variable DETAIL: jump directly to begin..end without scanning 0..begin timestamps.
+            let start = out.len();
+            let ts = (h.first as u64).wrapping_add(h.stride.wrapping_mul(begin as u64));
+            T::series(out, [ts, bits], [h.stride, 0], end.saturating_sub(begin));
+            data = read_details(data, end, begin, start, out)?;
+            if end == h.n {
+                ensure!(data.is_empty(), "trailing column bytes");
+            }
             return Ok(());
         }
         ensure!(
@@ -784,8 +1080,14 @@ fn decode_body<T: Value>(
         }
         return Ok(());
     }
+    let has_detail = h.flags & DETAIL != 0;
+    let loop_end = if !has_detail && let Some((_, end)) = reg_bounds {
+        end
+    } else {
+        h.n
+    };
     let (mut stamps, mut ts, start, mut skip) = (h.stamps, h.first, out.len(), 0usize);
-    for i in 0..h.n {
+    for i in 0..loop_end {
         if i != 0 {
             ts = if !h.times.is_empty() {
                 h.times[i]
@@ -826,10 +1128,15 @@ fn decode_body<T: Value>(
             out.push(T::pair(ts, bits));
         }
     }
-    if h.flags & DETAIL != 0 {
-        data = read_details(data, h.n, skip, start, out)?;
+    if has_detail {
+        let detail_count = reg_bounds.map_or(h.n, |(_, end)| end);
+        data = read_details(data, detail_count, skip, start, out)?;
+        if detail_count == h.n {
+            ensure!(data.is_empty(), "trailing column bytes");
+        }
+    } else if loop_end == h.n {
+        ensure!(data.is_empty(), "trailing column bytes");
     }
-    ensure!(data.is_empty(), "trailing column bytes");
     Ok(())
 }
 
@@ -1305,6 +1612,155 @@ mod tests {
             for (got, want) in out.iter().zip(&mixed) {
                 assert_eq!(got.bits, want.bits);
             }
+        }
+    }
+
+    #[test]
+    fn codec_subrange_and_probe_parity() {
+        let mut words = Vec::new();
+        let detail_a = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc];
+        let detail_b = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xdd, 0xee];
+        // Build columns covering: CONSTANT, AFFINE, PACKED, SCALED_DOD, REGULAR+XOR,
+        // CONSTANT+variable DETAIL (native histogram shape), IRREGULAR+XOR, IRREGULAR+SCALED_DOD+DETAIL.
+        let base_ts = 1_700_000_000_000i64;
+        let datasets: Vec<(&str, Vec<SampleRef<'_>>)> = vec![
+            (
+                "constant",
+                (0..256i64)
+                    .map(|i| SampleRef::float(base_ts + i * 15_000, 42.0))
+                    .collect(),
+            ),
+            (
+                "affine",
+                (0..256i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 15_000,
+                        bits: 1000u64.wrapping_add((i as u64).wrapping_mul(17)),
+                        detail: &[],
+                    })
+                    .collect(),
+            ),
+            (
+                "packed",
+                (0..256i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 15_000,
+                        bits: 0x3ff0_0000_0000_0000u64 ^ ((i as u64) & 0xff),
+                        detail: &[],
+                    })
+                    .collect(),
+            ),
+            (
+                "scaled_dod",
+                (0..256i64)
+                    .map(|i| {
+                        SampleRef::float(
+                            base_ts + i * 15_000,
+                            ((1000 + i * 7 + (i % 5)) as f64) / 100.0,
+                        )
+                    })
+                    .collect(),
+            ),
+            (
+                "regular_xor",
+                (0..256i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 15_000,
+                        bits: if i == 100 {
+                            (-0.0_f64).to_bits()
+                        } else if i == 101 {
+                            kernel::STALE_BITS
+                        } else {
+                            ((i as f64) * 0.1234567).sin().to_bits()
+                        },
+                        detail: &[],
+                    })
+                    .collect(),
+            ),
+            (
+                "constant_var_detail",
+                (0..256i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 15_000,
+                        bits: 0,
+                        detail: if i % 2 == 0 { &detail_a } else { &detail_b },
+                    })
+                    .collect(),
+            ),
+            (
+                "irregular_xor",
+                (0..256i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 15_000 + (i % 7) * 113,
+                        bits: ((i as f64) * 0.777).cos().to_bits(),
+                        detail: &[],
+                    })
+                    .collect(),
+            ),
+            (
+                "irregular_detail",
+                (0..120i64)
+                    .map(|i| SampleRef {
+                        ts: base_ts + i * 10_000 + (i % 5) * 97,
+                        bits: (((i * 19) as f64) / 100.0).to_bits(),
+                        detail: if i % 3 == 0 { &detail_a } else { &detail_b },
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (label, samples) in &datasets {
+            let mut buf = Vec::new();
+            encode(samples, &mut buf, &mut words).unwrap();
+            let first = samples[0].ts;
+            let mid = samples[samples.len() / 2].ts;
+            let last = samples.last().unwrap().ts;
+            for (lo, hi) in [
+                (i64::MIN, i64::MAX),
+                (first - 10, first - 1),
+                (first, first),
+                (first + 1, first + 50), // between regular ticks!
+                (first, samples[5].ts),
+                (samples[10].ts, samples[25].ts),
+                (mid - 1, mid + 1),
+                (samples[samples.len() - 8].ts, last),
+                (last + 1, last + 1000),
+            ] {
+                let want: Vec<Point> = samples
+                    .iter()
+                    .copied()
+                    .filter(|p| p.ts >= lo && p.ts <= hi)
+                    .map(SampleRef::to_owned)
+                    .collect();
+                let mut got = Vec::new();
+                decode(&buf, lo, hi, &mut got).unwrap();
+                assert_eq!(got, want, "{label} decode [{lo}, {hi}]");
+                got.clear();
+                decode_selected(&buf, lo, hi, &mut got, true).unwrap();
+                assert_eq!(
+                    got.as_slice(),
+                    &want[want.len().saturating_sub(1)..],
+                    "{label} last_only [{lo}, {hi}]"
+                );
+            }
+            // Test probe_ts_sorted on misses, single hit, and multi-hit.
+            let mut targets = vec![first - 5, first, first + 7, mid, mid + 3, last, last + 99];
+            targets.sort_unstable();
+            targets.dedup();
+            let mut probed = Vec::new();
+            probe_ts_sorted(&buf, &targets, &mut probed).unwrap();
+            let want_probed: Vec<Point> = samples
+                .iter()
+                .copied()
+                .filter(|p| targets.binary_search(&p.ts).is_ok())
+                .map(SampleRef::to_owned)
+                .collect();
+            assert_eq!(probed, want_probed, "{label} probe_ts_sorted hits");
+
+            let miss_targets = vec![first - 1, first + 1, mid + 2, last + 1];
+            probed.clear();
+            probe_ts_sorted(&buf, &miss_targets, &mut probed).unwrap();
+            assert!(probed.is_empty(), "{label} probe_ts_sorted misses");
         }
     }
 }

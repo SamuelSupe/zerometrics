@@ -1,17 +1,25 @@
 //! PromQL and rollups share 16-byte pairs for plain floats; side records promote only their series.
 use super::{
     Snapshot, codec,
-    codec::miniblock::{MiniCursor, MiniPageView},
+    codec::{
+        DetailedColumn,
+        miniblock::{MiniCursor, MiniPageView},
+    },
+    floats::Column,
     head::Head,
     segment::{
-        Buffers, HitKsIter, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD, PageRef, cache::CachedPage,
-        for_each_matching_col, row,
+        Buffers, HitKsIter, PAGE_KIND_MINIBLOCK, PAGE_KIND_STANDARD, PageRef,
+        cache::{Blocks, CachedPage, DecodedCol},
+        for_each_matching_col, row, row_range,
     },
 };
 use crate::model::{Point, SampleRef, SeriesId};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 pub use crate::model::SelectionLimit;
 
@@ -58,6 +66,65 @@ impl Selected {
             Self::Detailed(v) => view.decode_series_cursor(col, Some(cur), lo, hi, v, false)?,
         }
         charge(16 * (self.len() - before))
+    }
+    fn decode_cached_detailed(
+        &mut self,
+        page_raw: &[u8],
+        dc: &DetailedColumn,
+        (lo, hi): (i64, i64),
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let range = dc.slice_range(lo, hi);
+        if range.is_empty() {
+            return Ok(());
+        }
+        let bytes: usize = dc.detail_spans[range.clone()]
+            .iter()
+            .map(|&(_, len)| 16 + len as usize)
+            .sum();
+        charge(bytes)?;
+        let v = self.detailed();
+        v.reserve(range.len());
+        for i in range {
+            let (off, len) = dc.detail_spans[i];
+            let detail: Box<[u8]> = if len == 0 {
+                Box::default()
+            } else {
+                page_raw[off as usize..off as usize + len as usize].into()
+            };
+            v.push(Point {
+                ts: dc.times[i],
+                bits: dc.bits[i],
+                detail,
+            });
+        }
+        Ok(())
+    }
+    fn decode_cached_plain(
+        &mut self,
+        col: &Column,
+        (lo, hi): (i64, i64),
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(v) => {
+                let before = v.len();
+                col.append_range_pairs(lo, hi, v);
+                charge(16 * (v.len() - before))
+            }
+            Self::Detailed(v) => {
+                let mut pairs = Vec::new();
+                col.append_range_pairs(lo, hi, &mut pairs);
+                charge(16 * pairs.len())?;
+                v.reserve(pairs.len());
+                v.extend(pairs.into_iter().map(|[t, bits]| Point {
+                    ts: t as i64,
+                    bits,
+                    detail: Box::default(),
+                }));
+                Ok(())
+            }
+        }
     }
     fn decode_std(
         &mut self,
@@ -111,8 +178,11 @@ fn charge_atomic(left: &AtomicUsize, n: usize) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_cached_page(
-    page: &CachedPage,
+    blocks: &Blocks,
+    key: (u64, u64),
+    page: &Arc<CachedPage>,
     ids: &[SeriesId],
     ks: HitKsIter<'_>,
     ks_len: usize,
@@ -122,16 +192,52 @@ fn decode_cached_page(
 ) -> Result<()> {
     let pref = PageRef::from_cached(page);
     match page.kind {
-        PAGE_KIND_STANDARD => for_each_matching_col(pref, ids, ks, ks_len, |k, col| {
-            let slice = row(&page.raw, page.series_count, col)?;
-            on_col(k, &mut |dst| dst.decode_std(slice, range, charge))
-        }),
+        PAGE_KIND_STANDARD => {
+            let cache_detailed = blocks.is_enabled();
+            let mut new_detailed: Vec<(usize, Arc<DetailedColumn>)> = Vec::new();
+            for_each_matching_col(pref, ids, ks, ks_len, |k, col| {
+                if let Some(decoded) = page.decoded_col(col) {
+                    match decoded {
+                        DecodedCol::Detailed(dc) => {
+                            return on_col(k, &mut |dst| {
+                                dst.decode_cached_detailed(&page.raw, dc, range, charge)
+                            });
+                        }
+                        DecodedCol::Plain(c) => {
+                            return on_col(k, &mut |dst| dst.decode_cached_plain(c, range, charge));
+                        }
+                        DecodedCol::Unsupported => {
+                            let slice = row(&page.raw, page.series_count, col)?;
+                            return on_col(k, &mut |dst| dst.decode_std(slice, range, charge));
+                        }
+                    }
+                }
+                let col_range = row_range(&page.raw, page.series_count, col)?;
+                let slice = &page.raw[col_range.clone()];
+                if cache_detailed && !codec::plain(slice) {
+                    let dc = Arc::new(codec::decode_detailed_column(&page.raw, col_range)?);
+                    on_col(k, &mut |dst| {
+                        dst.decode_cached_detailed(&page.raw, &dc, range, charge)
+                    })?;
+                    new_detailed.push((col, dc));
+                    return Ok(());
+                }
+                on_col(k, &mut |dst| dst.decode_std(slice, range, charge))
+            })?;
+            if !new_detailed.is_empty() {
+                blocks.cache_detailed_cols(key, page, new_detailed);
+            }
+            Ok(())
+        }
         PAGE_KIND_MINIBLOCK => {
             let (view, mut cur) = (
                 page.mini_view().expect("validated MiniHeader"),
                 MiniCursor::default(),
             );
             for_each_matching_col(pref, ids, ks, ks_len, |k, col| {
+                if let Some(DecodedCol::Plain(c)) = page.decoded_col(col) {
+                    return on_col(k, &mut |dst| dst.decode_cached_plain(c, range, charge));
+                }
                 on_col(k, &mut |dst| {
                     dst.decode_mini(view, &mut cur, col, range, charge)
                 })
@@ -305,13 +411,15 @@ impl Snapshot {
             &self.core.stats,
             check,
             true,
-            |page, _, ks, ks_len| {
+            |page, idx, ks, ks_len| {
                 let mut charge = |n: usize| {
                     ensure!(n <= *left, SelectionLimit::Memory);
                     *left -= n;
                     Ok(())
                 };
                 decode_cached_page(
+                    &self.core.blocks,
+                    (boundary.cache_id, idx.offset),
                     page,
                     keys,
                     ks,
@@ -393,9 +501,11 @@ impl Snapshot {
                 &self.core.stats,
                 check,
                 true,
-                |page, _, ks, ks_len| {
+                |page, idx, ks, ks_len| {
                     let mut charge = |n: usize| charge_atomic(left, n);
                     decode_cached_page(
+                        &self.core.blocks,
+                        (seg.cache_id, idx.offset),
                         page,
                         ids,
                         ks,
