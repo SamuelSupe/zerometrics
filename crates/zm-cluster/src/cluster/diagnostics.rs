@@ -295,6 +295,14 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
     let scale = move |body: Bytes| {
         let n4 = n4.clone();
         async move {
+            const MAX_SCALE_BODY: usize = 256 * 1024;
+            if body.len() > MAX_SCALE_BODY {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({"status": "error", "errorType": "bad_data", "error": format!("scale payload exceeds {MAX_SCALE_BODY} bytes")})),
+                )
+                    .into_response();
+            }
             let req: autoscale::HttpScaleRequest = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -319,17 +327,32 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
                 req,
             ) {
                 Ok((code, resp)) => (code, Json(resp)).into_response(),
-                Err((code, msg)) => (
-                    code,
-                    Json(json!({"status": "error", "errorType": "bad_data", "error": msg})),
-                )
-                    .into_response(),
+                Err((code, msg)) => {
+                    let err_type = match code {
+                        StatusCode::CONFLICT => "conflict",
+                        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+                        _ => "bad_data",
+                    };
+                    (
+                        code,
+                        Json(json!({"status": "error", "errorType": err_type, "error": msg})),
+                    )
+                        .into_response()
+                }
             }
         }
     };
     let reload = move |body: Bytes| {
         let (auth_reload, n5) = (auth_reload.clone(), n5.clone());
         async move {
+            const MAX_RELOAD_BODY: usize = 1024 * 1024;
+            if body.len() > MAX_RELOAD_BODY {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({"status": "error", "errorType": "bad_data", "error": format!("reload payload exceeds {MAX_RELOAD_BODY} bytes")})),
+                )
+                    .into_response();
+            }
             if !body.is_empty() {
                 let parsed: serde_yaml_ng::Value = match serde_yaml_ng::from_slice(&body) {
                     Ok(v) => v,

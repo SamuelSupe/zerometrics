@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -391,17 +392,125 @@ func (s *ZeroMetricsClusterSpec) Default() {
 	}
 }
 
+// HasControlChar reports whether s contains ASCII control characters (including CR, LF, TAB, NUL, DEL),
+// C1 control characters, or Unicode line/paragraph separators that can break YAML/HTTP framing.
+func HasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+// HasWhitespaceOrControl reports whether s contains control characters or ASCII whitespace.
+func HasWhitespaceOrControl(s string) bool {
+	if HasControlChar(s) {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f' {
+			return true
+		}
+	}
+	return false
+}
+
+// IsValidDNS1123Label validates a strict Kubernetes DNS-1123 label (e.g. namespace, cluster name).
+func IsValidDNS1123Label(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+		if (i == 0 || i == len(s)-1) && c == '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidDNS1123Subdomain validates a strict Kubernetes DNS-1123 subdomain (e.g. Secret, StorageClass, Event name).
+func IsValidDNS1123Subdomain(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	for _, lbl := range labels {
+		if !IsValidDNS1123Label(lbl) {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate checks both ZeroMetricsCluster metadata identifiers and its specification.
+func (c *ZeroMetricsCluster) Validate() error {
+	var errs []string
+	if !IsValidDNS1123Label(c.Metadata.Name) {
+		errs = append(errs, fmt.Sprintf("metadata.name must be a valid DNS-1123 label (got %q)", c.Metadata.Name))
+	}
+	if c.Metadata.Namespace != "" && !IsValidDNS1123Label(c.Metadata.Namespace) {
+		errs = append(errs, fmt.Sprintf("metadata.namespace must be a valid DNS-1123 label (got %q)", c.Metadata.Namespace))
+	}
+	if err := c.Spec.Validate(); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
 // Validate checks all invariants of ZeroMetricsClusterSpec and returns a joined error if invalid.
 func (s *ZeroMetricsClusterSpec) Validate() error {
 	var errs []string
+
+	if strings.TrimSpace(s.Image) == "" || HasWhitespaceOrControl(s.Image) {
+		errs = append(errs, fmt.Sprintf("spec.image must be non-empty without control characters or whitespace (got %q)", s.Image))
+	}
+	if strings.TrimSpace(s.Version) == "" || HasWhitespaceOrControl(s.Version) {
+		errs = append(errs, fmt.Sprintf("spec.version must be non-empty without control characters or whitespace (got %q)", s.Version))
+	}
 
 	storageReplicas := s.Storage.ReplicasVal()
 	if storageReplicas < 3 {
 		errs = append(errs, fmt.Sprintf("spec.storage.replicas must be >= 3 (got %d)", storageReplicas))
 	}
-	if strings.TrimSpace(s.Storage.VolumeSize) == "" {
-		errs = append(errs, "spec.storage.volumeSize must not be empty")
+	if strings.TrimSpace(s.Storage.VolumeSize) == "" || HasWhitespaceOrControl(s.Storage.VolumeSize) {
+		errs = append(errs, "spec.storage.volumeSize must not be empty or contain control characters/whitespace")
 	}
+	if s.Storage.StorageClassName != "" {
+		sc := strings.TrimSpace(s.Storage.StorageClassName)
+		if HasControlChar(s.Storage.StorageClassName) || !IsValidDNS1123Subdomain(sc) {
+			errs = append(errs, fmt.Sprintf("spec.storage.storageClassName must be a valid DNS-1123 subdomain (got %q)", s.Storage.StorageClassName))
+		}
+	}
+	for i, z := range s.Storage.Zones {
+		if strings.TrimSpace(z) == "" || HasWhitespaceOrControl(z) || len(z) > 128 {
+			errs = append(errs, fmt.Sprintf("spec.storage.zones[%d] must be non-empty without control characters or whitespace (got %q)", i, z))
+		}
+	}
+	validateResources := func(field string, req ResourceRequirements) {
+		for k, v := range req.Requests {
+			if strings.TrimSpace(k) == "" || HasControlChar(k) || HasControlChar(v) {
+				errs = append(errs, fmt.Sprintf("%s.requests contains invalid control characters", field))
+			}
+		}
+		for k, v := range req.Limits {
+			if strings.TrimSpace(k) == "" || HasControlChar(k) || HasControlChar(v) {
+				errs = append(errs, fmt.Sprintf("%s.limits contains invalid control characters", field))
+			}
+		}
+	}
+	validateResources("spec.storage.resources", s.Storage.Resources)
+	validateResources("spec.insert.resources", s.Insert.Resources)
+	validateResources("spec.select.resources", s.Select.Resources)
 
 	insertReplicas := s.Insert.ReplicasVal(DefaultInsertReplicas)
 	if insertReplicas < 1 {
@@ -437,6 +546,14 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 	default:
 		errs = append(errs, fmt.Sprintf("spec.discovery.mode must be dns_srv or seeds (got %q)", s.Discovery.Mode))
 	}
+	if len(s.Discovery.Seeds) > 4096 {
+		errs = append(errs, fmt.Sprintf("spec.discovery.seeds exceeds maximum of 4096 entries (got %d)", len(s.Discovery.Seeds)))
+	}
+	for i, seed := range s.Discovery.Seeds {
+		if strings.TrimSpace(seed) == "" || HasWhitespaceOrControl(seed) || len(seed) > 512 {
+			errs = append(errs, fmt.Sprintf("spec.discovery.seeds[%d] must be non-empty without control characters or whitespace (got %q)", i, seed))
+		}
+	}
 	if s.Discovery.PollIntervalMs < 500 {
 		errs = append(errs, fmt.Sprintf("spec.discovery.pollIntervalMs must be >= 500 (got %d)", s.Discovery.PollIntervalMs))
 	}
@@ -457,7 +574,9 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 		errs = append(errs, fmt.Sprintf("spec.exemplars.maxEntries must be >= 0 (got %d)", *s.Exemplars.MaxEntries))
 	}
 	if s.Exemplars.Retention != "" {
-		if err := validateDuration(s.Exemplars.Retention); err != nil {
+		if HasWhitespaceOrControl(s.Exemplars.Retention) {
+			errs = append(errs, fmt.Sprintf("spec.exemplars.retention must not contain control characters or whitespace (got %q)", s.Exemplars.Retention))
+		} else if err := validateDuration(s.Exemplars.Retention); err != nil {
 			errs = append(errs, fmt.Sprintf("spec.exemplars.retention is invalid: %v", err))
 		}
 	}
@@ -481,8 +600,8 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 		}
 		sort.Strings(metricNames)
 		for _, k := range metricNames {
-			if strings.TrimSpace(k) == "" {
-				errs = append(errs, "spec.cardinalityLimits.metricLimits contains empty metric name")
+			if strings.TrimSpace(k) == "" || HasWhitespaceOrControl(k) || len(k) > 256 {
+				errs = append(errs, fmt.Sprintf("spec.cardinalityLimits.metricLimits contains invalid metric name %q", k))
 			}
 			if cl.MetricLimits[k] < 1 {
 				errs = append(errs, fmt.Sprintf("spec.cardinalityLimits.metricLimits[%q] must be >= 1 (got %d)", k, cl.MetricLimits[k]))
@@ -491,6 +610,33 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 	}
 
 	if os := s.ObjectStorage; os != nil {
+		if HasWhitespaceOrControl(os.Bucket) {
+			errs = append(errs, fmt.Sprintf("spec.objectStorage.bucket must not contain control characters or whitespace (got %q)", os.Bucket))
+		}
+		if HasWhitespaceOrControl(os.Region) {
+			errs = append(errs, fmt.Sprintf("spec.objectStorage.region must not contain control characters or whitespace (got %q)", os.Region))
+		}
+		if HasControlChar(os.Root) {
+			errs = append(errs, fmt.Sprintf("spec.objectStorage.root must not contain control characters (got %q)", os.Root))
+		}
+		if os.Endpoint != "" {
+			if HasWhitespaceOrControl(os.Endpoint) {
+				errs = append(errs, fmt.Sprintf("spec.objectStorage.endpoint must not contain control characters or whitespace (got %q)", os.Endpoint))
+			} else if u, err := url.Parse(os.Endpoint); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				errs = append(errs, fmt.Sprintf("spec.objectStorage.endpoint must be a valid http(s) URL (got %q)", os.Endpoint))
+			}
+		}
+		if os.CredentialSecretRef != "" {
+			if HasControlChar(os.CredentialSecretRef) || !IsValidDNS1123Subdomain(os.CredentialSecretRef) {
+				errs = append(errs, fmt.Sprintf("spec.objectStorage.credentialSecretRef must be a valid DNS-1123 subdomain (got %q)", os.CredentialSecretRef))
+			}
+		}
+		if os.ServiceAccountName != "" {
+			sa := strings.TrimSpace(os.ServiceAccountName)
+			if HasControlChar(os.ServiceAccountName) || !IsValidDNS1123Subdomain(sa) {
+				errs = append(errs, fmt.Sprintf("spec.objectStorage.serviceAccountName must be a valid DNS-1123 subdomain (got %q)", os.ServiceAccountName))
+			}
+		}
 		switch os.Service {
 		case "s3", "gcs", "azblob", "oss", "cos":
 			if strings.TrimSpace(os.Bucket) == "" {
@@ -500,8 +646,8 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 				errs = append(errs, fmt.Sprintf("spec.objectStorage.endpoint is required for service %q", os.Service))
 			}
 		case "fs":
-			if strings.TrimSpace(os.Root) == "" || !strings.HasPrefix(os.Root, "/") {
-				errs = append(errs, fmt.Sprintf("spec.objectStorage.root must be an absolute path for service fs (got %q)", os.Root))
+			if strings.TrimSpace(os.Root) == "" || !strings.HasPrefix(os.Root, "/") || strings.Contains(os.Root, "..") {
+				errs = append(errs, fmt.Sprintf("spec.objectStorage.root must be an absolute path without '..' for service fs (got %q)", os.Root))
 			}
 		default:
 			errs = append(errs, fmt.Sprintf("spec.objectStorage.service must be one of s3|gcs|azblob|oss|cos|fs (got %q)", os.Service))
@@ -518,6 +664,15 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 	}
 
 	if auth := s.Auth; auth != nil {
+		if HasControlChar(auth.Issuer) {
+			errs = append(errs, fmt.Sprintf("spec.auth.issuer must not contain control characters (got %q)", auth.Issuer))
+		}
+		if HasControlChar(auth.Audience) {
+			errs = append(errs, fmt.Sprintf("spec.auth.audience must not contain control characters (got %q)", auth.Audience))
+		}
+		if auth.JWKSURL != "" && HasWhitespaceOrControl(auth.JWKSURL) {
+			errs = append(errs, fmt.Sprintf("spec.auth.jwksUrl must not contain control characters or whitespace (got %q)", auth.JWKSURL))
+		}
 		switch auth.Mode {
 		case "oidc":
 			if strings.TrimSpace(auth.Issuer) == "" {
@@ -527,6 +682,8 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 				errs = append(errs, "spec.auth.jwksUrl is required when spec.auth.mode is oidc")
 			} else if !strings.HasPrefix(auth.JWKSURL, "https://") && !strings.HasPrefix(auth.JWKSURL, "http://") && !strings.HasPrefix(auth.JWKSURL, "file://") {
 				errs = append(errs, fmt.Sprintf("spec.auth.jwksUrl must use https://, http://, or file:// (got %q)", auth.JWKSURL))
+			} else if _, err := url.Parse(auth.JWKSURL); err != nil {
+				errs = append(errs, fmt.Sprintf("spec.auth.jwksUrl is not a valid URL: %v", err))
 			}
 		case "jwt", "trusted_gateway_mtls":
 		default:
@@ -540,25 +697,39 @@ func (s *ZeroMetricsClusterSpec) Validate() error {
 		sort.Strings(roleNames)
 		for _, name := range roleNames {
 			role := auth.RBACRoles[name]
-			if strings.TrimSpace(name) == "" {
-				errs = append(errs, "spec.auth.rbacRoles contains empty role name")
+			if strings.TrimSpace(name) == "" || HasControlChar(name) {
+				errs = append(errs, fmt.Sprintf("spec.auth.rbacRoles contains invalid role name %q", name))
 			}
 			if len(role.Actions) == 0 {
 				errs = append(errs, fmt.Sprintf("spec.auth.rbacRoles[%q].actions must not be empty", name))
 			}
 			for _, action := range role.Actions {
+				if HasControlChar(action) {
+					errs = append(errs, fmt.Sprintf("spec.auth.rbacRoles[%q] action contains control characters", name))
+					continue
+				}
 				switch strings.ToLower(strings.TrimSpace(action)) {
 				case "read", "write", "admin", "platform":
 				default:
 					errs = append(errs, fmt.Sprintf("spec.auth.rbacRoles[%q] has unsupported action %q", name, action))
 				}
 			}
+			for _, sel := range role.LabelSelectors {
+				if HasControlChar(sel) {
+					errs = append(errs, fmt.Sprintf("spec.auth.rbacRoles[%q] labelSelector contains control characters", name))
+				}
+			}
 		}
 	}
 
 	if s.HotReload.IsEnabled() {
-		if !strings.HasPrefix(s.HotReload.EndpointPath, "/") {
-			errs = append(errs, fmt.Sprintf("spec.hotReload.endpointPath must start with '/' (got %q)", s.HotReload.EndpointPath))
+		ep := s.HotReload.EndpointPath
+		if !strings.HasPrefix(ep, "/") {
+			errs = append(errs, fmt.Sprintf("spec.hotReload.endpointPath must start with '/' (got %q)", ep))
+		} else if HasWhitespaceOrControl(ep) || len(ep) > 256 ||
+			strings.Contains(ep, "..") || strings.Contains(ep, "//") ||
+			strings.ContainsAny(ep, "?#\\") {
+			errs = append(errs, fmt.Sprintf("spec.hotReload.endpointPath contains disallowed path characters or traversal (got %q)", ep))
 		}
 	}
 

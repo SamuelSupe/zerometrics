@@ -35,6 +35,20 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseLogLevel(logLevel)}))
 
+	if reconcileInterval <= 0 {
+		logger.Warn("non-positive reconcile-interval provided; falling back to default 15s", "value", reconcileInterval)
+		reconcileInterval = 15 * time.Second
+	}
+	if reshardPollInterval <= 0 {
+		logger.Warn("non-positive reshard-poll-interval provided; falling back to default 5s", "value", reshardPollInterval)
+		reshardPollInterval = 5 * time.Second
+	}
+	watchNamespace = strings.TrimSpace(watchNamespace)
+	if watchNamespace != "" && !api.IsValidDNS1123Label(watchNamespace) {
+		logger.Error("invalid WATCH_NAMESPACE; must be a valid Kubernetes DNS-1123 label", "namespace", watchNamespace)
+		os.Exit(1)
+	}
+
 	client, err := k8s.NewClientFromEnv()
 	if err != nil {
 		logger.Error("failed to initialize Kubernetes client", "error", err)
@@ -52,8 +66,14 @@ func main() {
 		Addr:              metricsAddr,
 		Handler:           metrics.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
+	srvDone := make(chan struct{})
 	go func() {
+		defer close(srvDone)
 		logger.Info("starting operator HTTP health/metrics server", "addr", metricsAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server exited with error", "error", err)
@@ -67,6 +87,29 @@ func main() {
 		"reshard_poll_interval", reshardPollInterval.String(),
 	)
 
+	runOperatorLoop(ctx, client, reconciler, metrics, logger, watchNamespace, reconcileInterval)
+
+	metrics.SetReady(false)
+	logger.Info("shutting down ZeroMetrics Operator")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = srv.Shutdown(shutdownCtx)
+	cancel()
+	<-srvDone
+}
+
+func runOperatorLoop(
+	ctx context.Context,
+	client controller.K8sClient,
+	reconciler *controller.Reconciler,
+	metrics *controller.Metrics,
+	logger *slog.Logger,
+	watchNamespace string,
+	reconcileInterval time.Duration,
+) {
+	if reconcileInterval <= 0 {
+		reconcileInterval = 15 * time.Second
+	}
+
 	// Perform initial list & reconcile before signaling readiness.
 	var resourceVersion string
 	if list, err := client.ListZeroMetricsClusters(ctx, watchNamespace); err != nil {
@@ -74,8 +117,11 @@ func main() {
 	} else {
 		resourceVersion = list.Metadata.ResourceVersion
 		for i := range list.Items {
+			if ctx.Err() != nil {
+				return
+			}
 			item := list.Items[i]
-			if _, err := reconciler.Reconcile(ctx, item.Metadata.Namespace, item.Metadata.Name); err != nil {
+			if _, err := reconciler.Reconcile(ctx, item.Metadata.Namespace, item.Metadata.Name); err != nil && ctx.Err() == nil {
 				logger.Error("initial reconcile failed", "namespace", item.Metadata.Namespace, "name", item.Metadata.Name, "error", err)
 			}
 		}
@@ -96,7 +142,7 @@ func main() {
 					logger.Info("observed ZeroMetricsCluster deletion", "namespace", obj.Metadata.Namespace, "name", obj.Metadata.Name)
 					return nil
 				}
-				if _, recErr := reconciler.Reconcile(ctx, obj.Metadata.Namespace, obj.Metadata.Name); recErr != nil {
+				if _, recErr := reconciler.Reconcile(ctx, obj.Metadata.Namespace, obj.Metadata.Name); recErr != nil && ctx.Err() == nil {
 					logger.Error("watch-triggered reconcile failed", "event", eventType, "namespace", obj.Metadata.Namespace, "name", obj.Metadata.Name, "error", recErr)
 				}
 				return nil
@@ -124,11 +170,6 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			metrics.SetReady(false)
-			logger.Info("shutting down ZeroMetrics Operator")
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = srv.Shutdown(shutdownCtx)
-			cancel()
 			<-watchDone
 			return
 		case <-ticker.C:

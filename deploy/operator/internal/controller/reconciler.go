@@ -3,18 +3,38 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/samuelsupe/zerometrics/deploy/operator/internal/api"
 	"github.com/samuelsupe/zerometrics/deploy/operator/internal/k8s"
 )
+
+// MaxPodResponseBytes caps HTTP response reads from ZeroMetrics pods (/-/reload,
+// /api/v1/admin/cluster/scale, /api/v1/status/cluster) to prevent OOM from rogue peers.
+const MaxPodResponseBytes int64 = 1 << 20 // 1 MiB
+
+type reshardTerminalError struct {
+	msg string
+}
+
+func (e *reshardTerminalError) Error() string { return e.msg }
+
+type clusterLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
 
 // K8sClient defines the Kubernetes API surface used by Reconciler.
 type K8sClient interface {
@@ -82,6 +102,31 @@ type Reconciler struct {
 	ReshardPollInterval time.Duration
 	MaxReshardPolls     int
 	Now                 func() time.Time
+
+	defaultClientOnce sync.Once
+	defaultClient     *http.Client
+
+	lockMu            sync.Mutex
+	clusterLocks      map[string]*clusterLockEntry
+	prevCompletedOpID map[string]string
+}
+
+func newDefaultHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   15 * time.Second,
+	}
 }
 
 // NewReconciler creates a Reconciler with sensible production defaults.
@@ -94,13 +139,67 @@ func NewReconciler(client K8sClient, metrics *Metrics, logger *slog.Logger) *Rec
 	}
 	return &Reconciler{
 		K8s:                 client,
-		HTTPClient:          &http.Client{Timeout: 15 * time.Second},
+		HTTPClient:          newDefaultHTTPClient(),
 		Metrics:             metrics,
 		Logger:              logger,
 		ReshardPollInterval: 5 * time.Second,
 		MaxReshardPolls:     1,
 		Now:                 time.Now,
 	}
+}
+
+func (r *Reconciler) lockCluster(ctx context.Context, key string) (func(), error) {
+	r.lockMu.Lock()
+	if r.clusterLocks == nil {
+		r.clusterLocks = make(map[string]*clusterLockEntry)
+	}
+	entry, ok := r.clusterLocks[key]
+	if !ok {
+		entry = &clusterLockEntry{ch: make(chan struct{}, 1)}
+		r.clusterLocks[key] = entry
+	}
+	entry.refs++
+	r.lockMu.Unlock()
+
+	select {
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			r.lockMu.Lock()
+			entry.refs--
+			if entry.refs == 0 && r.clusterLocks[key] == entry {
+				delete(r.clusterLocks, key)
+			}
+			r.lockMu.Unlock()
+		}, nil
+	case <-ctx.Done():
+		r.lockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && r.clusterLocks[key] == entry {
+			delete(r.clusterLocks, key)
+		}
+		r.lockMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Reconciler) setPrevCompletedOpID(key, opID string) {
+	r.lockMu.Lock()
+	defer r.lockMu.Unlock()
+	if r.prevCompletedOpID == nil {
+		r.prevCompletedOpID = make(map[string]string)
+	}
+	if opID == "" {
+		delete(r.prevCompletedOpID, key)
+	} else {
+		r.prevCompletedOpID[key] = opID
+	}
+}
+
+func (r *Reconciler) getPrevCompletedOpID(key string) string {
+	r.lockMu.Lock()
+	defer r.lockMu.Unlock()
+	return r.prevCompletedOpID[key]
 }
 
 func (r *Reconciler) now() time.Time {
@@ -128,7 +227,28 @@ func (r *Reconciler) httpClient() *http.Client {
 	if r.HTTPClient != nil {
 		return r.HTTPClient
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	r.defaultClientOnce.Do(func() {
+		r.defaultClient = newDefaultHTTPClient()
+	})
+	return r.defaultClient
+}
+
+func readLimitedPodBody(body io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("pod HTTP response exceeded maximum size of %d bytes", limit)
+	}
+	return b, nil
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
 }
 
 func (r *Reconciler) adminEndpoint(cluster *api.ZeroMetricsCluster) string {
@@ -154,7 +274,10 @@ func (r *Reconciler) podReloadURL(cluster *api.ZeroMetricsCluster, pod api.Pod, 
 	case "select":
 		port = api.SelectHTTPPort
 	}
-	host := pod.Status.PodIP
+	host := ""
+	if ip := strings.TrimSpace(pod.Status.PodIP); ip != "" && net.ParseIP(ip) != nil {
+		host = ip
+	}
 	if host == "" {
 		ns := cluster.Metadata.Namespace
 		if ns == "" {
@@ -162,7 +285,7 @@ func (r *Reconciler) podReloadURL(cluster *api.ZeroMetricsCluster, pod api.Pod, 
 		}
 		host = fmt.Sprintf("%s.%s.%s.svc.cluster.local", pod.Metadata.Name, headlessServiceName(cluster.Metadata.Name), ns)
 	}
-	return fmt.Sprintf("http://%s:%d%s", host, port, endpointPath)
+	return fmt.Sprintf("http://%s%s", net.JoinHostPort(host, strconv.Itoa(int(port))), endpointPath)
 }
 
 // ReconcileAll lists and reconciles all ZeroMetricsCluster objects in namespace (or all namespaces if empty).
@@ -186,6 +309,12 @@ func (r *Reconciler) ReconcileAll(ctx context.Context, namespace string) error {
 
 // Reconcile performs one idempotent reconciliation pass for the named ZeroMetricsCluster.
 func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Result, error) {
+	unlock, err := r.lockCluster(ctx, namespace+"/"+name)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
+
 	r.Metrics.IncReconciles()
 
 	cluster, err := r.K8s.GetZeroMetricsCluster(ctx, namespace, name)
@@ -198,7 +327,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 	}
 
 	cluster.Spec.Default()
-	if err := cluster.Spec.Validate(); err != nil {
+	if err := cluster.Validate(); err != nil {
 		r.Metrics.IncReconcileErrors()
 		r.markDegraded(ctx, cluster, "ValidationFailed", err.Error())
 		return Result{}, err
@@ -272,10 +401,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (Res
 				Type:               "HotReloaded",
 				Status:             "True",
 				Reason:             "PodsReloaded",
-				Message:            fmt.Sprintf("Live reloaded config %s across %d pods via %s", configHash[:12], reloadedCount, cluster.Spec.HotReload.EndpointPath),
+				Message:            fmt.Sprintf("Live reloaded config %s across %d pods via %s", shortHash(configHash), reloadedCount, cluster.Spec.HotReload.EndpointPath),
 				ObservedGeneration: cluster.Metadata.Generation,
 			}, r.now())
-			r.recordEvent(ctx, cluster, "Normal", "HotReloaded", fmt.Sprintf("Live reloaded %d pods to config hash %s", reloadedCount, configHash[:12]))
+			r.recordEvent(ctx, cluster, "Normal", "HotReloaded", fmt.Sprintf("Live reloaded %d pods to config hash %s", reloadedCount, shortHash(configHash)))
 		}
 	}
 
@@ -538,6 +667,10 @@ func (r *Reconciler) handleScaleOut(
 	}
 
 	if !alreadyTriggered {
+		clusterKey := cluster.Metadata.Namespace + "/" + cluster.Metadata.Name
+		if cluster.Status.ReshardStatus != nil && cluster.Status.ReshardStatus.Phase == "completed" && cluster.Status.ReshardStatus.OperationID != "" {
+			r.setPrevCompletedOpID(clusterKey, cluster.Status.ReshardStatus.OperationID)
+		}
 		addedNodes := make([]ScaleNode, 0, desiredStorage-fromReplicas)
 		for ord := fromReplicas; ord < desiredStorage; ord++ {
 			addedNodes = append(addedNodes, StorageNodeForOrdinal(cluster, ord))
@@ -564,7 +697,10 @@ func (r *Reconciler) handleScaleOut(
 
 	done, info, err := r.pollReshardUntilDoneOrPause(ctx, cluster)
 	if err != nil {
-		cluster.Status.ReshardStatus.Phase = "failed"
+		var termErr *reshardTerminalError
+		if errors.As(err, &termErr) {
+			cluster.Status.ReshardStatus.Phase = "failed"
+		}
 		cluster.Status.ReshardStatus.Message = err.Error()
 		r.markDegraded(ctx, cluster, "ScaleOutReshardFailed", err.Error())
 		return nil, Result{}, "", err
@@ -626,6 +762,10 @@ func (r *Reconciler) handleScaleIn(
 		cluster.Status.ReshardStatus.Phase != "failed"
 
 	if !inFlight {
+		clusterKey := cluster.Metadata.Namespace + "/" + cluster.Metadata.Name
+		if cluster.Status.ReshardStatus != nil && cluster.Status.ReshardStatus.Phase == "completed" && cluster.Status.ReshardStatus.OperationID != "" {
+			r.setPrevCompletedOpID(clusterKey, cluster.Status.ReshardStatus.OperationID)
+		}
 		departingNodes := make([]ScaleNode, 0, currentStorage-desiredStorage)
 		for ord := desiredStorage; ord < currentStorage; ord++ {
 			departingNodes = append(departingNodes, StorageNodeForOrdinal(cluster, ord))
@@ -654,7 +794,13 @@ func (r *Reconciler) handleScaleIn(
 	// Poll ZeroMetrics cluster reshard status — StatefulSet MUST NOT shrink while still migrating!
 	done, info, err := r.pollReshardUntilDoneOrPause(ctx, cluster)
 	if err != nil {
-		cluster.Status.ReshardStatus.Phase = "failed"
+		// NEVER shrink StatefulSet on transient HTTP/JSON errors OR terminal reshard failure.
+		// Preserve in-flight phase on transient errors so the next reconcile resumes polling
+		// instead of issuing a duplicate scale-remove request.
+		var termErr *reshardTerminalError
+		if errors.As(err, &termErr) {
+			cluster.Status.ReshardStatus.Phase = "failed"
+		}
 		cluster.Status.ReshardStatus.Message = err.Error()
 		r.markDegraded(ctx, cluster, "ScaleInReshardFailed", err.Error())
 		return nil, Result{}, "", err
@@ -728,10 +874,18 @@ func (r *Reconciler) pollReshardUntilDoneOrPause(ctx context.Context, cluster *a
 	}
 
 	attempts := r.maxPolls()
+	clusterKey := cluster.Metadata.Namespace + "/" + cluster.Metadata.Name
+	prevDoneOpID := r.getPrevCompletedOpID(clusterKey)
+	expectedOpID := ""
+	if cluster.Status.ReshardStatus != nil {
+		expectedOpID = cluster.Status.ReshardStatus.OperationID
+	}
 	var lastInfo *ClusterReshardInfo
 	for attempt := 0; attempt < attempts; attempt++ {
 		if !startedAt.IsZero() && timeout > 0 && r.now().Sub(startedAt) > timeout {
-			return false, lastInfo, fmt.Errorf("reshard operation exceeded rebalanceTimeoutSeconds (%ds)", cluster.Spec.Autoscale.RebalanceTimeoutSeconds)
+			return false, lastInfo, &reshardTerminalError{
+				msg: fmt.Sprintf("reshard operation exceeded rebalanceTimeoutSeconds (%ds)", cluster.Spec.Autoscale.RebalanceTimeoutSeconds),
+			}
 		}
 		info, err := r.getClusterReshardStatus(ctx, cluster)
 		if err != nil {
@@ -741,13 +895,20 @@ func (r *Reconciler) pollReshardUntilDoneOrPause(ctx context.Context, cluster *a
 		phase := strings.ToLower(strings.TrimSpace(info.Phase))
 		switch phase {
 		case "completed":
-			return true, info, nil
+			// Guard against stale "completed" status left over from a prior completed operation.
+			if prevDoneOpID != "" && info.OperationID == prevDoneOpID && expectedOpID != "" && expectedOpID != prevDoneOpID {
+				info.Phase = "migrating"
+			} else {
+				return true, info, nil
+			}
 		case "failed":
 			msg := info.LastError
 			if msg == "" {
 				msg = "cluster reported reshard phase=failed"
 			}
-			return false, info, fmt.Errorf("reshard failed: %s", msg)
+			return false, info, &reshardTerminalError{
+				msg: fmt.Sprintf("reshard failed: %s", msg),
+			}
 		}
 		if attempt+1 < attempts {
 			select {
@@ -794,7 +955,7 @@ func (r *Reconciler) callScaleAPI(ctx context.Context, cluster *api.ZeroMetricsC
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimitedPodBody(resp.Body, MaxPodResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read scale response: %w", err)
 	}
@@ -803,7 +964,9 @@ func (r *Reconciler) callScaleAPI(ctx context.Context, cluster *api.ZeroMetricsC
 	}
 	var parsed ScaleResponse
 	if len(bytes.TrimSpace(body)) > 0 {
-		_ = json.Unmarshal(body, &parsed)
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("decode scale response JSON: %w", err)
+		}
 	}
 	return &parsed, nil
 }
@@ -822,7 +985,7 @@ func (r *Reconciler) getClusterReshardStatus(ctx context.Context, cluster *api.Z
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimitedPodBody(resp.Body, MaxPodResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read cluster status response: %w", err)
 	}
@@ -832,6 +995,8 @@ func (r *Reconciler) getClusterReshardStatus(ctx context.Context, cluster *api.Z
 
 	// Accept both Prometheus envelope {"status":"success","data":{"reshard":{...}}} and direct {"reshard":{...}}.
 	var envelope struct {
+		Status  string              `json:"status"`
+		Error   string              `json:"error"`
 		Reshard *ClusterReshardInfo `json:"reshard"`
 		Data    *struct {
 			Reshard *ClusterReshardInfo `json:"reshard"`
@@ -839,6 +1004,9 @@ func (r *Reconciler) getClusterReshardStatus(ctx context.Context, cluster *api.Z
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, fmt.Errorf("decode cluster status JSON: %w", err)
+	}
+	if strings.EqualFold(envelope.Status, "error") {
+		return nil, fmt.Errorf("cluster status reported error: %s", envelope.Error)
 	}
 	if envelope.Data != nil && envelope.Data.Reshard != nil {
 		return envelope.Data.Reshard, nil
@@ -878,8 +1046,12 @@ func (r *Reconciler) triggerHotReload(ctx context.Context, cluster *api.ZeroMetr
 			errs = append(errs, fmt.Sprintf("%s: %v", pod.Metadata.Name, err))
 			continue
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, readErr := readLimitedPodBody(resp.Body, MaxPodResponseBytes)
 		resp.Body.Close()
+		if readErr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", pod.Metadata.Name, readErr))
+			continue
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			errs = append(errs, fmt.Sprintf("%s: HTTP %d (%s)", pod.Metadata.Name, resp.StatusCode, strings.TrimSpace(string(body))))
 			continue

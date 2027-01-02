@@ -2,19 +2,19 @@
 use super::{
     Client, Network, Role, archive,
     autoscale::{ReshardCoordinator, ScaleAction, ScaleRequest, parse_inline_node},
-    config::{Node, Shard, VERSION},
+    config::{Node, Shard, VERSION, valid_id},
     discovery::{PeerRegistry, now_ms_u64},
     manifest::{self, Catalog, Signed},
     publication, repair,
     ring::Loads,
     snapshot,
-    wire::{Call, Reply},
+    wire::{Call, Id, Reply},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ring::signature::KeyPair;
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -227,7 +227,12 @@ pub(super) async fn run(
                 .and_then(Path::parent)
                 .filter(|p| !p.as_os_str().is_empty())
                 .map_or_else(std::env::temp_dir, Path::to_owned)
-                .join(format!(".zm-autoscale-{}", now_ms_u64()));
+                .join(format!(
+                    ".zm-autoscale-{}-{}-{:032x}",
+                    std::process::id(),
+                    now_ms_u64(),
+                    u128::from_le_bytes(Id::new().bytes())
+                ));
             let pair = if args.dry_run {
                 let rng = ring::rand::SystemRandom::new();
                 let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
@@ -286,20 +291,45 @@ pub(super) async fn run(
 }
 
 fn build_scale_action(op: Op, args: &AdminArgs) -> Result<ScaleAction> {
+    const MAX_NODES_FILE_BYTES: u64 = 4 * 1024 * 1024;
     match op {
         Op::ScaleAdd => {
             let mut nodes = Vec::new();
             let mut promote_standby = Vec::new();
+            let mut seen_ids = BTreeSet::new();
             if let Some(path) = &args.nodes_file {
+                let meta =
+                    std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+                ensure!(
+                    meta.len() <= MAX_NODES_FILE_BYTES,
+                    "nodes file {} exceeds {} bytes limit",
+                    path.display(),
+                    MAX_NODES_FILE_BYTES
+                );
                 let raw = std::fs::read_to_string(path)
                     .with_context(|| format!("read {}", path.display()))?;
-                if let Ok(list) = serde_yaml_ng::from_str::<Vec<Node>>(&raw) {
-                    nodes.extend(list);
+                let parsed: Vec<Node> = if let Ok(list) = serde_yaml_ng::from_str::<Vec<Node>>(&raw)
+                {
+                    list
                 } else {
                     let single: Node = serde_yaml_ng::from_str(&raw).with_context(|| {
                         format!("parse storage node(s) from {}", path.display())
                     })?;
-                    nodes.push(single);
+                    vec![single]
+                };
+                for node in parsed {
+                    ensure!(
+                        valid_id(&node.id),
+                        "invalid storage node id {:?} in {}",
+                        node.id,
+                        path.display()
+                    );
+                    ensure!(
+                        seen_ids.insert(node.id.clone()),
+                        "duplicate storage node id {}",
+                        node.id
+                    );
+                    nodes.push(node);
                 }
             }
             for item in args.scale_nodes.iter().chain(args.to.iter()) {
@@ -308,8 +338,22 @@ fn build_scale_action(op: Op, args: &AdminArgs) -> Result<ScaleAction> {
                     continue;
                 }
                 if trimmed.contains('=') {
-                    nodes.push(parse_inline_node(trimmed)?);
+                    let node = parse_inline_node(trimmed)?;
+                    ensure!(
+                        seen_ids.insert(node.id.clone()),
+                        "duplicate storage node id {}",
+                        node.id
+                    );
+                    nodes.push(node);
                 } else {
+                    ensure!(
+                        valid_id(trimmed),
+                        "invalid standby storage node id {trimmed:?}"
+                    );
+                    ensure!(
+                        seen_ids.insert(trimmed.to_owned()),
+                        "duplicate storage node id {trimmed}"
+                    );
                     promote_standby.push(trimmed.to_owned());
                 }
             }
@@ -323,14 +367,20 @@ fn build_scale_action(op: Op, args: &AdminArgs) -> Result<ScaleAction> {
             })
         }
         Op::ScaleRemove => {
-            let node_ids: Vec<String> = args
-                .scale_nodes
-                .iter()
-                .chain(args.to.iter())
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let mut node_ids = Vec::new();
+            let mut seen = BTreeSet::new();
+            for raw in args.scale_nodes.iter().chain(args.to.iter()) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                ensure!(valid_id(trimmed), "invalid storage node id {trimmed:?}");
+                ensure!(
+                    seen.insert(trimmed.to_owned()),
+                    "duplicate remove storage node id {trimmed}"
+                );
+                node_ids.push(trimmed.to_owned());
+            }
             ensure!(
                 !node_ids.is_empty(),
                 "scale-remove requires --scale-nodes or --to"
@@ -346,11 +396,20 @@ fn build_scale_action(op: Op, args: &AdminArgs) -> Result<ScaleAction> {
                 let Some((id, val)) = entry.split_once('=') else {
                     bail!("invalid --weights entry {entry}, expected <node_id>=<weight>");
                 };
+                let id = id.trim();
+                ensure!(valid_id(id), "invalid storage node id {id:?} in --weights");
                 let w: u32 = val
                     .trim()
                     .parse()
                     .with_context(|| format!("invalid weight in {entry}"))?;
-                weights.insert(id.trim().to_owned(), w);
+                ensure!(
+                    (1..=10000).contains(&w),
+                    "weight {w} out of range (1..=10000) for {id}"
+                );
+                ensure!(
+                    weights.insert(id.to_owned(), w).is_none(),
+                    "duplicate --weights entry for {id}"
+                );
             }
             Ok(ScaleAction::Rebalance { weights })
         }
@@ -497,5 +556,78 @@ mod tests {
         let st = Cli::try_parse_from(["zm", "--role", "zm-admin", "--operation", "scale-status"])
             .unwrap();
         assert_eq!(st.admin.operation, Some(Op::ScaleStatus));
+    }
+
+    #[test]
+    fn build_scale_action_rejects_malformed_and_duplicate_inputs() {
+        // Duplicate remove IDs must fail.
+        let dup_rem = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "scale-remove",
+            "--scale-nodes",
+            "store-3,store-3",
+        ])
+        .unwrap();
+        assert!(build_scale_action(Op::ScaleRemove, &dup_rem.admin).is_err());
+
+        // Control-char / invalid ID must fail.
+        let bad_id = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "scale-remove",
+            "--scale-nodes",
+            "STORE_BAD",
+        ])
+        .unwrap();
+        assert!(build_scale_action(Op::ScaleRemove, &bad_id.admin).is_err());
+
+        // Duplicate --weights key must fail.
+        let dup_w = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "rebalance",
+            "--weights",
+            "store-0=100,store-0=200",
+        ])
+        .unwrap();
+        assert!(build_scale_action(Op::Rebalance, &dup_w.admin).is_err());
+
+        // Zero weight or overflow weight (> 10000) must fail.
+        for bad in ["store-0=0", "store-0=10001"] {
+            let cli = Cli::try_parse_from([
+                "zm",
+                "--role",
+                "zm-admin",
+                "--operation",
+                "rebalance",
+                "--weights",
+                bad,
+            ])
+            .unwrap();
+            assert!(
+                build_scale_action(Op::Rebalance, &cli.admin).is_err(),
+                "expected weight rejection for {bad}"
+            );
+        }
+
+        // Duplicate promote standby ID must fail.
+        let dup_add = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "scale-add",
+            "--scale-nodes",
+            "store-3,store-3",
+        ])
+        .unwrap();
+        assert!(build_scale_action(Op::ScaleAdd, &dup_add.admin).is_err());
     }
 }

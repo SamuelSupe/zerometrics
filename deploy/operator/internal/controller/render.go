@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/samuelsupe/zerometrics/deploy/operator/internal/api"
@@ -124,8 +123,51 @@ func serviceAccountName(spec api.ZeroMetricsClusterSpec) string {
 	return ""
 }
 
+// yamlQuote encodes s as a strict JSON-subset double-quoted YAML scalar.
+// Every control character, CR, LF, NUL, quote, backslash, and Unicode line separator
+// is escaped using standard JSON/YAML \uXXXX or short escapes so YAML injection is impossible.
 func yamlQuote(s string) string {
-	return strconv.Quote(s)
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// yamlSafeEnum emits val unquoted ONLY when it strictly matches one of the
+// compile-time allowlisted lowercase ASCII enum tokens; any other value is
+// safely quoted with yamlQuote so even unvalidated structs cannot inject YAML.
+func yamlSafeEnum(val string, allowed ...string) string {
+	for _, ok := range allowed {
+		if val == ok {
+			return val
+		}
+	}
+	return yamlQuote(val)
 }
 
 // RenderConfigYAML deterministically renders the ZeroMetrics cluster YAML configuration and its SHA-256 hex digest.
@@ -138,7 +180,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 	b.WriteString("cluster:\n")
 	fmt.Fprintf(&b, "  id: %s\n", yamlQuote(cluster.Metadata.Name))
 	fmt.Fprintf(&b, "  replication_factor: %d\n", *spec.ReplicationFactor)
-	fmt.Fprintf(&b, "  write_mode: %s\n", spec.WriteMode)
+	fmt.Fprintf(&b, "  write_mode: %s\n", yamlSafeEnum(spec.WriteMode, "quorum", "all", "async", "fast"))
 	b.WriteString("  storage_nodes:\n")
 	replicas := spec.Storage.ReplicasVal()
 	for i := int32(0); i < replicas; i++ {
@@ -150,7 +192,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 	}
 
 	b.WriteString("discovery:\n")
-	fmt.Fprintf(&b, "  mode: %s\n", spec.Discovery.Mode)
+	fmt.Fprintf(&b, "  mode: %s\n", yamlSafeEnum(spec.Discovery.Mode, "dns_srv", "seeds"))
 	if spec.Discovery.Mode == "dns_srv" {
 		fmt.Fprintf(&b, "  dns_service: %s\n", yamlQuote(HeadlessDNSService(cluster)))
 	}
@@ -172,7 +214,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 	fmt.Fprintf(&b, "  rebalance_timeout_seconds: %d\n", spec.Autoscale.RebalanceTimeoutSeconds)
 
 	b.WriteString("exemplars:\n")
-	fmt.Fprintf(&b, "  mode: %s\n", spec.Exemplars.Mode)
+	fmt.Fprintf(&b, "  mode: %s\n", yamlSafeEnum(spec.Exemplars.Mode, "store", "drop", "reject"))
 	fmt.Fprintf(&b, "  max_entries: %d\n", *spec.Exemplars.MaxEntries)
 	fmt.Fprintf(&b, "  retention: %s\n", yamlQuote(spec.Exemplars.Retention))
 
@@ -205,7 +247,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 
 	if os := spec.ObjectStorage; os != nil {
 		b.WriteString("object_storage:\n")
-		fmt.Fprintf(&b, "  service: %s\n", os.Service)
+		fmt.Fprintf(&b, "  service: %s\n", yamlSafeEnum(os.Service, "s3", "gcs", "azblob", "oss", "cos", "fs"))
 		if os.Bucket != "" {
 			fmt.Fprintf(&b, "  bucket: %s\n", yamlQuote(os.Bucket))
 		}
@@ -218,7 +260,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 		if os.Root != "" {
 			fmt.Fprintf(&b, "  root: %s\n", yamlQuote(os.Root))
 		}
-		fmt.Fprintf(&b, "  credential_mode: %s\n", os.CredentialMode)
+		fmt.Fprintf(&b, "  credential_mode: %s\n", yamlSafeEnum(os.CredentialMode, "ambient", "file"))
 		if os.CredentialMode == "file" && os.CredentialSecretRef != "" {
 			fmt.Fprintf(&b, "  credential_ref: %s\n", yamlQuote(objectCredMount+"/credentials.json"))
 		}
@@ -229,7 +271,7 @@ func RenderConfigYAML(cluster *api.ZeroMetricsCluster) (string, string) {
 
 	if auth := spec.Auth; auth != nil {
 		b.WriteString("auth:\n")
-		fmt.Fprintf(&b, "  mode: %s\n", auth.Mode)
+		fmt.Fprintf(&b, "  mode: %s\n", yamlSafeEnum(auth.Mode, "oidc", "jwt", "trusted_gateway_mtls"))
 		if auth.Issuer != "" {
 			fmt.Fprintf(&b, "  issuer: %s\n", yamlQuote(auth.Issuer))
 		}

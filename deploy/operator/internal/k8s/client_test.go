@@ -2,12 +2,17 @@ package k8s
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/samuelsupe/zerometrics/deploy/operator/internal/api"
 )
@@ -150,5 +155,182 @@ func TestNewClientFromEnv_K8SAPIURLAndPatch(t *testing.T) {
 	}
 	if out.Status.Phase != api.PhaseReady {
 		t.Fatalf("unexpected patched status: %+v", out.Status)
+	}
+}
+
+func TestClient_RejectsPathTraversalAndInvalidNames(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	badNames := []string{"", "..", ".", "../secrets", "foo/bar", "UPPER", "bad\r\nname", "-leading"}
+	for _, bad := range badNames {
+		if _, err := client.GetZeroMetricsCluster(ctx, "obs", bad); err == nil {
+			t.Fatalf("GetZeroMetricsCluster must reject name %q", bad)
+		}
+		if _, err := client.GetZeroMetricsCluster(ctx, bad, "prod"); err == nil {
+			t.Fatalf("GetZeroMetricsCluster must reject namespace %q", bad)
+		}
+		if _, err := client.GetStatefulSet(ctx, "obs", bad); err == nil {
+			t.Fatalf("GetStatefulSet must reject name %q", bad)
+		}
+		if _, err := client.GetDeployment(ctx, bad, "prod-insert"); err == nil {
+			t.Fatalf("GetDeployment must reject namespace %q", bad)
+		}
+		if _, err := client.GetService(ctx, "obs", bad); err == nil {
+			t.Fatalf("GetService must reject name %q", bad)
+		}
+		if _, err := client.GetConfigMap(ctx, "obs", bad); err == nil {
+			t.Fatalf("GetConfigMap must reject name %q", bad)
+		}
+		if _, err := client.ListPods(ctx, bad, ""); err == nil {
+			t.Fatalf("ListPods must reject namespace %q", bad)
+		}
+		if bad != "" {
+			if _, err := client.ListZeroMetricsClusters(ctx, bad); err == nil {
+				t.Fatalf("ListZeroMetricsClusters must reject namespace %q", bad)
+			}
+			if err := client.WatchZeroMetricsClusters(ctx, bad, "", func(string, *api.ZeroMetricsCluster) error { return nil }); err == nil {
+				t.Fatalf("WatchZeroMetricsClusters must reject namespace %q", bad)
+			}
+		}
+	}
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid/traversal names, got %d", got)
+	}
+}
+
+func TestClient_TLSDefaultsAndConfigValidation(t *testing.T) {
+	c, err := NewClient(Config{BaseURL: "https://k8s.example.local:6443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, ok := c.restClient.Transport.(*http.Transport)
+	if !ok || rt.TLSClientConfig == nil {
+		t.Fatalf("expected *http.Transport with TLSClientConfig")
+	}
+	if rt.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected MinVersion TLS 1.2, got %v", rt.TLSClientConfig.MinVersion)
+	}
+	if rt.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("expected InsecureSkipVerify=false by default")
+	}
+	if rt.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("expected positive ResponseHeaderTimeout on REST transport")
+	}
+	wt, ok := c.watchClient.Transport.(*http.Transport)
+	if !ok || wt.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("expected positive ResponseHeaderTimeout on watch transport")
+	}
+
+	// Reject half-configured client cert without key, bad URL scheme, and CRLF token.
+	if _, err := NewClient(Config{BaseURL: "https://k8s.example.local", ClientCertData: []byte("cert")}); err == nil {
+		t.Fatal("expected error when client cert set without client key")
+	}
+	if _, err := NewClient(Config{BaseURL: "file:///etc/passwd"}); err == nil {
+		t.Fatal("expected error for non-http(s) BaseURL")
+	}
+	if _, err := NewClient(Config{BaseURL: "https://k8s.example.local", BearerToken: "tok\r\nEvil: 1"}); err == nil {
+		t.Fatal("expected error for control characters in BearerToken")
+	}
+}
+
+func TestClient_BoundedResponseBodyPreventsOOM(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		chunk := []byte(strings.Repeat("a", 64*1024))
+		// Stream just over MaxAPIResponseBytes (16 MiB + 128 KiB).
+		for written := int64(0); written < MaxAPIResponseBytes+128*1024; written += int64(len(chunk)) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetZeroMetricsCluster(context.Background(), "obs", "prod")
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Fatalf("expected bounded size limit error, got: %v", err)
+	}
+}
+
+func TestClient_WatchHandlesLargeCROver64KiBAndGracefulCancel(t *testing.T) {
+	// Build a valid ZeroMetricsCluster exceeding bufio.Scanner's default 64 KiB buffer (~120 KiB JSON).
+	largeMetricLimits := make(map[string]int64, 2500)
+	for i := 0; i < 2500; i++ {
+		largeMetricLimits[strings.Repeat("m", 32)+"_"+string(rune('a'+(i%26)))+strings.Repeat("0", 4)+string(rune('0'+(i/26)%10))+string(rune('0'+(i/260)%10))+string(rune('0'+(i/2600)%10))] = int64(i + 1)
+	}
+	largeObj := api.ZeroMetricsCluster{
+		TypeMeta: api.TypeMeta{APIVersion: api.APIVersion, Kind: api.Kind},
+		Metadata: api.ObjectMeta{Name: "large-cluster", Namespace: "obs", ResourceVersion: "99"},
+		Spec: api.ZeroMetricsClusterSpec{
+			CardinalityLimits: &api.CardinalityLimitsSpec{
+				MetricLimits: largeMetricLimits,
+			},
+		},
+	}
+	frameBytes, err := json.Marshal(map[string]any{
+		"type":   "MODIFIED",
+		"object": largeObj,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frameBytes) <= 64*1024 {
+		t.Fatalf("test fixture must exceed 64 KiB (got %d bytes)", len(frameBytes))
+	}
+
+	streamHold := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(append(frameBytes, '\n'))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-streamHold:
+		}
+	}))
+	defer func() {
+		close(streamHold)
+		srv.Close()
+	}()
+
+	client, err := NewClient(Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var gotName string
+	err = client.WatchZeroMetricsClusters(ctx, "obs", "1", func(eventType string, obj *api.ZeroMetricsCluster) error {
+		gotName = obj.Metadata.Name
+		// Cancel watch immediately after receiving the >64 KiB CR object.
+		cancel()
+		return nil
+	})
+	if gotName != "large-cluster" {
+		t.Fatalf("expected large-cluster watch event, got %q (err=%v)", gotName, err)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected clean context cancellation, got: %v", err)
 	}
 }

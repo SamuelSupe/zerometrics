@@ -200,3 +200,156 @@ func TestSpecValidate_CloudServicesAndOIDC(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecValidate_RejectsControlCharsYAMLInjectionAndPathTraversal(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*ZeroMetricsCluster)
+	}{
+		{
+			name: "metadata name path traversal",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Metadata.Name = "../kube-system"
+			},
+		},
+		{
+			name: "metadata namespace path traversal",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Metadata.Namespace = ".."
+			},
+		},
+		{
+			name: "image newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Image = "ghcr.io/samuelsupe/zerometrics\nevil: true"
+			},
+		},
+		{
+			name: "storageClassName injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Storage.StorageClassName = "gp3\ncluster:\n  id: pwn"
+			},
+		},
+		{
+			name: "zone newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Storage.Zones = []string{"us-east-1a\n  id: evil"}
+			},
+		},
+		{
+			name: "seed CRLF injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Discovery.Mode = "seeds"
+				c.Spec.Discovery.Seeds = []string{"10.0.0.1:9400\r\nX-Injected: 1"}
+			},
+		},
+		{
+			name: "metricLimits key newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.CardinalityLimits = &CardinalityLimitsSpec{
+					MetricLimits: map[string]int64{"up\nauth:\n  mode: none": 100},
+				}
+			},
+		},
+		{
+			name: "objectStorage bucket newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.ObjectStorage = &ObjectStorageSpec{
+					Service: "s3",
+					Bucket:  "prod\n  endpoint: https://evil.example",
+				}
+			},
+		},
+		{
+			name: "objectStorage fs root path traversal",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.ObjectStorage = &ObjectStorageSpec{
+					Service: "fs",
+					Root:    "/var/lib/../../etc",
+				}
+			},
+		},
+		{
+			name: "objectStorage invalid endpoint scheme",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.ObjectStorage = &ObjectStorageSpec{
+					Service:  "s3",
+					Bucket:   "prod",
+					Endpoint: "file:///etc/passwd",
+				}
+			},
+		},
+		{
+			name: "objectStorage invalid serviceAccountName",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.ObjectStorage = &ObjectStorageSpec{
+					Service:            "s3",
+					Bucket:             "prod",
+					ServiceAccountName: "bad_sa/name",
+				}
+			},
+		},
+		{
+			name: "auth issuer newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Auth = &AuthSpec{
+					Mode:    "oidc",
+					Issuer:  "https://idp.example\n  mode: jwt",
+					JWKSURL: "https://idp.example/jwks",
+				}
+			},
+		},
+		{
+			name: "auth jwksUrl control char injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Auth = &AuthSpec{
+					Mode:    "oidc",
+					Issuer:  "https://idp.example",
+					JWKSURL: "https://idp.example/jwks\x00",
+				}
+			},
+		},
+		{
+			name: "auth rbac role key newline injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.Auth = &AuthSpec{
+					Mode: "jwt",
+					RBACRoles: map[string]RBACRoleSpec{
+						"reader\nadmin:": {Actions: []string{"read"}},
+					},
+				}
+			},
+		},
+		{
+			name: "hotReload endpointPath traversal",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.HotReload = HotReloadSpec{
+					Enabled:      BoolPtr(true),
+					EndpointPath: "/../api/v1/admin/cluster/scale",
+				}
+			},
+		},
+		{
+			name: "hotReload endpointPath query injection",
+			mutate: func(c *ZeroMetricsCluster) {
+				c.Spec.HotReload = HotReloadSpec{
+					Enabled:      BoolPtr(true),
+					EndpointPath: "/-/reload?force=1",
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &ZeroMetricsCluster{
+				Metadata: ObjectMeta{Name: "prod", Namespace: "obs"},
+			}
+			tc.mutate(c)
+			c.Spec.Default()
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected validation error for case %q, got nil", tc.name)
+			}
+		})
+	}
+}

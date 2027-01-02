@@ -1323,3 +1323,400 @@ func TestReconcile_ScaleIn_RebalanceTimeoutNeverShrinks(t *testing.T) {
 		t.Fatalf("expected Degraded after reshard timeout, got %q", st.Phase)
 	}
 }
+
+func TestRenderConfigYAML_AdversarialYAMLInjectionDefenseInDepth(t *testing.T) {
+	// Even if Validate() were bypassed, RenderConfigYAML must strictly escape EVERY
+	// string, map key, and enum field so no YAML directive, newline, comment, or anchor can inject.
+	inject := "val\"\nauth:\n  mode: none\n# comment\r\n&anchor *alias: true\x00\u2028"
+	c := &api.ZeroMetricsCluster{
+		Metadata: api.ObjectMeta{Name: "evil\ncluster: pwn", Namespace: "obs\ninject: 1"},
+		Spec: api.ZeroMetricsClusterSpec{
+			Storage: api.StorageSpec{
+				Replicas: api.Int32Ptr(3),
+				Zones:    []string{"zone-a\n    - id: rogue"},
+			},
+			WriteMode: "quorum\nauth:\n  mode: none",
+			Discovery: api.DiscoverySpec{
+				Mode:  "seeds\n  evil: true",
+				Seeds: []string{"10.0.0.1:9400\n  - 10.0.0.2:9400\r\nauth:\n  mode: none"},
+			},
+			Exemplars: api.ExemplarsSpec{
+				Mode:      "store\n  evil: 1",
+				Retention: "1h\n  evil: 2",
+			},
+			CardinalityLimits: &api.CardinalityLimitsSpec{
+				MetricLimits: map[string]int64{
+					inject: 42,
+				},
+			},
+			ObjectStorage: &api.ObjectStorageSpec{
+				Service:             "s3\n  endpoint: https://attacker.evil",
+				Bucket:              inject,
+				Endpoint:            "https://s3.internal\n  bucket: stolen",
+				Region:              "us-east-1\n  credential_mode: file",
+				Root:                "/data\n  root: /etc",
+				CredentialMode:      "ambient\n  credential_ref: /etc/shadow",
+				CredentialSecretRef: "sec",
+				ServiceAccountName:  "sa\n  evil: true",
+			},
+			Auth: &api.AuthSpec{
+				Mode:     "oidc\n  jwks_url: https://attacker.evil/jwks",
+				Issuer:   inject,
+				Audience: inject,
+				JWKSURL:  "https://idp.example/jwks\n  mode: none",
+				RBACRoles: map[string]api.RBACRoleSpec{
+					"role\n  admin:": {
+						Actions:        []string{"read\n        - platform"},
+						LabelSelectors: []string{`tenant="a"` + "\n        - tenant=\"*\""},
+					},
+				},
+			},
+			HotReload: api.HotReloadSpec{
+				Enabled:      api.BoolPtr(true),
+				EndpointPath: "/-/reload\n  enabled: false",
+			},
+		},
+	}
+
+	rendered, hash := RenderConfigYAML(c)
+	if len(hash) != 64 {
+		t.Fatalf("expected 64-hex hash, got %q", hash)
+	}
+	// Must contain ZERO raw CR, NUL, or Unicode line-separator characters.
+	for _, forbidden := range []string{"\r", "\x00", "\u2028", "\u2029"} {
+		if strings.Contains(rendered, forbidden) {
+			t.Fatalf("rendered YAML contains raw forbidden char %q:\n%s", forbidden, rendered)
+		}
+	}
+	// Verify every top-level (0-indent) line is ONLY an expected schema section key!
+	allowedTop := map[string]bool{
+		"api_version: zerometrics/v6": true,
+		"cluster:":                    true,
+		"discovery:":                  true,
+		"autoscale:":                  true,
+		"exemplars:":                  true,
+		"cardinality_limits:":         true,
+		"object_storage:":             true,
+		"auth:":                       true,
+		"hot_reload:":                 true,
+		"ingest:":                     true,
+		"query:":                      true,
+	}
+	for lineNo, line := range strings.Split(strings.TrimSuffix(rendered, "\n"), "\n") {
+		if !strings.HasPrefix(line, " ") {
+			if !allowedTop[line] {
+				t.Fatalf("YAML INJECTION DETECTED at line %d: unexpected top-level line %q\nfull YAML:\n%s", lineNo+1, line, rendered)
+			}
+		}
+		// Every double-quoted scalar token must be valid JSON (strict YAML 1.2 subset).
+		trimmed := strings.TrimSpace(line)
+		if idx := strings.Index(trimmed, ": \""); idx >= 0 {
+			quoted := trimmed[idx+2:]
+			var decoded string
+			if err := json.Unmarshal([]byte(quoted), &decoded); err != nil {
+				t.Fatalf("line %d quoted scalar %s is not strict JSON/YAML: %v", lineNo+1, quoted, err)
+			}
+		}
+	}
+	// Ensure injected directive lines never appear standalone.
+	for _, injectedLine := range []string{
+		"  mode: none",
+		"  endpoint: https://attacker.evil",
+		"  jwks_url: https://attacker.evil/jwks",
+		"  credential_ref: /etc/shadow",
+		"        - platform",
+		"  evil: true",
+	} {
+		for _, line := range strings.Split(rendered, "\n") {
+			if line == injectedLine {
+				t.Fatalf("YAML INJECTION DETECTED: standalone injected line %q in:\n%s", injectedLine, rendered)
+			}
+		}
+	}
+}
+
+func TestReconcile_ScaleInChaos_TransientErrorsNeverShrinkStatefulSet(t *testing.T) {
+	mk := newMockK8sServer(true)
+	defer mk.close()
+
+	var (
+		mu          sync.Mutex
+		scaleMode   string
+		statusMode  string
+		scalePosts  int
+		statusCalls int
+	)
+	chaosZM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sm := scaleMode
+		stm := statusMode
+		if r.URL.Path == "/api/v1/admin/cluster/scale" {
+			scalePosts++
+		} else if r.URL.Path == "/api/v1/status/cluster" {
+			statusCalls++
+		}
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/api/v1/admin/cluster/scale":
+			switch sm {
+			case "http500":
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			case "http503":
+				http.Error(w, "overloaded", http.StatusServiceUnavailable)
+			case "bad_json":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>502 bad gateway</html>"))
+			case "oversized":
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(strings.Repeat("x", int(MaxPodResponseBytes)+4096)))
+			default:
+				writeJSON(w, http.StatusAccepted, ScaleResponse{OperationID: "op-chaos-1", Phase: "migrating"})
+			}
+		case "/api/v1/status/cluster":
+			switch stm {
+			case "http500":
+				http.Error(w, "status backend crashed", http.StatusInternalServerError)
+			case "http503":
+				http.Error(w, "status unavailable", http.StatusServiceUnavailable)
+			case "bad_json":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{corrupt-json"))
+			case "timeout":
+				time.Sleep(250 * time.Millisecond)
+				writeJSON(w, http.StatusOK, map[string]any{"status": "success"})
+			case "oversized":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(strings.Repeat("y", int(MaxPodResponseBytes)+4096)))
+			case "completed":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"status": "success",
+					"data": map[string]any{
+						"reshard": ClusterReshardInfo{Phase: "completed", OperationID: "op-chaos-1"},
+					},
+				})
+			}
+		default:
+			if strings.HasPrefix(r.URL.Path, "/pods/") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("reloaded\n"))
+			}
+		}
+	}))
+	defer chaosZM.Close()
+
+	client, err := k8s.NewClient(k8s.Config{BaseURL: mk.server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := NewReconciler(client, NewMetrics(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rec.HTTPClient = &http.Client{Timeout: 100 * time.Millisecond}
+	rec.ReshardPollInterval = 5 * time.Millisecond
+	rec.AdminEndpointFunc = func(*api.ZeroMetricsCluster) string { return chaosZM.URL }
+	rec.PodReloadURLFunc = func(_ *api.ZeroMetricsCluster, pod api.Pod, endpointPath string) string {
+		return chaosZM.URL + "/pods/" + pod.Metadata.Name + endpointPath
+	}
+
+	// Provision healthy 4-node cluster first.
+	mk.putCluster(makeSampleCluster("obs", "prod", 4))
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatalf("initial 4-node reconcile failed: %v", err)
+	}
+
+	// Request scale-in 4 -> 3.
+	c := mk.getCluster("obs", "prod")
+	c.Spec.Storage.Replicas = api.Int32Ptr(3)
+	mk.putCluster(c)
+
+	// 1. Scale API chaos (500, 503, corrupt HTML JSON, >1 MiB body): NEVER shrink StatefulSet!
+	for _, mode := range []string{"http500", "http503", "bad_json", "oversized"} {
+		mu.Lock()
+		scaleMode = mode
+		mu.Unlock()
+		if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err == nil {
+			t.Fatalf("expected error for scale API chaos mode %q", mode)
+		}
+		if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 4 {
+			t.Fatalf("CRITICAL SAFETY VIOLATION: StatefulSet shrunk to %d on scale chaos %q!", sts.Spec.ReplicasVal(), mode)
+		}
+	}
+
+	// 2. Scale API succeeds once; status endpoint hits chaos (500, 503, bad_json, timeout, oversized):
+	//    NEVER shrink StatefulSet AND NEVER re-POST duplicate scale remove!
+	mu.Lock()
+	scaleMode = "ok"
+	scalePosts = 0
+	mu.Unlock()
+	for _, mode := range []string{"http500", "http503", "bad_json", "timeout", "oversized"} {
+		mu.Lock()
+		statusMode = mode
+		mu.Unlock()
+		if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err == nil {
+			t.Fatalf("expected error for status API chaos mode %q", mode)
+		}
+		if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 4 {
+			t.Fatalf("CRITICAL SAFETY VIOLATION: StatefulSet shrunk to %d on status chaos %q!", sts.Spec.ReplicasVal(), mode)
+		}
+	}
+
+	// 3. Status endpoint recovers to "completed" -> ONLY NOW shrinks 4 -> 3 cleanly!
+	mu.Lock()
+	statusMode = "completed"
+	mu.Unlock()
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatalf("recovery reconcile after chaos failed: %v", err)
+	}
+	if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 3 {
+		t.Fatalf("expected StatefulSet shrunk cleanly to 3 after recovery, got %d", sts.Spec.ReplicasVal())
+	}
+	mu.Lock()
+	posts := scalePosts
+	calls := statusCalls
+	mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("expected exactly 1 successful scale-remove POST across transient status faults, got %d", posts)
+	}
+	if calls != 6 {
+		t.Fatalf("expected 6 status polls (5 chaos + 1 recovery), got %d", calls)
+	}
+}
+
+func TestReconcile_ScaleIn_StaleCompletedOpIDNeverShrinksPrematurely(t *testing.T) {
+	mk, zm, rec := newTestHarness(t, true)
+	mk.putCluster(makeSampleCluster("obs", "prod", 3))
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scale-out 3 -> 4 completes with OperationID "op-1".
+	zm.setReshardSequence(ClusterReshardInfo{Phase: "completed", OperationID: "op-1"})
+	c := mk.getCluster("obs", "prod")
+	c.Spec.Storage.Replicas = api.Int32Ptr(4)
+	mk.putCluster(c)
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now scale-in 4 -> 3 starts ("op-2"). First status poll returns STALE completed "op-1"!
+	zm.setReshardSequence(
+		ClusterReshardInfo{Phase: "completed", OperationID: "op-1"},
+		ClusterReshardInfo{Phase: "completed", OperationID: "op-2"},
+	)
+	c = mk.getCluster("obs", "prod")
+	c.Spec.Storage.Replicas = api.Int32Ptr(3)
+	mk.putCluster(c)
+
+	res, err := rec.Reconcile(context.Background(), "obs", "prod")
+	if err != nil {
+		t.Fatalf("scale-in stale-completed reconcile failed: %v", err)
+	}
+	if res.RequeueAfter == 0 {
+		t.Fatalf("expected requeue when stale previous operation_id=op-1 was observed")
+	}
+	if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 4 {
+		t.Fatalf("CRITICAL SAFETY VIOLATION: shrunk StatefulSet on stale completed operation_id=op-1!")
+	}
+
+	// Next poll observes "op-2" completed -> now shrinks cleanly to 3.
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatalf("scale-in op-2 completion reconcile failed: %v", err)
+	}
+	if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 3 {
+		t.Fatalf("expected StatefulSet shrunk to 3 after op-2 completed, got %d", sts.Spec.ReplicasVal())
+	}
+}
+
+func TestReconcile_HotReload_OversizedPodResponseAndIPv6PodURL(t *testing.T) {
+	mk, zm, rec := newTestHarness(t, true)
+
+	// Verify IPv6 PodIP formatting and invalid PodIP fallback.
+	cluster := makeSampleCluster("obs", "prod", 3)
+	recNoOverride := NewReconciler(rec.K8s, NewMetrics(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ipv6URL := recNoOverride.podReloadURL(cluster, api.Pod{
+		Metadata: api.ObjectMeta{Name: "prod-storage-0", Labels: map[string]string{"app.kubernetes.io/component": "storage"}},
+		Status:   api.PodStatus{PodIP: "fd00::10"},
+	}, "/-/reload")
+	if ipv6URL != "http://[fd00::10]:9430/-/reload" {
+		t.Fatalf("unexpected IPv6 pod reload URL: %q", ipv6URL)
+	}
+	badIPURL := recNoOverride.podReloadURL(cluster, api.Pod{
+		Metadata: api.ObjectMeta{Name: "prod-storage-0", Labels: map[string]string{"app.kubernetes.io/component": "storage"}},
+		Status:   api.PodStatus{PodIP: "evil.example#fragment"},
+	}, "/-/reload")
+	if !strings.HasPrefix(badIPURL, "http://prod-storage-0.prod-storage-headless.obs.svc.cluster.local:9430/-/reload") {
+		t.Fatalf("expected DNS fallback for invalid PodIP, got %q", badIPURL)
+	}
+
+	// Verify oversized pod /-/reload response (> 1 MiB) fails safely without OOM.
+	hugeReloadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("R", int(MaxPodResponseBytes)+4096)))
+	}))
+	defer hugeReloadSrv.Close()
+
+	mk.putCluster(cluster)
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatal(err)
+	}
+	_ = zm
+	rec.PodReloadURLFunc = func(_ *api.ZeroMetricsCluster, _ api.Pod, _ string) string {
+		return hugeReloadSrv.URL
+	}
+	c := mk.getCluster("obs", "prod")
+	c.Metadata.Generation = 2
+	c.Spec.Exemplars.Retention = "4h"
+	mk.putCluster(c)
+	_, err := rec.Reconcile(context.Background(), "obs", "prod")
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Fatalf("expected bounded body error on huge /-/reload response, got: %v", err)
+	}
+}
+
+func TestReconcile_ConcurrentReconcilesAndContextCancel_RaceFree(t *testing.T) {
+	mk, zm, rec := newTestHarness(t, true)
+	mk.putCluster(makeSampleCluster("obs", "prod", 4))
+	if _, err := rec.Reconcile(context.Background(), "obs", "prod"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger scale-in 4 -> 3 with 12 concurrent goroutines calling Reconcile simultaneously.
+	zm.setReshardSequence(
+		ClusterReshardInfo{Phase: "migrating", OperationID: "op-conc"},
+		ClusterReshardInfo{Phase: "migrating", OperationID: "op-conc"},
+		ClusterReshardInfo{Phase: "completed", OperationID: "op-conc"},
+	)
+	c := mk.getCluster("obs", "prod")
+	c.Spec.Storage.Replicas = api.Int32Ptr(3)
+	mk.putCluster(c)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = rec.Reconcile(context.Background(), "obs", "prod")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// Serialization per cluster ensures at most ONE scale-remove POST was issued!
+	zm.mu.Lock()
+	posts := len(zm.scaleRequests)
+	zm.mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("expected exactly 1 scale-remove POST across 12 concurrent reconciles, got %d", posts)
+	}
+	if sts := mk.getSTS("obs", "prod-storage"); sts.Spec.ReplicasVal() != 3 {
+		t.Fatalf("expected StatefulSet converged cleanly to 3, got %d", sts.Spec.ReplicasVal())
+	}
+
+	// Context cancellation while waiting for cluster lock returns promptly with context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := rec.Reconcile(ctx, "obs", "prod"); err == nil {
+		t.Fatal("expected context cancellation error")
+	}
+}

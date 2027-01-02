@@ -29,6 +29,13 @@ const (
 	defaultUserAgent   = "zm-operator/0.7.0"
 	defaultHTTPTimeout = 30 * time.Second
 	tokenRefreshPeriod = 60 * time.Second
+
+	// Bounded I/O caps to prevent OOM from rogue or broken peers/APIs.
+	MaxAPIResponseBytes   int64 = 16 << 20 // 16 MiB for K8s list/get responses
+	MaxErrorResponseBytes int64 = 1 << 20  // 1 MiB for error payloads
+	MaxWatchEventBytes          = 16 << 20 // 16 MiB max single watch JSON line
+	MaxKubeconfigBytes    int64 = 4 << 20  // 4 MiB max kubeconfig / PEM file
+	MaxTokenFileBytes     int64 = 1 << 20  // 1 MiB max ServiceAccount token file
 )
 
 // Config configures a pure-stdlib Kubernetes API client.
@@ -94,8 +101,18 @@ func NewClient(cfg Config) (*Client, error) {
 	if baseURL == "" {
 		return nil, fmt.Errorf("k8s client requires non-empty BaseURL")
 	}
-	if _, err := url.Parse(baseURL); err != nil {
+	if api.HasControlChar(baseURL) {
+		return nil, fmt.Errorf("k8s BaseURL must not contain control characters")
+	}
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil {
 		return nil, fmt.Errorf("invalid k8s BaseURL %q: %w", baseURL, err)
+	}
+	if (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
+		return nil, fmt.Errorf("k8s BaseURL must have http(s) scheme and non-empty host (got %q)", baseURL)
+	}
+	if api.HasControlChar(cfg.BearerToken) {
+		return nil, fmt.Errorf("k8s BearerToken must not contain control characters")
 	}
 
 	tlsCfg := &tls.Config{
@@ -105,8 +122,7 @@ func NewClient(cfg Config) (*Client, error) {
 
 	caData := cfg.CAData
 	if len(caData) == 0 && cfg.CAFile != "" {
-		var err error
-		caData, err = os.ReadFile(cfg.CAFile)
+		caData, err = readFileLimited(cfg.CAFile, MaxKubeconfigBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read k8s CA file %q: %w", cfg.CAFile, err)
 		}
@@ -121,18 +137,19 @@ func NewClient(cfg Config) (*Client, error) {
 
 	certData, keyData := cfg.ClientCertData, cfg.ClientKeyData
 	if len(certData) == 0 && cfg.ClientCertFile != "" {
-		var err error
-		certData, err = os.ReadFile(cfg.ClientCertFile)
+		certData, err = readFileLimited(cfg.ClientCertFile, MaxKubeconfigBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read k8s client cert %q: %w", cfg.ClientCertFile, err)
 		}
 	}
 	if len(keyData) == 0 && cfg.ClientKeyFile != "" {
-		var err error
-		keyData, err = os.ReadFile(cfg.ClientKeyFile)
+		keyData, err = readFileLimited(cfg.ClientKeyFile, MaxKubeconfigBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read k8s client key %q: %w", cfg.ClientKeyFile, err)
 		}
+	}
+	if (len(certData) > 0) != (len(keyData) > 0) {
+		return nil, fmt.Errorf("k8s client TLS requires both client certificate and client key")
 	}
 	if len(certData) > 0 && len(keyData) > 0 {
 		pair, err := tls.X509KeyPair(certData, keyData)
@@ -142,7 +159,11 @@ func NewClient(cfg Config) (*Client, error) {
 		tlsCfg.Certificates = []tls.Certificate{pair}
 	}
 
-	transport := &http.Transport{
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+	restTransport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:       tlsCfg,
@@ -150,13 +171,12 @@ func NewClient(cfg Config) (*Client, error) {
 		MaxIdleConns:          32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	watchTransport := restTransport.Clone()
+	watchTransport.ResponseHeaderTimeout = 30 * time.Second
 
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = defaultHTTPTimeout
-	}
 	ua := cfg.UserAgent
 	if ua == "" {
 		ua = defaultUserAgent
@@ -165,8 +185,8 @@ func NewClient(cfg Config) (*Client, error) {
 	c := &Client{
 		baseURL:     baseURL,
 		userAgent:   ua,
-		restClient:  &http.Client{Transport: transport, Timeout: timeout},
-		watchClient: &http.Client{Transport: transport, Timeout: 0},
+		restClient:  &http.Client{Transport: restTransport, Timeout: timeout},
+		watchClient: &http.Client{Transport: watchTransport, Timeout: 0},
 		bearerToken: cfg.BearerToken,
 		tokenFile:   cfg.TokenFile,
 	}
@@ -231,7 +251,7 @@ func NewClientFromEnv() (*Client, error) {
 
 // LoadKubeconfig parses a standard kubeconfig file (JSON or YAML) using only the Go stdlib.
 func LoadKubeconfig(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileLimited(path, MaxKubeconfigBytes)
 	if err != nil {
 		return Config{}, fmt.Errorf("read kubeconfig %q: %w", path, err)
 	}
@@ -285,6 +305,7 @@ func parseKubeconfigYAML(raw []byte, baseDir string) (Config, error) {
 	section := ""
 	idx := -1
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 64*1024), int(MaxKubeconfigBytes))
 	for scanner.Scan() {
 		line := scanner.Text()
 		trimmed := strings.TrimSpace(line)
@@ -484,6 +505,47 @@ func unquoteYAML(v string) string {
 	return v
 }
 
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	lr := io.LimitReader(r, limit+1)
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("response body exceeded maximum size of %d bytes", limit)
+	}
+	return b, nil
+}
+
+func readFileLimited(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readLimited(f, limit)
+}
+
+func validateNamespace(ns string, allowEmpty bool) error {
+	if ns == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("kubernetes namespace must not be empty")
+	}
+	if !api.IsValidDNS1123Label(ns) {
+		return fmt.Errorf("invalid kubernetes namespace %q", ns)
+	}
+	return nil
+}
+
+func validateResourceName(name string) error {
+	if !api.IsValidDNS1123Subdomain(name) {
+		return fmt.Errorf("invalid kubernetes resource name %q", name)
+	}
+	return nil
+}
+
 func (c *Client) currentToken() (string, error) {
 	c.tokenMu.RLock()
 	tok := c.bearerToken
@@ -495,11 +557,14 @@ func (c *Client) currentToken() (string, error) {
 		return tok, nil
 	}
 
-	b, err := os.ReadFile(file)
+	b, err := readFileLimited(file, MaxTokenFileBytes)
 	if err != nil {
 		return "", fmt.Errorf("read k8s service account token %q: %w", file, err)
 	}
 	fresh := strings.TrimSpace(string(b))
+	if api.HasControlChar(fresh) {
+		return "", fmt.Errorf("k8s service account token %q contains control characters", file)
+	}
 	c.tokenMu.Lock()
 	c.bearerToken = fresh
 	c.tokenRefreshed = time.Now()
@@ -541,7 +606,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, b
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := readLimited(resp.Body, MaxAPIResponseBytes)
 	if err != nil {
 		return fmt.Errorf("read response %s %s: %w", method, path, err)
 	}
@@ -556,7 +621,11 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, b
 			apiErr.Reason = st.Reason
 			apiErr.Message = st.Message
 		} else {
-			apiErr.Message = strings.TrimSpace(string(respBytes))
+			msg := strings.TrimSpace(string(respBytes))
+			if len(msg) > 4096 {
+				msg = msg[:4096]
+			}
+			apiErr.Message = msg
 		}
 		return apiErr
 	}
@@ -570,47 +639,70 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, b
 
 // --- ZeroMetricsCluster CRUD + Watch + Status ---
 
-func zmcCollectionPath(ns string) string {
-	if ns == "" {
-		return fmt.Sprintf("/apis/%s/%s/%s", api.Group, api.Version, api.Resource)
+func zmcCollectionPath(ns string) (string, error) {
+	if err := validateNamespace(ns, true); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s", api.Group, api.Version, url.PathEscape(ns), api.Resource)
+	if ns == "" {
+		return fmt.Sprintf("/apis/%s/%s/%s", api.Group, api.Version, api.Resource), nil
+	}
+	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s", api.Group, api.Version, url.PathEscape(ns), api.Resource), nil
 }
 
-func zmcItemPath(ns, name string) string {
-	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s", api.Group, api.Version, url.PathEscape(ns), api.Resource, url.PathEscape(name))
+func zmcItemPath(ns, name string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	if err := validateResourceName(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s", api.Group, api.Version, url.PathEscape(ns), api.Resource, url.PathEscape(name)), nil
 }
 
 func (c *Client) GetZeroMetricsCluster(ctx context.Context, ns, name string) (*api.ZeroMetricsCluster, error) {
+	path, err := zmcItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ZeroMetricsCluster
-	if err := c.doJSON(ctx, http.MethodGet, zmcItemPath(ns, name), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) ListZeroMetricsClusters(ctx context.Context, ns string) (*api.ZeroMetricsClusterList, error) {
+	path, err := zmcCollectionPath(ns)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ZeroMetricsClusterList
-	if err := c.doJSON(ctx, http.MethodGet, zmcCollectionPath(ns), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) UpdateZeroMetricsClusterStatus(ctx context.Context, cluster *api.ZeroMetricsCluster) (*api.ZeroMetricsCluster, error) {
+	basePath, err := zmcItemPath(cluster.Metadata.Namespace, cluster.Metadata.Name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ZeroMetricsCluster
-	path := zmcItemPath(cluster.Metadata.Namespace, cluster.Metadata.Name) + "/status"
-	if err := c.doJSON(ctx, http.MethodPut, path, "application/json", cluster, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPut, basePath+"/status", "application/json", cluster, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) PatchZeroMetricsClusterStatus(ctx context.Context, ns, name string, status api.ZeroMetricsClusterStatus) (*api.ZeroMetricsCluster, error) {
+	basePath, err := zmcItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ZeroMetricsCluster
-	path := zmcItemPath(ns, name) + "/status"
 	payload := map[string]any{"status": status}
-	if err := c.doJSON(ctx, http.MethodPatch, path, "application/merge-patch+json", payload, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, basePath+"/status", "application/merge-patch+json", payload, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -622,13 +714,17 @@ func (c *Client) WatchZeroMetricsClusters(
 	ns, resourceVersion string,
 	onEvent func(eventType string, obj *api.ZeroMetricsCluster) error,
 ) error {
+	basePath, err := zmcCollectionPath(ns)
+	if err != nil {
+		return err
+	}
 	q := url.Values{}
 	q.Set("watch", "true")
 	q.Set("allowWatchBookmarks", "true")
 	if resourceVersion != "" {
 		q.Set("resourceVersion", resourceVersion)
 	}
-	path := zmcCollectionPath(ns) + "?" + q.Encode()
+	path := basePath + "?" + q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
@@ -649,20 +745,32 @@ func (c *Client) WatchZeroMetricsClusters(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, readErr := readLimited(resp.Body, MaxErrorResponseBytes)
+		msg := strings.TrimSpace(string(body))
+		if readErr != nil && msg == "" {
+			msg = readErr.Error()
+		}
 		return &APIError{
 			StatusCode: resp.StatusCode,
 			Method:     http.MethodGet,
 			Path:       path,
-			Message:    strings.TrimSpace(string(body)),
+			Message:    msg,
 		}
 	}
 
-	dec := json.NewDecoder(resp.Body)
-	for {
+	// K8s watch streams emit newline-delimited JSON objects. Configure scanner with an
+	// expanded max buffer (16 MiB) so large CR objects (> 64 KiB) stream cleanly while
+	// oversized/malicious frames are rejected without OOMing the operator.
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), MaxWatchEventBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
 		var evt api.WatchEvent
-		if err := dec.Decode(&evt); err != nil {
-			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+		if err := json.Unmarshal(line, &evt); err != nil {
+			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return fmt.Errorf("decode watch event: %w", err)
@@ -685,49 +793,84 @@ func (c *Client) WatchZeroMetricsClusters(
 		if err := json.Unmarshal(evt.Object, &cluster); err != nil {
 			return fmt.Errorf("decode watch ZeroMetricsCluster: %w", err)
 		}
+		if cluster.Metadata.Name == "" {
+			return fmt.Errorf("decode watch ZeroMetricsCluster: missing metadata.name")
+		}
 		if err := onEvent(evt.Type, &cluster); err != nil {
 			return err
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("read watch stream: %w", err)
+	}
+	return ctx.Err()
 }
 
 // --- StatefulSet ---
 
-func stsCollectionPath(ns string) string {
-	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", url.PathEscape(ns))
+func stsCollectionPath(ns string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", url.PathEscape(ns)), nil
 }
 
-func stsItemPath(ns, name string) string {
-	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", url.PathEscape(ns), url.PathEscape(name))
+func stsItemPath(ns, name string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	if err := validateResourceName(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", url.PathEscape(ns), url.PathEscape(name)), nil
 }
 
 func (c *Client) GetStatefulSet(ctx context.Context, ns, name string) (*api.StatefulSet, error) {
+	path, err := stsItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.StatefulSet
-	if err := c.doJSON(ctx, http.MethodGet, stsItemPath(ns, name), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) CreateStatefulSet(ctx context.Context, sts *api.StatefulSet) (*api.StatefulSet, error) {
+	path, err := stsCollectionPath(sts.Metadata.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	var out api.StatefulSet
-	if err := c.doJSON(ctx, http.MethodPost, stsCollectionPath(sts.Metadata.Namespace), "application/json", sts, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, "application/json", sts, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) UpdateStatefulSet(ctx context.Context, sts *api.StatefulSet) (*api.StatefulSet, error) {
+	path, err := stsItemPath(sts.Metadata.Namespace, sts.Metadata.Name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.StatefulSet
-	if err := c.doJSON(ctx, http.MethodPut, stsItemPath(sts.Metadata.Namespace, sts.Metadata.Name), "application/json", sts, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPut, path, "application/json", sts, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) PatchStatefulSet(ctx context.Context, ns, name string, patch any) (*api.StatefulSet, error) {
+	path, err := stsItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.StatefulSet
-	if err := c.doJSON(ctx, http.MethodPatch, stsItemPath(ns, name), "application/merge-patch+json", patch, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, path, "application/merge-patch+json", patch, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -735,41 +878,66 @@ func (c *Client) PatchStatefulSet(ctx context.Context, ns, name string, patch an
 
 // --- Deployment ---
 
-func deployCollectionPath(ns string) string {
-	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", url.PathEscape(ns))
+func deployCollectionPath(ns string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", url.PathEscape(ns)), nil
 }
 
-func deployItemPath(ns, name string) string {
-	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", url.PathEscape(ns), url.PathEscape(name))
+func deployItemPath(ns, name string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	if err := validateResourceName(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", url.PathEscape(ns), url.PathEscape(name)), nil
 }
 
 func (c *Client) GetDeployment(ctx context.Context, ns, name string) (*api.Deployment, error) {
+	path, err := deployItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Deployment
-	if err := c.doJSON(ctx, http.MethodGet, deployItemPath(ns, name), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) CreateDeployment(ctx context.Context, dep *api.Deployment) (*api.Deployment, error) {
+	path, err := deployCollectionPath(dep.Metadata.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Deployment
-	if err := c.doJSON(ctx, http.MethodPost, deployCollectionPath(dep.Metadata.Namespace), "application/json", dep, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, "application/json", dep, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) UpdateDeployment(ctx context.Context, dep *api.Deployment) (*api.Deployment, error) {
+	path, err := deployItemPath(dep.Metadata.Namespace, dep.Metadata.Name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Deployment
-	if err := c.doJSON(ctx, http.MethodPut, deployItemPath(dep.Metadata.Namespace, dep.Metadata.Name), "application/json", dep, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPut, path, "application/json", dep, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) PatchDeployment(ctx context.Context, ns, name string, patch any) (*api.Deployment, error) {
+	path, err := deployItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Deployment
-	if err := c.doJSON(ctx, http.MethodPatch, deployItemPath(ns, name), "application/merge-patch+json", patch, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, path, "application/merge-patch+json", patch, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -777,33 +945,54 @@ func (c *Client) PatchDeployment(ctx context.Context, ns, name string, patch any
 
 // --- Service ---
 
-func svcCollectionPath(ns string) string {
-	return fmt.Sprintf("/api/v1/namespaces/%s/services", url.PathEscape(ns))
+func svcCollectionPath(ns string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/api/v1/namespaces/%s/services", url.PathEscape(ns)), nil
 }
 
-func svcItemPath(ns, name string) string {
-	return fmt.Sprintf("/api/v1/namespaces/%s/services/%s", url.PathEscape(ns), url.PathEscape(name))
+func svcItemPath(ns, name string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	if err := validateResourceName(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/api/v1/namespaces/%s/services/%s", url.PathEscape(ns), url.PathEscape(name)), nil
 }
 
 func (c *Client) GetService(ctx context.Context, ns, name string) (*api.Service, error) {
+	path, err := svcItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Service
-	if err := c.doJSON(ctx, http.MethodGet, svcItemPath(ns, name), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) CreateService(ctx context.Context, svc *api.Service) (*api.Service, error) {
+	path, err := svcCollectionPath(svc.Metadata.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Service
-	if err := c.doJSON(ctx, http.MethodPost, svcCollectionPath(svc.Metadata.Namespace), "application/json", svc, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, "application/json", svc, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) UpdateService(ctx context.Context, svc *api.Service) (*api.Service, error) {
+	path, err := svcItemPath(svc.Metadata.Namespace, svc.Metadata.Name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.Service
-	if err := c.doJSON(ctx, http.MethodPut, svcItemPath(svc.Metadata.Namespace, svc.Metadata.Name), "application/json", svc, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPut, path, "application/json", svc, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -811,33 +1000,54 @@ func (c *Client) UpdateService(ctx context.Context, svc *api.Service) (*api.Serv
 
 // --- ConfigMap ---
 
-func cmCollectionPath(ns string) string {
-	return fmt.Sprintf("/api/v1/namespaces/%s/configmaps", url.PathEscape(ns))
+func cmCollectionPath(ns string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/api/v1/namespaces/%s/configmaps", url.PathEscape(ns)), nil
 }
 
-func cmItemPath(ns, name string) string {
-	return fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s", url.PathEscape(ns), url.PathEscape(name))
+func cmItemPath(ns, name string) (string, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return "", err
+	}
+	if err := validateResourceName(name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s", url.PathEscape(ns), url.PathEscape(name)), nil
 }
 
 func (c *Client) GetConfigMap(ctx context.Context, ns, name string) (*api.ConfigMap, error) {
+	path, err := cmItemPath(ns, name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ConfigMap
-	if err := c.doJSON(ctx, http.MethodGet, cmItemPath(ns, name), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) CreateConfigMap(ctx context.Context, cm *api.ConfigMap) (*api.ConfigMap, error) {
+	path, err := cmCollectionPath(cm.Metadata.Namespace)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ConfigMap
-	if err := c.doJSON(ctx, http.MethodPost, cmCollectionPath(cm.Metadata.Namespace), "application/json", cm, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, "application/json", cm, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (c *Client) UpdateConfigMap(ctx context.Context, cm *api.ConfigMap) (*api.ConfigMap, error) {
+	path, err := cmItemPath(cm.Metadata.Namespace, cm.Metadata.Name)
+	if err != nil {
+		return nil, err
+	}
 	var out api.ConfigMap
-	if err := c.doJSON(ctx, http.MethodPut, cmItemPath(cm.Metadata.Namespace, cm.Metadata.Name), "application/json", cm, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPut, path, "application/json", cm, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -846,6 +1056,9 @@ func (c *Client) UpdateConfigMap(ctx context.Context, cm *api.ConfigMap) (*api.C
 // --- Pods & Events ---
 
 func (c *Client) ListPods(ctx context.Context, ns, labelSelector string) (*api.PodList, error) {
+	if err := validateNamespace(ns, false); err != nil {
+		return nil, err
+	}
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns))
 	if labelSelector != "" {
 		q := url.Values{}
@@ -860,6 +1073,14 @@ func (c *Client) ListPods(ctx context.Context, ns, labelSelector string) (*api.P
 }
 
 func (c *Client) CreateEvent(ctx context.Context, ev *api.Event) (*api.Event, error) {
+	if err := validateNamespace(ev.Metadata.Namespace, false); err != nil {
+		return nil, err
+	}
+	if ev.Metadata.Name != "" {
+		if err := validateResourceName(ev.Metadata.Name); err != nil {
+			return nil, err
+		}
+	}
 	path := fmt.Sprintf("/api/v1/namespaces/%s/events", url.PathEscape(ev.Metadata.Namespace))
 	var out api.Event
 	if err := c.doJSON(ctx, http.MethodPost, path, "application/json", ev, &out); err != nil {

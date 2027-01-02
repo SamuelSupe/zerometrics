@@ -142,8 +142,16 @@ pub fn plan_scale_add(
         "scale_add requires at least one node"
     );
     let mut combined = current_nodes.to_vec();
-    let mut existing_ids: BTreeSet<String> = combined.iter().map(|n| n.id.clone()).collect();
+    let mut existing_ids: BTreeSet<String> = BTreeSet::new();
+    for node in &combined {
+        ensure!(
+            existing_ids.insert(node.id.clone()),
+            "duplicate existing storage node id {}",
+            node.id
+        );
+    }
     for node in add_nodes {
+        validate_node_topology(node)?;
         ensure!(
             existing_ids.insert(node.id.clone()),
             "duplicate storage node id {}",
@@ -173,8 +181,13 @@ pub fn plan_scale_remove(
         !remove_ids.is_empty(),
         "scale_remove requires at least one node id"
     );
-    let drop_set: BTreeSet<&str> = remove_ids.iter().map(String::as_str).collect();
-    for id in &drop_set {
+    let mut drop_set: BTreeSet<&str> = BTreeSet::new();
+    for id in remove_ids {
+        ensure!(valid_id(id), "invalid storage node id {id:?}");
+        ensure!(
+            drop_set.insert(id.as_str()),
+            "duplicate remove node id {id}"
+        );
         ensure!(
             current_nodes.iter().any(|n| n.id == *id),
             "unknown storage node {id}"
@@ -194,6 +207,140 @@ pub fn plan_scale_remove(
     plan_rebalance_inner(current, &remaining, Some(&names), min_zones, mode)
 }
 
+const MAX_VIRTUAL_SLOTS: u32 = 65_536;
+const MAX_HTTP_SCALE_ITEMS: usize = 1_024;
+const MAX_OPERATION_ID_LEN: usize = 128;
+
+fn validate_operation_id(op_id: &str) -> Result<()> {
+    ensure!(!op_id.is_empty(), "operation_id must not be empty");
+    ensure!(
+        op_id.len() <= MAX_OPERATION_ID_LEN,
+        "operation_id exceeds {MAX_OPERATION_ID_LEN} bytes"
+    );
+    ensure!(
+        !op_id.contains("..")
+            && op_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && op_id.as_bytes()[0].is_ascii_alphanumeric(),
+        "operation_id contains invalid characters: {op_id:?}"
+    );
+    Ok(())
+}
+
+fn validate_data_dir(path: &Path) -> Result<()> {
+    let raw = path.to_str().context("data_dir must be valid UTF-8")?;
+    ensure!(!raw.trim().is_empty(), "data_dir must not be empty");
+    ensure!(
+        !raw.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "data_dir must not contain control characters"
+    );
+    ensure!(
+        !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "data_dir must not contain '..' path traversal components"
+    );
+    Ok(())
+}
+
+fn validate_node_topology(node: &Node) -> Result<()> {
+    ensure!(
+        valid_id(&node.id) && node.number() != 0,
+        "invalid storage node id {:?}",
+        node.id
+    );
+    ensure!(
+        (1..=10000).contains(&node.weight),
+        "invalid weight {} for node {} (must be 1..=10000)",
+        node.weight,
+        node.id
+    );
+    ensure!(
+        !node.zone.trim().is_empty()
+            && node.zone.len() <= 128
+            && !node
+                .zone
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+        "invalid zone {:?} for node {}",
+        node.zone,
+        node.id
+    );
+    ensure!(
+        !node.rpc.is_empty()
+            && node.rpc.len() <= 255
+            && !node
+                .rpc
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+        "invalid rpc address {:?} for node {}",
+        node.rpc,
+        node.id
+    );
+    let Some((raw_host, raw_port)) = node.rpc.rsplit_once(':') else {
+        bail!(
+            "rpc address {:?} for node {} must be host:port",
+            node.rpc,
+            node.id
+        );
+    };
+    let port: u16 = raw_port
+        .parse()
+        .with_context(|| format!("invalid rpc port in {:?} for node {}", node.rpc, node.id))?;
+    ensure!(port > 0, "rpc port must be non-zero for node {}", node.id);
+    ensure!(
+        raw_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)),
+        "invalid rpc host {:?} for node {}",
+        node.rpc,
+        node.id
+    );
+    ensure!(
+        !host_key(&node.rpc).is_empty(),
+        "invalid rpc address {:?} for node {}",
+        node.rpc,
+        node.id
+    );
+    if !node.volume_id.is_empty() {
+        node.volume()
+            .with_context(|| format!("invalid volume_id for node {}", node.id))?;
+    }
+    Ok(())
+}
+
+fn validate_ring_structure(ring: &Ring) -> Result<()> {
+    ensure!(
+        ring.slots > 0 && ring.slots <= MAX_VIRTUAL_SLOTS,
+        "current ring slot count {} must be within 1..={MAX_VIRTUAL_SLOTS}",
+        ring.slots
+    );
+    ensure!(
+        !ring.ranges.is_empty(),
+        "current ring must have at least one range"
+    );
+    let mut expected = 0u32;
+    for range in &ring.ranges {
+        ensure!(
+            range.start == expected && range.end > range.start && range.end <= ring.slots,
+            "current ring has invalid or non-contiguous range {}..{} (expected start {}, slots {})",
+            range.start,
+            range.end,
+            expected,
+            ring.slots
+        );
+        expected = range.end;
+    }
+    ensure!(
+        expected == ring.slots,
+        "current ring ranges end at {} instead of slots {}",
+        expected,
+        ring.slots
+    );
+    Ok(())
+}
+
 fn node_name_map<'a>(nodes: impl Iterator<Item = &'a Node>) -> BTreeMap<NodeId, String> {
     nodes.map(|n| (n.number(), n.id.clone())).collect()
 }
@@ -205,10 +352,30 @@ fn plan_rebalance_inner(
     min_zones: usize,
     write_mode: WriteMode,
 ) -> Result<RebalancePlan> {
+    validate_ring_structure(current)?;
     ensure!(
-        current.slots > 0 && !current.ranges.is_empty(),
-        "current ring must have at least one range"
+        min_zones <= 3,
+        "min_zones ({min_zones}) cannot exceed RF3 (3)"
     );
+
+    // Validate all target nodes (both active and standby) so malformed or duplicate
+    // standby definitions cannot sneak into cluster topology.
+    let mut all_ids = BTreeSet::new();
+    let mut all_nums = BTreeSet::new();
+    for node in target_nodes {
+        validate_node_topology(node)?;
+        ensure!(
+            all_ids.insert(node.id.as_str()),
+            "duplicate storage node id {}",
+            node.id
+        );
+        ensure!(
+            all_nums.insert(node.number()),
+            "duplicate hashed node id for {}",
+            node.id
+        );
+    }
+
     let mut active_nodes: Vec<&Node> = target_nodes.iter().filter(|n| !n.standby).collect();
     active_nodes.sort_by(|a, b| a.id.cmp(&b.id));
     ensure!(
@@ -224,30 +391,8 @@ fn plan_rebalance_inner(
     let mut distinct_hosts = BTreeSet::new();
 
     for node in &active_nodes {
-        ensure!(
-            valid_id(&node.id) && node.number() != 0,
-            "invalid storage node id {}",
-            node.id
-        );
-        ensure!(
-            (1..=10000).contains(&node.weight),
-            "invalid weight {} for node {}",
-            node.weight,
-            node.id
-        );
-        ensure!(!node.zone.is_empty(), "empty zone for node {}", node.id);
         let host = host_key(&node.rpc);
-        ensure!(
-            !host.is_empty(),
-            "invalid rpc address {} for node {}",
-            node.rpc,
-            node.id
-        );
-        ensure!(
-            active_ids.insert(node.number()),
-            "duplicate node id {}",
-            node.id
-        );
+        active_ids.insert(node.number());
         weights.insert(node.id.clone(), node.weight);
         id_to_name.insert(node.number(), node.id.clone());
         distinct_zones.insert(node.zone.as_str());
@@ -378,6 +523,21 @@ pub enum ReshardPhase {
     Failed,
 }
 
+impl ReshardPhase {
+    /// Returns true while a scale/reshard operation is actively in progress.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Planning
+                | Self::StagingOverlap
+                | Self::Migrating
+                | Self::Verifying
+                | Self::CuttingOver
+                | Self::CleaningUp
+        )
+    }
+}
+
 /// Live progress and generation telemetry for cluster resharding, exposed in `/api/v1/status/cluster`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReshardStatus {
@@ -410,15 +570,76 @@ impl ReshardStatus {
     }
 }
 
+struct TrackerState {
+    status: ReshardStatus,
+    coordinator_owned: bool,
+    in_flight: bool,
+}
+
+/// RAII execution lock guard held for the lifetime of an active [`ReshardCoordinator::execute_scale`] run.
+///
+/// Guarantees that concurrent scale/rebalance calls are rejected cleanly and that the lock is
+/// ALWAYS released (marking [`ReshardPhase::Failed`] if dropped mid-flight due to cancellation or panic).
+pub(crate) struct ReshardExecutionGuard<'a> {
+    tracker: &'a ReshardTracker,
+    finished: bool,
+}
+
+impl ReshardExecutionGuard<'_> {
+    fn finish_ok(mut self) {
+        self.finished = true;
+        let mut guard = self.tracker.state.write();
+        guard.in_flight = false;
+        guard.coordinator_owned = false;
+    }
+
+    fn finish_err(mut self, err: &anyhow::Error) {
+        self.finished = true;
+        let now = now_ms_u64();
+        let mut guard = self.tracker.state.write();
+        guard.status.phase = ReshardPhase::Failed;
+        guard.status.updated_ms = now;
+        guard.status.last_error = Some(format!("{err:#}"));
+        guard.in_flight = false;
+        guard.coordinator_owned = false;
+    }
+}
+
+impl Drop for ReshardExecutionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let now = now_ms_u64();
+            let mut guard = self.tracker.state.write();
+            guard.in_flight = false;
+            guard.coordinator_owned = false;
+            if guard.status.phase.is_active() {
+                guard.status.phase = ReshardPhase::Failed;
+                guard.status.updated_ms = now;
+                if guard.status.last_error.is_none() {
+                    guard.status.last_error = Some(if std::thread::panicking() {
+                        "reshard execution panicked".to_owned()
+                    } else {
+                        "reshard execution cancelled".to_owned()
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe live state holder for [`ReshardStatus`] attached to nodes and coordinators.
 pub struct ReshardTracker {
-    state: RwLock<(ReshardStatus, bool)>,
+    state: RwLock<TrackerState>,
 }
 
 impl ReshardTracker {
     pub fn new(generation: u64) -> Self {
         Self {
-            state: RwLock::new((ReshardStatus::idle(generation), false)),
+            state: RwLock::new(TrackerState {
+                status: ReshardStatus::idle(generation),
+                coordinator_owned: false,
+                in_flight: false,
+            }),
         }
     }
 
@@ -429,16 +650,48 @@ impl ReshardTracker {
     }
 
     pub fn snapshot(&self) -> ReshardStatus {
-        self.state.read().0.clone()
+        self.state.read().status.clone()
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.state.read().in_flight
     }
 
     pub fn update(&self, f: impl FnOnce(&mut ReshardStatus)) {
         let mut guard = self.state.write();
-        f(&mut guard.0);
+        f(&mut guard.status);
     }
 
-    fn set_coordinator_owned(&self, owned: bool) {
-        self.state.write().1 = owned;
+    pub(crate) fn try_acquire_execution(&self) -> Result<ReshardExecutionGuard<'_>> {
+        let mut guard = self.state.write();
+        if guard.in_flight || guard.coordinator_owned || guard.status.phase.is_active() {
+            bail!(
+                "concurrent cluster scale/reshard already in progress (phase={:?}, operation_id={:?})",
+                guard.status.phase,
+                guard.status.operation_id
+            );
+        }
+        guard.in_flight = true;
+        guard.coordinator_owned = true;
+        Ok(ReshardExecutionGuard {
+            tracker: self,
+            finished: false,
+        })
+    }
+
+    fn try_begin_http_scale(
+        &self,
+        f: impl FnOnce(&mut ReshardStatus),
+    ) -> std::result::Result<(), String> {
+        let mut guard = self.state.write();
+        if guard.in_flight || guard.coordinator_owned || guard.status.phase.is_active() {
+            return Err(format!(
+                "cluster scale operation already in progress (phase={:?})",
+                guard.status.phase
+            ));
+        }
+        f(&mut guard.status);
+        Ok(())
     }
 
     /// Synchronizes passive node tracker state when a new deployment generation rolls locally.
@@ -447,21 +700,20 @@ impl ReshardTracker {
             return;
         };
         let mut guard = self.state.write();
-        if guard.1 {
+        if guard.coordinator_owned || guard.in_flight {
             return;
         }
-        let status = &mut guard.0;
+        let status = &mut guard.status;
         let now = now_ms_u64();
         if let Some(pending) = &route.pending {
             let mut total_moves = 0usize;
-            for (old, new) in route.ring.ranges.iter().zip(pending.next.ranges.iter()) {
-                let width = old.end.saturating_sub(old.start) as usize;
-                let added = new
-                    .owners
+            for slot in 0..route.ring.slots {
+                let old_owners = route.ring.owners(slot);
+                let new_owners = pending.next.owners(slot);
+                total_moves += new_owners
                     .iter()
-                    .filter(|n| !old.owners.contains(n))
+                    .filter(|n| !old_owners.contains(n))
                     .count();
-                total_moves += added * width;
             }
             status.phase = ReshardPhase::StagingOverlap;
             status.operation_id = Some(pending.id.clone());
@@ -695,20 +947,84 @@ impl ReshardCoordinator {
         req: ScaleRequest,
         end: Instant,
     ) -> Result<ScaleOutcome> {
-        self.tracker.set_coordinator_owned(true);
-        let res = self
-            .execute_scale_inner(client, parent, key, req, end)
-            .await;
-        if let Err(ref e) = res {
-            let now = now_ms_u64();
-            self.tracker.update(|s| {
-                s.phase = ReshardPhase::Failed;
-                s.updated_ms = now;
-                s.last_error = Some(format!("{e:#}"));
-            });
+        if req.dry_run {
+            return self.plan_dry_run(parent, &req);
         }
-        self.tracker.set_coordinator_owned(false);
-        res
+        let guard = self.tracker.try_acquire_execution()?;
+        match self
+            .execute_scale_inner(client, parent, key, req, end)
+            .await
+        {
+            Ok(outcome) => {
+                guard.finish_ok();
+                Ok(outcome)
+            }
+            Err(e) => {
+                guard.finish_err(&e);
+                Err(e)
+            }
+        }
+    }
+
+    fn plan_dry_run(&self, parent: &Signed, req: &ScaleRequest) -> Result<ScaleOutcome> {
+        ensure!(
+            parent.active && parent.completed,
+            "parent deployment must be active and completed"
+        );
+        let current_route = parent.cfg.route()?;
+        ensure!(
+            current_route.pending.is_none(),
+            "cannot start autoscale while a ring transition is already pending"
+        );
+        let started = now_ms_u64();
+        let op_id = match &req.operation_id {
+            Some(id) => {
+                validate_operation_id(id)?;
+                id.clone()
+            }
+            None => format!("reshard-g{}-{started}", parent.cfg.generation),
+        };
+        let target = compute_target_nodes(&parent.cfg.storage, &req.action)?;
+        let all_names = node_name_map(parent.cfg.storage.iter().chain(target.nodes.iter()));
+        let plan = plan_rebalance_inner(
+            &current_route.ring,
+            &target.nodes,
+            Some(&all_names),
+            parent.cfg.placement.distinct_zones,
+            parent.cfg.write_mode,
+        )?;
+        let has_retirement = !target.remove_ids.is_empty() && !target.keep_standby;
+        let expected_final_gen = if plan.is_noop() {
+            if has_retirement {
+                parent.cfg.generation + 1
+            } else {
+                parent.cfg.generation
+            }
+        } else {
+            parent.cfg.generation + 2 + u64::from(has_retirement)
+        };
+        let snap = ReshardStatus {
+            phase: ReshardPhase::Planning,
+            operation_id: Some(op_id),
+            started_ms: started,
+            updated_ms: now_ms_u64(),
+            total_slot_moves: plan.moves.len(),
+            completed_slot_moves: 0,
+            bytes_migrated: 0,
+            last_error: None,
+            from_generation: parent.cfg.generation,
+            to_generation: expected_final_gen,
+        };
+        Ok(ScaleOutcome {
+            status: snap,
+            plan,
+            dry_run: true,
+            overlap_generation: None,
+            final_generation: expected_final_gen,
+            retired_generation: None,
+            receipt_path: None,
+            caught_up_members: Vec::new(),
+        })
     }
 
     async fn execute_scale_inner(
@@ -728,16 +1044,17 @@ impl ReshardCoordinator {
             current_route.pending.is_none(),
             "cannot start autoscale while a ring transition is already pending"
         );
-        if !req.dry_run {
-            Signed::verify(parent.data.clone(), key.public_key().as_ref())
-                .context("signing key does not match cluster public key")?;
-        }
+        Signed::verify(parent.data.clone(), key.public_key().as_ref())
+            .context("signing key does not match cluster public key")?;
 
         let started = now_ms_u64();
-        let op_id = req
-            .operation_id
-            .clone()
-            .unwrap_or_else(|| format!("reshard-g{}-{started}", parent.cfg.generation));
+        let op_id = match &req.operation_id {
+            Some(id) => {
+                validate_operation_id(id)?;
+                id.clone()
+            }
+            None => format!("reshard-g{}-{started}", parent.cfg.generation),
+        };
 
         self.tracker.update(|s| {
             s.phase = ReshardPhase::Planning;
@@ -785,23 +1102,6 @@ impl ReshardCoordinator {
             s.to_generation = expected_final_gen;
             s.updated_ms = now_ms_u64();
         });
-
-        if req.dry_run {
-            let snap = self.tracker.snapshot();
-            self.tracker.update(|s| {
-                *s = ReshardStatus::idle(parent.cfg.generation);
-            });
-            return Ok(ScaleOutcome {
-                status: snap,
-                plan,
-                dry_run: true,
-                overlap_generation: None,
-                final_generation: expected_final_gen,
-                retired_generation: None,
-                receipt_path: None,
-                caught_up_members: Vec::new(),
-            });
-        }
 
         if plan.is_noop() && !has_retirement {
             let now = now_ms_u64();
@@ -853,56 +1153,83 @@ impl ReshardCoordinator {
 
         if !plan.is_noop() {
             // Phase 1: Stage & publish overlap generation (G + 1) with dual-write Transition.
+            // If retrying a previously interrupted migration for the exact same operation_id,
+            // resume safely from the already-endorsed matching overlap receipt without double-transitioning.
             self.tracker.update(|s| {
                 s.phase = ReshardPhase::StagingOverlap;
                 s.updated_ms = now_ms_u64();
             });
 
-            let previous_weights: BTreeMap<String, u32> = parent
-                .cfg
-                .storage
-                .iter()
-                .filter(|n| !n.standby)
-                .map(|n| (n.id.clone(), n.weight))
-                .collect();
-
-            let overlap_cand = build_and_sign_candidate(
-                parent,
-                &target_nodes,
-                Some(&previous_weights),
-                key,
-                &req.output_dir,
-                &format!("{op_id}-overlap"),
-            )?;
-
-            // Sanity-check that the signed overlap candidate matches our deterministic plan.
-            let overlap_route = overlap_cand.cfg.route()?;
-            let staged_next = overlap_route
-                .pending
-                .as_ref()
-                .context("overlap candidate missing pending transition")?;
-            ensure!(
-                staged_next.next.ranges == plan.next_ring.ranges
-                    && staged_next.next.active == plan.next_ring.active,
-                "signed overlap ring diverged from rebalance plan"
-            );
-
+            let overlap_gen = parent.cfg.generation + 1;
             let overlap_receipt_path = req
                 .output_dir
-                .join(format!("{op_id}-gen{}.yaml", overlap_cand.cfg.generation));
-            publication::publish(
-                client,
-                parent,
-                &overlap_cand,
-                key,
-                &overlap_receipt_path,
-                &pub_args,
-                end,
-            )
-            .await
-            .context("publish overlap generation")?;
+                .join(format!("{op_id}-gen{overlap_gen}.yaml"));
 
-            let overlap_receipt = Signed::load(&overlap_receipt_path, key.public_key().as_ref())?;
+            let overlap_receipt = if overlap_receipt_path.try_exists()? {
+                let prior = Signed::load(&overlap_receipt_path, key.public_key().as_ref())
+                    .context("load existing overlap receipt for retry")?;
+                ensure!(
+                    prior.active && prior.completed,
+                    "existing overlap receipt is incomplete; cannot safely resume"
+                );
+                parent
+                    .successor(&prior)
+                    .context("existing overlap receipt does not descend from parent")?;
+                let prior_route = prior.cfg.route()?;
+                let staged_next = prior_route
+                    .pending
+                    .as_ref()
+                    .context("existing overlap receipt missing pending transition")?;
+                ensure!(
+                    staged_next.next.ranges == plan.next_ring.ranges
+                        && staged_next.next.active == plan.next_ring.active,
+                    "existing overlap receipt conflicts with requested scale plan"
+                );
+                prior
+            } else {
+                let previous_weights: BTreeMap<String, u32> = parent
+                    .cfg
+                    .storage
+                    .iter()
+                    .filter(|n| !n.standby)
+                    .map(|n| (n.id.clone(), n.weight))
+                    .collect();
+
+                let overlap_cand = build_and_sign_candidate(
+                    parent,
+                    &target_nodes,
+                    Some(&previous_weights),
+                    key,
+                    &req.output_dir,
+                    &format!("{op_id}-overlap"),
+                )?;
+
+                // Sanity-check that the signed overlap candidate matches our deterministic plan.
+                let overlap_route = overlap_cand.cfg.route()?;
+                let staged_next = overlap_route
+                    .pending
+                    .as_ref()
+                    .context("overlap candidate missing pending transition")?;
+                ensure!(
+                    staged_next.next.ranges == plan.next_ring.ranges
+                        && staged_next.next.active == plan.next_ring.active,
+                    "signed overlap ring diverged from rebalance plan"
+                );
+
+                publication::publish(
+                    client,
+                    parent,
+                    &overlap_cand,
+                    key,
+                    &overlap_receipt_path,
+                    &pub_args,
+                    end,
+                )
+                .await
+                .context("publish overlap generation")?;
+
+                Signed::load(&overlap_receipt_path, key.public_key().as_ref())?
+            };
             overlap_generation = Some(overlap_receipt.cfg.generation);
             self.peers
                 .sync_deployment(&overlap_receipt.cfg, now_ms_u64());
@@ -938,6 +1265,10 @@ impl ReshardCoordinator {
 
             let batches = slot_migration_batches(&plan.moves);
             for (run_start, run_end, transfer_count) in batches {
+                ensure!(
+                    Instant::now() < end,
+                    "reshard deadline exceeded during slot migration"
+                );
                 let (shard, from_slot, to_slot, batch_jobs) = if run_end == run_start + 1 {
                     (Some(run_start), None, None, 1)
                 } else {
@@ -1140,7 +1471,13 @@ fn compute_target_nodes(current: &[Node], action: &ScaleAction) -> Result<Target
                 "scale-add requires at least one node to add or promote"
             );
             let mut promoted_or_added = Vec::new();
+            let mut seen_promote = BTreeSet::new();
             for id in promote_standby {
+                ensure!(valid_id(id), "invalid standby node id {id:?}");
+                ensure!(
+                    seen_promote.insert(id.as_str()),
+                    "duplicate promote_standby node id {id}"
+                );
                 let n = nodes
                     .iter_mut()
                     .find(|n| n.id == *id)
@@ -1149,7 +1486,15 @@ fn compute_target_nodes(current: &[Node], action: &ScaleAction) -> Result<Target
                 n.standby = false;
                 promoted_or_added.push(n.clone());
             }
+            let mut seen_add = BTreeSet::new();
             for new_node in add {
+                validate_node_topology(new_node)?;
+                validate_data_dir(&new_node.data_dir)?;
+                ensure!(
+                    seen_add.insert(new_node.id.as_str()),
+                    "duplicate add storage node id {}",
+                    new_node.id
+                );
                 ensure!(
                     !nodes.iter().any(|n| n.id == new_node.id),
                     "storage node {} already exists (promote standby instead)",
@@ -1181,6 +1526,7 @@ fn compute_target_nodes(current: &[Node], action: &ScaleAction) -> Result<Target
             );
             let mut unique = BTreeSet::new();
             for id in node_ids {
+                ensure!(valid_id(id), "invalid remove node id {id:?}");
                 ensure!(unique.insert(id.as_str()), "duplicate remove node id {id}");
                 let n = nodes
                     .iter_mut()
@@ -1206,6 +1552,7 @@ fn compute_target_nodes(current: &[Node], action: &ScaleAction) -> Result<Target
                 }
             } else {
                 for (id, &w) in weights {
+                    ensure!(valid_id(id), "invalid rebalance node id {id:?}");
                     ensure!((1..=10000).contains(&w), "weight out of range for {id}");
                     let n = nodes
                         .iter_mut()
@@ -1316,7 +1663,11 @@ fn build_and_sign_candidate(
     ] {
         cluster.remove(k);
     }
-    let lease_secs = (parent.cfg.valid_until - parent.cfg.issued_at).clamp(60, 604800);
+    let lease_secs = parent
+        .cfg
+        .valid_until
+        .saturating_sub(parent.cfg.issued_at)
+        .clamp(60, 604800);
     cluster.insert("lease_seconds".into(), json!(lease_secs));
 
     let routing = cluster
@@ -1375,11 +1726,14 @@ fn build_and_sign_candidate(
     let parent_path = work_dir.join(format!("{tag}-parent.yaml"));
     let input_path = work_dir.join(format!("{tag}-input.yaml"));
     snapshot::atomic(&parent_path, &parent.data)?;
-    snapshot::atomic(&input_path, serde_yaml_ng::to_string(&raw)?.as_bytes())?;
-    let signed = manifest::sign(&input_path, Some(&parent_path), key)?;
+    if let Err(e) = snapshot::atomic(&input_path, serde_yaml_ng::to_string(&raw)?.as_bytes()) {
+        let _ = fs::remove_file(&parent_path);
+        return Err(e);
+    }
+    let signed = manifest::sign(&input_path, Some(&parent_path), key);
     let _ = fs::remove_file(&parent_path);
     let _ = fs::remove_file(&input_path);
-    Ok(signed)
+    signed
 }
 
 /// Storage node descriptor accepted by `POST /api/v1/admin/cluster/scale`
@@ -1450,11 +1804,39 @@ pub fn handle_http_scale(
         ));
     }
 
+    if req.nodes.len() > MAX_HTTP_SCALE_ITEMS
+        || req.node_ids.len() > MAX_HTTP_SCALE_ITEMS
+        || req.promote_standby.len() > MAX_HTTP_SCALE_ITEMS
+        || req.weights.len() > MAX_HTTP_SCALE_ITEMS
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("scale request item count exceeds limit ({MAX_HTTP_SCALE_ITEMS})"),
+        ));
+    }
+
     let action_norm = req.action.trim().to_ascii_lowercase();
     let scale_action = match action_norm.as_str() {
         "add" | "scale_add" | "scale-add" => {
             let mut add_nodes = Vec::new();
-            let mut promote = req.promote_standby.clone();
+            let mut promote = Vec::new();
+            let mut seen_ids = BTreeSet::new();
+            for raw_id in &req.promote_standby {
+                let id = raw_id.trim();
+                if !valid_id(id) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid promote_standby storage node id {raw_id:?}"),
+                    ));
+                }
+                if !seen_ids.insert(id.to_owned()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("duplicate storage node id {id}"),
+                    ));
+                }
+                promote.push(id.to_owned());
+            }
             for item in &req.nodes {
                 let id = item.id.trim();
                 if id.is_empty() {
@@ -1463,11 +1845,21 @@ pub fn handle_http_scale(
                         "scale node id must not be empty".into(),
                     ));
                 }
+                if !valid_id(id) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid storage node id {:?}", item.id),
+                    ));
+                }
+                if !seen_ids.insert(id.to_owned()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("duplicate storage node id {id}"),
+                    ));
+                }
                 if let Some(existing) = cfg.storage.iter().find(|n| n.id == id) {
                     if existing.standby {
-                        if !promote.iter().any(|p| p == id) {
-                            promote.push(id.to_owned());
-                        }
+                        promote.push(id.to_owned());
                     } else {
                         return Err((
                             StatusCode::BAD_REQUEST,
@@ -1481,6 +1873,12 @@ pub fn handle_http_scale(
                             format!("new storage node {id} requires non-empty address and zone"),
                         ));
                     }
+                    let data_dir = item
+                        .data_dir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("/var/lib/zerometrics"));
+                    validate_data_dir(&data_dir)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
                     add_nodes.push(Node {
                         id: id.to_owned(),
                         zone: item.zone.trim().to_owned(),
@@ -1489,10 +1887,7 @@ pub fn handle_http_scale(
                         weight: item.weight.unwrap_or(100),
                         volume_id: String::new(),
                         object_stores: BTreeMap::new(),
-                        data_dir: item
-                            .data_dir
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from("/var/lib/zerometrics")),
+                        data_dir,
                         standby: false,
                         capacity_bytes: None,
                     });
@@ -1511,16 +1906,27 @@ pub fn handle_http_scale(
         }
         "remove" | "scale_remove" | "scale-remove" | "drain" => {
             let mut ids = Vec::new();
-            for id in req
+            let mut seen = BTreeSet::new();
+            for raw_id in req
                 .node_ids
                 .iter()
                 .map(String::as_str)
                 .chain(req.nodes.iter().map(|n| n.id.as_str()))
             {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() && !ids.iter().any(|x| x == trimmed) {
-                    ids.push(trimmed.to_owned());
+                let trimmed = raw_id.trim();
+                if !valid_id(trimmed) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid remove storage node id {raw_id:?}"),
+                    ));
                 }
+                if !seen.insert(trimmed.to_owned()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("duplicate remove storage node id {trimmed}"),
+                    ));
+                }
+                ids.push(trimmed.to_owned());
             }
             if ids.is_empty() {
                 return Err((
@@ -1534,12 +1940,41 @@ pub fn handle_http_scale(
             }
         }
         "rebalance" => {
-            let mut weights = req.weights.clone();
+            let mut weights = BTreeMap::new();
+            for (raw_id, &w) in &req.weights {
+                let id = raw_id.trim();
+                if !valid_id(id) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid storage node id {raw_id:?}"),
+                    ));
+                }
+                if weights.insert(id.to_owned(), w).is_some() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("duplicate rebalance weight for {id}"),
+                    ));
+                }
+            }
             for n in &req.nodes {
-                if let Some(w) = n.weight
-                    && !n.id.trim().is_empty()
-                {
-                    weights.insert(n.id.trim().to_owned(), w);
+                let id = n.id.trim();
+                if !valid_id(id) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid storage node id {:?}", n.id),
+                    ));
+                }
+                let Some(w) = n.weight else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("rebalance node {id} requires an explicit weight"),
+                    ));
+                };
+                if weights.insert(id.to_owned(), w).is_some() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("duplicate rebalance weight for {id}"),
+                    ));
                 }
             }
             ScaleAction::Rebalance { weights }
@@ -1565,28 +2000,14 @@ pub fn handle_http_scale(
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let now = now_ms_u64();
-    let op_id = req
-        .operation_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("scale-g{}-{now}", cfg.generation));
-
-    let cur_phase = tracker.snapshot().phase;
-    if !req.dry_run
-        && matches!(
-            cur_phase,
-            ReshardPhase::Planning
-                | ReshardPhase::StagingOverlap
-                | ReshardPhase::Migrating
-                | ReshardPhase::Verifying
-                | ReshardPhase::CuttingOver
-                | ReshardPhase::CleaningUp
-        )
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("cluster scale operation already in progress (phase={cur_phase:?})"),
-        ));
-    }
+    let op_id = match req.operation_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            validate_operation_id(trimmed).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            trimmed.to_owned()
+        }
+        _ => format!("scale-g{}-{now}", cfg.generation),
+    };
 
     let (http_code, phase, message) = if req.dry_run {
         (
@@ -1599,24 +2020,42 @@ pub fn handle_http_scale(
             ),
         )
     } else if plan.is_noop() && target.remove_ids.is_empty() {
-        tracker.update(|s| {
-            s.phase = ReshardPhase::Completed;
-            s.operation_id = Some(op_id.clone());
-            s.started_ms = now;
-            s.updated_ms = now;
-            s.total_slot_moves = 0;
-            s.completed_slot_moves = 0;
-            s.bytes_migrated = 0;
-            s.last_error = None;
-            s.from_generation = cfg.generation;
-            s.to_generation = cfg.generation;
-        });
+        tracker
+            .try_begin_http_scale(|s| {
+                s.phase = ReshardPhase::Completed;
+                s.operation_id = Some(op_id.clone());
+                s.started_ms = now;
+                s.updated_ms = now;
+                s.total_slot_moves = 0;
+                s.completed_slot_moves = 0;
+                s.bytes_migrated = 0;
+                s.last_error = None;
+                s.from_generation = cfg.generation;
+                s.to_generation = cfg.generation;
+            })
+            .map_err(|msg| (StatusCode::CONFLICT, msg))?;
         (
             StatusCode::OK,
             ReshardPhase::Completed,
             "cluster ring already matches target placement (no slot moves required)".into(),
         )
     } else {
+        let has_retire = !target.remove_ids.is_empty() && !target.keep_standby;
+        let to_gen = cfg.generation + 2 + u64::from(has_retire);
+        tracker
+            .try_begin_http_scale(|s| {
+                s.phase = ReshardPhase::StagingOverlap;
+                s.operation_id = Some(op_id.clone());
+                s.started_ms = now;
+                s.updated_ms = now;
+                s.total_slot_moves = plan.moves.len();
+                s.completed_slot_moves = 0;
+                s.bytes_migrated = 0;
+                s.last_error = None;
+                s.from_generation = cfg.generation;
+                s.to_generation = to_gen;
+            })
+            .map_err(|msg| (StatusCode::CONFLICT, msg))?;
         for id in &target.remove_ids {
             peers.mark_draining(id, now);
         }
@@ -1630,20 +2069,6 @@ pub fn handle_http_scale(
                 now,
             );
         }
-        let has_retire = !target.remove_ids.is_empty() && !target.keep_standby;
-        let to_gen = cfg.generation + 2 + u64::from(has_retire);
-        tracker.update(|s| {
-            s.phase = ReshardPhase::StagingOverlap;
-            s.operation_id = Some(op_id.clone());
-            s.started_ms = now;
-            s.updated_ms = now;
-            s.total_slot_moves = plan.moves.len();
-            s.completed_slot_moves = 0;
-            s.bytes_migrated = 0;
-            s.last_error = None;
-            s.from_generation = cfg.generation;
-            s.to_generation = to_gen;
-        });
         (
             StatusCode::ACCEPTED,
             ReshardPhase::StagingOverlap,
@@ -1681,10 +2106,34 @@ pub(super) fn parse_inline_node(spec: &str) -> Result<Node> {
     let mut kv = BTreeMap::new();
     for pair in spec.split(';') {
         for part in pair.split(',') {
-            let Some((k, v)) = part.split_once('=') else {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                bail!("empty segment in node spec");
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
                 bail!("expected key=value in node spec: {part}");
             };
-            kv.insert(k.trim(), v.trim());
+            let key = k.trim();
+            let val = v.trim();
+            ensure!(
+                matches!(
+                    key,
+                    "id" | "zone"
+                        | "address"
+                        | "rpc"
+                        | "data_dir"
+                        | "weight"
+                        | "volume_id"
+                        | "dns_srv"
+                        | "capacity_bytes"
+                ),
+                "unknown key {key:?} in node spec"
+            );
+            ensure!(!val.is_empty(), "empty value for key {key:?} in node spec");
+            ensure!(
+                kv.insert(key, val).is_none(),
+                "duplicate key {key:?} in node spec"
+            );
         }
     }
     let id = kv.get("id").context("node spec missing id")?.to_string();
@@ -1714,7 +2163,7 @@ pub(super) fn parse_inline_node(spec: &str) -> Result<Node> {
         .map(|v| v.parse::<u64>())
         .transpose()
         .context("bad capacity_bytes")?;
-    Ok(Node {
+    let node = Node {
         id,
         zone,
         rpc,
@@ -1725,7 +2174,10 @@ pub(super) fn parse_inline_node(spec: &str) -> Result<Node> {
         data_dir,
         standby: false,
         capacity_bytes,
-    })
+    };
+    validate_node_topology(&node)?;
+    validate_data_dir(&node.data_dir)?;
+    Ok(node)
 }
 
 #[cfg(test)]
@@ -2646,5 +3098,736 @@ mod tests {
 
         assert!(parse_inline_node("id=store-4,zone=z0").is_err());
         assert!(parse_inline_node("bad-token-without-equals").is_err());
+        // Duplicate keys, unknown keys, zero/overflow weight, bad ID, path traversal data_dir.
+        assert!(
+            parse_inline_node(
+                "id=store-4,id=store-5,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/zm/s4"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inline_node(
+                "id=store-4,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/zm/s4,evil=1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inline_node(
+                "id=store-4,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/zm/s4,weight=0"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inline_node(
+                "id=store-4,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/zm/s4,weight=10001"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inline_node("id=bad\nid,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/zm/s4")
+                .is_err()
+        );
+        assert!(
+            parse_inline_node("id=store-4,zone=z0,address=10.0.0.5:9104,data_dir=/var/lib/../etc")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn topology_validation_rejects_malformed_and_edge_case_inputs() {
+        let nodes4: Vec<Node> = (0..4).map(|i| make_node(i, &format!("z{i}"))).collect();
+        let ring4 = seed_ring(&nodes4, 64);
+
+        // Empty slots or empty ranges or non-contiguous ranges.
+        let empty_slots = Ring {
+            version: 1,
+            slots: 0,
+            ranges: vec![],
+            active: BTreeSet::new(),
+        };
+        assert!(plan_rebalance(&empty_slots, &nodes4, 3).is_err());
+
+        let gapped_ring = Ring {
+            version: 1,
+            slots: 4,
+            ranges: vec![
+                Range {
+                    start: 0,
+                    end: 1,
+                    owners: vec![],
+                    spares: vec![],
+                },
+                Range {
+                    start: 2,
+                    end: 4,
+                    owners: vec![],
+                    spares: vec![],
+                },
+            ],
+            active: BTreeSet::new(),
+        };
+        assert!(plan_rebalance(&gapped_ring, &nodes4, 3).is_err());
+
+        // min_zones > 3 must fail.
+        assert!(plan_rebalance(&ring4, &nodes4, 4).is_err());
+
+        // Duplicate node IDs (including active + standby collision).
+        let mut dup_standby = nodes4.clone();
+        let mut clash = nodes4[0].clone();
+        clash.standby = true;
+        dup_standby.push(clash);
+        assert!(plan_rebalance(&ring4, &dup_standby, 3).is_err());
+
+        // Empty / control-char / uppercase node IDs.
+        for bad_id in ["", "store\r\n0", "STORE-0", "-store-0", "store-0-"] {
+            let mut bad = nodes4.clone();
+            bad[0].id = bad_id.to_owned();
+            assert!(
+                plan_rebalance(&ring4, &bad, 3).is_err(),
+                "must reject node id {bad_id:?}"
+            );
+        }
+
+        // Zero and overflow weights.
+        for bad_w in [0u32, 10001, u32::MAX] {
+            let mut bad = nodes4.clone();
+            bad[0].weight = bad_w;
+            assert!(
+                plan_rebalance(&ring4, &bad, 3).is_err(),
+                "must reject weight {bad_w}"
+            );
+        }
+
+        // Control-char zone and invalid RPC port.
+        let mut bad_zone = nodes4.clone();
+        bad_zone[0].zone = "z0\ninjected".into();
+        assert!(plan_rebalance(&ring4, &bad_zone, 3).is_err());
+
+        let mut bad_rpc = nodes4.clone();
+        bad_rpc[0].rpc = "127.0.0.2:0".into();
+        assert!(plan_rebalance(&ring4, &bad_rpc, 3).is_err());
+
+        // Adding duplicate existing node must fail.
+        assert!(plan_scale_add(&ring4, &nodes4, &[nodes4[0].clone()], 3).is_err());
+
+        // Removing non-existent node or duplicate remove IDs must fail.
+        assert!(plan_scale_remove(&ring4, &nodes4, &["store-99".into()], 3).is_err());
+        assert!(
+            plan_scale_remove(&ring4, &nodes4, &["store-3".into(), "store-3".into()], 3).is_err()
+        );
+
+        // operation_id path traversal rejection.
+        assert!(validate_operation_id("../escape").is_err());
+        assert!(validate_operation_id("op/slash").is_err());
+        assert!(validate_operation_id("op\r\nid").is_err());
+        assert!(validate_operation_id("op-valid_1.2").is_ok());
+    }
+
+    #[test]
+    fn reshard_execution_guard_rejects_concurrent_and_recovers_on_cancel_and_panic() {
+        let tracker = Arc::new(ReshardTracker::new(1));
+        assert!(!tracker.is_in_flight());
+
+        // Acquire execution guard; simulate active phase.
+        {
+            let guard = tracker.try_acquire_execution().unwrap();
+            assert!(tracker.is_in_flight());
+            tracker.update(|s| {
+                s.phase = ReshardPhase::Migrating;
+                s.operation_id = Some("op-primary".into());
+            });
+
+            // 2nd caller MUST be rejected with conflict and MUST NOT clobber 1st caller's status!
+            let err = tracker.try_acquire_execution().err().unwrap();
+            assert!(
+                err.to_string().contains("already in progress"),
+                "unexpected conflict error: {err:#}"
+            );
+            let snap = tracker.snapshot();
+            assert_eq!(snap.phase, ReshardPhase::Migrating);
+            assert_eq!(snap.operation_id.as_deref(), Some("op-primary"));
+            assert!(snap.last_error.is_none());
+
+            // Dropping guard without finish_* (simulates async cancellation) must release lock
+            // and mark phase=Failed.
+            drop(guard);
+        }
+        assert!(!tracker.is_in_flight());
+        let after_cancel = tracker.snapshot();
+        assert_eq!(after_cancel.phase, ReshardPhase::Failed);
+        assert!(
+            after_cancel
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cancelled")
+        );
+
+        // Subsequent panic unwind while holding guard must also release lock cleanly.
+        let t_panic = tracker.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = t_panic.try_acquire_execution().unwrap();
+            t_panic.update(|s| {
+                s.phase = ReshardPhase::CuttingOver;
+                s.last_error = None;
+            });
+            panic!("simulated panic during reshard");
+        }));
+        assert!(panic_res.is_err());
+        assert!(!tracker.is_in_flight());
+        let after_panic = tracker.snapshot();
+        assert_eq!(after_panic.phase, ReshardPhase::Failed);
+        assert!(
+            after_panic
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("panicked")
+        );
+
+        // Clean subsequent acquisition succeeds after failure/cancel/panic recovery.
+        let guard = tracker.try_acquire_execution().unwrap();
+        tracker.update(|s| {
+            s.phase = ReshardPhase::Completed;
+            s.last_error = None;
+        });
+        guard.finish_ok();
+        assert!(!tracker.is_in_flight());
+        assert_eq!(tracker.snapshot().phase, ReshardPhase::Completed);
+    }
+
+    #[test]
+    fn http_scale_concurrent_race_allows_exactly_one_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("jwt.pub");
+        fs::write(&key_path, [7u8; 32]).unwrap();
+        let nodes: Vec<Node> = (0..4)
+            .map(|i| {
+                let mut n = make_node(i, &format!("z{}", i % 3));
+                n.standby = i == 3;
+                n
+            })
+            .collect();
+        let dep_yaml = serde_yaml_ng::to_string(&json!({
+            "cluster_id": "race-demo",
+            "generation": 1,
+            "parent_digest": "",
+            "issued_at": 0,
+            "valid_until": i64::MAX / 4,
+            "shard_count": 8,
+            "virtual_slots": 16,
+            "replication_factor": 3,
+            "placement": { "distinct_hosts": true, "distinct_zones": 3 },
+            "storage": nodes,
+            "ingest": { "replicas": 1, "http_addr": "127.0.0.1:8428", "grpc_addr": "127.0.0.1:4317" },
+            "query": { "replicas": 1, "http_addr": "127.0.0.1:8429", "require_complete": true, "max_samples": 100000, "query_memory_mib": 64, "query_max_series": 10000 },
+            "transport": { "mutual_tls": false, "identity_dir": tmp.path(), "clients": ["insert-0", "select-0"] },
+            "auth": { "mode": "jwt", "issuer": "iss", "audience": "aud", "key_ref": key_path },
+            "tenants": [{ "id": "101", "name": "alpha" }]
+        }))
+        .unwrap();
+        let dep: Arc<Deployment> = Arc::new(serde_yaml_ng::from_str(&dep_yaml).unwrap());
+        let tracker = Arc::new(ReshardTracker::from_deployment(&dep));
+        let peers = Arc::new(PeerRegistry::from_deployment(&dep));
+
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|idx| {
+                let (d, t, p, b) = (dep.clone(), tracker.clone(), peers.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    let req = HttpScaleRequest {
+                        action: "add".into(),
+                        nodes: vec![HttpScaleNode {
+                            id: "store-3".into(),
+                            address: "127.0.0.5:9103".into(),
+                            zone: "z0".into(),
+                            ..Default::default()
+                        }],
+                        operation_id: Some(format!("op-race-{idx}")),
+                        ..Default::default()
+                    };
+                    handle_http_scale(&d, &t, &p, req)
+                })
+            })
+            .collect();
+
+        let mut accepted = 0usize;
+        let mut conflicted = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok((code, _)) if code == axum::http::StatusCode::ACCEPTED => accepted += 1,
+                Err((code, _)) if code == axum::http::StatusCode::CONFLICT => conflicted += 1,
+                other => panic!("unexpected result in HTTP scale race: {other:?}"),
+            }
+        }
+        assert_eq!(
+            accepted, 1,
+            "exactly one concurrent scale call must succeed"
+        );
+        assert_eq!(
+            conflicted, 15,
+            "all 15 other callers must receive 409 Conflict"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_cluster_concurrent_scale_pending_safety_and_mid_migration_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let identity = root.join("identity");
+        let names = [
+            "store-0", "store-1", "store-2", "store-3", "insert-0", "select-0", "admin-0",
+            "repair-0", "backup-0",
+        ];
+        gen_dev_certs(&identity, &names)?;
+
+        let secret_key_path = root.join("signing.der");
+        let pub_key_path = root.join("deployment.pub");
+        manifest::keygen(&secret_key_path, &pub_key_path)?;
+        let signing_key = manifest::private(&secret_key_path)?;
+        let pub_key: Arc<[u8]> = fs::read(&pub_key_path)?.into();
+
+        let rng = ring::rand::SystemRandom::new();
+        let issuer_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let issuer_kp = Ed25519KeyPair::from_pkcs8(issuer_pkcs8.as_ref()).unwrap();
+        let issuer_pub_path = root.join("issuer.pub");
+        fs::write(&issuer_pub_path, issuer_kp.public_key().as_ref())?;
+
+        let storage_specs: Vec<Value> = (0..4u32)
+            .map(|i| {
+                let ip = format!("127.0.0.{}", i + 20);
+                let port = free_port(&ip);
+                json!({
+                    "id": format!("store-{i}"),
+                    "zone": format!("z{i}"),
+                    "address": format!("{ip}:{port}"),
+                    "data_dir": root.join(format!("data-store-{i}")),
+                    "weight": 100,
+                    "standby": i == 3,
+                })
+            })
+            .collect();
+        let ins_mgmt = format!("127.0.0.30:{}", free_port("127.0.0.30"));
+        let sel_mgmt = format!("127.0.0.31:{}", free_port("127.0.0.31"));
+        let cluster_id = format!("autoscale-chaos-{}", std::process::id());
+        let genesis_input = json!({
+            "api_version": "zerometrics/v6",
+            "cluster": {
+                "id": cluster_id,
+                "replication_factor": 3,
+                "write_mode": "quorum",
+                "storage_nodes": storage_specs,
+                "routing": { "algorithm": "rendezvous", "virtual_slots": 8, "ranges": 8 }
+            },
+            "auth": {
+                "mode": "jwt",
+                "key_ref": issuer_pub_path,
+                "issuer": "zm-test",
+                "audience": "zm-test"
+            },
+            "tenants": [{ "id": "101", "name": "tenant-101" }],
+            "ingest": { "replicas": 1, "http_addr": "127.0.0.1:18528", "grpc_addr": "127.0.0.1:14417" },
+            "query": {
+                "replicas": 1,
+                "http_addr": "127.0.0.1:18529",
+                "require_complete": true,
+                "max_samples": 50_000_000,
+                "query_memory_mib": 64,
+                "query_max_series": 100_000
+            },
+            "policy": {},
+            "placement": { "distinct_hosts": true, "distinct_zones": 3 },
+            "resources": {
+                "block_cache_mib": 16,
+                "max_ingest_mib": 64,
+                "request_timeout_ms": 6000,
+                "discovery": { "mode": "static", "poll_interval_ms": 1000, "lease_ttl_ms": 15000 }
+            },
+            "transport": {
+                "mutual_tls": true,
+                "identity_dir": identity,
+                "clients": ["insert-0", "select-0", "admin-0", "repair-0", "backup-0"],
+                "management": { "insert-0": ins_mgmt, "select-0": sel_mgmt }
+            }
+        });
+        let gen1_in = root.join("gen1.input.yaml");
+        fs::write(&gen1_in, serde_yaml_ng::to_string(&genesis_input)?)?;
+        let gen1 = manifest::sign(&gen1_in, None, &signing_key)?;
+        let gen1_path = root.join("gen1.yaml");
+        snapshot::atomic(&gen1_path, &gen1.data)?;
+
+        struct ChaosGuard {
+            stop_txs: Vec<oneshot::Sender<()>>,
+            vol_handles: Vec<super::super::volume::Handle>,
+            server_tasks: Vec<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for ChaosGuard {
+            fn drop(&mut self) {
+                for tx in self.stop_txs.drain(..) {
+                    let _ = tx.send(());
+                }
+                for t in self.server_tasks.drain(..) {
+                    t.abort();
+                }
+                for h in &self.vol_handles {
+                    h.shutdown();
+                }
+            }
+        }
+        let mut guard = ChaosGuard {
+            stop_txs: Vec::new(),
+            vol_handles: Vec::new(),
+            server_tasks: Vec::new(),
+        };
+        let mut vol_workers = Vec::new();
+        for i in 0..4u32 {
+            let id = format!("store-{i}");
+            let state_dir = root.join(format!("state-{id}"));
+            fs::create_dir_all(&state_dir)?;
+            let local =
+                publication::Local::open(state_dir, pub_key.clone(), id.clone(), gen1.clone())?;
+            let cfg_i = gen1.for_node(&id)?;
+            let num = cfg_i.named(&id)?.number();
+            let data_dir = cfg_i.named(&id)?.data_dir.clone();
+            let net = Network::new(cfg_i, id.clone())?;
+            net.publication.set(local.clone()).ok().unwrap();
+            let net_vol = net.clone();
+            let vol = tokio::task::spawn_blocking(move || {
+                Volume::open(&data_dir, &net_vol, num, Mount::Initialize)
+            })
+            .await??;
+            let handle = vol.handle();
+            local.storage(handle.clone())?;
+            vol_workers.push(tokio::task::spawn_blocking(move || vol.run()));
+            let svc = Arc::new(Service {
+                net: net.clone(),
+                local: handle.clone(),
+                pushdown: false,
+                scans: Arc::new(Semaphore::new(8)),
+                diagnostics: Arc::new(Semaphore::new(2)),
+                windows: Arc::new(Semaphore::new(4)),
+                cold_windows: Arc::new(Semaphore::new(4)),
+                writes: Arc::new(Semaphore::new(64 << 20)),
+            });
+            let (tx, rx) = oneshot::channel::<()>();
+            let srv = tokio::spawn(async move {
+                let _ = net
+                    .serve(svc, async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            guard.stop_txs.push(tx);
+            guard.vol_handles.push(handle);
+            guard.server_tasks.push(srv);
+        }
+
+        let dummy_queries: Arc<dyn LocalQueries> = Arc::new(DummyQueries);
+        let mut hubs = BTreeMap::new();
+        for gw_id in ["insert-0", "select-0"] {
+            let state_dir = root.join(format!("state-{gw_id}"));
+            fs::create_dir_all(&state_dir)?;
+            let local =
+                publication::Local::open(state_dir, pub_key.clone(), gw_id.into(), gen1.clone())?;
+            let net = Network::new(gen1.for_node(gw_id)?, gw_id.into())?;
+            net.publication.set(local.clone()).ok().unwrap();
+            let hub = Hub::new(net, false);
+            local.gateway(&hub)?;
+            let hub_srv = hub.clone();
+            let dq = Arc::downgrade(&dummy_queries);
+            guard.server_tasks.push(tokio::spawn(async move {
+                let _ = hub_srv.serve_management(dq).await;
+            }));
+            hubs.insert(gw_id, hub);
+        }
+        let insert_hub = hubs["insert-0"].clone();
+        let select_hub = hubs["select-0"].clone();
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        while !insert_hub.ready() || !select_hub.ready() {
+            ensure!(Instant::now() < wait_deadline, "gateways not ready");
+            sleep(Duration::from_millis(50)).await;
+        }
+
+        // Write 16 distinct series across all slots.
+        let tenant: TenantId = "101".parse().unwrap();
+        let now_ms = crate::storage::now_ms();
+        let sample_ts = now_ms - 5_000;
+        let write_ctx = insert_hub
+            .resolve(Principal {
+                id: tenant,
+                subject: "chaos-writer".into(),
+                delegated: false,
+                action: Action::Write,
+                epoch: 1,
+                request: [5; 16],
+                until: now_ms + 60_000,
+                label_filters: Vec::new(),
+            })
+            .await
+            .map_err(|d| anyhow::anyhow!("resolve write ctx: {d:?}"))?;
+        let write_gw = insert_hub.bind(write_ctx, Arc::new(Stats::default()));
+        let mut batch = Batch::default();
+        for i in 0..16u32 {
+            let sid = format!("c{i}");
+            let key = batch.key(&mut [(NAME, "chaos_metric"), ("series", &sid)])?;
+            batch.push(key, SampleRef::float(sample_ts, 50.0 + f64::from(i)))?;
+        }
+        let outcome = write_gw
+            .submit(batch, now_ms, async {})
+            .await
+            .map_err(|e| anyhow::anyhow!("chaos write failed: {e:?}"))?;
+        assert_eq!(outcome.inserted, 16);
+        drop(write_gw);
+
+        let count_series = |hub: Arc<Hub>| async move {
+            let now = crate::storage::now_ms();
+            let ctx = hub
+                .resolve(Principal {
+                    id: tenant,
+                    subject: "chaos-reader".into(),
+                    delegated: false,
+                    action: Action::Read,
+                    epoch: 1,
+                    request: [6; 16],
+                    until: now + 60_000,
+                    label_filters: Vec::new(),
+                })
+                .await
+                .map_err(|d| anyhow::anyhow!("resolve read ctx: {d:?}"))?;
+            let gw = hub.bind(ctx, Arc::new(Stats::default()));
+            let res = gw
+                .scan(
+                    Scan::Raw {
+                        matchers: b"[]".to_vec(),
+                        lo: sample_ts - 60_000,
+                        hi: sample_ts + 60_000,
+                    },
+                    Instant::now() + Duration::from_secs(10),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(res.rows.len())
+        };
+        assert_eq!(count_series(select_hub.clone()).await?, 16);
+
+        // === TEST 1: Concurrent execute_scale calls cleanly reject the 2nd caller ===
+        let admin_net1 = Network::new(gen1.for_node("admin-0")?, "admin-0".into())?;
+        let admin_client1 = Client::new(admin_net1);
+        let coordinator = ReshardCoordinator::from_deployment(&gen1.cfg);
+        let gen3_out = root.join("gen3-concurrent.yaml");
+        let mut req_a = ScaleRequest::new(
+            ScaleAction::Add {
+                nodes: vec![],
+                promote_standby: vec!["store-3".into()],
+            },
+            root.join("scale-concurrent-a"),
+        );
+        req_a.final_receipt = Some(gen3_out.clone());
+        let req_b = ScaleRequest::new(
+            ScaleAction::Add {
+                nodes: vec![],
+                promote_standby: vec!["store-3".into()],
+            },
+            root.join("scale-concurrent-b"),
+        );
+        let (res_a, res_b) = tokio::join!(
+            coordinator.execute_scale(
+                &admin_client1,
+                &gen1,
+                &signing_key,
+                req_a,
+                Instant::now() + Duration::from_secs(30),
+            ),
+            coordinator.execute_scale(
+                &admin_client1,
+                &gen1,
+                &signing_key,
+                req_b,
+                Instant::now() + Duration::from_secs(30),
+            )
+        );
+        let (winner, loser) = match (res_a, res_b) {
+            (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+            other => panic!("expected exactly 1 winner and 1 conflict loser, got {other:?}"),
+        };
+        assert_eq!(winner.status.phase, ReshardPhase::Completed);
+        assert_eq!(winner.final_generation, 3);
+        assert!(
+            loser.to_string().contains("already in progress"),
+            "expected concurrent conflict error, got {loser:#}"
+        );
+        assert!(!coordinator.tracker().is_in_flight());
+        assert_eq!(coordinator.status().phase, ReshardPhase::Completed);
+        assert_eq!(count_series(select_hub.clone()).await?, 16);
+
+        let gen3 = Signed::load(winner.receipt_path.as_deref().unwrap(), &pub_key)?;
+        assert_eq!(gen3.cfg.generation, 3);
+        assert_eq!(gen3.cfg.route()?.ring.active.len(), 4);
+
+        // === TEST 2: Mid-migration failure marks Failed, releases lock, preserves RF3,
+        //             rejects active-pending double-transition, and supports clean retry! ===
+        // Stage and publish overlap gen 4 (scale-in removing store-3), simulating a crash
+        // right between Phase 1 (StagingOverlap) and Phase 2 (Migrating).
+        let retry_dir = root.join("scale-in-retry");
+        fs::create_dir_all(&retry_dir)?;
+        let op_id = "op-mid-mig-retry";
+        let admin_net3 = Network::new(gen3.for_node("admin-0")?, "admin-0".into())?;
+        let admin_client3 = Client::new(admin_net3);
+
+        let target_in = compute_target_nodes(
+            &gen3.cfg.storage,
+            &ScaleAction::Remove {
+                node_ids: vec!["store-3".into()],
+                keep_standby: false,
+            },
+        )?;
+        let prev_weights: BTreeMap<String, u32> = gen3
+            .cfg
+            .storage
+            .iter()
+            .filter(|n| !n.standby)
+            .map(|n| (n.id.clone(), n.weight))
+            .collect();
+        let overlap_cand = build_and_sign_candidate(
+            &gen3,
+            &target_in.nodes,
+            Some(&prev_weights),
+            &signing_key,
+            &retry_dir,
+            "manual-overlap",
+        )?;
+        let overlap_receipt_path = retry_dir.join(format!("{op_id}-gen4.yaml"));
+        publication::publish(
+            &admin_client3,
+            &gen3,
+            &overlap_cand,
+            &signing_key,
+            &overlap_receipt_path,
+            &AdminArgs::default(),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await?;
+        let gen4_pending = Signed::load(&overlap_receipt_path, &pub_key)?;
+        assert!(gen4_pending.cfg.route()?.pending.is_some());
+
+        // 2a. Calling execute_scale directly on gen4 (where Route.pending is ALREADY Some) MUST reject!
+        let admin_net4 = Network::new(gen4_pending.for_node("admin-0")?, "admin-0".into())?;
+        let admin_client4 = Client::new(admin_net4);
+        let double_trans_err = coordinator
+            .execute_scale(
+                &admin_client4,
+                &gen4_pending,
+                &signing_key,
+                ScaleRequest::new(
+                    ScaleAction::Rebalance {
+                        weights: BTreeMap::from([("store-0".into(), 50)]),
+                    },
+                    root.join("double-transition"),
+                ),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            double_trans_err.to_string().contains("already pending"),
+            "expected pending transition rejection, got {double_trans_err:#}"
+        );
+        assert!(!coordinator.tracker().is_in_flight());
+
+        // 2b. Simulate mid-migration failure (expired deadline in Phase 2 while resuming op_id).
+        let mut fail_req = ScaleRequest::new(
+            ScaleAction::Remove {
+                node_ids: vec!["store-3".into()],
+                keep_standby: false,
+            },
+            retry_dir.clone(),
+        );
+        fail_req.operation_id = Some(op_id.to_owned());
+        let mig_err = coordinator
+            .execute_scale(
+                &admin_client3,
+                &gen3,
+                &signing_key,
+                fail_req,
+                Instant::now() - Duration::from_millis(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            mig_err.to_string().contains("deadline"),
+            "expected migration deadline error, got {mig_err:#}"
+        );
+        assert_eq!(coordinator.status().phase, ReshardPhase::Failed);
+        assert!(coordinator.status().last_error.is_some());
+        assert!(!coordinator.tracker().is_in_flight());
+        // Cluster remains 100% readable with RF3 intact despite failed migration!
+        assert_eq!(count_series(select_hub.clone()).await?, 16);
+
+        // 2c. Conflicting retry action under the same operation_id MUST be rejected!
+        let mut conflict_req = ScaleRequest::new(
+            ScaleAction::Remove {
+                node_ids: vec!["store-2".into()],
+                keep_standby: false,
+            },
+            retry_dir.clone(),
+        );
+        conflict_req.operation_id = Some(op_id.to_owned());
+        let conflict_err = coordinator
+            .execute_scale(
+                &admin_client3,
+                &gen3,
+                &signing_key,
+                conflict_req,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            conflict_err
+                .to_string()
+                .contains("conflicts with requested scale plan"),
+            "expected conflicting overlap receipt rejection, got {conflict_err:#}"
+        );
+        assert!(!coordinator.tracker().is_in_flight());
+
+        // 2d. Clean subsequent retry with matching operation_id resumes Phase 2 -> Cutover -> Retire!
+        let gen6_out = root.join("gen6-retried.yaml");
+        let mut retry_req = ScaleRequest::new(
+            ScaleAction::Remove {
+                node_ids: vec!["store-3".into()],
+                keep_standby: false,
+            },
+            retry_dir,
+        );
+        retry_req.operation_id = Some(op_id.to_owned());
+        retry_req.final_receipt = Some(gen6_out.clone());
+        let retry_res = coordinator
+            .execute_scale(
+                &admin_client3,
+                &gen3,
+                &signing_key,
+                retry_req,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await?;
+        assert_eq!(retry_res.status.phase, ReshardPhase::Completed);
+        assert_eq!(retry_res.overlap_generation, Some(4));
+        assert_eq!(retry_res.final_generation, 6);
+        assert_eq!(retry_res.retired_generation, Some(6));
+        assert!(!coordinator.tracker().is_in_flight());
+
+        let gen6 = Signed::load(&gen6_out, &pub_key)?;
+        assert_eq!(gen6.cfg.storage.len(), 3);
+        assert!(gen6.cfg.route()?.pending.is_none());
+        assert_rf3_and_zones(&gen6.cfg.route()?.ring, &gen6.cfg.storage, 3);
+        // Zero data loss across all 16 series after failure + clean retry!
+        assert_eq!(count_series(select_hub.clone()).await?, 16);
+
+        drop(guard);
+        for w in vol_workers {
+            let _ = w.await;
+        }
+        Ok(())
     }
 }
