@@ -7,7 +7,12 @@
 - **不可变分段（`ZMSEG007`+）**：新版本透明双读历史分段中的 v0.7.0 `MINI`（`0x4D49_4E49`，单序列最多 16 点）与新版 `MIN2`（`0x4D49_4E32`，单序列最多 64 点且受 512 B 预算约束）MiniBlock 页，以及标准列页、聚类索引与 LZ4/Zstd 压缩页。
 - **后台压实无感升级**：写入与检查点使用新格式（`MIN2`），后台 L0->L1 及分层压实会自动将历史 `MINI` 分段重写升级为 `MIN2`，全程无需停机、无需导出/导入且 0 数据丢失。
 - **辅助与元数据文件兼容**：完整兼容 `>= v0.7.0` 写入的 `MANIFEST`（格式 v3+）、`series.log`、`postings.idx`（`ZMPS0003`+ 倒排与三元组快照）、`wal-*.log`、`latest-*.idx`（`ZMLAST03`+）、降采样/边界分段以及 `exemplars.bin`（`ZMEX0001`+）。
-- **自动化黄金二进制升级门禁**：每次磁盘格式演进都必须通过 `crates/zm-storage/src/storage/tests/upgrade_compat.rs` 的黄金二进制升级测试，验证打开、查询、新写入、压实升级和重启复核的逐位一致。
+- **自动化黄金二进制升级门禁**：每次磁盘格式演进都必须通过 `crates/zm-storage/src/storage/tests/upgrade_compat.rs` 的黄金二进制升级测试，验证打开、查询、新写入、压实升级和重启复核的逐位一致（详见永久工程规范 [AGENTS.md](../AGENTS.md)）。
+
+### `v0.7.0 → v0.8.0` 升级核对清单
+
+- **原地无缝兼容**：v0.8.0 直接打开 v0.7.0 写入的 `data_dir` 与集群卷，无损双读 `MINI` 与 `MIN2` 分段并在后台压实中自动升级；`exemplars.bin`（`ZMEX0001`）在首次启用 Exemplars 检查点时自动原子创建，缺失或损坏时安全降级为空。
+- **可选新组件**：若配套部署 [ZeroAgent 0.8.0](zeroagent.md)，可直接开启默认 `protocol: v2` + `compression: zstd` 推送至 ZeroMetrics 0.8.0（旧版仅支持 Snappy 的节点将返回 HTTP 415 并触发 ZeroAgent 零丢失自动降级为 Snappy）。
 
 单机实例从 `>= v0.7.0` 升级时，只需按标准流程排空流量、停止旧进程、替换二进制并以原有 `data_dir` 启动即可。0.5 及更早版本仍需通过[数据迁移](migration.md)导入。
 

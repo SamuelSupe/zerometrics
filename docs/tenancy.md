@@ -1,4 +1,4 @@
-# 0.6.0 租户与冷热分层运维
+# ZeroMetrics 0.8.0 租户与冷热分层运维
 
 单机使用一个 HTTP 入口。集群把 Remote Write 和 OTLP 发给 `zm-insert`，PromQL、Remote Read 和租户状态查询发给 `zm-select`。**集群的租户变更走签名发布**。以下单机管理 API 仅适用于单机，不能用来改写集群配置。
 
@@ -91,7 +91,7 @@ curl -fsS -H @"$auth/303.operate.headers" "$base/api/v1/status/tenant"
 
 参考[完整配置](../examples/object-storage.yaml)。在单机或集群清单顶层配置 `object_stores`、`node_resources` 和 `tenants`。默认只保留本地数据。每个冷层要声明 `storage: {type: object, evict_after: 7d}`，同时给租户配置获准使用的 `storage_binding`。原始段单独配置 `policy.raw_storage: {type: object, evict_after: 1d}`。淘汰年龄至少覆盖补写窗口，并小于非零的原始保留期。确认上传、完整性和本地清单发布后才可淘汰。查询保持原始分辨率。
 
-- `service: fs` 使用绝对路径 `root`，适合功能测试。集群各存储节点可以使用各自的文件系统。`service: s3` 或 `minio` 需要已创建的桶、endpoint、region、无前导斜线的 root 和凭据文件。业务部署使用 HTTPS，示例中的 HTTP 仅用于隔离的回环环境。
+- `service: fs` 使用绝对路径 `root`，适合功能测试。集群各存储节点可以使用各自的文件系统。`service: s3`（兼容别名 `minio`）、`gcs`、`azblob`（别名 `azure`）、`oss` 与 `cos` 需要已创建的桶/容器及对应区域、端点、无前导斜线的 root 与凭据文件（或直接使用无静态密钥的 `credential_mode: ambient`，见下文 [v0.8.0 多云无密 IAM](#v080-多云无密-iam-与-oidcjwks-标签级-rbac)）。业务部署使用 HTTPS，示例中的 HTTP 仅用于隔离的回环环境。
 - `credential_ref` 指向写入凭据，读、删可分别使用 `read_credential_ref` 和 `delete_credential_ref`。省略时回退到写入文件。内容为 JSON，包含字符串 `access_key_id`、`secret_access_key`，可选 `session_token`。仅服务进程可读，轮换时原子替换并保留旧对象的访问权。`encryption_key_ref` 传给 S3 的 KMS 密钥参数。不要在 YAML、日志或命令行写明文凭据。
 - `allowed_tenants` 为空时允许该平台配置的租户选用此绑定。设置为非空数组时只允许列表中的 ID。单机对象前缀为 `<root>/<cluster_id>/tenants/<id>/shards/<shard>/`，集群为 `<root>/<cluster_id>/nodes/<node_id>/tenants/<id>/shards/<shard>/`，同一绑定可以供多个租户使用。禁止把一个绑定放在另一个绑定的租户树内。
 - 读身份需要精确读取、Range、元信息和清理确认所需的历史版本列举权限。写身份需要创建，删除身份需要删除。注册新冷层或变更目的地时探测创建、读回、元信息、范围读取、删除以及后端声明的条件创建。探测对象的元信息、完整读取、范围读取和删除后存在性检查若遇到 OpenDAL 标记的临时错误，会在原期限内等待 10 毫秒并重试该次读取一次。此重试不适用于条件创建、删除、业务查询或永久性错误。集群在发布前逐一验证数据投票节点。初始配置的连接能力在后台探测，`--check-config` 只证明本地配置有效。
@@ -126,7 +126,7 @@ ha:
 
 | 范围 | 设置项与执行方式 |
 | --- | --- |
-| 写入 | `samples_per_second`、`decoded_bytes_per_second`、`queued_bytes`。Remote Write 按 Snappy 解压后的请求，OTLP HTTP 按解压后的 Protobuf，gRPC 按解码消息的规范编码长度计。按秒计量，排队额度在请求完成或过期后释放 |
+| 写入 | `samples_per_second`、`decoded_bytes_per_second`、`queued_bytes`。Remote Write 按 Snappy 或 Zstd 解压后的请求，OTLP HTTP 按解压后的 Protobuf，gRPC 按解码消息的规范编码长度计。按秒计量，排队额度在请求完成或过期后释放 |
 | 新时序 | `new_series_per_second` 按物理槽分配，零头份额按秒轮换。`registered_series` 为各槽的固定字典预留，达到上限后仍可写入已有序列。局部热点可能比总预算更早受限 |
 | 查询 | 并发、队列、超时、时间跨度、点数、响应字节、序列和内存见[查询治理](queries.md)。未配置排队等待时并发超额直接拒绝。显式样本预算会绕过无法逐点计费的批量计算和结果缓存 |
 | 冷读 | `cold_read_mib_per_second`、`cold_read_bytes`、`cold_read_requests`、`cold_read_concurrency`。前两种字节单位分别为 MiB/s 和单请求字节。索引和数据都计入回源，命中压缩缓存仍受解码预算限制 |
@@ -206,4 +206,4 @@ auth:
         - 'service=~"pay-.*"'
 ```
 
-标签约束在查询解析阶段注入 PromQL AST（位于 `RangeCache` 查表与写入之前，杜绝跨角色缓存串读），并同步覆盖 `/api/v1/query`、`/api/v1/query_range`、`/api/v1/series`、`/api/v1/labels`、`/api/v1/label/{name}/values`、`/api/v1/query_exemplars` 与 `/api/v1/read`（Remote Read），支持通过 `POST /-/reload` 或 `SIGHUP` 热更新角色配置。
+标签约束在查询解析阶段注入 PromQL AST（位于 `RangeCache` 与 `ShiftPrefix` 滑动缓存查表/写入之前，通过规范化域隔离 `rbac_scope_hash` 杜绝跨角色缓存串读），并同步覆盖 `/api/v1/query`、`/api/v1/query_range`、`/api/v1/series`、`/api/v1/labels`、`/api/v1/label/{name}/values`、`/api/v1/metadata`、`/api/v1/query_exemplars`、`/api/v1/read`（Remote Read）以及带标签约束的 Remote Write/OTLP 写入路径；同时对所有不可按标签过滤的租户/平台管理端点（如 `status/tsdb`、`status/config`、`/-/reload`、`admin/cluster/scale`）严格拒绝标签受限主体（HTTP `403`）。角色配置与 JWKS 设置支持通过 `POST /-/reload` 或 `SIGHUP` 热更新。

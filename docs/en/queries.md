@@ -1,6 +1,6 @@
 # Query Analysis, Cancellation, and Resource Governance
 
-Both standalone instances and cluster query gateways support pure-Rust PromQL instant/range queries (`/api/v1/query`, `/api/v1/query_range`), expression formatting and AST parsing (`/api/v1/format_query`, `/api/v1/parse_query`), Prometheus 3.x `U__` UTF-8 label name decoding (`/api/v1/label/<name>/values`), Start Timestamps (header `X-Prometheus-Use-Start-Timestamps: true`), and Prometheus Remote Read. Every request carries a single tenant ID and matching credentials. Queries and the read-only endpoints above require `read`; diagnostics and cancellation require `operate` for the same tenant. In a cluster, you can inspect and cancel queries from a different `zm-select` instance.
+Both standalone instances and cluster query gateways support pure-Rust PromQL instant/range queries (`/api/v1/query`, `/api/v1/query_range`), exemplar queries (`/api/v1/query_exemplars`), expression formatting and AST parsing (`/api/v1/format_query`, `/api/v1/parse_query`), Prometheus 3.x `U__` UTF-8 label name decoding (`/api/v1/label/<name>/values`), Start Timestamps (header `X-Prometheus-Use-Start-Timestamps: true`), and Prometheus Remote Read. Every request carries a single tenant ID and matching credentials. In v0.8.0, enterprise OIDC/JWKS and zero-bypass label-scoped RBAC inject mandatory label constraints into the PromQL AST before `RangeCache` lookup across queries, series, labels, metadata, exemplars, and Remote Read (see [Multi-Tenancy Operations](tenancy.md)). Queries and the read-only endpoints above require `read`; diagnostics and cancellation require `operate` for the same tenant (label-restricted roles are denied non-filterable tenant diagnostic endpoints). In a cluster, you can inspect and cancel queries from a different `zm-select` instance.
 
 ## Finding Slow Queries
 
@@ -36,7 +36,7 @@ A successful response returns `canceled: true`, confirming that the cancellation
 
 ## Configuring Quotas and Limits
 
-The following YAML snippet can be merged into an existing node configuration. In clusters, new gateway shares are distributed via signed configuration publication; in standalone mode, quotas are updated through the tenant management API. Aside from the default values listed under `node_resources`, the remaining numbers are illustrative examples.
+The following YAML snippet can be merged into an existing node configuration. In clusters, new gateway shares are distributed via signed configuration publication; in standalone mode, quotas are updated through the tenant management API; in v0.8.0, `slow_query_ms`, `query_timeout_ms`, and `query_history` also support zero-downtime live hot reload via `POST /-/reload` or `SIGHUP` (see [Standalone Operations](operations.md)). Aside from the default values listed under `node_resources`, the remaining numbers are illustrative examples.
 
 ```yaml
 node_resources:

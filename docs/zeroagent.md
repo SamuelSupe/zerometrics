@@ -1,8 +1,8 @@
-# ZeroAgent 0.7.0 指标采集代理使用与运维手册
+# ZeroAgent 0.8.0 指标采集代理使用与运维手册
 
-`zeroagent` 是 **ZeroMetrics 0.7.0** 生态中的轻量级、高吞吐指标采集与转发代理（对标并超越 `vmagent`），专为大规模 Prometheus 拉取采集、多协议推送接入、边缘流式聚合与断网零丢失远程写入而设计。
+`zeroagent` 是 **ZeroMetrics 0.8.0** 生态中的轻量级、高吞吐指标采集与转发代理（对标并超越 `vmagent`），专为大规模 Prometheus 拉取采集、多协议推送接入、边缘流式聚合与断网零丢失远程写入而设计。
 
-`zeroagent` 仅依赖核心底层库 `zm-core`，**不引入** `zm-storage`、`zm-promql`、`zm-cluster` 或 `zm-http`，编译为单一静态友好二进制 `/usr/bin/zeroagent`，在低内存与高基数边缘节点上同样具备极低资源占用与确定性延迟。
+`zeroagent` 仅依赖核心底层库 `zm-core`，**不引入** `zm-storage`、`zm-promql`、`zm-cluster` 或 `zm-http`，编译为单一静态友好二进制 `/usr/bin/zeroagent`（stripped 仅 **11.52 MiB**，较 `vmagent-prod` 缩小 45%），在低内存与高基数边缘节点上同样具备极低资源占用与确定性延迟。
 
 ---
 
@@ -42,12 +42,12 @@
 
 ---
 
-## 二、与 `vmagent` 的特性对比
+## 二、与 `vmagent` 的特性与裸机实测对比
 
-| 能力维度 | `zeroagent` (ZeroMetrics 0.7.0) | `vmagent` (VictoriaMetrics) |
+| 能力维度 | `zeroagent` (ZeroMetrics 0.8.0) | `vmagent` (VictoriaMetrics v1.159.0) |
 | --- | --- | --- |
-| **实现语言与运行时** | Pure Rust + `zm-core`（无 GC 抖动，确定性尾延迟） | Go（带 GC） |
-| **Remote Write v2 原生支持** | **原生一等支持**（`symbols` 符号表去重 + Zstd/Snappy + `start_timestamp` + 原生直方图 + Exemplars + 元数据） | 以 RW v1 / VM 私有扩展协议为主 |
+| **实现语言与运行时** | Pure Rust + `zm-core`（**11.52 MiB** stripped，无 GC 抖动，确定性尾延迟） | Go（**20.93 MiB** stripped，带 GC） |
+| **Remote Write v2 原生支持** | **原生一等支持**（`symbols` 符号表去重 + Zstd/Snappy + `start_timestamp` + 原生直方图 + Exemplars + 元数据，遇 HTTP 415 自动零丢失降级 `Zstd → Snappy`） | 以 RW v1 / VM 私有扩展协议为主 |
 | **持久化磁盘缓冲** | **`ZMSPOOL1` 分段帧格式**（每帧独立 CRC32、`O_NOFOLLOW` 防符号链接攻击、严格 `max_disk_usage` 淘汰、原生 `io_uring` + POSIX 自动回退） | `persistentqueue`（标准 POSIX 文件 I/O） |
 | **`prometheus.yml` 兼容** | 原生兼容 `global`、`scrape_configs`、`relabel_configs`、`metric_relabel_configs`、`remote_write` | 兼容大部分抓取与 relabel 配置 |
 | **服务发现（SD）** | **6 种主流 SD**：Static、File、HTTP、DNS、Kubernetes、Consul | 支持多种云厂商与常见 SD |
@@ -57,6 +57,18 @@
 | **边缘流式聚合与去重** | 原生 `stream_aggr`（9 类输出含 `quantiles` + `drop_input`）与 `dedup_min_scrape_interval` | 支持 `-streamAggr.*` 与去重 |
 | **高基数边缘保护** | 原生 `cardinality`（按指标/按标签隔离拒绝，不波及健康序列） | 支持基数限制器 |
 | **Kubernetes Operator 深度集成** | `ZeroMetricsCluster` `spec.agent` 原生托管，自动绑定 `http://<cluster>-insert:8428/api/v1/write` 并支持无重启热加载 | 需独立部署 `VMAgent` CRD |
+
+### 裸机实测摘要（`ZeroAgent 0.8.0` vs `vmagent-prod v1.159.0`）
+
+OrbStack Linux `aarch64` 同机背靠背实测（锁定 4 线程、`queues=8`、`max_block_samples=10000`，完整数据与客观边界见 [全栈对比手册](vs-victoriametrics.md)）：
+
+| 基准场景 / 指标 | `vmagent-prod v1.159.0`（RW v1 Snappy） | `ZeroAgent 0.8.0`（RW v1 Snappy） | `ZeroAgent 0.8.0`（RW v2 Zstd） |
+| --- | ---: | ---: | ---: |
+| **Stripped 二进制体积** | 20.93 MiB | **11.52 MiB（-45%）** | **11.52 MiB（-45%）** |
+| **Bench 1（50k @ 1s 拉取）：吞吐 / 峰值 RSS / 出站带宽** | 50,686 s/s · 86.68 MiB · 17.27 B/s | **50,712 s/s** · **46.35 MiB（-47%）** · **5.77 B/s（3.0×）** | **50,493 s/s** · **52.96 MiB（-39%）** · **0.87 B/s（19.7× 省带宽）** |
+| **Bench 1：启动 `WaitReady` / 15s CPU** | 44.3 ms · **1.10s** | **13.6 ms** · 2.23s | **26.7 ms** · 2.28s |
+| **Bench 2（16c×2k 推转）：吞吐 / 峰值 RSS / 出站带宽** | **10.04M s/s** · 123.93 MiB · 19.36 B/s | 5.81M s/s · **33.25 MiB（3.7× 省内存）** · 19.43 B/s | 5.69M s/s · **28.00 MiB（4.4× 省内存）** · **7.05 B/s（2.75× 省带宽）** |
+| **Bench 3（200k/s 断网 4s）：峰值 RSS / 磁盘缓冲 / 排空** | 89.53 MiB · 17.30 MiB · 3.13s（0 丢失） | **21.61 MiB（4.1×）** · **16.28 MiB** · **1.000s（净排空 `<1 ms`）** | **19.77 MiB（4.5×）** · **5.85 MiB（3.0×）** · **1.000s（3.1× 更快）** |
 
 ---
 
@@ -123,7 +135,7 @@ zeroagent --check-config --config /etc/zeroagent/zeroagent.yaml
 
 1. **直接复用段落**：`global`（`scrape_interval`、`scrape_timeout`、`external_labels`）、`scrape_configs`（`job_name`、`metrics_path`、`scheme`、`honor_labels`、`honor_timestamps`、`sample_limit`、`target_limit`、`label_limit`、`basic_auth`、`bearer_token`/`bearer_token_file`、`tls_config`、6 种 `*_sd_configs`、`relabel_configs`、`metric_relabel_configs`）以及 `remote_write`（`url`、`write_relabel_configs`、`basic_auth`、`bearer_token`/`bearer_token_file`、`tls_config`、`send_exemplars`、`send_native_histograms`）。
 2. **建议开启的 `zeroagent` 增强项**：
-   - 将 `remote_write[].protocol` 设为 `v2`，`compression` 设为 `zstd`（推送到 ZeroMetrics 0.7.0+ 时压缩率与吞吐最优）。
+   - 将 `remote_write[].protocol` 设为 `v2`，`compression` 设为 `zstd`（推送到 ZeroMetrics 0.8.0 时压缩率与吞吐最优；若下游仅支持 Snappy 并返回 HTTP 415，将自动无损降级至 Snappy）。
    - 配置 `spool_dir` 与 `remote_write[].max_disk_usage`（例如 `1073741824` = 1 GiB），在后端维护或网络抖动时自动落盘缓冲。
    - 在高基数环境下配置 `cardinality` 与 `stream_aggr`，在采集侧提前消峰。
 3. **验证与切换**：先使用 `zeroagent --check-config --config prometheus.yml` 校验，再通过 `/targets` 与 `/relabel-debug` 核对目标发现和标签重写结果。
@@ -305,7 +317,7 @@ remote_write:
         regex: "go_gc_.*"
 ```
 
-- **重试语义**：对网络错误、HTTP `429` 和 `5xx` 执行指数退避重试；对不可重试的 `4xx` 丢弃并记录丢弃计数，同时对错误响应体实施 `<= 64 KiB` 有界读取。
+- **重试与协议降级语义**：对网络错误、HTTP `429` 和 `5xx` 执行指数退避重试；遇不支持 Zstd 的旧下游返回 HTTP `415` 时，无论 `protocol` 为 `auto`/`v2`/`v1`，均自动在内存与磁盘缓冲双路径无损降级为 `Snappy` 重试；对其他不可重试的 `4xx` 丢弃并记录丢弃计数，同时对错误响应体实施 `<= 64 KiB` 有界读取。
 - **凭据轮换**：`bearer_token_file` 在运行时自动感知文件更新，无需重启即可完成 Kubernetes ServiceAccount Token 或 Vault 密钥轮换。
 
 ### 2. `ZMSPOOL1` 持久化磁盘缓冲与 Linux `io_uring`
@@ -340,7 +352,7 @@ systemctl reload zeroagent
 
 | 路径 | 方法 | 用途 |
 | --- | --- | --- |
-| `/`、`/ui/` | `GET` | 内置 ZeroAgent Web 诊断控制台 |
+| `/`、`/ui/` | `GET` | 内置 ZeroAgent Web 诊断控制台（严格 SHA-256 CSP，零 `'unsafe-inline'`，`object-src 'none'`） |
 | `/targets`、`/api/v1/targets` | `GET` | 查看全部活跃/丢弃抓取目标、健康状态、最近抓取耗时与错误信息 |
 | `/service-discovery` | `GET` | 查看 6 种服务发现原始元数据标签与 relabel 后结果 |
 | `/relabel-debug` | `GET` / `POST` | 交互式 3 阶段 Relabeling 逐步调试工具 |
@@ -364,7 +376,7 @@ ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm-zeroagent
 ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm-zeroagent.yaml -p rpm -t out/
 
 # 安装并启动（非 root zerometrics 用户，ProtectSystem=strict，LimitNOFILE=1048576）
-sudo dpkg -i out/zeroagent_0.7.0_amd64.deb
+sudo dpkg -i out/zeroagent_0.8.0_amd64.deb
 sudo systemctl enable --now zeroagent
 sudo systemctl reload zeroagent
 ```
@@ -379,7 +391,7 @@ sudo systemctl reload zeroagent
 
 ```bash
 # 仅编译 zeroagent 轻量镜像（多阶段构建，非 root 用户 10001）
-docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.7.0 .
+docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.8.0 .
 
 # 一键启动 ZeroMetrics + ZeroAgent 端到端本地验证栈（RW v2 + Zstd + 持久化 spool 卷）
 cd deploy/docker

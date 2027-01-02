@@ -1,10 +1,10 @@
-# ZeroMetrics 0.6 Data Import, Export, and Recovery
+# ZeroMetrics 0.8.0 Data Import, Export, and Recovery
 
-ZeroMetrics 0.6 clusters initialize only with fresh identities and empty data directories. Earlier cluster configurations, WALs, data volumes, and legacy native backups cannot be reused directly on a v6 cluster. Keep the legacy system and original data intact until independent verification succeeds.
+ZeroMetrics `>= v0.7.0` standalone instances and v6 clusters guarantee permanent in-place on-disk upgrade compatibility (`MINI`/`MIN2` dual-read and transparent compaction upgrade; see [Storage Upgrade Compatibility](upgrade.md) and [AGENTS.md](../../AGENTS.md)). When migrating from v0.5 or earlier releases, re-placing across cluster topologies, or moving historical samples across systems, initialize fresh identities and empty volumes using the channels below and keep the source system intact until independent verification succeeds.
 
 | Goal | Data Path | Scope |
 | --- | --- | --- |
-| 0.6 cluster disaster recovery and re-placement | [Full-Cluster Backup and Restore](cluster.md#full-cluster-backup-and-restore) | Uses `zm-backup` with the same virtual slot count and full tenant set, independently verifying SHA-256 and restore origin |
+| v6 cluster disaster recovery and re-placement | [Full-Cluster Backup and Restore](cluster.md#full-cluster-backup-and-restore) | Uses `zm-backup` with the same virtual slot count and full tenant set, independently verifying SHA-256 and restore origin |
 | Independent copy of a standalone tenant | [Standalone Backup and Restore](tenancy.md#standalone-backup-and-restore) | Standalone management API; requires an unused target ID and compatible policy |
 | Cross-system migration of queryable samples | `zmmigrate` windowed transfer via Remote Read and Remote Write v2 | Does not preserve raw Delta events or tenant policies; not a full native backup |
 

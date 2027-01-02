@@ -7,7 +7,12 @@ Starting with **v0.7.0**, every future ZeroMetrics release permanently guarantee
 - **Immutable Segments (`ZMSEG007`+)**: Readers transparently handle both legacy v0.7.0 `MINI` (`0x4D49_4E49`, up to 16 points/series) and newer `MIN2` (`0x4D49_4E32`, up to 64 points/series, 512 B per-series budget) MiniBlock pages alongside Standard column pages, clustered/unclustered indexes, and LZ4/Zstd compressed pages.
 - **Transparent Compaction Upgrade**: New checkpoints and writes emit `MIN2`, while background L0->L1 and leveled compaction transparently re-encode legacy `MINI` segments into `MIN2` without downtime, manual migration, or data loss.
 - **Full Auxiliary & Metadata Compatibility**: `MANIFEST` (format v3+), `series.log`, `postings.idx` (`ZMPS0003`+ lazy-mmap postings and trigram snapshots), `wal-*.log`, `latest-*.idx` (`ZMLAST03`+), rollup/boundary segments, and exemplar snapshots (`exemplars.bin`, `ZMEX0001`+) remain backward-readable across upgrades.
-- **Automated Golden Binary Upgrade Gate**: Every storage format change must pass `crates/zm-storage/src/storage/tests/upgrade_compat.rs`, verifying live open, bit-exact queries, new writes, compaction upgrade, and clean restart parity.
+- **Automated Golden Binary Upgrade Gate**: Every storage format change must pass `crates/zm-storage/src/storage/tests/upgrade_compat.rs`, verifying live open, bit-exact queries, new writes, compaction upgrade, and clean restart parity (codified permanently in [AGENTS.md](../../AGENTS.md)).
+
+### `v0.7.0 → v0.8.0` Upgrade Checklist
+
+- **Seamless In-Place Upgrade**: v0.8.0 opens v0.7.0 standalone `data_dir`s and cluster volumes directly, reading both `MINI` and `MIN2` pages losslessly and upgrading legacy segments during background compaction; `exemplars.bin` (`ZMEX0001`) initializes atomically on the first exemplar checkpoint and degrades safely to empty if missing or corrupt.
+- **Optional ZeroAgent 0.8.0 Pairing**: Deploy [ZeroAgent 0.8.0](zeroagent.md) with default `protocol: v2` and `compression: zstd` against ZeroMetrics 0.8.0 (any legacy Snappy-only receiver returning HTTP 415 triggers automatic zero-loss `Zstd → Snappy` fallback).
 
 Standalone instances upgrading from `>= v0.7.0` can drain traffic, stop the previous binary, install the new binary, and start directly on the existing `data_dir`. Versions 0.5 and earlier still require [Data Migration](migration.md).
 

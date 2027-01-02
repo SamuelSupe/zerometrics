@@ -1,4 +1,4 @@
-# ZeroMetrics 0.6 构建与验证
+# ZeroMetrics 0.8.0 构建与验证
 
 所有构建、运行、测试和演练均在本地 OrbStack Linux 内执行。示例中的 `ZMBASE` 与 `CARGO_TARGET_DIR` 应位于 Linux 本地盘，避免把大量编译文件写回挂载目录。使用同一套路径进行构建和验证。
 
@@ -17,7 +17,9 @@ make verify-05
 | 命令 | 检查范围 |
 | --- | --- |
 | `make lint` | 格式（`cargo fmt`）、带告警门禁的 Clippy（`bench,fault-injection,profile-kernels`）、gofmt 和 `bench/` Go vet |
-| `make unit` | 全工作区 Rust 单元测试（含原生内核与 Rust 回退、存储恢复、编码、租户、`zm-promql` 求值与 HTTP v1 接口）及 Go 与 Python 工具 |
+| `make unit` | 全工作区 Rust 单元测试（492 项，含 `zm-agent` 68 项、原生内核与 Rust 回退、存储恢复、编码、租户、`zm-promql` 求值与 HTTP v1 接口）及 Go 与 Python 工具 |
+| `make zeroagent` | 发行构建 `zeroagent` 并执行 `--check-config --config packaging/systemd/zeroagent.yaml` 配置校验 |
+| `make test-zeroagent` | 独立运行 `cargo test --locked -p zm-agent --lib`（68 项：6 种 SD、Pull/Push 协议、15 种 Relabel、流式聚合、去重、基数防护、`ZMSPOOL1` 与 RW v2+Zstd 降级） |
 | `make leaves` | ARM64、x86_64 各 61 个（共 122 个）Zerolang 内核，逐一验证、lint 和打包。7×2 个独立 C 宿主程序（`leaves.c`、`runs.c`、`replicas.c`、`leaves_v6.c`、`leaves_v7_promql.c`、`leaves_v7_codec.c`、`leaves_v7_index.c`）用保护页、非对齐数据、边界值与标量/0-ULP 结果检查双架构 ABI |
 | `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对全部 61/61 验证后的内核，生成 `$ZMBASE/reports/linked.json` |
 | `make api faults` | 单机 Prometheus、SDK、Collector、列压缩、批量求值、崩溃恢复、写入短缺和故障注入 |
@@ -29,7 +31,7 @@ make verify-05
 | `make tenancy-check` | 多租户、mTLS、授权版本、静态份额、冷读计量、慢查与取消、双采集端、Remote Read |
 | `make object-check tenant-faults` | OpenDAL FS、冷查询、本地淘汰、对象损坏与修复、备份、清理和恢复中断 |
 | `make minio-check` | 本机临时 MinIO 服务，验证 S3 兼容路径、范围读、拷贝、缓存、版本清理和恢复。在 MinIO 暂停时验证下载合并、取消和租户冻结。需要 OrbStack Linux 内可以使用 Docker，缺省镜像为 `bitnamilegacy/minio:2025.7.23` |
-| `make migration-check upgrade-check` | 样本分窗导入导出、v6 原生备份重放置、0.6.x 兼容构建间的滚动替换和回退 |
+| `make migration-check upgrade-check` | 样本分窗导入导出、v6 原生备份重放置、`>= v0.7.0` 兼容构建间的滚动替换和回退 |
 
 `make verify` 覆盖基础门禁与单机。`make verify-05` 顺序执行全部 18 项门禁。测试占用临时目录、回环端口和测试用 Docker 容器。`cluster-test` 构建启用故障注入和内核计数，仅用于验证。发布构建须重新执行 `make build` 并核对 ELF。
 
@@ -39,6 +41,33 @@ make verify-05
 cargo clippy --workspace --locked --all-targets --no-default-features --features bench,fault-injection -- -D warnings
 cargo test --workspace --locked --lib --no-default-features --features bench
 cargo build --locked --bins --no-default-features
+```
+
+## v0.8.0 黄金升级兼容、属性模糊测试、Operator 与 Helm 门禁
+
+除上述核心套件外，v0.8.0 强制执行以下附加门禁（详见 [AGENTS.md](../AGENTS.md)）：
+
+```bash
+# 1. 永久 >= v0.7.0 磁盘格式黄金二进制升级测试（MINI -> MIN2 双读、压实升级、重启 0 丢失）
+cargo test --locked -p zm-storage --lib upgrade_compat
+
+# 2. 确定性跨种子属性与红队畸形输入模糊压测（1,191 次跨种子测试运行）
+for seed in 1 2 3; do
+  ZM_PROP_SEED="$seed" ZM_PROP_CASES=256 \
+    cargo test --locked -p zm-core -p zm-storage -p zm-promql -p zm-cluster --lib
+done
+
+# 3. ZeroAgent 0.8.0 独立构建与单元测试（68/68）
+make zeroagent
+make test-zeroagent
+
+# 4. 纯 Go Kubernetes Operator 静态检查、竞态检测（36 项 / 86 用例）与构建
+(cd deploy/operator && test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -v -race ./... && go build ./cmd/zm-operator)
+
+# 5. Helm v3 Charts 语法与模板校验（ZeroMetrics + ZeroAgent）
+helm lint deploy/helm/zerometrics
+helm lint deploy/helm/zeroagent
+helm template zeroagent deploy/helm/zeroagent > /dev/null
 ```
 
 ## 三项可用性回归
@@ -99,10 +128,10 @@ ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 "$py" tests/cluster/checkpoint.py --binary "$t
 
 ```bash
 make package
-bash tests/package.sh "out/zerometrics-0.6.0-linux-$(uname -m).tar.gz"
+bash tests/package.sh "out/zerometrics-0.8.0-linux-$(uname -m).tar.gz"
 make cross-package TARGET=x86_64-unknown-linux-gnu
 python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zerometrics" > "$ZMBASE/reports/linked-x86_64.json"
-bash tests/package.sh out/zerometrics-0.6.0-linux-x86_64.tar.gz
+bash tests/package.sh out/zerometrics-0.8.0-linux-x86_64.tar.gz
 ```
 
 交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.md) 的 `--smoke` 演练验证包内启动和重启。
@@ -124,4 +153,4 @@ done
 
 ## 保存与复查证据
 
-记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。0.6.0 的 61×2 内核性能门控评估与三路端到端对比见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)，历史功能验收见[0.5 验证记录](validation-0.5.md)。0.4 的历史性能记录只适用于其原有架构。
+记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。61×2 内核性能门控评估与三路端到端对比见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)，v0.8.0 全栈基准对比与完整工程验证记录见[ZeroMetrics + ZeroAgent 0.8.0 全栈对比与验证摘要](vs-victoriametrics.md)。

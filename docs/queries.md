@@ -1,6 +1,6 @@
 # 查询分析、取消与资源治理
 
-单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`。集群可以在另一台 `zm-select` 上查看和取消。
+单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、Exemplars 查询（`/api/v1/query_exemplars`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。v0.8.0 支持企业级 OIDC/JWKS 与零绕过标签级 RBAC（在 `RangeCache` 查表前自动向 AST 注入标签约束，统一覆盖查询、序列、标签、元数据、Exemplars 与 Remote Read，详见[租户运维](tenancy.md)）。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`（标签受限角色禁止访问不可过滤的租户级诊断端点）。集群可以在另一台 `zm-select` 上查看和取消。
 
 ## 找出慢查询
 
@@ -36,7 +36,7 @@ curl -fsS -X POST -H @"$auth" "$base/api/v1/admin/queries/$id/cancel"
 
 ## 配置限额
 
-以下是配置片段。合入已有节点配置，集群通过签名配置发布分配新的入口份额，单机通过租户管理接口更新配额。除 `node_resources` 所列默认值外，其余数字为配置示例。
+以下是配置片段。合入已有节点配置，集群通过签名配置发布分配新的入口份额，单机通过租户管理接口更新配额；`slow_query_ms`、`query_timeout_ms` 与 `query_history` 还支持在 v0.8.0 中通过 `POST /-/reload` 或 `SIGHUP` 零中断热重载（见[单机运维](operations.md)）。除 `node_resources` 所列默认值外，其余数字为配置示例。
 
 ```yaml
 node_resources:

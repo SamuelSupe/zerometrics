@@ -2,16 +2,17 @@
 
 ## 严格无环 Workspace 与进程职责
 
-ZeroMetrics v0.7.0+ 采用严格无环 6-crate Cargo Workspace，既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）：
+ZeroMetrics 0.8.0 的 TSDB 核心采用严格无环 6-crate Cargo Workspace（详见 [AGENTS.md](../AGENTS.md)），既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`），并配套独立依赖 `zm-core` 的边缘采集代理 crate `crates/zm-agent`（产出 **11.52 MiB** stripped 单二进制 `zeroagent`，零 TSDB/PromQL 依赖）：
 
 | Crate / 模块 | 依赖边界 | 状态与职责 |
 | --- | --- | --- |
-| `crates/zm-promql` | 纯叶 crate（无内部依赖） | 纯 Rust Prometheus 3.17.0 兼容 PromQL 解析/求值、原生直方图与 Remote Read 编解码（零 Go / 零 CGO） |
-| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、SHA-256/bincode 编解码、61×2 Zerolang 原生叶内核（共 122 个双架构静态验证叶函数） |
-| `crates/zm-storage` | 仅依赖 `zm-core` | 稀疏二级分页 `Head`（`LINK_PAGE = 4096`）、单机分层目录（`TENANTS` + `AUDIT.log` + 分片 `LEDGER.log`/`LEDGER.snap`）、WAL、不可变分段、降采样、OpenDAL 冷层、租户隔离与写入协议解码 |
-| `crates/zm-cluster` | 依赖 `zm-core`、`zm-promql`、`zm-storage` | 签名配置、v6 控制/数据分离分段 WAL、多核 `ShardGroup` 并行管线、CAS Blob Pool + `ZMSN06CS` 轻量清单、惰性槽工作目录、安全水位集群 `RangeCache` 与 4+ 节点部分聚合下推 |
-| `crates/zm-http` | 依赖上述四个 crate | 统一 HTTP/gRPC 查询与元信息层、并发 mTLS 接入、OTLP Collector、单机与集群角色桥接 |
-| 根 crate `zerometrics` | Facade + 二进制入口 | 统一入口 `zerometrics` 与专用角色入口 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops` |
+| `crates/zm-promql` | 纯叶 crate（无内部依赖） | 纯 Rust Prometheus 3.17.0 兼容 PromQL 解析/求值、原生直方图、零绕过标签级 RBAC AST 注入与 Remote Read 编解码（零 Go / 零 CGO） |
+| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、纯 `libc` 原生 Linux `io_uring`、SHA-256/bincode 编解码、61×2 Zerolang 原生叶内核（共 122 个双架构静态验证叶函数） |
+| `crates/zm-storage` | 仅依赖 `zm-core` | 稀疏二级分页 `Head`（`LINK_PAGE = 4096`）、单机分层目录（`TENANTS` + `AUDIT.log` + 分片 `LEDGER.log`/`LEDGER.snap`）、WAL、不可变分段（`MINI`/`MIN2` 双读）、Exemplars、实时基数限流、降采样、6 云 OpenDAL 冷层与 Ambient IAM、OIDC/JWKS 认证及 RW v1/v2（Snappy + 有界 Zstd）与 OTLP 解码 |
+| `crates/zm-cluster` | 依赖 `zm-core`、`zm-promql`、`zm-storage` | 签名配置、v6 控制/数据分离分段 WAL、多核 `ShardGroup` 并行管线、CAS Blob Pool + `ZMSN06CS` 轻量清单、惰性槽工作目录、动态节点发现、最小迁移 RF3 在线自动扩缩容、RBAC 域隔离安全水位 `RangeCache` 与 4+ 节点部分聚合下推 |
+| `crates/zm-http` | 依赖上述四个 crate | 统一 HTTP/gRPC 查询与元信息层、内嵌零 CDN SHA-256 CSP Web UI、`SIGHUP`/`/-/reload` 序列化热重载、并发 mTLS 接入、OTLP Collector、单机与集群角色桥接 |
+| `crates/zm-agent` | **仅依赖 `zm-core`**（零 TSDB/PromQL 依赖） | 轻量级边缘指标采集代理 `zeroagent`（6 种 SD、Pull Scraper、6 种 Push 协议、15 种 Relabel + `/relabel-debug`、流式聚合/去重/基数保护、`ZMSPOOL1` `io_uring` 缓冲、RW v2 + Zstd 出站，详见[ZeroAgent 手册](zeroagent.md)） |
+| 根 crate `zerometrics` | Facade + 二进制入口 | 统一入口 `zerometrics`、专用角色入口 `zm-storage`/`zm-insert`/`zm-select`/`zm-ops` 与独立采集代理入口 `zeroagent` |
 
 PromQL 由纯 Rust crate `crates/zm-promql` 直接在进程内完成语法解析、静态类型检查、求值、原生直方图算术、Start Timestamps、Prometheus 3.x `U__` UTF-8 标签解码、`/api/v1/format_query` 与 `/api/v1/parse_query` 以及 Remote Read 编码，完全移除了 Go 工具链与 CGO 静态库依赖（所有生产二进制含 0 个 Go 运行时符号），实现了 100% Prometheus 3.17.0 默认标准 PromQL 兼容（2,977 项官方差分语料 + 660 项上游合规 0 跳过 + 681 项实时差分 0 失败）。独立的 Prometheus 进程仅用于测试对照或作为写入客户端。
 

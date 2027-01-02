@@ -1,4 +1,4 @@
-# ZeroMetrics 0.6.0 Cluster Operations
+# ZeroMetrics 0.8.0 Cluster Operations
 
 **New v6 clusters (`zerometrics/v6`, keeping `ROUTING_VERSION = 5`) must be initialized with fresh identities, a signed configuration, and empty volumes.** The default [four-node configuration](../../examples/cluster.yaml) demonstrates 3-way synchronous replication, dynamic handoff, and dual gateways. To isolate faults, renew leases, scale membership, or catch up failed members, see [Fault Isolation and Online Changes](cluster-publication.md). For read/write guarantees and visibility boundaries, see [Cluster Architecture](cluster-design.md).
 
@@ -131,6 +131,6 @@ Configure `resources.discovery` with `mode: static | seeds | dns_srv`, `dns_serv
 
 `deploy/operator` ships a zero-external-dependency Go Kubernetes Operator managing the `ZeroMetricsCluster` CRD (`zerometrics.io/v1alpha1`):
 
-- Reconciles Storage `StatefulSet`, Headless `Service` (for `dns_srv` discovery), stateless `zm-insert`/`zm-select` `Deployment`s, and deterministically hashed `ConfigMap`s.
-- **Safe Reshard Gating**: On scale-out, waits for new storage pods to become `Ready` before invoking `POST /api/v1/admin/cluster/scale`; on scale-in, drains departing pods and polls `GET /api/v1/status/cluster` until `reshard.phase == "completed"` before shrinking the `StatefulSet`.
-- **Zero-Restart Hot Reload**: When `spec.hotReload.enabled: true` and the `ConfigMap` hash changes, triggers live `POST /-/reload` across ready pods instead of destructive pod restarts.
+- Reconciles Storage `StatefulSet`, Headless `Service` (for `dns_srv` discovery), stateless `zm-insert`/`zm-select` `Deployment`s, deterministically hashed `ConfigMap`s, and an optional `spec.agent`-managed `zeroagent` sharded `StatefulSet` auto-wired to `http://<cluster>-insert:8428/api/v1/write` with RW v2 + Zstd (see [ZeroAgent 0.8.0 Guide](zeroagent.md)).
+- **Safe Reshard Gating**: On scale-out, waits for new storage pods to become `Ready` before invoking `POST /api/v1/admin/cluster/scale`; on scale-in, drains departing pods and polls `GET /api/v1/status/cluster` until the matching `operation_id` reports `reshard.phase == "completed"` before shrinking the `StatefulSet`—transient HTTP errors or stale statuses never trigger premature scale-in.
+- **Zero-Restart Hot Reload**: When `spec.hotReload.enabled: true` and the `ConfigMap` hash changes, triggers live `POST /-/reload` across ready pods (including managed `zeroagent` pods) instead of destructive pod restarts.

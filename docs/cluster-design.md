@@ -1,6 +1,6 @@
-# ZeroMetrics 0.6.0 集群架构
+# ZeroMetrics 0.8.0 集群架构
 
-v6 使用 `zerometrics/v6` 配置协议、控制/数据分离的分段 WAL、多核 `ShardGroup` 并行管线与 CAS Blob Pool 轻量清单快照（路由哈希保持 `ROUTING_VERSION = 5` 不变）。运行集群只需三类常驻进程（支持统一二进制 `zerometrics --role ...` 或专用角色二进制 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。每台 `zm-insert` 自行鉴权、分槽和向目标节点复制，每台 `zm-select` 独立获取读视图和执行纯 Rust PromQL，每台 `zm-storage` 只写自己的 WAL、CAS 镜像和对象空间。存储之间没有连接、心跳、选举或转发。运维工具和业务进程之间使用同一套签名配置和不同的 mTLS 身份。
+ZeroMetrics 0.8.0 集群沿用 `zerometrics/v6` 配置协议、控制/数据分离的分段 WAL、多核 `ShardGroup` 并行管线与 CAS Blob Pool 轻量清单快照（路由哈希保持 `ROUTING_VERSION = 5` 不变），并在其上集成动态节点发现（`static`/`seeds`/`dns_srv`）、最小迁移 RF3 在线自动扩缩容协调器（`ReshardCoordinator`）以及 RBAC 作用域隔离的集群 `RangeCache`。运行集群只需三类常驻进程（支持统一二进制 `zerometrics --role ...` 或专用角色二进制 `zm-storage`、`zm-insert`、`zm-select`、`zm-ops`）。每台 `zm-insert` 自行鉴权、分槽和向目标节点复制，每台 `zm-select` 独立获取读视图和执行纯 Rust PromQL，每台 `zm-storage` 只写自己的 WAL、CAS 镜像和对象空间。存储之间没有连接、心跳、选举或转发。运维工具和业务进程之间使用同一套签名配置和不同的 mTLS 身份。
 
 ```text
  Remote Write / OTLP              PromQL / Remote Read
@@ -75,7 +75,7 @@ v6 使用 `zerometrics/v6` 配置协议、控制/数据分离的分段 WAL、多
 
 检查点采用 **CAS Blob Pool + 轻量清单** 架构：不可变 `.zms` / `.idx` 文件按内容 SHA-256 去重存放在 `root/blobs/<sha256>`（借助 `(dev, ino, len, mtime)` 缓存跳过重复哈希），发布与恢复阶段均通过零拷贝硬链接复用；`root/snapshots/<sha256>` 仅保存紧凑的 `ZMSN06CS` 清单。被检查点覆盖的已封存数据 WAL 段以 O(1) `unlink` 即时回收，消除大范围 B-tree 写放大；孤儿 Blob 通过扫描活跃清单安全 GC。
 
-在查询侧，`zm-select` 启用了基于集群全局安全水位的历史 `RangeCache` 及滑动步长拼接；在 4 节点及以上拓扑中，支持可结合/可交换聚合（`min`/`max`/`count`/`group`）的跨槽部分聚合下推，每槽仅返回 32 字节输入证明摘要并在协调器端复验归并。
+在查询侧，`zm-select` 启用了基于集群全局安全水位与规范化 `rbac_scope_hash` 隔离的历史 `RangeCache` 及滑动步长拼接（确保多角色标签级 RBAC 永不跨权限串读缓存）；在 4 节点及以上拓扑中，支持可结合/可交换聚合（`min`/`max`/`count`/`group`）的跨槽部分聚合下推，每槽仅返回 32 字节输入证明摘要并在协调器端复验归并。
 
 可选的 `grouped_log: true` 将一次同步事务里同槽相邻的日志记录打包，保留每个操作的逻辑序号、应用顺序和回放边界。该选项影响本地格式，参见[升级与回退](upgrade.md#分组日志)。
 

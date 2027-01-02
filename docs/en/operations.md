@@ -1,4 +1,4 @@
-# ZeroMetrics 0.7.0 Standalone Operations Guide
+# ZeroMetrics 0.8.0 Standalone Operations Guide
 
 Start first-time deployments on an empty volume. For authentication, quotas, OpenDAL object storage, online backup, and tenant deletion, see [Multi-Tenancy and Tiered Storage Operations](tenancy.md).
 
@@ -13,7 +13,7 @@ python3 scripts/tenant_dev.py --tenant 202
 ./zerometrics -c examples/standalone.yaml --data-dir "$HOME/zerometrics-data"
 ```
 
-Configuration validation checks fields, durations, limits, and rules. Data files, listening ports, and previously persisted tier rules are checked on actual startup. Omitted fields inherit defaults; unknown fields produce an error. Command-line flags take precedence over YAML settings. `--init` is solely for generating local walkthrough keys. Node configuration and authentication keys are reloaded via restart. Tenant definitions in YAML are only used for initial bootstrap; on existing volumes, policies, quotas, and permissions are managed by the persistent directory and the tenant management API.
+Configuration validation checks fields, durations, limits, and rules. Data files, listening ports, and previously persisted tier rules are checked on actual startup. Omitted fields inherit defaults; unknown fields produce an error. Command-line flags take precedence over YAML settings. `--init` is solely for generating local walkthrough keys. Static listeners and data directories require a restart, while `log_level`, cardinality rules, exemplars, OIDC/JWT/RBAC verifiers, and query limits support live reload via `SIGHUP` or `POST /-/reload` (see [Live Hot Configuration Reload](#live-hot-configuration-reload-sighup--post--reload)). Tenant definitions in YAML are only used for initial bootstrap; on existing volumes, policies, quotas, and permissions are managed by the persistent directory and the tenant management API.
 
 | Config Field | Default | Tuning Guidance |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ Production batch sizes are bounded by both HTTP request size and WAL frame size.
 ### Ingestion Conventions
 
 - Series with the same metric name are distinguished by their complete canonical label set. Labels are ordered lexicographically by name bytes; empty values are treated as absent; duplicate label names are rejected. Each series allows up to 256 labels and at most 65,535 bytes in canonical encoding. Both names and values support UTF-8; use PromQL quoted syntax for special characters.
-- Remote Write requires `Content-Type: application/x-protobuf` and `Content-Encoding: snappy`. Remote Write v2 adds `proto=io.prometheus.write.v2.Request`. Exemplars are supported across Remote Write v1/v2 and OTLP (controlled by `exemplars.mode`: `store`, `drop`, or `reject`), with v2 returning the exact count in `X-Prometheus-Remote-Write-Exemplars-Written`. Custom-bucket native histograms require v2.
+- Remote Write accepts `Content-Type: application/x-protobuf` with `Content-Encoding: snappy` or `zstd` (v0.8.0 adds bounded streaming Zstd decompression; decompression bombs return HTTP `413` and unsupported/stacked encodings return HTTP `415`). Remote Write v2 adds `proto=io.prometheus.write.v2.Request`. Exemplars are supported across Remote Write v1/v2 and OTLP (controlled by `exemplars.mode`: `store`, `drop`, or `reject`), with v2 returning the exact count in `X-Prometheus-Remote-Write-Exemplars-Written`. Custom-bucket native histograms require v2. For edge collection, pair with [ZeroAgent 0.8.0](zeroagent.md)'s default RW v2 + Zstd outbound pipeline.
 - OTLP preserves original metric names. Resource attribute `service.name` maps to `job` (or `namespace/service` when `service.namespace` is set), `service.instance.id` maps to `instance`, and other resource attributes receive the `resource_` prefix. Instrumentation scope name, version, schema URL, and scope attributes are preserved. Data point attributes keep their original names and must not collide with generated labels.
 - Supported OTLP types include Gauge, Sum, explicit-bucket and exponential Histograms, and Summary. Summaries expand into count, sum, and quantile series; a conflict in any member rejects the entire input point. OTLP end timestamps align to milliseconds while preserving nanosecond start/end precision separately; distinct nanosecond points within the same millisecond conflict.
 - Delta points require a start timestamp strictly earlier than the end timestamp. Contiguous intervals accumulate continuously; gaps, staleness markers, or histogram layout changes reset the accumulation baseline. Overlapping intervals are rejected. Backfilling a gap immediately updates subsequent queries based on repaired chronological order. A single label set cannot switch between Delta and Cumulative temporality. Use distinct metric names or labels for different sources, units, or semantics.
@@ -101,7 +101,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 `/-/healthy` reports process liveness. `/-/ready` verifies storage health and background threads; normal requests are rejected during startup recovery. If readiness fails, stop routing new writes to the instance and preserve logs and the existing data directory for investigation.
 
 - `status/tsdb` reports dictionary cardinality, top 20 high-cardinality metrics and labels, blocks, WAL, merge backlog, and storage errors. `status/tiers` reports windows per tier, oldest backlog timestamp, active tasks, on-demand recomputation counts, and recent errors.
-- `status/queries` returns up to 100 active queries and the 100 most recent slow queries (1-second default threshold). Both threshold and history length are configurable, listing redacted expressions, queue/execution times, time ranges, response sizes, and statuses per tenant. See [Query Analysis, Cancellation, and Governance](queries.md). `status/config` redacts directory paths. `status/buildinfo` reports both Prometheus compatibility version and ZeroMetrics version separately.
+- `status/queries` returns up to 100 active queries and the 100 most recent slow queries (1-second default threshold). Both threshold and history length are configurable, listing redacted expressions, queue/execution times, time ranges, response sizes, and statuses per tenant. See [Query Analysis, Cancellation, and Governance](queries.md). `status/config` redacts all directory paths, secret references, and URL credentials/query tokens while isolating results strictly to the calling tenant. `status/buildinfo` reports both Prometheus compatibility version and ZeroMetrics version separately.
 - Discovery and helper endpoints include `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<label>/values` (with Prometheus 3.x `U__` UTF-8 label decoding), `/api/v1/metadata`, `/api/v1/format_query`, `/api/v1/parse_query`, and `/api/v1/query_exemplars`; queries accept `X-Prometheus-Use-Start-Timestamps: true` to enable Start Timestamps semantics. Narrow scans with `match[]` and time bounds. Grafana probes to `/api/v1/rules` return an empty set.
 - `POST /api/v1/admin/tsdb/checkpoint` triggers and awaits a checkpoint, returning the latest checkpoint number. Intended for maintenance only—do not invoke per write request.
 
@@ -121,7 +121,7 @@ The table below omits the `zerometrics_` metric prefix. `_total` metrics are per
 
 To benchmark a specific query with and without batch evaluation, disable the range result cache on both instances, use independent copies of the same checkpoint, and pass `--no-batch-queries` to one instance while keeping expression, data version, timestamps, and step identical. To isolate the effect of machine-code kernels, keep batch evaluation enabled and pass `--no-zerolang` on one side. All three flags are orthogonal.
 
-ZeroMetrics 0.7.0 enables 61 statically verified Zerolang leaf kernels by default on both Linux ARM64 and x86_64 (122 dual-architecture leaf functions total), covering batch ingest, checkpointing and variable-width column codecs, postings set operations, ASCII/JSON scanning, replica merging, native histograms, and 0-ULP vectorized PromQL evaluation (see the [Zerolang Optimization & Benchmark Report (PDF)](../zerolang-optimization-report-en.pdf)). Building with `--features profile-kernels` exposes `zerometrics_zerolang_calls_total` to inspect actual kernel dispatches; always use a standard release build for formal benchmarks.
+ZeroMetrics 0.8.0 enables 61 statically verified Zerolang leaf kernels by default on both Linux ARM64 and x86_64 (122 dual-architecture leaf functions total), covering batch ingest, checkpointing and variable-width column codecs, postings set operations, ASCII/JSON scanning, replica merging, native histograms, and 0-ULP vectorized PromQL evaluation (see the [Zerolang Optimization & Benchmark Report (PDF)](../zerolang-optimization-report-en.pdf)). Building with `--features profile-kernels` exposes `zerometrics_zerolang_calls_total` to inspect actual kernel dispatches; always use a standard release build for formal benchmarks.
 
 `batch_fallbacks_total` only increments for requests that entered batch evaluation and subsequently fell back to the general engine. Complex expressions or requests asking for query stats bypass batch evaluation directly. Page cache hits are counted per page read; a single query may touch multiple pages. On memory-constrained hosts, tune `query_block_cache_mib` alongside container limits, ingest spikes, and observed hit ratios, reserving separate headroom for cache, concurrent query workspaces, and write buffers.
 
@@ -138,7 +138,7 @@ In `async` mode, `samples_recovered + samples_inserted_total - samples_durable` 
 
 ## Offline Backup and Restore
 
-ZeroMetrics 0.7.0 only accepts new volumes initialized with tenant identities. Changing WAL mode, I/O engine, or the `zerolang` toggle does not alter tenant identity. Under the root data directory, `directory/TENANTS`, `directory/AUDIT.log`, and `directory/LEDGER.{snap,log}` hold authoritative tenant records, audit logs, and sharded quota ledgers, while each tenant stores its dictionary, segments, manifest, and WAL under `shards/0000/tenants/<id>`. For online single-tenant backup and restore, see [Standalone Backup and Restore](tenancy.md#standalone-backup-and-restore).
+ZeroMetrics 0.8.0 permanently maintains in-place read compatibility for tenant-scoped volumes written by `>= v0.7.0` (`MINI`/`MIN2` dual-read and transparent compaction upgrade; see [Storage Upgrade Compatibility](upgrade.md)). Changing WAL mode, I/O engine, or the `zerolang` toggle does not alter tenant identity. Under the root data directory, `directory/TENANTS`, `directory/AUDIT.log`, and `directory/LEDGER.{snap,log}` hold authoritative tenant records, audit logs, and sharded quota ledgers, while each tenant stores its dictionary, segments, manifest, exemplars, and WAL under `shards/0000/tenants/<id>`. For online single-tenant backup and restore, see [Standalone Backup and Restore](tenancy.md#standalone-backup-and-restore).
 
 1. Pause upstream writes and verify the write queue has drained. Trigger a checkpoint, send `SIGTERM`, and wait for a clean exit.
 2. Back up the entire data directory, configuration, and the SHA-256 digest of the running binary. Checkpoints, dictionaries, and WAL segments share a common version boundary; copying only a subset does not yield a valid backup. Keep independent copies. When object tiers are enabled, copying the local volume alone cannot recover evicted raw blocks or rollups—you must preserve all referenced remote objects, bindings, credentials, and encryption keys, or create an independent tenant backup.
@@ -146,7 +146,7 @@ ZeroMetrics 0.7.0 only accepts new volumes initialized with tenant identities. C
 4. After an unexpected crash, restart directly against the original directory. The server validates manifests, dictionaries, pages, and WAL files, discarding only incomplete trailing appends in the active WAL. Checksum errors in committed records or data blocks prevent startup—preserve the directory for forensics and restore from a known-good backup rather than manually truncating logs, deleting manifests, or splicing directories.
 5. On out-of-space or disk write errors, check filesystem free space, permissions, kernel logs, and the last checkpoint. Preserve the current directory, resolve the underlying storage issue, and restart. Retry any batches that did not receive a definitive response and reconcile by timestamp and content.
 
-## v0.7.0 Native `io_uring`, Segment Verification, Compression, and Package Paths
+## Native `io_uring`, Segment Verification, Compression, and Package Paths
 
 ### `--io-engine` and `io_uring` Runtime Tuning
 
@@ -165,7 +165,7 @@ Installing via the official `.deb`, `.rpm`, or `scripts/install.sh --systemd` es
 
 | Purpose | Standard Path |
 | --- | --- |
-| Binaries | `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zmmigrate}` (`/usr/local/bin` by default for `install.sh`) |
+| Binaries | `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zeroagent,zmmigrate}` (`/usr/local/bin` by default for `install.sh`; `zeroagent` also ships as an independent package) |
 | Main config | `/etc/zerometrics/zerometrics.yaml` (local edits preserved across package upgrades) |
 | Environment file | `/etc/default/zerometrics` (defaults to `ZM_IO_ENGINE=auto`, `RUST_LOG=info`) |
 | Data & log directories | `/var/lib/zerometrics`, `/var/log/zerometrics` (owned by `zerometrics:zerometrics`) |
@@ -175,7 +175,7 @@ Installing via the official `.deb`, `.rpm`, or `scripts/install.sh --systemd` es
 
 ### Embedded Single-Binary Web UI (Zero External CDN)
 
-- Served directly from the binary at `GET /`, `GET /ui`, and `GET /ui/` with strict CSP/security headers and zero external script, font, or stylesheet URLs (100% air-gapped ready), without interfering with `/api/v1/*`, `/v1/metrics`, `/-/healthy`, `/-/ready`, `/-/reload`, or `/metrics`.
+- Served directly from the binary at `GET /`, `GET /ui`, and `GET /ui/` with strict **SHA-256 CSP** (zero `'unsafe-inline'`, `object-src 'none'`) and zero external script, font, or stylesheet URLs (100% air-gapped ready), without interfering with `/api/v1/*`, `/v1/metrics`, `/-/healthy`, `/-/ready`, `/-/reload`, or `/metrics`.
 - Features dark/light theming, optional `X-Scope-OrgID` and Bearer token inputs stored in browser `sessionStorage`, and 5 built-in views: **PromQL Explorer** (instant/range/exemplars queries, metric/label autocomplete, interactive SVG line chart with crosshair & legend), **Cardinality Analyzer** (`/api/v1/status/tsdb` + `/api/v1/status/cardinality`), **Queries** (active & slow queries with 1-click Cancel), **Cluster & Archive** (ring topology, reshard progress, discovery peers, archive & usage), and **Config & Reload** (sanitized YAML view & live reload).
 
 ### Exemplars, TSDB Status, and Granular Cardinality Protection
@@ -186,6 +186,6 @@ Installing via the official `.deb`, `.rpm`, or `scripts/install.sh --systemd` es
 
 ### Live Hot Configuration Reload (`SIGHUP` + `POST /-/reload`)
 
-- Reload live settings without restarting by sending `SIGHUP` or calling authenticated `POST /-/reload` (empty body reloads `--config` from disk; optional JSON/YAML patch body applies targeted runtime updates). Reloads strictly **validate before swap**: invalid configs return HTTP `400`/`422` and leave live state untouched.
+- Reload live settings without restarting by sending `SIGHUP` or calling authenticated `POST /-/reload` (empty body reloads `--config` from disk; optional `<= 4 MiB` JSON/YAML patch body applies targeted runtime updates). Concurrent reloads serialize behind a mutex and strictly **validate before swap**: invalid configs or attempts to toggle `trusted_gateway_mtls` live return HTTP `400`/`413`/`422` and leave live state untouched.
 - Hot-reloads `log_level` (via `tracing_subscriber::reload`), `cardinality` limits, `exemplars` mode/retention/capacity, OIDC/JWT/RBAC verifiers (preserving warm JWKS caches), and `slow_query_ms` / `query_timeout_ms` / `query_history`.
 - Exposes Prometheus metrics: `zerometrics_config_last_reload_successful`, `zerometrics_config_last_reload_success_timestamp_seconds`, `zerometrics_config_reloads_total`, `zerometrics_exemplars_{stored,ingested,dropped,rejected}_total`, and `zerometrics_cardinality_rejected_{metric,label,shape}_total`.

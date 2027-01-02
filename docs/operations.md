@@ -1,4 +1,4 @@
-# ZeroMetrics 0.7.0 单机运维手册
+# ZeroMetrics 0.8.0 单机运维手册
 
 首次部署使用空卷。鉴权、配额、OpenDAL、在线备份和删除步骤见[租户与冷热分层运维](tenancy.md)。
 
@@ -13,7 +13,7 @@ python3 scripts/tenant_dev.py --tenant 202
 ./zerometrics -c examples/standalone.yaml --data-dir "$HOME/zerometrics-data"
 ```
 
-配置校验检查字段、时长、上限和规则。数据文件、端口及已落盘的历史规则在真正启动时检查。未指定的字段继承默认值，未知字段会报错。命令行参数优先。`--init` 只用于新建本地演练密钥。节点配置与认证密钥通过重启加载。租户配置仅用于引导，已有卷的策略、配额和权限由持久目录及租户管理 API 控制。
+配置校验检查字段、时长、上限和规则。数据文件、端口及已落盘的历史规则在真正启动时检查。未指定的字段继承默认值，未知字段会报错。命令行参数优先。`--init` 只用于新建本地演练密钥。静态监听地址与磁盘目录通过重启加载；`log_level`、基数限额、Exemplars、OIDC/JWT/RBAC 与查询参数支持通过 `SIGHUP` 或 `POST /-/reload` 无中断热重载（见[配置在线热重载](#配置在线热重载sighup--post--reload)）。租户配置仅用于引导，已有卷的策略、配额和权限由持久目录及租户管理 API 控制。
 
 | 配置字段 | 默认值 | 如何调整 |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ python3 scripts/tenant_dev.py --tenant 202
 ### 数据接入约定
 
 - 同名指标按完整标签集区分序列。标签按名称字节序排列，空值等同缺失，重复名称被拒绝。每组最多 256 个标签，规范编码最长 65,535 字节。名称和值支持 UTF‑8。包含特殊字符时使用 PromQL 的引号语法。
-- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy`。v2 追加 `proto=io.prometheus.write.v2.Request`。支持在 Remote Write v1/v2 与 OTLP 中随指标采集 exemplar（受 `exemplars.mode` 控制：`store`、`drop` 或 `reject`），v2 在 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数。自定义桶原生直方图走 v2。
+- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy` 或 `zstd`（v0.8.0 原生支持有界流式 Zstd 解压；解压炸弹返回 HTTP `413`，不支持或堆叠编码返回 HTTP `415`）。v2 追加 `proto=io.prometheus.write.v2.Request`。支持在 Remote Write v1/v2 与 OTLP 中随指标采集 exemplar（受 `exemplars.mode` 控制：`store`、`drop` 或 `reject`），v2 在 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数。自定义桶原生直方图走 v2。配合边缘采集推荐直接使用 [ZeroAgent 0.8.0](zeroagent.md) 默认的 RW v2 + Zstd 推送。
 - OTLP 使用原始指标名。资源中的 `service.name` 映射到 `job`，有命名空间时使用 `namespace/service`。`service.instance.id` 映射到 `instance`，其他资源属性加 `resource_`。保留作用域名称、版本、schema URL 和作用域属性。数据点属性使用原名，不能与生成的标签同名。
 - 支持 Gauge、Sum、显式桶和指数直方图、Summary。Summary 转为 count、sum 和 quantile 序列，整组冲突按一个输入点拒绝。OTLP 终点按毫秒对齐，另存起点和终点的纳秒细节。同一毫秒内的不同纳秒点会冲突。
 - Delta 必须有起点且起点早于终点。相邻区间连续累加，缺口、失效标识、直方图布局变化会重置累计基线。区间重叠会被拒绝。补上缺口后，新查询立即基于修复的时间顺序累加。一个标签集不能在 Delta 与 Cumulative 间切换。不同来源、单位或语义请使用可区分的指标名或标签。
@@ -101,7 +101,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 `/-/healthy` 表示进程存活。`/-/ready` 会检查存储和后台线程。启动恢复期间不接受正常请求。就绪失败时先停止向该实例分发新写入，保留日志和旧目录排查。
 
 - `status/tsdb` 返回字典规模、前 20 个高基数指标和标签、块、WAL、合并积压与存储错误。`status/tiers` 返回每层窗口、最早积压时间、当前任务、按需计算次数和最近失败。
-- `status/queries` 展示最多 100 条活跃查询和最近 100 条慢查询，阈值为 1 秒。支持配置阈值和历史长度，按租户列出脱敏表达式、排队和执行耗时、范围、响应大小与状态。详见[慢查询分析与取消](queries.md)。`status/config` 隐去目录。`status/buildinfo` 分开返回兼容版本和 ZeroMetrics 版本。
+- `status/queries` 展示最多 100 条活跃查询和最近 100 条慢查询，阈值为 1 秒。支持配置阈值和历史长度，按租户列出脱敏表达式、排队和执行耗时、范围、响应大小与状态。详见[慢查询分析与取消](queries.md)。`status/config` 全面脱敏目录、密钥路径与 URL 凭据/查询串并严格按调用租户隔离。`status/buildinfo` 分开返回兼容版本和 ZeroMetrics 版本。
 - 检索与辅助接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values`（支持 Prometheus 3.x `U__` UTF-8 编码标签解码）、`/api/v1/metadata`、`/api/v1/format_query`、`/api/v1/parse_query` 与 `/api/v1/query_exemplars`；查询支持 `X-Prometheus-Use-Start-Timestamps: true` 启用 Start Timestamps 语义。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 时返回空集合。
 - `POST /api/v1/admin/tsdb/checkpoint` 触发并等待检查点，返回最新检查点编号。仅供维护，不必随每个请求调用。
 
@@ -121,7 +121,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 对照某条查询时，先在两个进程关闭范围结果缓存，使用同一检查点的独立副本，在其中一个进程加 `--no-batch-queries`。保持表达式、数据版本、时间戳与步长相同。只想测量机器码内核的作用时，保持批量求值开启，仅在一侧设置 `--no-zerolang`。这三个开关互相独立。
 
-0.7.0 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
+0.8.0 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
 
 `batch_fallbacks_total` 只计入已尝试批量求值、随后转回上游引擎的请求。复杂表达式、显式统计请求等可以直接进入上游引擎。页命中按读取的页计数，每个查询可访问多页。小内存部署建议结合容器内存上限、写入尖峰和实际命中率调整页预算，重启后逐渐预热。缓存、并发查询工作区与写入占用应分别预留空间。
 
@@ -138,7 +138,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ## 停机备份与恢复
 
-0.7.0 只接受带租户身份的新卷。WAL 模式、I/O 引擎和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
+ZeroMetrics v0.8.0 永久兼容 `>= v0.7.0` 写入的带租户身份卷（`MINI`/`MIN2` 双读与后台压实无感升级，详见[升级兼容性](upgrade.md)）。WAL 模式、I/O 引擎和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单、Exemplars 与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
 
 1. 暂停上游写入，确认队列排空。请求一次检查点。发送 SIGTERM，等待进程完全退出。
 2. 备份整个数据目录、配置及所用二进制的摘要。检查点、字典和 WAL 有共同的版本边界，仅复制其中一部分不能形成有效备份。保留独立副本。启用对象层时仅复制本地卷无法恢复已淘汰的原始块和汇总，必须保护该快照引用的全部远程对象、对应绑定、凭据与密钥，或另外生成独立租户备份。
@@ -146,7 +146,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 4. 遇到异常退出，直接用原目录重启。服务校验清单、字典、页和日志，丢弃活动日志末尾不完整的追加。已完成记录或数据块的校验错误会阻止启动。先保留现场，从完整副本恢复，不要手工截短日志、删掉清单或拼接多个目录。
 5. 磁盘不足或写盘错误时，检查文件系统可用空间、权限、系统日志和最后一个检查点。保留当前目录并解决底层故障后重启。重试所有没有收到明确响应的批次，以样本时间和原始内容对账。
 
-## v0.7.0 原生 `io_uring`、段校验压缩与系统包路径
+## 原生 `io_uring`、段校验压缩与系统包路径
 
 ### `--io-engine` 与 `io_uring` 运行时调优
 
@@ -165,7 +165,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 | 用途 | 标准路径 |
 | --- | --- |
-| 可执行文件 | `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zmmigrate}`（`install.sh` 默认 `/usr/local/bin`） |
+| 可执行文件 | `/usr/bin/{zerometrics,zm-storage,zm-insert,zm-select,zm-ops,zeroagent,zmmigrate}`（`install.sh` 默认 `/usr/local/bin`；`zeroagent` 亦可独立安装） |
 | 主配置文件 | `/etc/zerometrics/zerometrics.yaml`（包升级保留本地修改） |
 | 环境变量文件 | `/etc/default/zerometrics`（默认 `ZM_IO_ENGINE=auto`、`RUST_LOG=info`） |
 | 数据与日志目录 | `/var/lib/zerometrics`、`/var/log/zerometrics`（属主 `zerometrics:zerometrics`） |
@@ -175,7 +175,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ### 内嵌单二进制 Web UI（零外部 CDN）
 
-- 服务默认在 `GET /`、`GET /ui`、`GET /ui/` 提供单二进制内嵌控制台，零外部脚本与字体依赖，可直接运行于完全离线/隔离网络环境，不影响任何 `/api/v1/*`、`/v1/metrics`、`/-/healthy`、`/-/ready`、`/-/reload` 或 `/metrics` 接口。
+- 服务默认在 `GET /`、`GET /ui`、`GET /ui/` 提供单二进制内嵌控制台，零外部脚本与字体依赖，强制采用精确 **SHA-256 CSP**（零 `'unsafe-inline'`、`object-src 'none'`），可直接运行于完全离线/隔离网络环境，不影响任何 `/api/v1/*`、`/v1/metrics`、`/-/healthy`、`/-/ready`、`/-/reload` 或 `/metrics` 接口。
 - 顶栏支持可选 `X-Scope-OrgID` 与 `Bearer Token`（仅存于浏览器 `sessionStorage`）及深浅色主题切换，内置 5 个视图：**PromQL Explorer**（即时/范围/Exemplars 查询、指标与标签自动补全、交互式 SVG 折线图与图例）、**Cardinality Analyzer**（`/api/v1/status/tsdb` 与 `/api/v1/status/cardinality`）、**Queries**（活跃/慢查询与一键取消）、**Cluster & Archive**（环拓扑、扩缩容进度、冷热归档与配额用量）、**Config & Reload**（脱敏配置与在线热重载）。
 
 ### Exemplars、TSDB 状态与细粒度基数限流
@@ -186,6 +186,6 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ### 配置在线热重载（`SIGHUP` + `POST /-/reload`）
 
-- 支持向进程发送 `SIGHUP` 信号或调用鉴权后的 `POST /-/reload`（空请求体从 `--config` 磁盘重载，或携带 JSON/YAML 局部补丁），严格执行**先全量校验、后原子切换**：若新配置存在语法或语义错误，返回 HTTP `400`/`422`，现有运行状态保持 100% 不变。
+- 支持向进程发送 `SIGHUP` 信号或调用鉴权后的 `POST /-/reload`（空请求体从 `--config` 磁盘重载，或携带 `<= 4 MiB` JSON/YAML 局部补丁），并发请求经互斥锁串行化并严格执行**先全量校验、后原子切换**：若新配置存在语法/语义错误或试图在线切换 `trusted_gateway_mtls` 模式，返回 HTTP `400`/`413`/`422`，现有运行状态保持 100% 不变。
 - 支持零中断热更新 `log_level`（基于 `tracing_subscriber::reload` 动态生效）、`cardinality` 限流规则、`exemplars` 模式与容量、OIDC/JWT/RBAC 校验器（无损复用 JWKS 缓存）以及 `slow_query_ms`、`query_timeout_ms`、`query_history` 等运行参数。
 - 新增 Prometheus 指标：`zerometrics_config_last_reload_successful`、`zerometrics_config_last_reload_success_timestamp_seconds`、`zerometrics_config_reloads_total`、`zerometrics_exemplars_{stored,ingested,dropped,rejected}_total`、`zerometrics_cardinality_rejected_{metric,label,shape}_total`。
