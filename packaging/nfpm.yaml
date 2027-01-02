@@ -78,6 +78,10 @@ contents:
 
   - src: README.md
     dst: /usr/share/doc/zerometrics/README.md
+  - src: LICENSE
+    dst: /usr/share/doc/zerometrics/LICENSE
+    file_info:
+      mode: 0644
   - src: examples/
     dst: /usr/share/doc/zerometrics/examples/
   - src: docs/

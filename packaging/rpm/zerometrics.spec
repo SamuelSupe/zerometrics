@@ -48,6 +48,9 @@ install -m 0640 packaging/systemd/zerometrics.yaml %{buildroot}%{_sysconfdir}/ze
 install -m 0644 packaging/systemd/zerometrics.env %{buildroot}%{_sysconfdir}/default/zerometrics
 
 cp -a README.md BUILD.json examples docs third-party %{buildroot}%{_docdir}/%{name}/
+if [ -f LICENSE ]; then
+    install -m 0644 LICENSE %{buildroot}%{_docdir}/%{name}/LICENSE
+fi
 
 %pre
 getent group zerometrics >/dev/null 2>&1 || groupadd --system zerometrics

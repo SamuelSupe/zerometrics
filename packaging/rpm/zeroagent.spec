@@ -41,6 +41,9 @@ install -m 0640 packaging/systemd/zeroagent.yaml %{buildroot}%{_sysconfdir}/zero
 install -m 0644 packaging/systemd/zeroagent.env %{buildroot}%{_sysconfdir}/default/zeroagent
 
 cp -a BUILD.json third-party %{buildroot}%{_docdir}/%{name}/
+if [ -f LICENSE ]; then
+    install -m 0644 LICENSE %{buildroot}%{_docdir}/%{name}/LICENSE
+fi
 if [ -f docs/zeroagent.md ]; then
     install -m 0644 docs/zeroagent.md %{buildroot}%{_docdir}/%{name}/zeroagent.md
 fi

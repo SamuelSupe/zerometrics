@@ -651,7 +651,7 @@ func makeSampleCluster(ns, name string, storageReplicas int32) *api.ZeroMetricsC
 		},
 		Spec: api.ZeroMetricsClusterSpec{
 			Image:   "ghcr.io/samuelsupe/zerometrics",
-			Version: "0.7.0",
+			Version: "0.8.0",
 			Storage: api.StorageSpec{
 				Replicas:         api.Int32Ptr(storageReplicas),
 				StorageClassName: "gp3",
@@ -1824,7 +1824,7 @@ func TestReconcile_AgentProvisioning_AutoWiredInsertURLAndSharding(t *testing.T)
 		t.Fatalf("expected serviceAccountName=zeroagent-sd, got %q", agentSTS.Spec.Template.Spec.ServiceAccountName)
 	}
 	c := agentSTS.Spec.Template.Spec.Containers[0]
-	if c.Image != "ghcr.io/samuelsupe/zeroagent:0.7.0" {
+	if c.Image != "ghcr.io/samuelsupe/zeroagent:0.8.0" {
 		t.Fatalf("unexpected agent container image: %q", c.Image)
 	}
 	joinedArgs := strings.Join(c.Args, " ")

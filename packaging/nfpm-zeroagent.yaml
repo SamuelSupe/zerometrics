@@ -59,6 +59,11 @@ contents:
     file_info:
       mode: 0644
 
+  - src: LICENSE
+    dst: /usr/share/doc/zeroagent/LICENSE
+    file_info:
+      mode: 0644
+
   - src: docs/zeroagent.md
     dst: /usr/share/doc/zeroagent/zeroagent.md
     file_info:
