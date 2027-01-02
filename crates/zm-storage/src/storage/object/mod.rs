@@ -354,6 +354,8 @@ pub(super) mod testutil {
             bucket: String::new(),
             endpoint: String::new(),
             region: "us-east-1".into(),
+            credential_mode: Default::default(),
+            account_name: String::new(),
             credential_ref: Default::default(),
             read_credential_ref: None,
             delete_credential_ref: None,

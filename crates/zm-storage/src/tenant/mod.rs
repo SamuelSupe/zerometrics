@@ -3,10 +3,13 @@ pub mod auth;
 mod config;
 pub mod directory;
 pub mod local;
+pub mod oidc;
 pub mod quota;
+pub mod rbac;
 pub mod routing;
 pub use config::*;
 pub use directory::{Record, State};
+pub use rbac::{LabelConstraint, MatchOpKind, RbacDecision, RbacRole};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{fmt, num::NonZeroU64, str::FromStr};

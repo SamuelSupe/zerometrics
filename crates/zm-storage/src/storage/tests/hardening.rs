@@ -435,9 +435,11 @@ async fn local_metered_read_charges_persist_across_restart_under_concurrency() -
                     action,
                     until: now + 60_000,
                     request: [req; 16],
+                    label_filters: Vec::new(),
                 },
                 record: Arc::new(record),
                 grant,
+                label_filters: Vec::new(),
             }
         };
 

@@ -204,7 +204,7 @@ pub async fn serve_http(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     match auth.mode {
-        AuthMode::Jwt => {
+        AuthMode::Jwt | AuthMode::Oidc => {
             let l = BoundedListener::new(w, MAX_HTTP_CONNS, HEADER_READ_TIMEOUT);
             axum::serve(l, app).with_graceful_shutdown(stop).await?;
         }

@@ -4,8 +4,11 @@ use super::{ColdFailure, Damaged, Hash, Header, Reference, crash, format, hex, m
 use crate::codec::{self as wire, Id, sha256};
 use crate::config::Config;
 use crate::storage::{Core, Snapshot, now_ms, space::Space};
-use crate::tenant::{Identity, NodeResources, Platform, Quotas, Record, Service, Store, TenantId};
+use crate::tenant::{
+    CredentialMode, Identity, NodeResources, Platform, Quotas, Record, Service, Store, TenantId,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use opendal::{ErrorKind, Operator, services};
 use opendal_http_transport_reqwest::ReqwestTransport;
@@ -33,11 +36,168 @@ type CredEntry = (Stamp, Hash, Arc<[u8]>);
 type PoolKey = (TenantId, String, u64, Role);
 
 #[derive(Deserialize)]
-struct Creds {
+struct KeyPairCreds {
+    #[serde(alias = "secret_id")]
     access_key_id: String,
+    #[serde(alias = "access_key_secret", alias = "secret_key")]
     secret_access_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "security_token")]
     session_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AzblobCreds {
+    #[serde(default)]
+    account_name: Option<String>,
+    #[serde(default)]
+    account_key: Option<String>,
+    #[serde(default)]
+    sas_token: Option<String>,
+}
+
+fn parse_gcs_credential_b64(raw: &[u8]) -> Result<String> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| anyhow!("bad GCS credentials JSON"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow!("GCS credentials must be a JSON object"))?;
+    if let Some(wrapped) = obj.get("service_account_json") {
+        let sa_bytes = match wrapped {
+            serde_json::Value::String(s) => {
+                ensure!(!s.trim().is_empty(), "empty GCS service_account_json");
+                let inner: serde_json::Value = serde_json::from_str(s)
+                    .map_err(|_| anyhow!("invalid GCS service_account_json string"))?;
+                ensure!(inner.is_object(), "GCS service_account_json must be object");
+                s.as_bytes().to_vec()
+            }
+            serde_json::Value::Object(_) => serde_json::to_vec(wrapped)?,
+            _ => bail!("invalid GCS service_account_json field"),
+        };
+        return Ok(BASE64_STANDARD.encode(sa_bytes));
+    }
+    let has_type = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    ensure!(
+        has_type,
+        "GCS credentials missing service_account_json or type"
+    );
+    Ok(BASE64_STANDARD.encode(raw))
+}
+
+fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Operator> {
+    match s.service {
+        Service::Fs => Ok(Operator::new(services::Fs::default().root(root))?),
+        Service::S3 => {
+            let mut b = services::S3::default()
+                .root(root)
+                .bucket(&s.bucket)
+                .region(&s.region)
+                .endpoint(&s.endpoint);
+            if let Some(raw) = raw_creds {
+                let c: KeyPairCreds =
+                    serde_json::from_slice(raw).map_err(|_| anyhow!("bad S3 creds"))?;
+                let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
+                ensure!(!ak.is_empty() && !sk.is_empty(), "empty S3 creds");
+                b = b
+                    .disable_config_load()
+                    .disable_ec2_metadata()
+                    .access_key_id(ak)
+                    .secret_access_key(sk);
+                if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    b = b.session_token(tok);
+                }
+            }
+            if let Some(k) = &s.encryption_key_ref {
+                b = b.server_side_encryption_with_customer_managed_kms_key(k);
+            }
+            Ok(Operator::new(b)?)
+        }
+        Service::Gcs => {
+            let mut b = services::Gcs::default().root(root).bucket(&s.bucket);
+            if !s.endpoint.is_empty() {
+                b = b.endpoint(&s.endpoint);
+            }
+            if let Some(raw) = raw_creds {
+                let b64 = parse_gcs_credential_b64(raw)?;
+                b = b
+                    .disable_config_load()
+                    .disable_vm_metadata()
+                    .credential(&b64);
+            }
+            Ok(Operator::new(b)?)
+        }
+        Service::Azblob => {
+            let ep = s.resolved_endpoint();
+            let mut b = services::Azblob::default()
+                .root(root)
+                .container(&s.bucket)
+                .endpoint(&ep);
+            if !s.account_name.is_empty() {
+                b = b.account_name(&s.account_name);
+            }
+            if let Some(raw) = raw_creds {
+                let c: AzblobCreds =
+                    serde_json::from_slice(raw).map_err(|_| anyhow!("bad Azure Blob creds"))?;
+                if let Some(acct) = c.account_name.as_deref().filter(|v| !v.is_empty()) {
+                    b = b.account_name(acct);
+                }
+                let ak = c.account_key.as_deref().filter(|v| !v.is_empty());
+                let sas = c.sas_token.as_deref().filter(|v| !v.is_empty());
+                ensure!(
+                    ak.is_some() || sas.is_some(),
+                    "Azure Blob creds require account_key or sas_token"
+                );
+                if let Some(ak) = ak {
+                    b = b.account_key(ak);
+                }
+                if let Some(sas) = sas {
+                    b = b.sas_token(sas);
+                }
+            }
+            Ok(Operator::new(b)?)
+        }
+        Service::Oss => {
+            let mut b = services::Oss::default()
+                .root(root)
+                .bucket(&s.bucket)
+                .endpoint(&s.endpoint);
+            if let Some(raw) = raw_creds {
+                let c: KeyPairCreds =
+                    serde_json::from_slice(raw).map_err(|_| anyhow!("bad OSS creds"))?;
+                let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
+                ensure!(!ak.is_empty() && !sk.is_empty(), "empty OSS creds");
+                b = b.access_key_id(ak).access_key_secret(sk);
+                if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    b = b.security_token(tok);
+                }
+            }
+            if let Some(k) = &s.encryption_key_ref {
+                b = b
+                    .server_side_encryption("KMS")
+                    .server_side_encryption_key_id(k);
+            }
+            Ok(Operator::new(b)?)
+        }
+        Service::Cos => {
+            let mut b = services::Cos::default()
+                .root(root)
+                .bucket(&s.bucket)
+                .endpoint(&s.endpoint);
+            if let Some(raw) = raw_creds {
+                let c: KeyPairCreds =
+                    serde_json::from_slice(raw).map_err(|_| anyhow!("bad COS creds"))?;
+                let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
+                ensure!(!ak.is_empty() && !sk.is_empty(), "empty COS creds");
+                b = b.disable_config_load().secret_id(ak).secret_key(sk);
+                if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    b = b.security_token(tok);
+                }
+            }
+            Ok(Operator::new(b)?)
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
@@ -150,11 +310,13 @@ impl Pool {
         Self::scoped(platform, cluster, root, None)
     }
     pub fn scoped(p: &Platform, cluster: &str, root: &Path, node: Option<&str>) -> Arc<Self> {
-        let s3 = |s: &Store| s.service == Service::S3;
+        let remote = |s: &Store| s.service.is_remote();
         if p.object_stores
             .values()
-            .any(|s| s3(s) || s.previous.iter().any(s3))
+            .any(|s| remote(s) || s.previous.iter().any(remote))
         {
+            #[allow(deprecated)]
+            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
             opendal::HttpTransporter::install_default(ReqwestTransport::default());
         }
         let mut limits = p.node_resources.clone();
@@ -345,7 +507,7 @@ impl Binding {
         let key = (self.scope.tenant, id.to_owned(), ver, role);
         let (cl, np, tid) = (&self.scope.cluster, &self.pool.node_path, self.scope.tenant);
         let root = format!("{}/{cl}{np}/tenants/{tid}", s.root.trim_end_matches('/'));
-        let (fp, cfg) = if s.service == Service::S3 {
+        let (fp, cfg) = if s.service.is_remote() && s.credential_mode == CredentialMode::File {
             let p = [
                 s.read_credential_ref.as_ref(),
                 None,
@@ -363,30 +525,7 @@ impl Binding {
         {
             return Ok(op.clone());
         }
-        let op = match cfg {
-            Some(raw) => {
-                let c: Creds = serde_json::from_slice(&raw).map_err(|_| anyhow!("bad creds"))?;
-                let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
-                ensure!(!ak.is_empty() && !sk.is_empty(), "empty creds");
-                let b = services::S3::default()
-                    .root(&root)
-                    .bucket(&s.bucket)
-                    .region(&s.region);
-                let b = b
-                    .endpoint(&s.endpoint)
-                    .disable_config_load()
-                    .disable_ec2_metadata();
-                let mut b = b.access_key_id(ak).secret_access_key(sk);
-                if let Some(tok) = c.session_token {
-                    b = b.session_token(&tok);
-                }
-                if let Some(k) = &s.encryption_key_ref {
-                    b = b.server_side_encryption_with_customer_managed_kms_key(k);
-                }
-                Operator::new(b)?
-            }
-            None => Operator::new(services::Fs::default().root(&root))?,
-        };
+        let op = build_operator(s, &root, cfg.as_deref())?;
         self.pool.clients.lock().insert(key, (fp, op.clone()));
         Ok(op)
     }
@@ -584,7 +723,9 @@ impl Binding {
             self.store(binding, ver)?,
             self.operator(binding, ver, Role::Read).await?,
         );
-        let (vers, cap) = (store.service == Service::S3, op.info().capability());
+        let cap = op.info().capability();
+        let vers = matches!(store.service, Service::S3 | Service::Cos)
+            || (store.service.is_remote() && cap.list_with_versions && cap.list_with_deleted);
         let ok = cap.list && (!vers || (cap.list_with_versions && cap.list_with_deleted));
         ensure!(ok, "version history unconfirmed");
         for sub in ["raw", "tiers", "manifests"] {
@@ -821,5 +962,266 @@ fn prop_c9_cred_cache_reloads_immediately_on_metadata_change() {
             }
             Ok(())
         },
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn multi_cloud_operator_construction_file_and_ambient_modes() {
+    use crate::tenant::{State, Tenant};
+    #[allow(deprecated)]
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    opendal::HttpTransporter::install_default(ReqwestTransport::default());
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs_root = dir.path().join("fs-store");
+    fs::create_dir_all(&fs_root).unwrap();
+
+    // 1. FS operator
+    let fs_store = Store {
+        service: Service::Fs,
+        version: 1,
+        root: fs_root.to_string_lossy().into_owned(),
+        bucket: String::new(),
+        endpoint: String::new(),
+        region: "us-east-1".into(),
+        credential_mode: CredentialMode::File,
+        account_name: String::new(),
+        credential_ref: PathBuf::new(),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: None,
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let op_fs = build_operator(&fs_store, &fs_store.root, None).unwrap();
+    assert_eq!(op_fs.info().scheme(), "fs");
+
+    // 2. S3 File + Ambient
+    let s3_store = Store {
+        service: Service::S3,
+        version: 1,
+        root: "archive".into(),
+        bucket: "zm-bucket".into(),
+        endpoint: "https://s3.us-east-1.amazonaws.com".into(),
+        region: "us-east-1".into(),
+        credential_mode: CredentialMode::File,
+        account_name: String::new(),
+        credential_ref: PathBuf::from("/tmp/s3.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: Some("arn:aws:kms:us-east-1:123456789012:key/abc".into()),
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let s3_creds =
+        br#"{"access_key_id":"AKIA123","secret_access_key":"SECRET456","session_token":"TOK789"}"#;
+    let op_s3_file = build_operator(&s3_store, "archive/c/tenants/1", Some(s3_creds)).unwrap();
+    assert_eq!(op_s3_file.info().scheme(), "s3");
+    let op_s3_ambient = build_operator(&s3_store, "archive/c/tenants/1", None).unwrap();
+    assert_eq!(op_s3_ambient.info().scheme(), "s3");
+    assert!(build_operator(&s3_store, "archive/c/tenants/1", Some(b"{}")).is_err());
+
+    // 3. GCS File (both raw GCP JSON and wrapped `service_account_json`) + Ambient
+    let gcs_store = Store {
+        service: Service::Gcs,
+        version: 1,
+        root: "archive".into(),
+        bucket: "zm-gcs-bucket".into(),
+        endpoint: String::new(),
+        region: "us-east-1".into(),
+        credential_mode: CredentialMode::File,
+        account_name: String::new(),
+        credential_ref: PathBuf::from("/tmp/gcs.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: None,
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let gcs_raw = br#"{"type":"service_account","client_email":"zm@proj.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nMII=\n-----END PRIVATE KEY-----\n"}"#;
+    let gcs_wrapped = br#"{"service_account_json":{"type":"service_account","client_email":"zm@proj.iam.gserviceaccount.com"}}"#;
+    assert_eq!(
+        build_operator(&gcs_store, "archive/c/tenants/1", Some(gcs_raw))
+            .unwrap()
+            .info()
+            .scheme(),
+        "gcs"
+    );
+    assert_eq!(
+        build_operator(&gcs_store, "archive/c/tenants/1", Some(gcs_wrapped))
+            .unwrap()
+            .info()
+            .scheme(),
+        "gcs"
+    );
+    assert_eq!(
+        build_operator(&gcs_store, "archive/c/tenants/1", None)
+            .unwrap()
+            .info()
+            .scheme(),
+        "gcs"
+    );
+    assert!(build_operator(&gcs_store, "archive/c/tenants/1", Some(b"{}")).is_err());
+
+    // 4. Azure Blob File (account_key and sas_token) + Ambient
+    let az_store = Store {
+        service: Service::Azblob,
+        version: 1,
+        root: "archive".into(),
+        bucket: "metrics".into(),
+        endpoint: String::new(),
+        region: "us-east-1".into(),
+        credential_mode: CredentialMode::File,
+        account_name: "zmprodacct".into(),
+        credential_ref: PathBuf::from("/tmp/az.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: None,
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let az_key_b64 = BASE64_STANDARD.encode(b"0123456789abcdef0123456789abcdef");
+    let az_key_cred = format!(r#"{{"account_name":"zmprodacct","account_key":"{az_key_b64}"}}"#);
+    let az_sas_cred = br#"{"sas_token":"sv=2022-11-02&ss=b&srt=co&sp=rwdlac&sig=abc"}"#;
+    assert_eq!(
+        build_operator(
+            &az_store,
+            "archive/c/tenants/1",
+            Some(az_key_cred.as_bytes())
+        )
+        .unwrap()
+        .info()
+        .scheme(),
+        "azblob"
+    );
+    assert_eq!(
+        build_operator(&az_store, "archive/c/tenants/1", Some(az_sas_cred))
+            .unwrap()
+            .info()
+            .scheme(),
+        "azblob"
+    );
+    assert_eq!(
+        build_operator(&az_store, "archive/c/tenants/1", None)
+            .unwrap()
+            .info()
+            .scheme(),
+        "azblob"
+    );
+    assert!(build_operator(&az_store, "archive/c/tenants/1", Some(b"{}")).is_err());
+
+    // 5. Alibaba OSS File + Ambient
+    let oss_store = Store {
+        service: Service::Oss,
+        version: 1,
+        root: "archive".into(),
+        bucket: "zm-oss".into(),
+        endpoint: "https://oss-cn-hangzhou.aliyuncs.com".into(),
+        region: "cn-hangzhou".into(),
+        credential_mode: CredentialMode::File,
+        account_name: String::new(),
+        credential_ref: PathBuf::from("/tmp/oss.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: Some("kms-key-1".into()),
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let oss_cred =
+        br#"{"access_key_id":"LTAI123","access_key_secret":"OSSSEC456","security_token":"STS789"}"#;
+    assert_eq!(
+        build_operator(&oss_store, "archive/c/tenants/1", Some(oss_cred))
+            .unwrap()
+            .info()
+            .scheme(),
+        "oss"
+    );
+    assert_eq!(
+        build_operator(&oss_store, "archive/c/tenants/1", None)
+            .unwrap()
+            .info()
+            .scheme(),
+        "oss"
+    );
+
+    // 6. Tencent COS File + Ambient
+    let cos_store = Store {
+        service: Service::Cos,
+        version: 1,
+        root: "archive".into(),
+        bucket: "zm-cos-1250000000".into(),
+        endpoint: "https://cos.ap-guangzhou.myqcloud.com".into(),
+        region: "ap-guangzhou".into(),
+        credential_mode: CredentialMode::File,
+        account_name: String::new(),
+        credential_ref: PathBuf::from("/tmp/cos.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: None,
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let cos_cred = br#"{"secret_id":"AKID123","secret_key":"COSSEC456","security_token":"CAMTOK"}"#;
+    assert_eq!(
+        build_operator(&cos_store, "archive/c/tenants/1", Some(cos_cred))
+            .unwrap()
+            .info()
+            .scheme(),
+        "cos"
+    );
+    assert_eq!(
+        build_operator(&cos_store, "archive/c/tenants/1", None)
+            .unwrap()
+            .info()
+            .scheme(),
+        "cos"
+    );
+
+    // 7. Ambient mode inside Pool::operator skips static credential file reads completely.
+    let mut amb_s3 = s3_store.clone();
+    amb_s3.credential_mode = CredentialMode::Ambient;
+    amb_s3.credential_ref = PathBuf::from("/nonexistent/must/not/be/opened.json");
+    let mut platform = Platform::default();
+    platform
+        .object_stores
+        .insert("aws_irsa".into(), amb_s3.clone());
+    let pool = Pool::new(&platform, "prod", dir.path());
+    let tid: TenantId = "1".parse().unwrap();
+    let mut rec = Record::new(
+        Tenant {
+            ha: None,
+            id: tid,
+            name: "acme".into(),
+            state: State::Active,
+            placement_id: String::new(),
+            storage_binding: Some("aws_irsa".into()),
+            storage_binding_version: Some(1),
+            retention_hold: false,
+            quotas: Default::default(),
+            policy: Default::default(),
+        },
+        1,
+    );
+    rec.bindings.insert(
+        "aws_irsa".into(),
+        BTreeMap::from([(1, amb_s3.fingerprint())]),
+    );
+    let binding = pool
+        .binding(
+            Identity {
+                cluster: "prod".into(),
+                tenant: tid,
+                shard: 0,
+                dictionary: rec.dictionary,
+            },
+            &rec,
+        )
+        .unwrap();
+    let op = binding.operator("aws_irsa", 1, Role::Read).await.unwrap();
+    assert_eq!(op.info().scheme(), "s3");
+    assert!(
+        pool.creds.lock().is_empty(),
+        "ambient mode must bypass static credential file cache"
     );
 }

@@ -9,6 +9,7 @@ pub mod lexer;
 pub mod matcher;
 pub mod options;
 pub mod parser;
+pub mod rbac;
 pub mod remote_read;
 pub mod value;
 
@@ -22,6 +23,9 @@ pub use histogram::{CounterResetHint, FloatHistogram};
 pub use matcher::{CompiledMatcher, CompiledSelector, MatchOp, Matcher};
 pub use options::{EvalParams, SAMPLE_LIMIT};
 pub use parser::{parse_expr, parse_metric_selector};
+pub use rbac::{
+    RbacMatcher, enforce_match_params_rbac, enforce_promql_rbac, enforce_selector_matchers,
+};
 pub use remote_read::{RemoteReadStatus, execute_remote_read};
 pub use value::{
     BatchMatrix, BatchValues, CatalogView, ExtractedLabels, FPoint, HPoint, HistOverlay, KeyArena,

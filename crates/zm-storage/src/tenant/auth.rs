@@ -1,3 +1,5 @@
+use super::oidc::JwksCache;
+use super::rbac::{LabelConstraint, RbacDecision, RbacRole, evaluate_roles};
 use super::{Auth, AuthMode, Record, State, TenantId};
 use crate::storage::now_ms;
 use anyhow::{Result, ensure};
@@ -12,7 +14,7 @@ macro_rules! auth_defs {
     {
         actions { $($av:ident => $as:literal),+ $(,)? }
         denied { $($dv:ident => ($st:ident, $gc:ident, $msg:literal)),+ $(,)? }
-        structs { $($(#[$m:meta])* $vis:vis struct $sn:ident { $($fv:vis $f:ident : $t:ty),+ $(,)? })+ }
+        structs { $($(#[$m:meta])* $vis:vis struct $sn:ident { $($(#[$fm:meta])* $fv:vis $f:ident : $t:ty),+ $(,)? })+ }
     } => {
         #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
         #[serde(rename_all = "snake_case")]
@@ -25,7 +27,7 @@ macro_rules! auth_defs {
                 match self { $(Self::$dv => (StatusCode::$st, tonic::Code::$gc, $msg),)+ }
             }
         }
-        $($(#[$m])* $vis struct $sn { $($fv $f: $t,)+ })+
+        $($(#[$m])* $vis struct $sn { $($(#[$fm])* $fv $f: $t,)+ })+
     };
 }
 auth_defs! {
@@ -39,18 +41,50 @@ auth_defs! {
     }
     structs {
         #[derive(Deserialize)]
-        pub struct Claims { pub sub: String, tenant: TenantId, pub scope: String, pub auth_epoch: u64, exp: u64 }
+        pub struct Claims {
+            pub sub: String,
+            tenant: TenantId,
+            #[serde(default)]
+            pub scope: String,
+            #[serde(default)]
+            pub roles: Vec<String>,
+            pub auth_epoch: u64,
+            exp: u64,
+        }
         #[derive(Clone, Debug)]
-        pub struct Principal { pub id: TenantId, pub subject: String, pub delegated: bool, pub epoch: u64, pub action: Action, pub until: i64, pub request: [u8; 16] }
+        pub struct Principal {
+            pub id: TenantId,
+            pub subject: String,
+            pub delegated: bool,
+            pub epoch: u64,
+            pub action: Action,
+            pub until: i64,
+            pub request: [u8; 16],
+            /// Effective DNF label scope (OR of AND-groups); empty means unrestricted.
+            pub label_filters: Vec<Vec<LabelConstraint>>,
+        }
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub struct Grant {
             pub ingress: u64, pub actor: [u8; 32], pub delegate: Option<[u8; 32]>, pub tenant: TenantId,
             pub auth_epoch: u64, pub policy_version: u64, pub dictionary: u64, pub request: [u8; 16], pub until: i64, pub action: Action,
         }
         #[derive(Clone, Debug)]
-        pub struct TenantContext { pub cluster: Arc<str>, pub principal: Principal, pub record: Arc<Record>, pub grant: Grant }
+        pub struct TenantContext {
+            pub cluster: Arc<str>,
+            pub principal: Principal,
+            pub record: Arc<Record>,
+            pub grant: Grant,
+            /// Effective DNF label scope (OR of AND-groups); empty means unrestricted.
+            pub label_filters: Vec<Vec<LabelConstraint>>,
+        }
         #[derive(Default)]
-        pub struct Verifier { jwt: Option<(DecodingKey, Validation)>, tenant_keys: BTreeMap<TenantId, DecodingKey>, revoked: BTreeSet<(Option<TenantId>, [u8; 32])> }
+        pub struct Verifier {
+            jwt: Option<(DecodingKey, Validation)>,
+            oidc: Option<Arc<JwksCache>>,
+            rbac_roles: BTreeMap<String, RbacRole>,
+            tenant_keys: BTreeMap<TenantId, DecodingKey>,
+            revoked: BTreeSet<(Option<TenantId>, [u8; 32])>,
+        }
     }
 }
 
@@ -117,6 +151,10 @@ impl Grant {
     }
 }
 impl Principal {
+    pub fn is_label_restricted(&self) -> bool {
+        !self.label_filters.is_empty()
+    }
+
     pub fn bind(self, cluster: &str, r: Record) -> Result<TenantContext, Denied> {
         let until = if self.delegated {
             self.until.min(
@@ -146,13 +184,21 @@ impl Principal {
         if !ok || !grant.fresh(now_ms()) {
             return Err(Denied::Forbidden);
         }
+        let label_filters = self.label_filters.clone();
         let (cluster, record) = (cluster.into(), Arc::new(r));
         Ok(TenantContext {
             cluster,
             principal: self,
             record,
             grant,
+            label_filters,
         })
+    }
+}
+
+impl TenantContext {
+    pub fn is_label_restricted(&self) -> bool {
+        !self.label_filters.is_empty()
     }
 }
 
@@ -173,7 +219,12 @@ impl Verifier {
         (v.validate_nbf, v.leeway) = (true, 0);
         (key, v)
     }
+
     pub fn new(auth: &Auth) -> Result<Self> {
+        for (name, role) in &auth.rbac_roles {
+            ensure!(!name.trim().is_empty(), "empty rbac role name");
+            role.validate()?;
+        }
         let jwt = (auth.mode == AuthMode::Jwt)
             .then(|| -> Result<_> {
                 let key = std::fs::read(&auth.key_ref)?;
@@ -182,11 +233,35 @@ impl Verifier {
                 Ok(Self::jwt_cfg(auth, k, Algorithm::HS256))
             })
             .transpose()?;
+        let oidc = (auth.mode == AuthMode::Oidc)
+            .then(|| JwksCache::from_auth(auth).map(Arc::new))
+            .transpose()?;
         Ok(Self {
             jwt,
+            oidc,
+            rbac_roles: auth.rbac_roles.clone(),
             ..Default::default()
         })
     }
+
+    /// Arc-swap friendly constructor for live configuration hot-reload.
+    pub fn from_auth_arc(auth: &Auth) -> Result<Arc<Self>> {
+        Self::new(auth).map(Arc::new)
+    }
+
+    /// Build a reloaded [`Verifier`] from updated [`Auth`] config, preserving the warm
+    /// [`JwksCache`] whenever OIDC issuer/audience/JWKS coordinates are unchanged.
+    pub fn reload(&self, auth: &Auth) -> Result<Self> {
+        let mut next = Self::new(auth)?;
+        if let (Some(prev_oidc), Some(next_oidc)) = (&self.oidc, &next.oidc)
+            && prev_oidc.config_key() == next_oidc.config_key()
+        {
+            next.oidc = Some(prev_oidc.clone());
+        }
+        next.revoked.clone_from(&self.revoked);
+        Ok(next)
+    }
+
     pub fn cluster(
         auth: &Auth,
         key: Option<[u8; 32]>,
@@ -197,42 +272,76 @@ impl Verifier {
             key.is_some() == (auth.mode == AuthMode::Jwt),
             "invalid verification mode"
         );
+        for (name, role) in &auth.rbac_roles {
+            ensure!(!name.trim().is_empty(), "empty rbac role name");
+            role.validate()?;
+        }
         let ed = |k: [u8; 32]| DecodingKey::from_ed_der(&k);
         let jwt = key.map(|k| Self::jwt_cfg(auth, ed(k), Algorithm::EdDSA));
+        let oidc = (auth.mode == AuthMode::Oidc)
+            .then(|| JwksCache::from_auth(auth).map(Arc::new))
+            .transpose()?;
         let tenant_keys = keys.into_iter().map(|(id, k)| (id, ed(k))).collect();
         Ok(Self {
             jwt,
+            oidc,
+            rbac_roles: auth.rbac_roles.clone(),
             tenant_keys,
             revoked,
         })
     }
+
+    /// Access the underlying OIDC [`JwksCache`], if configured in [`AuthMode::Oidc`].
+    pub fn oidc_cache(&self) -> Option<&Arc<JwksCache>> {
+        self.oidc.as_ref()
+    }
+
     pub fn authenticate(&self, h: &HeaderMap, action: Action) -> Result<Principal, Denied> {
         let now = now_ms();
-        let (subject, scope, epoch, exp, bound) = match &self.jwt {
-            Some((key, val)) => {
-                let jwt = one(h, "authorization")
-                    .and_then(|s| s.strip_prefix("Bearer "))
-                    .ok_or(Denied::Identity)?;
-                let tk = one(h, "x-scope-orgid")
-                    .and_then(|v| v.parse().ok())
-                    .and_then(|t| self.tenant_keys.get(&t));
-                let c = jsonwebtoken::decode::<Claims>(jwt, tk.unwrap_or(key), val)
-                    .map_err(err_id)?
-                    .claims;
-                (c.sub, c.scope, c.auth_epoch, c.exp, Some(c.tenant))
-            }
-            None => {
-                let g = |k| one(h, k).ok_or(Denied::Identity);
-                let ep = g("x-zm-auth-epoch")?.parse().map_err(err_id)?;
-                let ex = g("x-zm-expiry")?.parse().map_err(err_id)?;
-                (
-                    g("x-zm-subject")?.to_owned(),
-                    g("x-zm-scope")?.to_owned(),
-                    ep,
-                    ex,
-                    None,
-                )
-            }
+        let (subject, scope, roles, epoch, exp, bound_tenants) = if let Some(oidc) = &self.oidc {
+            let jwt = one(h, "authorization")
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .ok_or(Denied::Identity)?;
+            let c = oidc.verify(jwt).map_err(err_id)?;
+            (c.subject, c.scope, c.roles, c.auth_epoch, c.exp, c.tenants)
+        } else if let Some((key, val)) = &self.jwt {
+            let jwt = one(h, "authorization")
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .ok_or(Denied::Identity)?;
+            let tk = one(h, "x-scope-orgid")
+                .and_then(|v| v.parse().ok())
+                .and_then(|t| self.tenant_keys.get(&t));
+            let c = jsonwebtoken::decode::<Claims>(jwt, tk.unwrap_or(key), val)
+                .map_err(err_id)?
+                .claims;
+            (
+                c.sub,
+                c.scope,
+                c.roles,
+                c.auth_epoch,
+                c.exp,
+                Some(vec![c.tenant]),
+            )
+        } else {
+            let g = |k| one(h, k).ok_or(Denied::Identity);
+            let ep = g("x-zm-auth-epoch")?.parse().map_err(err_id)?;
+            let ex = g("x-zm-expiry")?.parse().map_err(err_id)?;
+            let roles = one(h, "x-zm-roles")
+                .map(|r| {
+                    r.split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                g("x-zm-subject")?.to_owned(),
+                g("x-zm-scope")?.to_owned(),
+                roles,
+                ep,
+                ex,
+                None,
+            )
         };
         let exp = i64::try_from(exp)
             .ok()
@@ -249,11 +358,33 @@ impl Verifier {
             .ok_or(Denied::Format)?
             .parse()
             .map_err(|_| Denied::Format)?;
-        let has = |n: &str| scope.split_ascii_whitespace().any(|s| s == n);
-        let delegated = action == Action::Read && !has(action.scope()) && has("temporary_read");
-        if bound.is_some_and(|t| t != id) || !(delegated || has(action.scope())) {
+        if let Some(allowed_tenants) = bound_tenants
+            && !allowed_tenants.contains(&id)
+        {
             return Err(Denied::Forbidden);
         }
+
+        let has = |n: &str| scope.split_ascii_whitespace().any(|s| s == n);
+        let (delegated, label_filters) = if !self.rbac_roles.is_empty() {
+            match evaluate_roles(&self.rbac_roles, &roles, action) {
+                RbacDecision::Unrestricted => (false, Vec::new()),
+                RbacDecision::Scoped(scopes) => (false, scopes),
+                RbacDecision::Denied => {
+                    if action == Action::Read && has("temporary_read") {
+                        (true, Vec::new())
+                    } else {
+                        return Err(Denied::Forbidden);
+                    }
+                }
+            }
+        } else {
+            let delegated = action == Action::Read && !has(action.scope()) && has("temporary_read");
+            if !(delegated || has(action.scope())) {
+                return Err(Denied::Forbidden);
+            }
+            (delegated, Vec::new())
+        };
+
         if !self.revoked.is_empty() {
             let hash = crate::codec::sha256(subject.as_bytes());
             if self.revoked.contains(&(Some(id), hash)) || self.revoked.contains(&(None, hash)) {
@@ -272,6 +403,7 @@ impl Verifier {
             action,
             until,
             request,
+            label_filters,
         })
     }
 }
@@ -279,7 +411,9 @@ impl Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tenant::Tenant;
+    use crate::tenant::oidc::test_support::{ed25519_test_key, rsa_test_key, sign_jwt};
+    use crate::tenant::{MatchOpKind, Tenant};
+    use serde_json::json;
     use zm_core::prop::check;
 
     #[test]
@@ -360,6 +494,7 @@ mod tests {
                     action: act,
                     until: if fresh { now + 30_000 } else { now - 1000 },
                     request: [9; 16],
+                    label_filters: Vec::new(),
                 };
                 let got = p.bind("cluster-a", rec);
                 let state_allows = match (st, act) {
@@ -379,5 +514,159 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn oidc_verifier_enforces_rbac_roles_label_filters_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rsa_enc, rsa_jwk) = rsa_test_key("k-rsa");
+        let (ed_enc, ed_jwk) = ed25519_test_key("k-ed");
+        let jwks_path = dir.path().join("jwks.json");
+        std::fs::write(
+            &jwks_path,
+            serde_json::to_vec(&json!({"keys": [rsa_jwk, ed_jwk]})).unwrap(),
+        )
+        .unwrap();
+
+        let mut rbac_roles = BTreeMap::new();
+        rbac_roles.insert(
+            "team_a_ro".into(),
+            RbacRole {
+                actions: vec![Action::Read],
+                label_selectors: vec![
+                    LabelConstraint::new("namespace", MatchOpKind::Eq, "team-a"),
+                    LabelConstraint::new("service", MatchOpKind::Re, "pay-.*"),
+                ],
+            },
+        );
+        rbac_roles.insert(
+            "team_b_ro".into(),
+            RbacRole {
+                actions: vec![Action::Read],
+                label_selectors: vec![LabelConstraint::new("namespace", MatchOpKind::Eq, "team-b")],
+            },
+        );
+        rbac_roles.insert(
+            "writer".into(),
+            RbacRole {
+                actions: vec![Action::Write],
+                label_selectors: vec![],
+            },
+        );
+
+        let mut auth = Auth {
+            mode: AuthMode::Oidc,
+            issuer: "https://idp.example.com".into(),
+            audience: "zerometrics".into(),
+            jwks_url: format!("file://{}", jwks_path.display()),
+            roles_claim: "realm_access.roles".into(),
+            rbac_roles,
+            ..Default::default()
+        };
+
+        let verifier = Verifier::new(&auth).unwrap();
+        let exp = (now_ms() / 1000) as u64 + 600;
+
+        let make_headers = |tok: &str, tid: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h.insert("x-scope-orgid", tid.parse().unwrap());
+            h
+        };
+
+        // Token with two scoped read roles -> OR of AND-groups propagated to Principal & TenantContext.
+        let tok_multi = sign_jwt(
+            Algorithm::RS256,
+            "k-rsa",
+            &rsa_enc,
+            &json!({
+                "iss": "https://idp.example.com",
+                "aud": "zerometrics",
+                "sub": "alice",
+                "tenant": "42",
+                "realm_access": { "roles": ["team_a_ro", "team_b_ro"] },
+                "exp": exp,
+            }),
+        );
+        let p = verifier
+            .authenticate(&make_headers(&tok_multi, "42"), Action::Read)
+            .unwrap();
+        assert!(p.is_label_restricted());
+        assert_eq!(p.label_filters.len(), 2);
+        assert_eq!(p.label_filters[0].len(), 2);
+        assert_eq!(p.label_filters[1].len(), 1);
+
+        // Bind propagates `label_filters` onto `TenantContext`.
+        let rec = Record::new(
+            Tenant {
+                ha: None,
+                id: "42".parse().unwrap(),
+                name: "acme".into(),
+                state: State::Active,
+                placement_id: String::new(),
+                storage_binding: None,
+                storage_binding_version: None,
+                retention_hold: false,
+                quotas: Default::default(),
+                policy: Default::default(),
+            },
+            0,
+        );
+        let ctx = p.bind("prod", rec).unwrap();
+        assert!(ctx.is_label_restricted());
+        assert_eq!(ctx.label_filters.len(), 2);
+
+        // Write denied for read-only roles (fail-closed).
+        assert_eq!(
+            verifier
+                .authenticate(&make_headers(&tok_multi, "42"), Action::Write)
+                .unwrap_err(),
+            Denied::Forbidden
+        );
+
+        // Cross-tenant header forgery denied (fail-closed).
+        assert_eq!(
+            verifier
+                .authenticate(&make_headers(&tok_multi, "99"), Action::Read)
+                .unwrap_err(),
+            Denied::Forbidden
+        );
+
+        // EdDSA token with unrestricted writer role -> empty label_filters.
+        let tok_writer = sign_jwt(
+            Algorithm::EdDSA,
+            "k-ed",
+            &ed_enc,
+            &json!({
+                "iss": "https://idp.example.com",
+                "aud": "zerometrics",
+                "sub": "ingestor",
+                "tenant": "42",
+                "realm_access": { "roles": ["writer"] },
+                "exp": exp,
+            }),
+        );
+        let pw = verifier
+            .authenticate(&make_headers(&tok_writer, "42"), Action::Write)
+            .unwrap();
+        assert!(!pw.is_label_restricted());
+
+        // Hot-reload updates RBAC roles while reusing the warm JWKS cache.
+        auth.rbac_roles.insert(
+            "team_a_ro".into(),
+            RbacRole {
+                actions: vec![Action::Read, Action::Write],
+                label_selectors: vec![LabelConstraint::new("namespace", MatchOpKind::Eq, "team-a")],
+            },
+        );
+        let reloaded = verifier.reload(&auth).unwrap();
+        assert!(Arc::ptr_eq(
+            verifier.oidc_cache().unwrap(),
+            reloaded.oidc_cache().unwrap()
+        ));
+        let p_after = reloaded
+            .authenticate(&make_headers(&tok_multi, "42"), Action::Write)
+            .unwrap();
+        assert_eq!(p_after.label_filters.len(), 1);
     }
 }

@@ -1,3 +1,4 @@
+use super::rbac::RbacRole;
 use super::{Identity, Record, State, TenantId};
 use crate::config::{Config, Tier, duration};
 use anyhow::{Context, Result, ensure};
@@ -30,8 +31,9 @@ fn region() -> String {
 
 cfg_types! {
     enums {
-        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)] pub enum AuthMode { #[default] Jwt, TrustedGatewayMtls }
-        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)] pub enum Service { Fs, #[serde(alias = "minio")] S3 }
+        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)] pub enum AuthMode { #[default] Jwt, Oidc, TrustedGatewayMtls }
+        #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)] pub enum Service { Fs, #[serde(alias = "minio")] S3, Gcs, #[serde(alias = "azure")] Azblob, Oss, Cos }
+        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)] pub enum CredentialMode { #[default] File, #[serde(alias = "iam", alias = "workload_identity", alias = "managed_identity")] Ambient }
         #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)] pub enum Location { #[default] Local, Object }
     }
     defaults {
@@ -40,6 +42,9 @@ cfg_types! {
             mode: AuthMode = AuthMode::Jwt, tenant_header: String = "X-Scope-OrgID".into(),
             issuer: String = String::new(), audience: String = String::new(),
             key_ref: PathBuf = PathBuf::new(), gateway_identity: String = String::new(), identity_dir: PathBuf = PathBuf::new(),
+            jwks_url: String = String::new(), jwks_refresh_secs: u64 = 300,
+            tenant_claim: String = "tenant".into(), roles_claim: String = "roles".into(),
+            scope_claim: String = "scope".into(), rbac_roles: BTreeMap<String, RbacRole> = BTreeMap::new(),
         }
         #[derive(Clone, Debug, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)]
         pub struct NodeResources {
@@ -72,6 +77,7 @@ cfg_types! {
         pub struct Store {
             service: Service, #[serde(default = "one")] version: u64, root: String,
             #[serde(default)] bucket: String, #[serde(default)] endpoint: String, #[serde(default = "region")] region: String,
+            #[serde(default)] credential_mode: CredentialMode, #[serde(default)] account_name: String,
             #[serde(default)] credential_ref: PathBuf, #[serde(default)] read_credential_ref: Option<PathBuf>,
             #[serde(default)] delete_credential_ref: Option<PathBuf>, #[serde(default)] encryption_key_ref: Option<String>,
             #[serde(default)] allowed_tenants: BTreeSet<TenantId>, #[serde(default)] previous: Vec<Store>,
@@ -98,6 +104,13 @@ cfg_types! {
     }
 }
 
+impl Service {
+    /// Returns `true` for cloud/remote object storage services requiring HTTP transport.
+    pub fn is_remote(self) -> bool {
+        self != Self::Fs
+    }
+}
+
 impl TierStorage {
     pub fn remote(&self) -> bool {
         self.location == Location::Object
@@ -120,7 +133,45 @@ pub fn identifier(s: &str) -> bool {
     (1..=63).contains(&s.len()) && s.bytes().all(ok)
 }
 
+fn valid_http_endpoint(ep: &str) -> bool {
+    let rest = ep
+        .strip_prefix("https://")
+        .or_else(|| ep.strip_prefix("http://"));
+    let Some(host) = rest else {
+        return false;
+    };
+    !host.is_empty() && !ep.contains(['@', '?', '#']) && !ep.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn valid_jwks_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("file:///") {
+        return !rest.is_empty();
+    }
+    if let Some(host) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        return !host.is_empty() && !url.contains('@');
+    }
+    false
+}
+
 impl Store {
+    /// Effective HTTP endpoint for remote backends, deriving default cloud endpoints
+    /// when omitted (e.g. `https://<account>.blob.core.windows.net` for Azure Blob).
+    pub fn resolved_endpoint(&self) -> String {
+        match self.service {
+            Service::Azblob if self.endpoint.is_empty() && !self.account_name.is_empty() => {
+                format!("https://{}.blob.core.windows.net", self.account_name)
+            }
+            Service::Gcs if self.endpoint.is_empty() => "https://storage.googleapis.com".into(),
+            _ => self.endpoint.clone(),
+        }
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         let (r, e, b, k) = (
             self.root.trim_end_matches('/'),
@@ -128,20 +179,28 @@ impl Store {
             &self.bucket,
             &self.encryption_key_ref,
         );
-        let loc = (&self.service, e, b, r, &self.region, k);
-        crate::codec::sha256(&serde_json::to_vec(&loc).unwrap())
+        // Preserve bit-exact fingerprint for existing manifests (empty `account_name`).
+        if self.account_name.is_empty() {
+            let loc = (&self.service, e, b, r, &self.region, k);
+            crate::codec::sha256(&serde_json::to_vec(&loc).unwrap())
+        } else {
+            let loc = (&self.service, e, b, r, &self.region, k, &self.account_name);
+            crate::codec::sha256(&serde_json::to_vec(&loc).unwrap())
+        }
     }
     pub fn version(&self, v: u64) -> Option<&Self> {
         std::iter::once(self)
             .chain(&self.previous)
             .find(|s| s.version == v)
     }
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let ok = self.version > 0
             && !self.root.is_empty()
             && !self.root.contains(['\\', '\0'])
             && self.root.split('/').all(|c| c != ".." && c != ".");
         ensure!(ok, "invalid binding root");
+        let cred_ok = self.credential_mode == CredentialMode::Ambient
+            || !self.credential_ref.as_os_str().is_empty();
         match self.service {
             Service::Fs => {
                 let ok = std::path::Path::new(&self.root).is_absolute()
@@ -149,15 +208,43 @@ impl Store {
                 ensure!(ok, "invalid fs binding");
             }
             Service::S3 => {
-                let ep = &self.endpoint;
-                let proto = ep.starts_with("https://") || ep.starts_with("http://");
-                let s3 = proto
-                    && !ep.contains(['@', '?', '#'])
+                let s3 = valid_http_endpoint(&self.endpoint)
                     && !self.root.starts_with('/')
                     && !self.bucket.is_empty()
                     && !self.region.is_empty()
-                    && !self.credential_ref.as_os_str().is_empty();
+                    && cred_ok;
                 ensure!(s3, "invalid S3 binding");
+            }
+            Service::Gcs => {
+                let ep_ok = self.endpoint.is_empty() || valid_http_endpoint(&self.endpoint);
+                let gcs =
+                    ep_ok && !self.root.starts_with('/') && !self.bucket.is_empty() && cred_ok;
+                ensure!(gcs, "invalid GCS binding");
+            }
+            Service::Azblob => {
+                let has_ep = !self.endpoint.is_empty();
+                let acct_ok = !self.account_name.is_empty() && identifier(&self.account_name);
+                let ep_ok = !has_ep || valid_http_endpoint(&self.endpoint);
+                let az = ep_ok
+                    && (has_ep || acct_ok)
+                    && !self.root.starts_with('/')
+                    && !self.bucket.is_empty()
+                    && cred_ok;
+                ensure!(az, "invalid Azure Blob binding");
+            }
+            Service::Oss => {
+                let oss = valid_http_endpoint(&self.endpoint)
+                    && !self.root.starts_with('/')
+                    && !self.bucket.is_empty()
+                    && cred_ok;
+                ensure!(oss, "invalid OSS binding");
+            }
+            Service::Cos => {
+                let cos = valid_http_endpoint(&self.endpoint)
+                    && !self.root.starts_with('/')
+                    && !self.bucket.is_empty()
+                    && cred_ok;
+                ensure!(cos, "invalid COS binding");
             }
         }
         Ok(())
@@ -182,11 +269,21 @@ impl Platform {
             AuthMode::Jwt => {
                 !a.key_ref.as_os_str().is_empty() && !a.issuer.is_empty() && !a.audience.is_empty()
             }
+            AuthMode::Oidc => {
+                !a.issuer.is_empty()
+                    && !a.audience.is_empty()
+                    && valid_jwks_url(&a.jwks_url)
+                    && (1..=86_400).contains(&a.jwks_refresh_secs)
+            }
             AuthMode::TrustedGatewayMtls => {
                 identifier(&a.gateway_identity) && !a.identity_dir.as_os_str().is_empty()
             }
         };
         ensure!(auth_ok, "invalid auth config");
+        for (name, role) in &a.rbac_roles {
+            ensure!(!name.trim().is_empty(), "empty rbac role name");
+            role.validate()?;
+        }
         let ok_r = (1..=120_000).contains(&r.query_timeout_ms)
             && (1..=65_536).contains(&r.query_queue_capacity)
             && (1..=1000).contains(&r.query_history)
@@ -220,10 +317,14 @@ impl Platform {
                 ensure!(ok, "invalid binding history");
             }
             for v in std::iter::once(b).chain(&b.previous) {
-                let k = if v.service == Service::S3 {
-                    (true, v.endpoint.trim_end_matches('/'), v.bucket.as_str())
+                let k = if v.service.is_remote() {
+                    (
+                        v.service,
+                        v.resolved_endpoint().trim_end_matches('/').to_owned(),
+                        v.bucket.clone(),
+                    )
                 } else {
-                    (false, "", "")
+                    (Service::Fs, String::new(), String::new())
                 };
                 ns.insert((k, PathBuf::from(&v.root).join(cluster).join("tenants")));
             }
@@ -336,4 +437,241 @@ impl Record {
 
 pub fn share(n: u64, shard: u32, shards: u32) -> u64 {
     n / shards as u64 + u64::from((shard as u64) < n % shards as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_cloud_store_yaml_aliases_and_validation() {
+        // Backwards compatible MinIO / S3 YAML with file creds.
+        let s3_legacy: Store = serde_yaml_ng::from_str(
+            r#"
+service: minio
+root: archive
+bucket: metrics
+endpoint: http://127.0.0.1:9000
+credential_ref: /etc/zm/s3.json
+"#,
+        )
+        .unwrap();
+        assert_eq!(s3_legacy.service, Service::S3);
+        assert_eq!(s3_legacy.credential_mode, CredentialMode::File);
+        s3_legacy.validate().unwrap();
+
+        // S3 ambient (IRSA / IMDSv2) requires NO credential_ref.
+        let s3_ambient: Store = serde_yaml_ng::from_str(
+            r#"
+service: s3
+root: archive
+bucket: prod-metrics
+region: us-west-2
+endpoint: https://s3.us-west-2.amazonaws.com
+credential_mode: iam
+"#,
+        )
+        .unwrap();
+        assert_eq!(s3_ambient.credential_mode, CredentialMode::Ambient);
+        s3_ambient.validate().unwrap();
+
+        // GCS ambient (Workload Identity) with omitted endpoint.
+        let gcs_ambient: Store = serde_yaml_ng::from_str(
+            r#"
+service: gcs
+root: archive
+bucket: gcp-metrics
+credential_mode: workload_identity
+"#,
+        )
+        .unwrap();
+        assert_eq!(gcs_ambient.service, Service::Gcs);
+        assert_eq!(gcs_ambient.credential_mode, CredentialMode::Ambient);
+        assert_eq!(
+            gcs_ambient.resolved_endpoint(),
+            "https://storage.googleapis.com"
+        );
+        gcs_ambient.validate().unwrap();
+
+        // GCS file mode without credential_ref fails validation.
+        let gcs_missing_cred: Store = serde_yaml_ng::from_str(
+            r#"
+service: gcs
+root: archive
+bucket: gcp-metrics
+"#,
+        )
+        .unwrap();
+        assert!(gcs_missing_cred.validate().is_err());
+
+        // Azure Blob via alias `azure` + `managed_identity` + `account_name` only.
+        let az_ambient: Store = serde_yaml_ng::from_str(
+            r#"
+service: azure
+root: archive
+bucket: metrics-container
+account_name: zmstorageacct
+credential_mode: managed_identity
+"#,
+        )
+        .unwrap();
+        assert_eq!(az_ambient.service, Service::Azblob);
+        assert_eq!(az_ambient.credential_mode, CredentialMode::Ambient);
+        assert_eq!(
+            az_ambient.resolved_endpoint(),
+            "https://zmstorageacct.blob.core.windows.net"
+        );
+        az_ambient.validate().unwrap();
+
+        // Azure Blob without endpoint AND without account_name fails validation.
+        let az_invalid: Store = serde_yaml_ng::from_str(
+            r#"
+service: azblob
+root: archive
+bucket: metrics-container
+credential_mode: ambient
+"#,
+        )
+        .unwrap();
+        assert!(az_invalid.validate().is_err());
+
+        // Alibaba OSS ambient + file validation.
+        let oss_ambient: Store = serde_yaml_ng::from_str(
+            r#"
+service: oss
+root: archive
+bucket: oss-metrics
+endpoint: https://oss-cn-hangzhou.aliyuncs.com
+credential_mode: ambient
+"#,
+        )
+        .unwrap();
+        oss_ambient.validate().unwrap();
+        let oss_no_ep: Store = serde_yaml_ng::from_str(
+            r#"
+service: oss
+root: archive
+bucket: oss-metrics
+credential_mode: ambient
+"#,
+        )
+        .unwrap();
+        assert!(oss_no_ep.validate().is_err());
+
+        // Tencent COS ambient + file validation.
+        let cos_ambient: Store = serde_yaml_ng::from_str(
+            r#"
+service: cos
+root: archive
+bucket: cos-metrics-1250000000
+endpoint: https://cos.ap-guangzhou.myqcloud.com
+credential_mode: ambient
+"#,
+        )
+        .unwrap();
+        cos_ambient.validate().unwrap();
+        let cos_missing_cred: Store = serde_yaml_ng::from_str(
+            r#"
+service: cos
+root: archive
+bucket: cos-metrics-1250000000
+endpoint: https://cos.ap-guangzhou.myqcloud.com
+"#,
+        )
+        .unwrap();
+        assert!(cos_missing_cred.validate().is_err());
+    }
+
+    #[test]
+    fn fingerprint_preserves_legacy_stability_and_tracks_azure_account() {
+        let mut s3_a: Store = serde_yaml_ng::from_str(
+            r#"
+service: s3
+root: archive
+bucket: b
+endpoint: https://s3.amazonaws.com
+credential_ref: /tmp/a.json
+"#,
+        )
+        .unwrap();
+        let fp1 = s3_a.fingerprint();
+        // Switching credential mode or credential path does NOT relocate the bucket.
+        s3_a.credential_mode = CredentialMode::Ambient;
+        s3_a.credential_ref = PathBuf::new();
+        assert_eq!(fp1, s3_a.fingerprint());
+
+        // Azure account name change DOES change the fingerprint.
+        let mut az: Store = serde_yaml_ng::from_str(
+            r#"
+service: azblob
+root: archive
+bucket: c
+account_name: acct1
+credential_mode: ambient
+"#,
+        )
+        .unwrap();
+        let fp_az1 = az.fingerprint();
+        az.account_name = "acct2".into();
+        assert_ne!(fp_az1, az.fingerprint());
+    }
+
+    #[test]
+    fn oidc_auth_config_validation_and_backwards_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            cluster_id: "prod".into(),
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let mut platform: Platform = serde_yaml_ng::from_str(
+            r#"
+auth:
+  mode: oidc
+  issuer: https://idp.example.com
+  audience: zerometrics
+  jwks_url: file:///etc/zm/jwks.json
+  jwks_refresh_secs: 120
+  tenant_claim: tenant
+  roles_claim: realm_access.roles
+  rbac_roles:
+    team_a_ro:
+      actions: [read]
+      label_selectors:
+        - 'namespace="team-a"'
+tenants:
+  - id: "1"
+    name: acme
+"#,
+        )
+        .unwrap();
+        platform.validate(&cfg.cluster_id, &cfg).unwrap();
+
+        // Invalid JWKS URL scheme rejected.
+        platform.auth.jwks_url = "ftp://idp.example.com/jwks.json".into();
+        assert!(platform.validate(&cfg.cluster_id, &cfg).is_err());
+
+        // Refresh interval of 0 rejected.
+        platform.auth.jwks_url = "https://idp.example.com/.well-known/jwks.json".into();
+        platform.auth.jwks_refresh_secs = 0;
+        assert!(platform.validate(&cfg.cluster_id, &cfg).is_err());
+
+        // Legacy minimal JWT auth config still deserializes with all new fields defaulted.
+        let legacy: Auth = serde_yaml_ng::from_str(
+            r#"
+mode: jwt
+issuer: iss
+audience: aud
+key_ref: /tmp/jwt.key
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mode, AuthMode::Jwt);
+        assert_eq!(legacy.jwks_refresh_secs, 300);
+        assert_eq!(legacy.tenant_claim, "tenant");
+        assert_eq!(legacy.roles_claim, "roles");
+        assert_eq!(legacy.scope_claim, "scope");
+        assert!(legacy.rbac_roles.is_empty());
+        cfg.platform.auth = legacy;
+    }
 }

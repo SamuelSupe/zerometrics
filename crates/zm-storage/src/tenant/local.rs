@@ -648,6 +648,7 @@ mod tests {
             action,
             until: now_ms() + 60_000,
             request: [req; 16],
+            label_filters: Vec::new(),
         }
     }
 
