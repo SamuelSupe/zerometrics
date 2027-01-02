@@ -41,6 +41,29 @@ pub fn accumulate(slots: &mut [Slot], row: &[f64]) {
     }
 }
 
+/// Per-step `min` / `max` fold: `slot.value = row[i]` iff `row[i] < value` (or `>` for max).
+/// Preserves `value` on NaN and signed-zero ties; `correction` is never touched.
+pub fn accumulate_extrema(slots: &mut [Slot], row: &[f64], is_max: bool) {
+    assert_eq!(slots.len(), row.len());
+    let done = native_chunks!(row.len(), 2, 2, 256, |i, n| {
+        called!(DENSE_EXTREMA);
+        unsafe {
+            ffi::zm_dense_extrema(
+                slots.as_mut_ptr().add(i),
+                n * 8,
+                row.as_ptr().add(i),
+                u64::from(is_max),
+            );
+        }
+        true
+    });
+    for (s, &v) in slots[done..].iter_mut().zip(&row[done..]) {
+        if (is_max && v > s.value) || (!is_max && v < s.value) {
+            s.value = v;
+        }
+    }
+}
+
 pub fn events(bits: &[u64], changes: bool, out: &mut Vec<usize>) {
     let mut i = 0;
     #[cfg(zero_native)]

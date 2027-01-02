@@ -1190,3 +1190,918 @@ fn prop_i11_codec_postings_buckets_strings_parity() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// v0.8 leaves: MIN2 byte planes, ingest scanners, SCALED_DOD, dense SoA PromQL, histogram combine.
+// Every wrapper is checked against an independent scalar reference (bit-exact; NaN-lenient only
+// where IEEE-754 leaves the propagated NaN payload implementation-defined).
+// ---------------------------------------------------------------------------------------------
+
+const V8_SPECIAL_BITS: [u64; 16] = [
+    0,
+    1 << 63,
+    STALE_BITS,
+    0x7ff8_0000_0000_0001,
+    0x7ff8_0000_dead_beef,
+    0x7ff0_0000_0000_0000,
+    0xfff0_0000_0000_0000,
+    1,
+    0x8000_0000_0000_0001,
+    0x000f_ffff_ffff_ffff,
+    0x7fef_ffff_ffff_ffff,
+    0xffef_ffff_ffff_ffff,
+    0x3ff0_0000_0000_0000,
+    0x4415_af1d_78b5_8c40,
+    0xc415_af1d_78b5_8c40,
+    u64::MAX,
+];
+const V8_POW10: [f64; 10] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+const V8_MAX_SCALED: f64 = 4_503_599_627_370_495.0;
+const V8_SIZES: [usize; 22] = [
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1030,
+];
+
+fn v8_f64(r: &mut crate::prop::Rng, special_one_in: usize) -> f64 {
+    if special_one_in == usize::MAX {
+        (r.range_i64(-1_000_000, 1_000_000) as f64) * 1e-3
+    } else if r.next_usize(special_one_in) == 0 {
+        f64::from_bits(*r.choose(&V8_SPECIAL_BITS))
+    } else if r.bool() {
+        r.edge_f64()
+    } else {
+        (r.range_i64(-1_000_000, 1_000_000) as f64) * 1e-3
+    }
+}
+fn v8_kahan(sum: &mut f64, c: &mut f64, inc: f64) {
+    let t = *sum + inc;
+    if t.is_infinite() || sum.is_infinite() || inc.is_infinite() {
+        (*sum, *c) = (t, 0.0);
+        return;
+    }
+    let big = sum.abs() >= inc.abs();
+    *c += (if big { *sum } else { inc } - t) + if big { inc } else { *sum };
+    *sum = t;
+}
+fn v8_scale_word(bits: u64, scale: f64, max_scaled: f64) -> Option<i64> {
+    if bits == 1 << 63 || (bits >> 52) & 0x7ff == 0x7ff {
+        return None;
+    }
+    let s = (f64::from_bits(bits) * scale).round();
+    // Mirrors zm-storage `scale_word`: a NaN `max_scaled` rejects everything.
+    if !(s.is_finite() && s.abs() <= max_scaled) {
+        return None;
+    }
+    let si = s as i64;
+    (((si as f64) / scale).to_bits() == bits).then_some(si)
+}
+fn v8_binop(l: f64, r: f64, op: promql::DenseBinOp) -> f64 {
+    use promql::DenseBinOp::*;
+    match op {
+        Add => l + r,
+        Sub => l - r,
+        Mul => l * r,
+        Div => l / r,
+        RSub => r - l,
+        RDiv => r / l,
+    }
+}
+const V8_OPS: [promql::DenseBinOp; 6] = {
+    use promql::DenseBinOp::*;
+    [Add, Sub, Mul, Div, RSub, RDiv]
+};
+fn v8_welford_ref(s: &mut promql::WelfordSlot, v: f64, n: f64) {
+    let d1 = v - (s.mean + s.c_mean);
+    v8_kahan(&mut s.mean, &mut s.c_mean, d1 / n);
+    let d2 = v - (s.mean + s.c_mean);
+    v8_kahan(&mut s.m2, &mut s.c_m2, d1 * d2);
+}
+fn v8_welford_eq(a: &promql::WelfordSlot, b: &promql::WelfordSlot) -> bool {
+    // Rust leaves the sign/payload of NaNs produced by arithmetic unspecified (operand order of
+    // commutative ops is codegen-dependent on x86_64), so NaN results compare as a class.
+    [
+        (a.mean, b.mean),
+        (a.c_mean, b.c_mean),
+        (a.m2, b.m2),
+        (a.c_m2, b.c_m2),
+    ]
+    .iter()
+    .all(|&(x, y)| bits_eq(x, y))
+}
+fn v8_hist_ref(dst: &mut [f64], comp: Option<&mut [f64]>, src: &[f64], f: f64, div: bool) -> bool {
+    let sc = |x: f64| {
+        if !div {
+            f * x
+        } else if f == 1.0 {
+            x
+        } else {
+            x / f
+        }
+    };
+    let mut hz = false;
+    match comp {
+        Some(c) => {
+            for ((d, cv), &x) in dst.iter_mut().zip(c.iter_mut()).zip(src) {
+                v8_kahan(d, cv, sc(x));
+                hz |= *d == 0.0 && *cv == 0.0;
+            }
+        }
+        None => {
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d += sc(x);
+                hz |= *d == 0.0;
+            }
+        }
+    }
+    hz
+}
+fn v8_planes<const W: usize>(vals: &[u64], stride: usize, start: usize) -> Vec<u8> {
+    let mut p = vec![0x5au8; (W - 1) * stride + start + vals.len() + 3];
+    for (i, &v) in vals.iter().enumerate() {
+        for b in 0..W {
+            p[b * stride + start + i] = (v >> (8 * b)) as u8;
+        }
+    }
+    p
+}
+
+#[test]
+fn v8_miniblock_transpose_untranspose_match_scalar_planes() {
+    use crate::{kernel::miniblock, prop::Rng};
+    let mut r = Rng::new(0x4d49_4e32);
+    for n in V8_SIZES
+        .into_iter()
+        .chain([71, 1000, 4095, 4096, 4097, 4103, 8200])
+    {
+        let v32: Vec<u32> = (0..n)
+            .map(|i| match i % 4 {
+                0 => r.edge_u32(),
+                1 => (V8_SPECIAL_BITS[i % 16] >> 32) as u32,
+                _ => r.next_u32(),
+            })
+            .collect();
+        let v64: Vec<u64> = (0..n)
+            .map(|i| match i % 3 {
+                0 => V8_SPECIAL_BITS[i % 16],
+                1 => r.edge_i64() as u64,
+                _ => r.next_u64(),
+            })
+            .collect();
+        let mut got = vec![0xa5u8; 3];
+        miniblock::transpose_u32(&v32, &mut got);
+        let mut want = vec![0xa5u8; 3];
+        for b in 0..4 {
+            want.extend(v32.iter().map(|&v| (v >> (8 * b)) as u8));
+        }
+        assert_eq!(got, want, "transpose_u32 n={n}");
+        let mut got64 = vec![0x3cu8; 5];
+        miniblock::transpose_u64(&v64, &mut got64);
+        let mut want64 = vec![0x3cu8; 5];
+        for b in 0..8 {
+            want64.extend(v64.iter().map(|&v| (v >> (8 * b)) as u8));
+        }
+        assert_eq!(got64, want64, "transpose_u64 n={n}");
+        let windows = [
+            (0, n),
+            (n.min(1), n.saturating_sub(1)),
+            (n / 3, n - n / 3),
+            (n / 2, (n - n / 2).min(9)),
+            (n.saturating_sub(70), n.min(70)),
+        ];
+        for (start, len) in windows {
+            let mut d32 = vec![0xdead_beef; len];
+            miniblock::untranspose_u32(&got[3..], n, start, &mut d32);
+            assert_eq!(
+                d32,
+                &v32[start..start + len],
+                "untranspose_u32 n={n} s={start}"
+            );
+            let mut d64 = vec![u64::MAX; len];
+            miniblock::untranspose_u64(&got64[5..], n, start, &mut d64);
+            assert_eq!(
+                d64,
+                &v64[start..start + len],
+                "untranspose_u64 n={n} s={start}"
+            );
+        }
+    }
+    // Padded strides, zero stride, and strides beyond the u64 leaf bound (scalar path).
+    for (n, stride, start) in [
+        (100usize, 137usize, 0usize),
+        (64, 64, 0),
+        (72, 0, 5),
+        (40, 41, 1),
+        (9, 1 << 20, 3),
+        (130, (1 << 20) + 3, 7),
+    ] {
+        let vals: Vec<u64> = (0..n).map(|_| r.next_u64()).collect();
+        if stride >= start + n {
+            let p8 = v8_planes::<8>(&vals, stride, start);
+            let mut d = vec![0u64; n];
+            miniblock::untranspose_u64(&p8, stride, start, &mut d);
+            assert_eq!(d, vals, "untranspose_u64 stride={stride}");
+            let v32: Vec<u64> = vals.iter().map(|&v| v & 0xffff_ffff).collect();
+            let p4 = v8_planes::<4>(&v32, stride, start);
+            let mut d32 = vec![0u32; n];
+            miniblock::untranspose_u32(&p4, stride, start, &mut d32);
+            assert!(d32.iter().zip(&v32).all(|(&a, &b)| u64::from(a) == b));
+        } else {
+            // Overlapping planes: every plane aliases the same bytes.
+            let p = vec![0x81u8; 8 * stride + start + n];
+            let mut d = vec![0u64; n];
+            miniblock::untranspose_u64(&p, stride, start, &mut d);
+            assert!(d.iter().all(|&v| v == 0x8181_8181_8181_8181));
+        }
+    }
+    let big: Vec<u64> = (0..(1u64 << 20) + 9)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    let mut out = vec![];
+    miniblock::transpose_u64(&big, &mut out);
+    let mut tail = vec![0u64; 75];
+    miniblock::untranspose_u64(&out, big.len(), big.len() - 75, &mut tail);
+    assert_eq!(tail, &big[big.len() - 75..]);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn v8_untranspose_rejects_short_planes() {
+    let mut d = [0u64; 16];
+    crate::kernel::miniblock::untranspose_u64(&[0u8; 127], 16, 0, &mut d);
+}
+
+#[test]
+fn v8_find_delim4_and_parse_u64_digits_match_scalar() {
+    use crate::{kernel::scan, prop::Rng};
+    let ref_find = |b: &[u8], d: [u8; 4]| b.iter().position(|x| d.contains(x)).unwrap_or(b.len());
+    let mut r = Rng::new(0x5a47_454e);
+    let base: Vec<u8> = (0..9000).map(|_| b'a' + r.next_usize(26) as u8).collect();
+    let delims = [
+        *b" ,=\n",
+        *b"{}\"\\",
+        [0, 0xff, 0x80, 0x7f],
+        [b'x'; 4],
+        *b"\t\t\r\r",
+    ];
+    for len in (0..=80).chain([
+        127, 128, 129, 4095, 4096, 4097, 4111, 4112, 8191, 8192, 8193, 9000,
+    ]) {
+        for d in delims {
+            let mut buf = base[..len].to_vec();
+            assert_eq!(
+                scan::find_delim4(&buf, d[0], d[1], d[2], d[3]),
+                ref_find(&buf, d)
+            );
+            for pos in [
+                0,
+                1,
+                15,
+                16,
+                17,
+                31,
+                63,
+                64,
+                len / 2,
+                4095,
+                4096,
+                4097,
+                8192,
+                len.saturating_sub(1),
+            ] {
+                if pos >= len {
+                    continue;
+                }
+                for &dk in &d {
+                    let saved = buf[pos];
+                    buf[pos] = dk;
+                    if pos + 5 < len {
+                        buf[len - 1] = d[3];
+                    }
+                    let want = ref_find(&buf, d);
+                    assert_eq!(
+                        scan::find_delim4(&buf, d[0], d[1], d[2], d[3]),
+                        want,
+                        "len={len} pos={pos}"
+                    );
+                    buf[pos] = saved;
+                    buf[len - 1] = base[len - 1];
+                }
+            }
+        }
+    }
+    for v in 0..=255u8 {
+        let fill = if v == b'a' { b'b' } else { b'a' };
+        let mut buf = vec![fill; 64];
+        assert_eq!(scan::find_delim4(&buf, v, v, v, v), 64);
+        for pos in 0..64 {
+            buf[pos] = v;
+            assert_eq!(
+                scan::find_delim4(&buf[..], v, fill ^ 1, v, v),
+                pos,
+                "v={v:#x}"
+            );
+            assert_eq!(
+                scan::find_delim4(&buf[pos / 2..], v, v, v, v),
+                pos - pos / 2
+            );
+            buf[pos] = fill;
+        }
+    }
+
+    let ref_parse = |b: &[u8]| {
+        let (mut a, mut i) = (0u64, 0usize);
+        while i < b.len().min(19) && b[i].is_ascii_digit() {
+            a = a * 10 + u64::from(b[i] - b'0');
+            i += 1;
+        }
+        (a, i)
+    };
+    let digits: Vec<u8> = (0..4200).map(|i| b'0' + ((i * 7 + 3) % 10) as u8).collect();
+    for len in (0..=40).chain([4095, 4096, 4097, 4200]) {
+        let mut buf = digits[..len].to_vec();
+        assert_eq!(scan::parse_u64_digits(&buf), ref_parse(&buf));
+        for pos in 0..len.min(21) {
+            for v in 0..=255u8 {
+                let saved = buf[pos];
+                buf[pos] = v;
+                assert_eq!(
+                    scan::parse_u64_digits(&buf),
+                    ref_parse(&buf),
+                    "len={len} pos={pos} v={v:#x}"
+                );
+                buf[pos] = saved;
+            }
+        }
+    }
+    assert_eq!(
+        scan::parse_u64_digits(b"9999999999999999999"),
+        (9_999_999_999_999_999_999, 19)
+    );
+    assert_eq!(
+        scan::parse_u64_digits(b"18446744073709551615"),
+        (1_844_674_407_370_955_161, 19)
+    );
+    assert_eq!(scan::parse_u64_digits(b"00000000000000000000042"), (0, 19));
+    assert_eq!(
+        scan::parse_u64_digits(b"1700000000123 42"),
+        (1_700_000_000_123, 13)
+    );
+}
+
+#[test]
+fn v8_scaled_dod_check_and_reconstruct_match_scalar() {
+    use crate::prop::Rng;
+    let mut r = Rng::new(0x5343_414c);
+    for (k, &scale) in V8_POW10.iter().enumerate() {
+        for n in V8_SIZES.into_iter().chain([515, 1024, 1029, 2051]) {
+            let words: Vec<u64> = (0..n)
+                .map(|i| {
+                    let (m, div) = match i % 5 {
+                        0 => (r.range_i64(-(1 << 40), 1 << 40), scale),
+                        1 => (0, scale),
+                        2 => (r.range_i64(-10_000, 10_000), V8_POW10[r.next_usize(k + 1)]),
+                        _ => (r.range_i64(-10_000_000, 10_000_000), scale),
+                    };
+                    ((m as f64) / div).to_bits()
+                })
+                .collect();
+            let check = |words: &[u64], max: f64| {
+                let mut out = vec![-42i64];
+                let ok = codec::scaled_dod_check(words, scale, max, &mut out);
+                let want: Option<Vec<i64>> = words
+                    .iter()
+                    .map(|&w| v8_scale_word(w, scale, max))
+                    .collect();
+                assert_eq!(ok, want.is_some(), "k={k} n={}", words.len());
+                match want {
+                    Some(w) => assert_eq!(&out[1..], &w[..]),
+                    None => assert_eq!(out, [-42]),
+                }
+            };
+            check(&words, V8_MAX_SCALED);
+            assert!(
+                words
+                    .iter()
+                    .all(|&w| v8_scale_word(w, scale, V8_MAX_SCALED).is_some())
+            );
+            let mut bad = words.clone();
+            for pos in [0, 1, 3, 4, n / 2, n.saturating_sub(4), n.saturating_sub(1)] {
+                if pos >= n {
+                    continue;
+                }
+                for &b in V8_SPECIAL_BITS.iter().chain(&[
+                    0.1f64.to_bits(),
+                    2.5f64.to_bits(),
+                    (2f64.powi(51) + 0.5).to_bits(),
+                ]) {
+                    let saved = bad[pos];
+                    bad[pos] = b;
+                    check(&bad, V8_MAX_SCALED);
+                    bad[pos] = saved;
+                }
+            }
+            if n <= 129 {
+                for max in [100.0, 0.0, -1.0, f64::NAN, 9_007_199_254_740_992.0, 1e300] {
+                    check(&words, max);
+                }
+            }
+        }
+    }
+    // Half-ULP ties in [2^51, 2^52), magnitude bound, and parameters outside the leaf domain.
+    let ties: Vec<u64> = (0..64)
+        .map(|i| (2f64.powi(51) + (i as f64) * 0.5).to_bits())
+        .chain((0..64).map(|i| (V8_MAX_SCALED - 40.0 + i as f64).to_bits()))
+        .collect();
+    for scale in [
+        1.0,
+        10.0,
+        0.5,
+        3.0,
+        -10.0,
+        0.0,
+        f64::INFINITY,
+        f64::NAN,
+        1e-310,
+    ] {
+        for max in [V8_MAX_SCALED, f64::NAN, 1e300] {
+            let mut out = vec![];
+            let ok = codec::scaled_dod_check(&ties, scale, max, &mut out);
+            let want: Option<Vec<i64>> =
+                ties.iter().map(|&w| v8_scale_word(w, scale, max)).collect();
+            assert_eq!(ok, want.is_some(), "scale={scale} max={max}");
+            assert_eq!(out, want.unwrap_or_default());
+            for w in ties.iter().step_by(7) {
+                assert_eq!(
+                    codec::scale_word(*w, scale, max),
+                    v8_scale_word(*w, scale, max)
+                );
+            }
+        }
+    }
+
+    for order2 in [false, true] {
+        for scale in [1.0, 10.0, 1e3, 1e9, 0.5, 3.0, 7.0] {
+            for n in V8_SIZES.into_iter().chain([1031, 2048]) {
+                let deltas: Vec<i64> = (0..n).map(|_| r.edge_i64()).collect();
+                let (a0, d0) = (r.edge_i64(), r.edge_i64());
+                let (mut ra, mut rd, mut want) = (a0, d0, vec![]);
+                for &x in &deltas {
+                    if order2 {
+                        rd = rd.wrapping_add(x);
+                    }
+                    ra = ra.wrapping_add(if order2 { rd } else { x });
+                    want.push(((ra as f64) / scale).to_bits());
+                }
+                let (mut a, mut d, mut out) = (a0, d0, vec![7u64]);
+                codec::scaled_dod_reconstruct(&deltas, &mut a, &mut d, scale, order2, &mut out);
+                assert_eq!((a, d), (ra, rd), "order2={order2} n={n}");
+                assert_eq!(&out[1..], &want[..]);
+                // Streaming across arbitrary split points carries (acc, delta) exactly.
+                let (mut a, mut d, mut out, mut rest) = (a0, d0, vec![], &deltas[..]);
+                while !rest.is_empty() {
+                    let take = (1 + r.next_usize(600)).min(rest.len());
+                    codec::scaled_dod_reconstruct(
+                        &rest[..take],
+                        &mut a,
+                        &mut d,
+                        scale,
+                        order2,
+                        &mut out,
+                    );
+                    rest = &rest[take..];
+                }
+                assert_eq!((a, d, out), (ra, rd, want));
+            }
+        }
+    }
+}
+
+#[test]
+fn v8_dense_extrema_binop_welford_match_scalar() {
+    use crate::prop::Rng;
+    use promql::WelfordSlot;
+    let mut r = Rng::new(0x534f_4144);
+    for n in V8_SIZES.into_iter().chain([255, 256, 257, 258, 515]) {
+        for is_max in [false, true] {
+            let mut slots: Vec<steps::Slot> = (0..n)
+                .map(|_| steps::Slot {
+                    value: v8_f64(&mut r, 4),
+                    correction: f64::from_bits(r.next_u64()),
+                })
+                .collect();
+            let mut want = slots.clone();
+            for _ in 0..4 {
+                let row: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 3)).collect();
+                steps::accumulate_extrema(&mut slots, &row, is_max);
+                for (w, &v) in want.iter_mut().zip(&row) {
+                    if (is_max && v > w.value) || (!is_max && v < w.value) {
+                        w.value = v;
+                    }
+                }
+            }
+            for (g, w) in slots.iter().zip(&want) {
+                assert_eq!(
+                    g.value.to_bits(),
+                    w.value.to_bits(),
+                    "extrema n={n} max={is_max}"
+                );
+                assert_eq!(g.correction.to_bits(), w.correction.to_bits());
+            }
+        }
+        for op in V8_OPS {
+            let lhs: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 4)).collect();
+            let rhs: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 4)).collect();
+            let mut got = lhs.clone();
+            promql::dense_binop_vec(&mut got, &rhs, op);
+            for ((g, &l), &rv) in got.iter().zip(&lhs).zip(&rhs) {
+                assert!(bits_eq(*g, v8_binop(l, rv, op)), "{op:?} n={n} {l} {rv}");
+            }
+            for s in [
+                2.5,
+                -0.0,
+                0.0,
+                f64::INFINITY,
+                f64::NAN,
+                f64::from_bits(STALE_BITS),
+                1e-310,
+                -3.0,
+            ] {
+                let mut got = lhs.clone();
+                promql::dense_binop_scalar(&mut got, s, op);
+                for (g, &l) in got.iter().zip(&lhs) {
+                    assert!(bits_eq(*g, v8_binop(l, s, op)), "{op:?} scalar={s} n={n}");
+                }
+            }
+        }
+        for special_one_in in [usize::MAX, 97, 5] {
+            let mut slots: Vec<WelfordSlot> = (0..n)
+                .map(|_| WelfordSlot {
+                    mean: v8_f64(&mut r, special_one_in),
+                    ..WelfordSlot::default()
+                })
+                .collect();
+            let mut want = slots.clone();
+            for cnt in 2..=14 {
+                let row: Vec<f64> = (0..n)
+                    .map(|i| {
+                        if i % 13 == 0 {
+                            let v = f64::from_bits(V8_SPECIAL_BITS[(i / 13 + cnt) % 16]);
+                            if v.abs() <= 1e30 { v } else { 1e30 }
+                        } else {
+                            v8_f64(&mut r, special_one_in)
+                        }
+                    })
+                    .collect();
+                promql::dense_welford(&mut slots, &row, cnt as f64);
+                for (w, &v) in want.iter_mut().zip(&row) {
+                    v8_welford_ref(w, v, cnt as f64);
+                }
+            }
+            for (i, (g, w)) in slots.iter().zip(&want).enumerate() {
+                assert!(v8_welford_eq(g, w), "welford n={n} i={i} {g:?} vs {w:?}");
+            }
+        }
+    }
+    // Overflow, NaN and Inf lanes next to finite lanes (exact scalar replay of non-finite lanes).
+    let init = [
+        -0.0,
+        1.0,
+        2.0,
+        3.0,
+        1e308,
+        -0.0,
+        1e26,
+        7.5,
+        f64::MAX,
+        -f64::MAX,
+    ];
+    let rows = [
+        [
+            -0.0,
+            f64::NAN,
+            4.0,
+            f64::INFINITY,
+            -1e308,
+            f64::NEG_INFINITY,
+            1.0,
+            -7.5,
+            -f64::MAX,
+            f64::MAX,
+        ],
+        [0.0, 5.0, 6.0, 2.0, 0.0, 1.0, -1e26, 7.5, 1.0, -1.0],
+        [1e-300, -5.0, 1e300, -1e300, 3.0, 2.0, 1e26, 0.0, 0.0, 0.0],
+    ];
+    for count in [0.0, f64::NAN, f64::INFINITY, 2.0] {
+        let mut got: Vec<WelfordSlot> = init
+            .iter()
+            .map(|&m| WelfordSlot {
+                mean: m,
+                ..WelfordSlot::default()
+            })
+            .collect();
+        let mut want = got.clone();
+        for (k, row) in rows.iter().enumerate() {
+            let n = if count == 2.0 { 2.0 + k as f64 } else { count };
+            promql::dense_welford(&mut got, row, n);
+            for (w, &v) in want.iter_mut().zip(row) {
+                v8_welford_ref(w, v, n);
+            }
+        }
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                v8_welford_eq(g, w),
+                "welford special count={count}: {g:?} vs {w:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v8_hist_combine_kahan_matches_combine_side() {
+    use crate::prop::Rng;
+    let mut r = Rng::new(0x4849_5354);
+    for n in V8_SIZES.into_iter().chain([514, 1027]) {
+        for factor in [
+            1.0,
+            -1.0,
+            2.5,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1e-310,
+            3.0,
+        ] {
+            for is_div in [false, true] {
+                for with_comp in [false, true] {
+                    let dst0: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 6)).collect();
+                    let comp0: Vec<f64> = (0..n)
+                        .map(|i| {
+                            if i % 3 == 0 {
+                                0.0
+                            } else {
+                                v8_f64(&mut r, 8) * 1e-17
+                            }
+                        })
+                        .collect();
+                    let src: Vec<f64> = (0..n)
+                        .map(|i| match i % 7 {
+                            0 => -dst0[i],
+                            1 => dst0[i],
+                            _ => v8_f64(&mut r, 6),
+                        })
+                        .collect();
+                    let (mut d, mut c) = (dst0.clone(), comp0.clone());
+                    let (mut wd, mut wc) = (dst0.clone(), comp0.clone());
+                    let (gz, wz) = if with_comp {
+                        (
+                            promql::hist_combine_kahan(
+                                &mut d,
+                                Some(&mut c[..]),
+                                &src,
+                                factor,
+                                is_div,
+                            ),
+                            v8_hist_ref(&mut wd, Some(&mut wc[..]), &src, factor, is_div),
+                        )
+                    } else {
+                        (
+                            promql::hist_combine_kahan(&mut d, None, &src, factor, is_div),
+                            v8_hist_ref(&mut wd, None, &src, factor, is_div),
+                        )
+                    };
+                    let tag = format!("n={n} f={factor} div={is_div} comp={with_comp}");
+                    assert_eq!(gz, wz, "has_zero {tag}");
+                    assert!(d.iter().zip(&wd).all(|(&a, &b)| bits_eq(a, b)), "dst {tag}");
+                    assert!(
+                        c.iter().zip(&wc).all(|(&a, &b)| bits_eq(a, b)),
+                        "comp {tag}"
+                    );
+                }
+            }
+        }
+    }
+    // Neumaier cancellation and exact zero-bucket detection (comp == 0 vs comp != 0).
+    let mut d = vec![1e26; 64];
+    let mut c = vec![0.0; 64];
+    promql::hist_combine_kahan(&mut d, Some(&mut c[..]), &[1.0; 64], 1.0, false);
+    assert!(!promql::hist_combine_kahan(
+        &mut d,
+        Some(&mut c[..]),
+        &[1e26; 64],
+        -1.0,
+        false
+    ));
+    assert!(d.iter().zip(&c).all(|(&x, &y)| x == 0.0 && y == 1.0));
+    let mut d = vec![2.5; 33];
+    assert!(promql::hist_combine_kahan(
+        &mut d, None, &[5.0; 33], -2.0, true
+    ));
+    assert!(d.iter().all(|&x| x.to_bits() == 0));
+}
+
+#[test]
+fn prop_v8_leaves_0ulp_parity() {
+    use crate::{
+        kernel::{miniblock, scan},
+        prop,
+    };
+    prop::check(
+        "v8_leaves_0ulp",
+        128,
+        |r| (r.next_usize(1100), r.next_u64()),
+        |&(n, s)| {
+            prop::shrink_u64(n as u64)
+                .into_iter()
+                .map(|m| (m as usize, s))
+                .collect()
+        },
+        |&(n, seed)| -> Result<(), String> {
+            let mut r = prop::Rng::new(seed);
+            let f: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 5)).collect();
+            let g: Vec<f64> = (0..n).map(|_| v8_f64(&mut r, 5)).collect();
+            let words: Vec<u64> = f.iter().map(|v| v.to_bits()).collect();
+            // MIN2 byte planes round-trip.
+            let mut planes = vec![];
+            miniblock::transpose_u64(&words, &mut planes);
+            let mut back = vec![0u64; n];
+            miniblock::untranspose_u64(&planes, n, 0, &mut back);
+            let w32: Vec<u32> = words.iter().map(|&w| (w >> 17) as u32).collect();
+            let mut p32 = vec![];
+            miniblock::transpose_u32(&w32, &mut p32);
+            let mut b32 = vec![0u32; n];
+            miniblock::untranspose_u32(&p32, n, 0, &mut b32);
+            if back != words || b32 != w32 {
+                return Err("miniblock round-trip mismatch".into());
+            }
+            // Scanners over the raw little-endian bytes.
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let d = [r.next_u32() as u8, b' ', b'\n', r.next_u32() as u8];
+            let want = bytes
+                .iter()
+                .position(|b| d.contains(b))
+                .unwrap_or(bytes.len());
+            if scan::find_delim4(&bytes, d[0], d[1], d[2], d[3]) != want {
+                return Err(format!("find_delim4 mismatch delims={d:?}"));
+            }
+            let digits: Vec<u8> = bytes.iter().map(|b| b'0' + b % 11).collect();
+            let (v, c) = scan::parse_u64_digits(&digits);
+            let c_want = digits
+                .iter()
+                .take(19)
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let v_want = digits[..c_want]
+                .iter()
+                .fold(0u64, |a, &b| a * 10 + u64::from(b - b'0'));
+            if (v, c) != (v_want, c_want) {
+                return Err("parse_u64_digits mismatch".into());
+            }
+            // SCALED_DOD.
+            let scale = V8_POW10[r.next_usize(10)];
+            let mut out = vec![];
+            let ok = codec::scaled_dod_check(&words, scale, V8_MAX_SCALED, &mut out);
+            let want: Option<Vec<i64>> = words
+                .iter()
+                .map(|&w| v8_scale_word(w, scale, V8_MAX_SCALED))
+                .collect();
+            if ok != want.is_some() || out != want.clone().unwrap_or_default() {
+                return Err("scaled_dod_check mismatch".into());
+            }
+            let deltas: Vec<i64> = words
+                .iter()
+                .map(|&w| w as i64 >> r.next_usize(64))
+                .collect();
+            let order2 = r.bool();
+            let (mut a, mut dl, mut rec) = (r.edge_i64(), r.edge_i64(), vec![]);
+            let (mut ra, mut rd) = (a, dl);
+            codec::scaled_dod_reconstruct(&deltas, &mut a, &mut dl, scale, order2, &mut rec);
+            for (&x, &got) in deltas.iter().zip(&rec) {
+                if order2 {
+                    rd = rd.wrapping_add(x);
+                }
+                ra = ra.wrapping_add(if order2 { rd } else { x });
+                if got != ((ra as f64) / scale).to_bits() {
+                    return Err("scaled_dod_reconstruct word mismatch".into());
+                }
+            }
+            if (a, dl) != (ra, rd) {
+                return Err("scaled_dod_reconstruct state mismatch".into());
+            }
+            // Dense SoA operators.
+            let is_max = r.bool();
+            let mut slots: Vec<steps::Slot> = g
+                .iter()
+                .map(|&v| steps::Slot {
+                    value: v,
+                    correction: 0.5,
+                })
+                .collect();
+            steps::accumulate_extrema(&mut slots, &f, is_max);
+            for ((s, &v), &cur) in slots.iter().zip(&f).zip(&g) {
+                let w = if (is_max && v > cur) || (!is_max && v < cur) {
+                    v
+                } else {
+                    cur
+                };
+                if s.value.to_bits() != w.to_bits() || s.correction != 0.5 {
+                    return Err("dense_extrema mismatch".into());
+                }
+            }
+            let op = V8_OPS[r.next_usize(6)];
+            let mut bv = f.clone();
+            promql::dense_binop_vec(&mut bv, &g, op);
+            let sc = v8_f64(&mut r, 3);
+            let mut bs = f.clone();
+            promql::dense_binop_scalar(&mut bs, sc, op);
+            for i in 0..n {
+                if !bits_eq(bv[i], v8_binop(f[i], g[i], op))
+                    || !bits_eq(bs[i], v8_binop(f[i], sc, op))
+                {
+                    return Err(format!("dense_binop {op:?} mismatch at {i}"));
+                }
+            }
+            let mut ws: Vec<promql::WelfordSlot> = g
+                .iter()
+                .map(|&m| promql::WelfordSlot {
+                    mean: m,
+                    ..Default::default()
+                })
+                .collect();
+            let mut wr = ws.clone();
+            for cnt in 2..5 {
+                promql::dense_welford(&mut ws, &f, cnt as f64);
+                for (w, &v) in wr.iter_mut().zip(&f) {
+                    v8_welford_ref(w, v, cnt as f64);
+                }
+            }
+            if !ws.iter().zip(&wr).all(|(a, b)| v8_welford_eq(a, b)) {
+                return Err("dense_welford mismatch".into());
+            }
+            // Native histogram combine.
+            let (factor, is_div) = (*r.choose(&[1.0, -1.0, 2.5, 0.0, f64::NAN]), r.bool());
+            let (mut hd, mut hc, mut wd, mut wc) =
+                (g.clone(), vec![0.0; n], g.clone(), vec![0.0; n]);
+            let hz = promql::hist_combine_kahan(&mut hd, Some(&mut hc[..]), &f, factor, is_div);
+            let wz = v8_hist_ref(&mut wd, Some(&mut wc[..]), &f, factor, is_div);
+            if hz != wz
+                || !hd.iter().zip(&wd).all(|(&a, &b)| bits_eq(a, b))
+                || !hc.iter().zip(&wc).all(|(&a, &b)| bits_eq(a, b))
+            {
+                return Err("hist_combine_kahan mismatch".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+#[cfg(all(feature = "profile-kernels", zero_native))]
+#[test]
+fn v8_wrappers_dispatch_to_native_leaves() {
+    use crate::kernel::{miniblock, profile, scan};
+    let count = |name: &str| {
+        profile::calls()
+            .find(|(n, _)| *n == name)
+            .map_or(0, |(_, c)| c)
+    };
+    let names = [
+        "TRANSPOSE_U32",
+        "UNTRANSPOSE_U32",
+        "TRANSPOSE_U64",
+        "UNTRANSPOSE_U64",
+        "FIND_DELIM4",
+        "PARSE_U64_DIGITS",
+        "SCALED_DOD_CHECK",
+        "SCALED_DOD_RECONSTRUCT",
+        "DENSE_EXTREMA",
+        "DENSE_BINOP_F64",
+        "DENSE_WELFORD",
+        "HIST_COMBINE_KAHAN",
+    ];
+    let before: Vec<u64> = names.iter().map(|n| count(n)).collect();
+    let (w32, w64) = ([7u32; 100], [9u64; 100]);
+    let (mut p32, mut p64) = (vec![], vec![]);
+    miniblock::transpose_u32(&w32, &mut p32);
+    miniblock::transpose_u64(&w64, &mut p64);
+    miniblock::untranspose_u32(&p32, 100, 0, &mut [0; 100]);
+    miniblock::untranspose_u64(&p64, 100, 0, &mut [0; 100]);
+    assert_eq!(scan::find_delim4(&[b'a'; 64], b' ', b',', b'=', b'\n'), 64);
+    assert_eq!(
+        scan::parse_u64_digits(b"1700000000000"),
+        (1_700_000_000_000, 13)
+    );
+    assert!(codec::scaled_dod_check(
+        &[1.5f64.to_bits(); 8],
+        10.0,
+        V8_MAX_SCALED,
+        &mut vec![]
+    ));
+    codec::scaled_dod_reconstruct(&[1; 8], &mut 0, &mut 0, 10.0, true, &mut vec![]);
+    steps::accumulate_extrema(&mut [steps::Slot::default(); 8], &[1.0; 8], true);
+    promql::dense_binop_scalar(&mut [1.0; 8], 2.0, promql::DenseBinOp::Mul);
+    promql::dense_welford(&mut [promql::WelfordSlot::default(); 8], &[1.0; 8], 2.0);
+    promql::hist_combine_kahan(&mut [1.0; 8], None, &[1.0; 8], 1.0, false);
+    for (n, b) in names.iter().zip(before) {
+        assert!(count(n) > b, "{n} did not dispatch to its native leaf");
+    }
+}

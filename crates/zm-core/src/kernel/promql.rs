@@ -294,6 +294,209 @@ pub fn hist_scale(buckets: &mut [f64], factor: f64, is_div: bool) -> bool {
     has_zero
 }
 
+/// Elementwise dense SoA arithmetic operator (`Rsub`/`Rdiv` apply `rhs op dst`).
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseBinOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    RSub = 4,
+    RDiv = 5,
+}
+impl DenseBinOp {
+    #[inline]
+    pub fn apply(self, l: f64, r: f64) -> f64 {
+        match self {
+            Self::Add => l + r,
+            Self::Sub => l - r,
+            Self::Mul => l * r,
+            Self::Div => l / r,
+            Self::RSub => r - l,
+            Self::RDiv => r / l,
+        }
+    }
+}
+
+/// `dst[i] = op(dst[i], rhs[i])`.
+#[inline]
+pub fn dense_binop_vec(dst: &mut [f64], rhs: &[f64], op: DenseBinOp) {
+    assert_eq!(
+        dst.len(),
+        rhs.len(),
+        "dense_binop_vec requires equal-length slices"
+    );
+    let done = native_chunks!(dst.len(), 4, 4, 512, |i, n| {
+        called!(DENSE_BINOP_F64);
+        unsafe {
+            ffi::zm_dense_binop_f64(
+                dst.as_mut_ptr().add(i),
+                n * 8,
+                rhs.as_ptr().add(i),
+                std::ptr::null(),
+                op as u64,
+            );
+        }
+        true
+    });
+    for (d, &r) in dst[done..].iter_mut().zip(&rhs[done..]) {
+        *d = op.apply(*d, r);
+    }
+}
+
+/// `dst[i] = op(dst[i], scalar)`.
+#[inline]
+pub fn dense_binop_scalar(dst: &mut [f64], scalar: f64, op: DenseBinOp) {
+    let done = native_chunks!(dst.len(), 4, 4, 512, |i, n| {
+        called!(DENSE_BINOP_F64);
+        unsafe {
+            ffi::zm_dense_binop_f64(
+                dst.as_mut_ptr().add(i),
+                n * 8,
+                std::ptr::null(),
+                &scalar,
+                op as u64,
+            );
+        }
+        true
+    });
+    for d in &mut dst[done..] {
+        *d = op.apply(*d, scalar);
+    }
+}
+
+/// Per-step Welford state with Neumaier-compensated mean and second moment.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WelfordSlot {
+    pub mean: f64,
+    pub c_mean: f64,
+    pub m2: f64,
+    pub c_m2: f64,
+}
+
+const _: () = assert!(
+    size_of::<WelfordSlot>() == 32
+        && std::mem::offset_of!(WelfordSlot, mean) == 0
+        && std::mem::offset_of!(WelfordSlot, c_mean) == 8
+        && std::mem::offset_of!(WelfordSlot, m2) == 16
+        && std::mem::offset_of!(WelfordSlot, c_m2) == 24
+);
+
+impl WelfordSlot {
+    /// Exactly `WelfordAcc::push` for the `count >= 2` case (`count_f64 = count as f64`).
+    #[inline]
+    pub fn push(&mut self, v: f64, count_f64: f64) {
+        let d1 = v - (self.mean + self.c_mean);
+        kahan_add(&mut self.mean, &mut self.c_mean, d1 / count_f64);
+        let d2 = v - (self.mean + self.c_mean);
+        kahan_add(&mut self.m2, &mut self.c_m2, d1 * d2);
+    }
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.mean.is_finite()
+            && self.c_mean.is_finite()
+            && self.m2.is_finite()
+            && self.c_m2.is_finite()
+    }
+}
+
+/// Pushes `row[i]` into `slots[i]` as sample number `count_f64` (see [`WelfordSlot::push`]).
+pub fn dense_welford(slots: &mut [WelfordSlot], row: &[f64], count_f64: f64) {
+    assert_eq!(
+        slots.len(),
+        row.len(),
+        "dense_welford requires equal-length slices"
+    );
+    #[cfg(not(zero_native))]
+    let done = 0;
+    #[cfg(zero_native)]
+    let done = {
+        let mut saved = [WelfordSlot::default(); 128];
+        super::chunks(row.len(), 2, 2, 128, |i, n| {
+            let (sl, rw) = (&mut slots[i..i + n], &row[i..i + n]);
+            saved[..n].copy_from_slice(sl);
+            called!(DENSE_WELFORD);
+            unsafe { ffi::zm_dense_welford(sl.as_mut_ptr(), n * 8, rw.as_ptr(), &count_f64) };
+            // The leaf is 0-ULP exact whenever the scalar state stays finite and otherwise leaves a
+            // non-finite state; replay exactly those lanes in scalar for bit-exact parity.
+            for ((s, prev), &v) in sl.iter_mut().zip(&saved[..n]).zip(rw) {
+                if !s.is_finite() {
+                    *s = *prev;
+                    s.push(v, count_f64);
+                }
+            }
+            true
+        })
+    };
+    for (s, &v) in slots[done..].iter_mut().zip(&row[done..]) {
+        s.push(v, count_f64);
+    }
+}
+
+/// Native-histogram bucket combine: `dst[i] += scale(src[i])` (Neumaier-compensated into `comp`
+/// when present), with `scale(x) = factor * x`, or `x / factor` when `is_div` (`x` if
+/// `factor == 1.0`). Returns whether any bucket ended at zero (`dst == 0 && comp == 0`).
+pub fn hist_combine_kahan(
+    dst: &mut [f64],
+    comp: Option<&mut [f64]>,
+    src: &[f64],
+    factor: f64,
+    is_div: bool,
+) -> bool {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "hist_combine_kahan requires equal-length slices"
+    );
+    assert!(
+        comp.as_deref().is_none_or(|c| c.len() == dst.len()),
+        "hist_combine_kahan requires equal-length compensation"
+    );
+    #[allow(unused_mut)]
+    let mut comp = comp;
+    let mut has_zero = false;
+    let done = native_chunks!(dst.len(), 2, 2, 512, |i, n| {
+        let flags = u64::from(is_div) | (u64::from(comp.is_some()) << 1);
+        let cp = comp
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |c| unsafe { c.as_mut_ptr().add(i) });
+        called!(HIST_COMBINE_KAHAN);
+        has_zero |= unsafe {
+            ffi::zm_hist_combine_kahan(
+                dst.as_mut_ptr().add(i),
+                cp,
+                src.as_ptr().add(i),
+                n * 8,
+                &factor,
+                flags,
+            )
+        } != 0;
+        true
+    });
+    let sc = |x: f64| match (is_div, factor == 1.0) {
+        (false, _) => factor * x,
+        (true, true) => x,
+        (true, false) => x / factor,
+    };
+    match comp {
+        Some(c) => {
+            for ((d, cv), &x) in dst[done..].iter_mut().zip(&mut c[done..]).zip(&src[done..]) {
+                kahan_add(d, cv, sc(x));
+                has_zero |= *d == 0.0 && *cv == 0.0;
+            }
+        }
+        None => {
+            for (d, &x) in dst[done..].iter_mut().zip(&src[done..]) {
+                *d += sc(x);
+                has_zero |= *d == 0.0;
+            }
+        }
+    }
+    has_zero
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

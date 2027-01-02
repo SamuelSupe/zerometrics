@@ -126,6 +126,18 @@ fn main() {
             "ascii_scan",
             "postings_diff",
             "postings_union",
+            "transpose_u32",
+            "untranspose_u32",
+            "transpose_u64",
+            "untranspose_u64",
+            "find_delim4",
+            "parse_u64_digits",
+            "scaled_dod_check",
+            "scaled_dod_reconstruct",
+            "dense_extrema",
+            "dense_binop_f64",
+            "dense_welford",
+            "hist_combine_kahan",
         ] {
             kernel(&out, &arch, name, simd);
         }

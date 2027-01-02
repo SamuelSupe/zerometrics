@@ -22,7 +22,10 @@ pub mod profile {
         COLUMN_GATHER, ACCUMULATE, EVENTS, PACKED_FLAGS, PACKED_REDUCE, PACKED_BINS, KAHAN_SUM,
         LINEAR_REGRESSION, HIST_DECREASED, RW_V2_SAMPLES, BUCKET_DELTAS, XOR_DELTA_DECODE,
         TS_DELTA_ENCODE, TS_DELTA_DECODE, SAMPLE_TS_DELTA, JSON_SAFE, WELFORD_VAR4, POINT24_EXTREMA,
-        POINT24_CLAMP, POINT24_DIV_SCALAR, HIST_SCALE, ASCII_SCAN, POSTINGS_DIFF, POSTINGS_UNION
+        POINT24_CLAMP, POINT24_DIV_SCALAR, HIST_SCALE, ASCII_SCAN, POSTINGS_DIFF, POSTINGS_UNION,
+        TRANSPOSE_U32, UNTRANSPOSE_U32, TRANSPOSE_U64, UNTRANSPOSE_U64, FIND_DELIM4, PARSE_U64_DIGITS,
+        SCALED_DOD_CHECK, SCALED_DOD_RECONSTRUCT, DENSE_EXTREMA, DENSE_BINOP_F64, DENSE_WELFORD,
+        HIST_COMBINE_KAHAN
     }
 }
 
@@ -72,6 +75,7 @@ pub mod distributed;
 mod extrema;
 pub use extrema::{FloatFlags, extreme, float_flags, sum_exact};
 pub mod indexed;
+pub mod miniblock;
 mod pack;
 pub use pack::pack;
 pub mod packed;
@@ -85,6 +89,7 @@ pub mod remote;
 pub mod replicas;
 #[cfg(zero_native)]
 pub mod route;
+pub mod scan;
 pub mod steps;
 mod unpack;
 pub use unpack::Packed;
@@ -95,7 +100,11 @@ static ENABLED: AtomicBool = AtomicBool::new(cfg!(zero_native));
 
 #[cfg(zero_native)]
 pub(super) mod ffi {
-    use super::{Bucket as Bkt, promql::Point24 as P24, steps::Slot};
+    use super::{
+        Bucket as Bkt,
+        promql::{Point24 as P24, WelfordSlot as Ws},
+        steps::Slot,
+    };
     use crate::{
         layout::{Last, Row},
         model::{Input as In, Key},
@@ -122,7 +131,10 @@ pub(super) mod ffi {
         "point24_extrema", "point24_clamp", "point24_div_scalar", "hist_scale", "query_gather",
         "integer_check", "rw_samples", "rw_v2_samples", "zip_times", "vote", "intervals", "route",
         "accumulate", "events", "unpack", "unpack_values", "head_run", "replica_gather", "fresh",
-        "wal_gather", "column_gather"
+        "wal_gather", "column_gather", "transpose_u32", "untranspose_u32", "transpose_u64",
+        "untranspose_u64", "find_delim4", "parse_u64_digits", "scaled_dod_check",
+        "scaled_dod_reconstruct", "dense_extrema", "dense_binop_f64", "dense_welford",
+        "hist_combine_kahan"
     }
     macro_rules! ext {
         ($($(#[$a:meta])* fn $n:ident($($p:ident: $t:ty),*) $(-> $r:ty)?;)+) => {
@@ -192,6 +204,18 @@ pub(super) mod ffi {
         fn zm_replica_gather(d: M64, n: usize, s: *const In, p: *const P, l: *const Last) -> u64;
         fn zm_head_run(d: *mut Row, n: usize, l: M32, s: C64, a: Cu, lt: *mut Last);
         fn zm_column_gather(d: M64, n: usize, s: Cu, st: *mut P) -> u64;
+        fn zm_transpose_u32(s: C32, n: usize, p0: Mu, p1: Mu, p2: Mu, p3: Mu) -> usize;
+        fn zm_untranspose_u32(d: M32, n: usize, p0: Cu, p1: Cu, p2: Cu, p3: Cu) -> usize;
+        fn zm_transpose_u64(s: C64, db: usize, d: Mu, st: usize, n: usize) -> usize;
+        fn zm_untranspose_u64(d: M64, sb: usize, s: Cu, st: usize, n: usize) -> usize;
+        fn zm_find_delim4(b: Cu, n: usize, d: u64) -> usize;
+        fn zm_parse_u64_digits(b: Cu, n: usize, o: M64) -> usize;
+        fn zm_scaled_dod_check(w: C64, n: usize, s: Cf, o: *mut i64) -> usize;
+        fn zm_scaled_dod_reconstruct(d: Ci, n: usize, st: *mut i64, s: Cf, o2: u64, o: M64);
+        fn zm_dense_extrema(s: *mut Slot, n: usize, r: Cf, m: u64);
+        fn zm_dense_binop_f64(d: Mf, n: usize, v: Cf, s: Cf, op: u64);
+        fn zm_dense_welford(s: *mut Ws, n: usize, r: Cf, c: Cf);
+        fn zm_hist_combine_kahan(d: Mf, c: Mf, s: Cf, n: usize, f: Cf, fl: u64) -> u64;
     }
 }
 

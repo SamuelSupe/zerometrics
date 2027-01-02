@@ -211,6 +211,111 @@ pub fn sample_ts_delta(samples: &[SampleRef<'_>], out: &mut Vec<u8>) {
         .for_each(|p| push_varint(out, p[1].ts.wrapping_sub(p[0].ts) as u64));
 }
 
+const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+const EXP_INF_MASK: u64 = 0x7ff0_0000_0000_0000;
+/// `zm_scaled_dod_check` verified domain: finite positive `scale`, `0 <= max_scaled <= 2^53`
+/// (keeps every accepted `s as i64` conversion exact); other parameters take the scalar path.
+const SCALED_LEAF_MAX: f64 = 9_007_199_254_740_992.0;
+
+/// SCALED_DOD word check: `Some(round(x * scale))` iff it is finite, `|s| <= max_scaled`, and
+/// `(s / scale)` round-trips to exactly `bits` (rejects `-0.0`, `±Inf`, and every NaN).
+#[inline]
+pub fn scale_word(bits: u64, scale: f64, max_scaled: f64) -> Option<i64> {
+    if bits == NEG_ZERO_BITS || (bits & EXP_INF_MASK) == EXP_INF_MASK {
+        return None;
+    }
+    let s = (f64::from_bits(bits) * scale).round();
+    (s.is_finite() && s.abs() <= max_scaled)
+        .then_some(s as i64)
+        .filter(|&si| ((si as f64) / scale).to_bits() == bits)
+}
+
+/// Appends `scale_word` of every word to `out` and returns `true` iff all words pass.
+/// On failure `out` is restored to its original length.
+pub fn scaled_dod_check(words: &[u64], scale: f64, max_scaled: f64, out: &mut Vec<i64>) -> bool {
+    let base = out.len();
+    out.reserve(words.len());
+    #[allow(unused_mut)]
+    let mut ok = true;
+    let leaf = scale.is_finite() && scale > 0.0 && (0.0..=SCALED_LEAF_MAX).contains(&max_scaled);
+    let done = if leaf {
+        native_chunks!(words.len(), 4, 4, 512, |i, n| {
+            let (sp, len) = ([scale, max_scaled], out.len());
+            called!(SCALED_DOD_CHECK);
+            let v = unsafe {
+                ffi::zm_scaled_dod_check(
+                    words.as_ptr().add(i),
+                    n * 8,
+                    sp.as_ptr(),
+                    out.as_mut_ptr().add(len),
+                )
+            };
+            ok = v == n * 8;
+            if ok {
+                unsafe { out.set_len(len + n) };
+            }
+            ok
+        })
+    } else {
+        0
+    };
+    if ok {
+        for &w in &words[done..] {
+            let Some(si) = scale_word(w, scale, max_scaled) else {
+                ok = false;
+                break;
+            };
+            out.push(si);
+        }
+    }
+    if !ok {
+        out.truncate(base);
+    }
+    ok
+}
+
+/// Appends `deltas.len()` reconstructed words `((acc as f64) / scale).to_bits()`, where `acc`
+/// accumulates wrapping first-order deltas (or second-order via `delta` when `order2`).
+pub fn scaled_dod_reconstruct(
+    deltas: &[i64],
+    acc: &mut i64,
+    delta: &mut i64,
+    scale: f64,
+    order2: bool,
+    out_words: &mut Vec<u64>,
+) {
+    out_words.reserve(deltas.len());
+    #[allow(unused_mut)]
+    let mut st = [*acc, *delta];
+    let done = native_chunks!(deltas.len(), 4, 4, 512, |i, n| {
+        let len = out_words.len();
+        called!(SCALED_DOD_RECONSTRUCT);
+        unsafe {
+            ffi::zm_scaled_dod_reconstruct(
+                deltas.as_ptr().add(i),
+                n * 8,
+                st.as_mut_ptr(),
+                &scale,
+                u64::from(order2),
+                out_words.as_mut_ptr().add(len),
+            );
+            out_words.set_len(len + n);
+        }
+        true
+    });
+    let [mut a, mut d] = st;
+    for &x in &deltas[done..] {
+        if order2 {
+            d = d.wrapping_add(x);
+            a = a.wrapping_add(d);
+        } else {
+            a = a.wrapping_add(x);
+        }
+        out_words.push(((a as f64) / scale).to_bits());
+    }
+    (*acc, *delta) = (a, d);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

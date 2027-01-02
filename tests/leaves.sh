@@ -15,6 +15,8 @@ for arch in aarch64 x86_64; do
     names+=(welford_var4 point24_extrema point24_clamp point24_div_scalar hist_scale)
     names+=(ts_delta_decode sample_ts_delta)
     names+=(ascii_scan postings_diff postings_union)
+    names+=(transpose_u32 untranspose_u32 transpose_u64 untranspose_u64 find_delim4 parse_u64_digits)
+    names+=(scaled_dod_check scaled_dod_reconstruct dense_extrema dense_binop_f64 dense_welford hist_combine_kahan)
     for name in "${names[@]}"; do
         args=()
         case "$arch/$name" in
@@ -45,5 +47,9 @@ for arch in aarch64 x86_64; do
         "./verify-v7-codec-$arch"
         "$arch-linux-gnu-gcc" -Wall -Werror -O2 -static "$project/tests/leaves_v7_index.c" -o "verify-v7-index-$arch"
         "./verify-v7-index-$arch"
+        for v8 in miniblock agent scaled_dod promql_dense hist_combine; do
+            "$arch-linux-gnu-gcc" -Wall -Werror -O2 -static -I"$project/tests" "$project/tests/leaves_v8_$v8.c" -lm -o "verify-v8-$v8-$arch"
+            "./verify-v8-$v8-$arch"
+        done
     )
 done
