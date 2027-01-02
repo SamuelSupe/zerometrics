@@ -6,7 +6,7 @@ use crate::{
     model::{
         self, Batch, DELTA, HISTOGRAM, Key, Labels, MAX_SERIES_BYTES, Metadata, MetricKind, NAME,
     },
-    storage::{Database, ExemplarInput, WriteError},
+    storage::{ExemplarInput, WriteError},
     wire::{self, Count, Span, ZeroCount},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -624,7 +624,7 @@ pub async fn submit(
     decoded_bytes: usize,
     received: i64,
 ) -> Result<Response, ExportError> {
-    let local_db = (db as &dyn std::any::Any).downcast_ref::<Database>();
+    let local_db = db.exemplar_db();
     let mode = local_db.map_or_else(|| db.config().exemplars.mode, |d| d.exemplar_config().mode);
     let Converted {
         batch,

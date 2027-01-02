@@ -8,7 +8,14 @@ use super::{
     snapshot::Images,
     volume::View,
 };
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::{
     fmt::Write,
@@ -84,20 +91,35 @@ impl Network {
 }
 
 impl Hub {
-    pub async fn autoscale_status(&self) -> Value {
-        let cfg = self.deployment();
+    pub fn reshard_tracker(&self) -> Arc<autoscale::ReshardTracker> {
         if let Some(local) = publication::local_for_hub(self) {
-            local.reshard_tracker().status_json(&cfg)
+            local.reshard_tracker()
         } else {
-            autoscale::status_for_deployment(&cfg)
+            self.fallback_reshard().clone()
         }
     }
-    pub async fn discovery_snapshot(&self) -> Value {
+    pub fn peer_registry(&self) -> Arc<PeerRegistry> {
         if let Some(local) = publication::local_for_hub(self) {
-            local.peer_registry().snapshot_json()
+            local.peer_registry()
         } else {
-            PeerRegistry::from_deployment(&self.deployment()).snapshot_json()
+            self.fallback_peers().clone()
         }
+    }
+    pub fn handle_scale(
+        &self,
+        req: autoscale::HttpScaleRequest,
+    ) -> std::result::Result<(StatusCode, autoscale::HttpScaleResponse), (StatusCode, String)> {
+        let cfg = self.deployment();
+        let tracker = self.reshard_tracker();
+        let peers = self.peer_registry();
+        autoscale::handle_http_scale(&cfg, &tracker, &peers, req)
+    }
+    pub async fn autoscale_status(&self) -> Value {
+        let cfg = self.deployment();
+        self.reshard_tracker().status_json(&cfg)
+    }
+    pub async fn discovery_snapshot(&self) -> Value {
+        self.peer_registry().snapshot_json()
     }
 }
 
@@ -127,6 +149,7 @@ impl Gateway {
             unavail.extend(0..cfg.shard_count);
             under.extend(0..cfg.shard_count);
         }
+        let auto = net.autoscale_status_sync();
         json!({
             "cluster_id": cfg.cluster_id, "node": net.id, "routing_version": cfg.routing_version,
             "generation": cfg.generation, "configuration_digest": super::snapshot::name(&cfg.digest),
@@ -136,7 +159,8 @@ impl Gateway {
             "virtual_slots": cfg.shard_count, "ready": self.ready(),
             "complete": layout.is_some() && unavail.is_empty(), "unavailable": unavail,
             "under_replicated": under, "route": layout.as_ref().map(|d| &d.route), "members": nodes,
-            "autoscale": net.autoscale_status_sync(),
+            "autoscale": auto,
+            "reshard": auto,
             "discovery": net.discovery_snapshot_sync()
         })
     }
@@ -235,9 +259,17 @@ fn storage_metrics(net: &Network, view: &View, images: &Images) -> String {
 }
 
 pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyhow::Result<Router> {
-    let auth = Arc::new(net.cfg.verifier()?);
-    let (n1, v1, n2, n3) = (net.clone(), view.clone(), net.clone(), net.clone());
+    let auth = Arc::new(RwLock::new(Arc::new(net.cfg.verifier()?)));
+    let (n1, v1, n2, n3, n4) = (
+        net.clone(),
+        view.clone(),
+        net.clone(),
+        net.clone(),
+        net.clone(),
+    );
     let (v2, v3) = (view.clone(), view.clone());
+    let auth_reload = auth.clone();
+    let n5 = net.clone();
     let ready = move || async move {
         let live = n1.publication.get().is_some_and(|v| v.serves()) && n1.witnessed();
         let ok = live && v1.clock.valid() && v1.health.read().slots.values().all(|s| !s.damaged);
@@ -252,10 +284,103 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
         async move {
             let mut data = serde_json::to_value(&*v2.health.read()).unwrap_or_else(|_| json!({}));
             if let Some(obj) = data.as_object_mut() {
-                obj.insert("autoscale".into(), n3.autoscale_status().await);
+                let auto = n3.autoscale_status().await;
+                obj.insert("autoscale".into(), auto.clone());
+                obj.insert("reshard".into(), auto);
                 obj.insert("discovery".into(), n3.discovery_snapshot().await);
             }
             Json(json!({"status": "success", "data": data}))
+        }
+    };
+    let scale = move |body: Bytes| {
+        let n4 = n4.clone();
+        async move {
+            let req: autoscale::HttpScaleRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"status": "error", "errorType": "bad_data", "error": e.to_string()})),
+                    )
+                        .into_response();
+                }
+            };
+            let Some(local) = n4.publication.get() else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"status": "error", "errorType": "unavailable", "error": "storage publication state unavailable"})),
+                )
+                    .into_response();
+            };
+            match autoscale::handle_http_scale(
+                &n4.cfg,
+                &local.reshard_tracker(),
+                &local.peer_registry(),
+                req,
+            ) {
+                Ok((code, resp)) => (code, Json(resp)).into_response(),
+                Err((code, msg)) => (
+                    code,
+                    Json(json!({"status": "error", "errorType": "bad_data", "error": msg})),
+                )
+                    .into_response(),
+            }
+        }
+    };
+    let reload = move |body: Bytes| {
+        let (auth_reload, n5) = (auth_reload.clone(), n5.clone());
+        async move {
+            if !body.is_empty() {
+                let parsed: serde_yaml_ng::Value = match serde_yaml_ng::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"status": "error", "errorType": "bad_data", "error": format!("invalid reload payload: {e}")})),
+                        )
+                            .into_response();
+                    }
+                };
+                if let Some(level) = parsed.get("log_level").and_then(|v| v.as_str())
+                    && let Err(e) = crate::config::validate_log_filter(level)
+                {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"status": "error", "errorType": "bad_data", "error": e.to_string()})),
+                    )
+                        .into_response();
+                }
+                if let Some(auth_val) = parsed.get("auth") {
+                    let next_auth: crate::tenant::Auth = match serde_yaml_ng::from_value(
+                        auth_val.clone(),
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"status": "error", "errorType": "bad_data", "error": format!("invalid auth config: {e}")})),
+                                )
+                                    .into_response();
+                        }
+                    };
+                    let cur = auth_reload.read().clone();
+                    match cur.reload(&next_auth) {
+                        Ok(next_v) => *auth_reload.write() = Arc::new(next_v),
+                        Err(e) => {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(json!({"status": "error", "errorType": "bad_data", "error": e.to_string()})),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+            } else if let Ok(v) = n5.cfg.verifier() {
+                *auth_reload.write() = Arc::new(v);
+            }
+            let r: Response =
+                Json(json!({"status": "success", "data": {"reloaded": true}})).into_response();
+            r
         }
     };
     let metrics = move || async move { storage_metrics(&net, &view, &images) };
@@ -267,7 +392,8 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
                 if !net.witnessed() || !net.publication.get().is_some_and(|v| v.serves()) {
                     return Err(Denied::Unavailable);
                 }
-                let p = auth.authenticate(req.headers(), Action::Platform)?;
+                let verifier = auth.read().clone();
+                let p = verifier.authenticate(req.headers(), Action::Platform)?;
                 let r = view
                     .records
                     .read()
@@ -282,7 +408,9 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
     Ok(Router::new()
         .route("/-/healthy", get(|| async { "healthy\n" }))
         .route("/-/ready", get(ready))
+        .route("/-/reload", post(reload))
         .route("/api/v1/status/cluster", get(status))
+        .route("/api/v1/admin/cluster/scale", post(scale))
         .route("/metrics", get(metrics))
         .layer(axum::middleware::from_fn(guard)))
 }

@@ -241,16 +241,29 @@ async fn serve(
         }
         Ok::<_, anyhow::Error>(())
     };
+    let sighup = reload::spawn_sighup(a.clone());
     let both = async { tokio::try_join!(http, collector).map(|_| ()) };
     tokio::pin!(both);
-    tokio::select! { _ = stop => { let _ = tx.send(true); both.await } r = &mut both => r }
+    let res =
+        tokio::select! { _ = stop => { let _ = tx.send(true); both.await } r = &mut both => r };
+    if let Some(h) = sighup {
+        h.abort();
+    }
+    res
 }
 pub async fn standalone(cfg: Config, stop: impl Future<Output = ()>) -> Result<()> {
+    standalone_with_config_path(cfg, None, stop).await
+}
+pub async fn standalone_with_config_path(
+    cfg: Config,
+    config_path: Option<std::path::PathBuf>,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
     cfg.platform.validate(&cfg.cluster_id, &cfg)?;
     let w = Tcp::bind(cfg.http_addr).await?;
     let g = Tcp::bind(cfg.grpc_addr).await?;
     let (ha, ga, wal) = (w.local_addr()?, g.local_addr()?, cfg.wal);
-    let a = Access::new(Backend::Local(Local::open(cfg)?))?;
+    let a = Access::new_with_config_path(Backend::Local(Local::open(cfg)?), config_path)?;
     let app = a.routes(local_routes(), true);
     tracing::info!(http_addr = %ha, grpc_addr = %ga, ?wal, zerolang = crate::kernel::enabled(), "ZeroMetrics listening");
     serve(a, app, (w, Some(g)), stop).await
@@ -261,7 +274,16 @@ pub async fn gateway(
     g: OptAddr,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    let a = Access::new(Backend::Cluster(hub.clone()))?;
+    gateway_with_config_path(hub, w, g, None, stop).await
+}
+pub async fn gateway_with_config_path(
+    hub: Arc<Hub>,
+    w: Tcp,
+    g: OptAddr,
+    config_path: Option<std::path::PathBuf>,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    let a = Access::new_with_config_path(Backend::Cluster(hub.clone()), config_path)?;
     let weak = Arc::downgrade(&a) as std::sync::Weak<dyn crate::cluster::LocalQueries>;
     let mgmt = hub.clone().serve_management(weak);
     let app = a.routes(api::cluster_routes(g.is_some()), g.is_none());

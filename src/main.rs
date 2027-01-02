@@ -49,6 +49,7 @@ async fn main() -> Result<()> {
         }
         return cli::run_plan((c.cluster, o, !c.no_zerolang, None)).await;
     }
+    let config_path = c.config.clone();
     let (mut cfg, set) = c
         .config
         .as_deref()
@@ -66,7 +67,10 @@ async fn main() -> Result<()> {
         println!("configuration valid");
         return Ok(());
     }
+    if let Some(level) = &cfg.log_level {
+        runtime::set_log_filter(level)?;
+    }
     kernel::set_enabled(cfg.zerolang);
     cfg.io_engine = runtime::init_io_engine(io, Some((cfg.io_engine, set)))?;
-    http::standalone(cfg, runtime::terminate()).await
+    http::standalone_with_config_path(cfg, config_path, runtime::terminate()).await
 }

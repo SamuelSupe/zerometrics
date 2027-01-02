@@ -30,9 +30,10 @@ pub mod wire;
 pub use crate::codec::Orders;
 pub use admin::{AdminArgs, Op};
 pub use autoscale::{
-    RebalancePlan, ReshardCoordinator, ReshardPhase, ReshardStatus, ReshardTracker, ScaleAction,
-    ScaleOutcome, ScaleRequest, SlotTransfer, plan_rebalance, plan_rebalance_with_mode,
-    plan_scale_add, plan_scale_remove,
+    HttpScaleNode, HttpScaleRequest, HttpScaleResponse, RebalancePlan, ReshardCoordinator,
+    ReshardPhase, ReshardStatus, ReshardTracker, ScaleAction, ScaleOutcome, ScaleRequest,
+    SlotTransfer, handle_http_scale, plan_rebalance, plan_rebalance_with_mode, plan_scale_add,
+    plan_scale_remove,
 };
 pub use config::{Deployment, Node, NodeId, Shard};
 pub use discovery::{

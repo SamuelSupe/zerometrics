@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroMetrics Console</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --bg-elev: #111827;
+  --bg-card: #151e2e;
+  --bg-input: #0e1523;
+  --border: #243047;
+  --border-strong: #334563;
+  --text: #e6edf7;
+  --text-muted: #93a4be;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f3f6fb;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-input: #f8fafc;
+  --border: #d8e1ee;
+  --border-strong: #b8c6db;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #0284c7;
+  --accent-2: #4f46e5;
+  --ok: #16a34a;
+  --warn: #d97706;
+  --err: #dc2626;
+  --shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }
+button, input, select, textarea { font-family: inherit; font-size: 13px; color: var(--text); }
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 10px 18px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+.brand svg { width: 22px; height: 22px; }
+.badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-muted); }
+.badge.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.12); }
+.badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.12); }
+.badge.err { color: var(--err); border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.12); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.dot.ok { background: var(--ok); }
+.dot.err { background: var(--err); }
+.auth-bar { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.input, select, textarea {
+  background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 9px; outline: none; transition: border-color 0.15s;
+}
+.input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border-strong);
+  background: var(--bg-card); color: var(--text); cursor: pointer; font-weight: 600;
+  transition: background 0.12s, border-color 0.12s;
+}
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #05131f; }
+.btn.primary:hover { filter: brightness(1.07); }
+.btn.danger { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.5); color: var(--err); }
+.btn.sm { padding: 4px 8px; font-size: 12px; }
+.tabs {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 18px 0;
+  background: var(--bg-elev); border-bottom: 1px solid var(--border);
+}
+.tab {
+  padding: 8px 14px; border: 1px solid transparent; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--text-muted); cursor: pointer; font-weight: 600; border-radius: 6px 6px 0 0;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--bg); }
+.container { max-width: 1440px; margin: 0 auto; padding: 16px 18px 36px; }
+.panel { display: none; }
+.panel.active { display: block; }
+.card {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+}
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.card-title { font-weight: 700; font-size: 14px; }
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+.grid-kpi { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-bottom: 14px; }
+.kpi { background: var(--bg-card); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+.kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); }
+.kpi-val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+.kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.editor-wrap { position: relative; width: 100%; }
+.query-input { width: 100%; min-height: 62px; font-family: var(--mono); font-size: 13px; resize: vertical; }
+.ac-list {
+  position: absolute; left: 0; right: 0; top: 100%; z-index: 40; max-height: 220px; overflow-y: auto;
+  background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow);
+  display: none;
+}
+.ac-item { padding: 6px 10px; font-family: var(--mono); font-size: 12px; cursor: pointer; display: flex; justify-content: space-between; }
+.ac-item:hover, .ac-item.sel { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+.ac-kind { font-size: 10px; color: var(--text-muted); text-transform: uppercase; }
+.banner { padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; display: none; }
+.banner.show { display: block; }
+.banner.err { background: rgba(239, 68, 68, 0.13); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+[data-theme="light"] .banner.err { color: #b91c1c; }
+.banner.ok { background: rgba(34, 197, 94, 0.13); border: 1px solid rgba(34, 197, 94, 0.45); color: #86efac; }
+[data-theme="light"] .banner.ok { color: #15803d; }
+.chart-box { position: relative; width: 100%; min-height: 290px; }
+.chart-svg { width: 100%; height: 290px; display: block; user-select: none; }
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 25; min-width: 200px; max-width: 380px;
+  background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 8px;
+  padding: 8px 10px; font-size: 12px; box-shadow: var(--shadow); display: none;
+}
+.legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; max-height: 150px; overflow-y: auto; }
+.legend-item {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg-input); font-family: var(--mono); font-size: 11px; cursor: pointer;
+}
+.legend-item.muted { opacity: 0.35; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-muted); font-weight: 600; }
+.mono { font-family: var(--mono); }
+.bar-row { margin-bottom: 8px; }
+.bar-meta { display: flex; justify-content: space-between; font-size: 12px; font-family: var(--mono); margin-bottom: 3px; gap: 8px; }
+.bar-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track { height: 8px; border-radius: 999px; background: var(--bg-input); overflow: hidden; border: 1px solid var(--border); }
+.bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 999px; transition: width 0.25s; }
+.progress-track { height: 12px; border-radius: 999px; background: var(--bg-input); border: 1px solid var(--border); overflow: hidden; }
+.progress-fill { height: 100%; background: linear-gradient(90deg, var(--ok), var(--accent)); transition: width 0.25s; }
+pre.code {
+  margin: 0; padding: 12px; border-radius: 8px; background: var(--bg-input); border: 1px solid var(--border);
+  font-family: var(--mono); font-size: 12px; overflow: auto; max-height: 460px; white-space: pre-wrap; word-break: break-word;
+}
+.pill-group { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.pill-btn { border: 0; border-right: 1px solid var(--border); background: var(--bg-input); padding: 5px 10px; cursor: pointer; font-weight: 600; color: var(--text-muted); }
+.pill-btn:last-child { border-right: 0; }
+.pill-btn.active { background: var(--accent); color: #05131f; }
+.empty { color: var(--text-muted); padding: 18px 8px; text-align: center; font-size: 13px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent)">
+      <path d="M3 12h4l3-8 4 16 3-8h4"/>
+    </svg>
+    <span>ZeroMetrics</span>
+    <span class="badge" id="verBadge">v0.8</span>
+    <span class="badge" id="readyBadge"><span class="dot" id="readyDot"></span><span id="readyText">checking</span></span>
+  </div>
+  <div class="auth-bar">
+    <input class="input mono" id="tenantInput" placeholder="X-Scope-OrgID (e.g. 101)" style="width:165px" autocomplete="off">
+    <input class="input mono" id="tokenInput" type="password" placeholder="Bearer Token (optional)" style="width:210px" autocomplete="off">
+    <button class="btn sm" id="applyAuthBtn" title="Save in sessionStorage and refresh">Apply</button>
+    <button class="btn sm" id="themeBtn" title="Toggle dark/light theme">Light</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="explorer">PromQL Explorer</button>
+  <button class="tab" data-tab="cardinality">Cardinality Analyzer</button>
+  <button class="tab" data-tab="queries">Queries</button>
+  <button class="tab" data-tab="cluster">Cluster &amp; Archive</button>
+  <button class="tab" data-tab="config">Config &amp; Reload</button>
+</nav>
+
+<main class="container">
+  <div class="banner err" id="globalErr"></div>
+  <div class="banner ok" id="globalOk"></div>
+
+  <!-- TAB 1: PROMQL EXPLORER -->
+  <section class="panel active" id="tab-explorer">
+    <div class="card">
+      <div class="card-head">
+        <div class="row">
+          <div class="pill-group" id="modeGroup">
+            <button class="pill-btn active" data-mode="range">Range</button>
+            <button class="pill-btn" data-mode="instant">Instant</button>
+            <button class="pill-btn" data-mode="exemplars">Exemplars</button>
+          </div>
+          <div class="pill-group" id="winGroup">
+            <button class="pill-btn" data-win="900">15m</button>
+            <button class="pill-btn active" data-win="3600">1h</button>
+            <button class="pill-btn" data-win="21600">6h</button>
+            <button class="pill-btn" data-win="86400">24h</button>
+            <button class="pill-btn" data-win="604800">7d</button>
+          </div>
+          <label class="row" style="gap:4px;font-size:12px;color:var(--text-muted)">
+            Step
+            <input class="input mono" id="stepInput" value="auto" style="width:74px">
+          </label>
+          <label class="row" style="gap:4px;font-size:12px;color:var(--text-muted)">
+            Start
+            <input class="input mono" id="startInput" placeholder="auto" style="width:145px">
+          </label>
+          <label class="row" style="gap:4px;font-size:12px;color:var(--text-muted)">
+            End
+            <input class="input mono" id="endInput" placeholder="now" style="width:145px">
+          </label>
+        </div>
+        <div class="row">
+          <button class="btn sm" id="refreshMetaBtn" title="Reload metric & label autocomplete">Sync Autocomplete</button>
+          <button class="btn primary" id="runQueryBtn">Execute (Ctrl+Enter)</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <textarea class="input query-input" id="queryInput" placeholder="Enter PromQL expression (e.g. up, rate(http_requests_total[5m]), vector(1))">up</textarea>
+        <div class="ac-list" id="acList"></div>
+      </div>
+      <div class="row" style="margin-top:8px;justify-content:space-between">
+        <span class="mono" style="font-size:12px;color:var(--text-muted)" id="queryMeta">Ready</span>
+        <div class="pill-group" id="viewGroup">
+          <button class="pill-btn active" data-view="both">Chart + Table</button>
+          <button class="pill-btn" data-view="chart">Chart</button>
+          <button class="pill-btn" data-view="table">Table</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="chartCard">
+      <div class="card-head">
+        <span class="card-title">Time Series Graph</span>
+        <span class="mono" style="font-size:12px;color:var(--text-muted)" id="chartHint">Hover for crosshair &amp; values; click legend to isolate</span>
+      </div>
+      <div class="chart-box" id="chartBox">
+        <svg class="chart-svg" id="chartSvg" viewBox="0 0 1000 290" preserveAspectRatio="none"></svg>
+        <div class="tooltip" id="chartTip"></div>
+      </div>
+      <div class="legend" id="chartLegend"></div>
+    </div>
+
+    <div class="card" id="tableCard">
+      <div class="card-head">
+        <span class="card-title" id="tableTitle">Query Result</span>
+        <span class="badge" id="resultCount">0 rows</span>
+      </div>
+      <div class="table-wrap" id="resultTable"><div class="empty">Run a query to inspect results.</div></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: CARDINALITY ANALYZER -->
+  <section class="panel" id="tab-cardinality">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <div class="row">
+        <label style="color:var(--text-muted);font-size:12px">Top-K Limit</label>
+        <select id="tsdbLimit">
+          <option value="10" selected>Top 10</option>
+          <option value="20">Top 20</option>
+          <option value="50">Top 50</option>
+          <option value="100">Top 100</option>
+        </select>
+      </div>
+      <button class="btn primary sm" id="refreshCardBtn">Refresh TSDB &amp; Cardinality</button>
+    </div>
+
+    <div class="grid grid-kpi" id="tsdbKpis"></div>
+
+    <div class="grid grid-2">
+      <div class="card"><div class="card-head"><span class="card-title">Top Metrics by Series Count</span></div><div id="barMetrics"></div></div>
+      <div class="card"><div class="card-head"><span class="card-title">Top Label Names by Value Count</span></div><div id="barLabelNames"></div></div>
+      <div class="card"><div class="card-head"><span class="card-title">Memory by Label Name</span></div><div id="barLabelMem"></div></div>
+      <div class="card"><div class="card-head"><span class="card-title">Top Label-Value Pairs by Series</span></div><div id="barLabelPairs"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Live Cardinality Limiter &amp; Offenders</span>
+        <div class="row" id="cardLimitPills"></div>
+      </div>
+      <div class="grid grid-2">
+        <div>
+          <div style="font-weight:600;margin-bottom:6px;font-size:12.5px">Top Offending Metrics</div>
+          <div class="table-wrap" id="offendMetrics"></div>
+        </div>
+        <div>
+          <div style="font-weight:600;margin-bottom:6px;font-size:12.5px">Top Offending Labels</div>
+          <div class="table-wrap" id="offendLabels"></div>
+        </div>
+      </div>
+      <div style="margin-top:12px">
+        <div style="font-weight:600;margin-bottom:6px;font-size:12.5px">Recent Rejection Events</div>
+        <div class="table-wrap" id="recentRejects"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: QUERIES -->
+  <section class="panel" id="tab-queries">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <div class="row">
+        <label style="color:var(--text-muted);font-size:12px">Auto-refresh</label>
+        <select id="qAutoSelect">
+          <option value="0" selected>Off</option>
+          <option value="5000">Every 5s</option>
+          <option value="15000">Every 15s</option>
+        </select>
+      </div>
+      <button class="btn primary sm" id="refreshQueriesBtn">Refresh Queries</button>
+    </div>
+    <div class="grid grid-kpi" id="queriesKpis"></div>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Active Queries</span></div>
+      <div class="table-wrap" id="activeQueriesTbl"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Slow Query History</span></div>
+      <div class="table-wrap" id="slowQueriesTbl"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Slow Query Fingerprints</span></div>
+      <div class="table-wrap" id="slowGroupsTbl"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: CLUSTER & ARCHIVE -->
+  <section class="panel" id="tab-cluster">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <span class="badge" id="clusterModeBadge">Inspecting...</span>
+      <button class="btn primary sm" id="refreshClusterBtn">Refresh Cluster, Archive &amp; Usage</button>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Cluster Topology, Autoscale &amp; Discovery</span>
+        <span class="badge" id="reshardPhaseBadge">idle</span>
+      </div>
+      <div id="clusterOverview"></div>
+      <div id="reshardPanel" style="margin-top:12px"></div>
+      <div style="margin-top:12px">
+        <div style="font-weight:600;margin-bottom:6px;font-size:12.5px">Discovered Peers &amp; Members</div>
+        <div class="table-wrap" id="peersTable"></div>
+      </div>
+    </div>
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Object Archive Status</span></div>
+        <pre class="code" id="archiveJson">Loading...</pre>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Tenant Usage &amp; Quotas</span></div>
+        <pre class="code" id="usageJson">Loading...</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: CONFIG & RELOAD -->
+  <section class="panel" id="tab-config">
+    <div class="grid grid-kpi" id="buildKpis"></div>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <span class="card-title">Live Hot Configuration Reload</span>
+          <div style="font-size:12px;color:var(--text-muted)">Applies validated changes atomically via <span class="mono">POST /-/reload</span> with zero downtime.</div>
+        </div>
+        <div class="row">
+          <button class="btn primary" id="reloadDiskBtn">Reload Config</button>
+          <button class="btn sm" id="refreshConfigBtn">Refresh View</button>
+        </div>
+      </div>
+      <details style="margin-top:8px">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--accent)">Apply Optional Live Runtime Patch (JSON / YAML)</summary>
+        <div style="margin-top:8px">
+          <textarea class="input query-input" id="patchInput" placeholder='{"log_level": "debug", "slow_query_ms": 500}'></textarea>
+          <div class="row" style="margin-top:6px">
+            <button class="btn sm" id="applyPatchBtn">POST /-/reload with Patch</button>
+          </div>
+        </div>
+      </details>
+      <div id="reloadResult" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Active Sanitized Configuration</span>
+        <div class="row">
+          <input class="input" id="cfgFilter" placeholder="Filter lines..." style="width:180px">
+          <button class="btn sm" id="copyCfgBtn">Copy YAML</button>
+        </div>
+      </div>
+      <pre class="code" id="configYaml">Loading...</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const COLORS = ["#38bdf8","#a78bfa","#34d399","#fbbf24","#f87171","#fb7185","#2dd4bf","#60a5fa","#c084fc","#f97316","#84cc16","#e879f9"];
+  const FUNCTIONS = ["rate","irate","increase","sum","avg","min","max","count","topk","bottomk","histogram_quantile","avg_over_time","max_over_time","min_over_time","absent","changes","resets","delta","deriv","predict_linear","label_replace","scalar","vector"];
+
+  const state = {
+    tab: "explorer",
+    mode: "range",
+    winSec: 3600,
+    view: "both",
+    metrics: [],
+    labels: [],
+    acItems: [],
+    acIndex: -1,
+    hiddenSeries: new Set(),
+    lastRangeSeries: [],
+    rawConfigYaml: "",
+    qTimer: null,
+  };
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0 B";
+    const u = ["B","KiB","MiB","GiB","TiB"];
+    const i = Math.min(u.length - 1, Math.floor(Math.log(v) / Math.log(1024)));
+    return (v / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + " " + u[i];
+  }
+  function fmtNum(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return String(n);
+    if (Math.abs(v) >= 1e9) return (v / 1e9).toFixed(2) + "G";
+    if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (Math.abs(v) >= 1e3) return (v / 1e3).toFixed(2) + "k";
+    return Number.isInteger(v) ? String(v) : v.toPrecision(5).replace(/\.?0+$/, "");
+  }
+  function fmtTs(ms) {
+    if (!ms || !Number.isFinite(Number(ms))) return "-";
+    return new Date(Number(ms)).toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
+  }
+  function fmtSeries(m) {
+    if (!m || typeof m !== "object") return "{}";
+    const name = m.__name__ || "";
+    const parts = Object.keys(m).filter((k) => k !== "__name__").sort().map((k) => `${k}="${m[k]}"`);
+    return parts.length ? `${name}{${parts.join(", ")}}` : (name || "{}");
+  }
+
+  function setBanner(kind, msg) {
+    const okEl = $("globalOk"), errEl = $("globalErr");
+    okEl.classList.remove("show"); errEl.classList.remove("show");
+    if (!msg) return;
+    const el = kind === "ok" ? okEl : errEl;
+    el.textContent = msg;
+    el.classList.add("show");
+  }
+
+  function authHeaders(extra) {
+    const h = Object.assign({ "Accept": "application/json" }, extra || {});
+    const tenant = ($("tenantInput").value || "").trim();
+    const tok = ($("tokenInput").value || "").trim();
+    if (tenant) h["X-Scope-OrgID"] = tenant;
+    if (tok) h["Authorization"] = tok.startsWith("Bearer ") ? tok : "Bearer " + tok;
+    return h;
+  }
+
+  async function apiFetch(url, opts) {
+    const o = Object.assign({}, opts || {});
+    o.headers = authHeaders(o.headers);
+    const resp = await fetch(url, o);
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) {}
+    if (!resp.ok) {
+      const msg = (json && json.error) ? json.error : (text.trim() || `HTTP ${resp.status}`);
+      if (resp.status === 401 || resp.status === 403) {
+        throw new Error(`${resp.status} ${msg} — set X-Scope-OrgID and Bearer Token in top bar`);
+      }
+      throw new Error(`HTTP ${resp.status}: ${msg}`);
+    }
+    return { status: resp.status, json, text };
+  }
+
+  // Theme & sessionStorage persistence
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    $("themeBtn").textContent = t === "dark" ? "Light" : "Dark";
+    try { localStorage.setItem("zm_ui_theme", t); } catch (_) {}
+  }
+  try {
+    const savedTheme = localStorage.getItem("zm_ui_theme");
+    if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+    $("tenantInput").value = sessionStorage.getItem("zm_ui_tenant") || "";
+    $("tokenInput").value = sessionStorage.getItem("zm_ui_token") || "";
+  } catch (_) {}
+
+  $("themeBtn").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(cur === "dark" ? "light" : "dark");
+  });
+  $("applyAuthBtn").addEventListener("click", () => {
+    try {
+      sessionStorage.setItem("zm_ui_tenant", $("tenantInput").value.trim());
+      sessionStorage.setItem("zm_ui_token", $("tokenInput").value.trim());
+    } catch (_) {}
+    setBanner("ok", "Session credentials updated.");
+    refreshBootstrap();
+    loadActiveTab();
+  });
+
+  // Tab switching
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tab = btn.dataset.tab;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + state.tab));
+      setBanner("", "");
+      loadActiveTab();
+    });
+  });
+
+  function loadActiveTab() {
+    if (state.tab === "cardinality") loadCardinality();
+    else if (state.tab === "queries") loadQueries();
+    else if (state.tab === "cluster") loadCluster();
+    else if (state.tab === "config") loadConfig();
+  }
+
+  // Health & buildinfo bootstrap
+  async function refreshBootstrap() {
+    try {
+      const r = await fetch("/-/ready");
+      const ok = r.ok;
+      $("readyDot").className = "dot " + (ok ? "ok" : "err");
+      $("readyText").textContent = ok ? "ready" : "not ready";
+      $("readyBadge").className = "badge " + (ok ? "ok" : "err");
+    } catch (_) {
+      $("readyDot").className = "dot err";
+      $("readyText").textContent = "offline";
+      $("readyBadge").className = "badge err";
+    }
+    try {
+      const res = await apiFetch("/api/v1/status/buildinfo");
+      if (res.json && res.json.data) {
+        const d = res.json.data;
+        $("verBadge").textContent = "v" + (d.zerometricsVersion || d.version || "0.8");
+      }
+    } catch (_) {}
+    syncAutocomplete(true);
+  }
+
+  // Autocomplete
+  async function syncAutocomplete(silent) {
+    try {
+      const [mRes, lRes] = await Promise.all([
+        apiFetch("/api/v1/label/__name__/values"),
+        apiFetch("/api/v1/labels")
+      ]);
+      state.metrics = (mRes.json && Array.isArray(mRes.json.data)) ? mRes.json.data : [];
+      state.labels = (lRes.json && Array.isArray(lRes.json.data)) ? lRes.json.data : [];
+      if (!silent) setBanner("ok", `Loaded ${state.metrics.length} metrics and ${state.labels.length} labels.`);
+    } catch (e) {
+      if (!silent) setBanner("err", e.message);
+    }
+  }
+  $("refreshMetaBtn").addEventListener("click", () => syncAutocomplete(false));
+
+  function updateAutocomplete() {
+    const ta = $("queryInput"), list = $("acList");
+    const pos = ta.selectionStart || 0;
+    const before = ta.value.slice(0, pos);
+    const match = before.match(/([a-zA-Z_:][a-zA-Z0-9_:]*)$/);
+    if (!match || match[1].length < 1) { list.style.display = "none"; return; }
+    const q = match[1].toLowerCase();
+    const items = [];
+    for (const m of state.metrics) if (m.toLowerCase().includes(q)) items.push({ val: m, kind: "metric" });
+    for (const l of state.labels) if (l.toLowerCase().includes(q)) items.push({ val: l, kind: "label" });
+    for (const f of FUNCTIONS) if (f.startsWith(q)) items.push({ val: f + "(", kind: "func" });
+    state.acItems = items.slice(0, 16);
+    state.acIndex = 0;
+    if (!state.acItems.length) { list.style.display = "none"; return; }
+    list.innerHTML = state.acItems.map((it, idx) =>
+      `<div class="ac-item${idx === 0 ? " sel" : ""}" data-idx="${idx}"><span>${esc(it.val)}</span><span class="ac-kind">${esc(it.kind)}</span></div>`
+    ).join("");
+    list.style.display = "block";
+    list.querySelectorAll(".ac-item").forEach((el) => {
+      el.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        pickAutocomplete(Number(el.dataset.idx));
+      });
+    });
+  }
+  function pickAutocomplete(idx) {
+    const it = state.acItems[idx];
+    if (!it) return;
+    const ta = $("queryInput");
+    const pos = ta.selectionStart || 0;
+    const before = ta.value.slice(0, pos);
+    const after = ta.value.slice(pos);
+    const replaced = before.replace(/([a-zA-Z_:][a-zA-Z0-9_:]*)$/, it.val);
+    ta.value = replaced + after;
+    ta.setSelectionRange(replaced.length, replaced.length);
+    $("acList").style.display = "none";
+    ta.focus();
+  }
+  $("queryInput").addEventListener("input", updateAutocomplete);
+  $("queryInput").addEventListener("blur", () => setTimeout(() => { $("acList").style.display = "none"; }, 120));
+  $("queryInput").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); $("acList").style.display = "none"; runQuery(); return; }
+    const list = $("acList");
+    if (list.style.display !== "block") return;
+    if (e.key === "ArrowDown") { e.preventDefault(); state.acIndex = (state.acIndex + 1) % state.acItems.length; highlightAc(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); state.acIndex = (state.acIndex - 1 + state.acItems.length) % state.acItems.length; highlightAc(); }
+    else if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); pickAutocomplete(state.acIndex); }
+    else if (e.key === "Escape") { list.style.display = "none"; }
+  });
+  function highlightAc() {
+    $("acList").querySelectorAll(".ac-item").forEach((el, i) => el.classList.toggle("sel", i === state.acIndex));
+  }
+
+  // Mode, window, view selectors
+  $("modeGroup").addEventListener("click", (e) => {
+    const b = e.target.closest(".pill-btn"); if (!b) return;
+    state.mode = b.dataset.mode;
+    $("modeGroup").querySelectorAll(".pill-btn").forEach((x) => x.classList.toggle("active", x === b));
+    updateExplorerVisibility();
+  });
+  $("winGroup").addEventListener("click", (e) => {
+    const b = e.target.closest(".pill-btn"); if (!b) return;
+    state.winSec = Number(b.dataset.win);
+    $("startInput").value = ""; $("endInput").value = "";
+    $("winGroup").querySelectorAll(".pill-btn").forEach((x) => x.classList.toggle("active", x === b));
+  });
+  $("viewGroup").addEventListener("click", (e) => {
+    const b = e.target.closest(".pill-btn"); if (!b) return;
+    state.view = b.dataset.view;
+    $("viewGroup").querySelectorAll(".pill-btn").forEach((x) => x.classList.toggle("active", x === b));
+    updateExplorerVisibility();
+  });
+  function updateExplorerVisibility() {
+    const showChart = state.mode === "range" && (state.view === "both" || state.view === "chart");
+    const showTable = state.mode !== "range" || (state.view === "both" || state.view === "table");
+    $("chartCard").style.display = showChart ? "block" : "none";
+    $("tableCard").style.display = showTable ? "block" : "none";
+  }
+
+  // Execute PromQL / Exemplars query
+  $("runQueryBtn").addEventListener("click", runQuery);
+  async function runQuery() {
+    setBanner("", "");
+    const expr = $("queryInput").value.trim();
+    if (!expr) { setBanner("err", "Query expression cannot be empty."); return; }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const endRaw = $("endInput").value.trim();
+    const startRaw = $("startInput").value.trim();
+    const end = endRaw || String(nowSec);
+    const start = startRaw || String(nowSec - state.winSec);
+    const stepRaw = $("stepInput").value.trim();
+    const step = (!stepRaw || stepRaw === "auto") ? String(Math.max(15, Math.floor(state.winSec / 120))) : stepRaw;
+
+    const t0 = performance.now();
+    $("queryMeta").textContent = "Executing...";
+    try {
+      if (state.mode === "exemplars") {
+        const qs = new URLSearchParams({ query: expr, start, end });
+        const { json } = await apiFetch("/api/v1/query_exemplars?" + qs.toString());
+        const dt = (performance.now() - t0).toFixed(1);
+        const rows = (json && Array.isArray(json.data)) ? json.data : [];
+        let total = 0; rows.forEach((r) => total += (r.exemplars || []).length);
+        $("queryMeta").textContent = `Exemplars completed in ${dt} ms — ${rows.length} series, ${total} exemplars`;
+        $("tableTitle").textContent = "Exemplars";
+        $("resultCount").textContent = `${total} exemplars`;
+        renderExemplarsTable(rows);
+        updateExplorerVisibility();
+        return;
+      }
+      const url = state.mode === "range"
+        ? "/api/v1/query_range?" + new URLSearchParams({ query: expr, start, end, step }).toString()
+        : "/api/v1/query?" + new URLSearchParams({ query: expr, time: end }).toString();
+      const { json } = await apiFetch(url);
+      const dt = (performance.now() - t0).toFixed(1);
+      const data = json && json.data ? json.data : {};
+      const rtype = data.resultType || "unknown";
+      const res = data.result || [];
+      $("queryMeta").textContent = `${rtype} completed in ${dt} ms — ${Array.isArray(res) ? res.length : 1} series`;
+      $("tableTitle").textContent = `Result (${rtype})`;
+      state.hiddenSeries.clear();
+      if (rtype === "matrix") {
+        state.lastRangeSeries = res;
+        $("resultCount").textContent = `${res.length} series`;
+        renderChart(res);
+        renderMatrixTable(res);
+      } else if (rtype === "vector") {
+        state.lastRangeSeries = [];
+        $("resultCount").textContent = `${res.length} series`;
+        renderVectorTable(res);
+      } else {
+        state.lastRangeSeries = [];
+        $("resultCount").textContent = "1 scalar";
+        $("resultTable").innerHTML = `<table><thead><tr><th>Timestamp</th><th>Value</th></tr></thead><tbody><tr><td class="mono">${esc(fmtTs(Number(res[0]) * 1000))}</td><td class="mono">${esc(res[1])}</td></tr></tbody></table>`;
+      }
+      updateExplorerVisibility();
+    } catch (e) {
+      $("queryMeta").textContent = "Error";
+      setBanner("err", e.message);
+    }
+  }
+
+  // Interactive SVG Chart
+  function renderChart(series) {
+    const svg = $("chartSvg"), leg = $("chartLegend"), tip = $("chartTip");
+    tip.style.display = "none";
+    if (!series || !series.length) {
+      svg.innerHTML = `<text x="500" y="145" text-anchor="middle" fill="var(--text-muted)" font-size="14">No data points in selected time range</text>`;
+      leg.innerHTML = "";
+      return;
+    }
+    const parsed = series.map((s, idx) => {
+      const pts = (s.values || []).map(([t, v]) => [Number(t), Number(v)]).filter(([t, v]) => Number.isFinite(t) && Number.isFinite(v));
+      return { idx, label: fmtSeries(s.metric), color: COLORS[idx % COLORS.length], pts };
+    });
+
+    const visible = parsed.filter((s) => !state.hiddenSeries.has(s.idx) && s.pts.length);
+    let minT = Infinity, maxT = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const s of visible) {
+      for (const [t, v] of s.pts) {
+        if (t < minT) minT = t;
+        if (t > maxT) maxT = t;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    if (!Number.isFinite(minT)) { minT = 0; maxT = 1; minV = 0; maxV = 1; }
+    if (minT === maxT) { minT -= 1; maxT += 1; }
+    if (minV === maxV) { const pad = Math.abs(minV) * 0.1 || 1; minV -= pad; maxV += pad; }
+    else { const pad = (maxV - minV) * 0.06; minV -= pad; maxV += pad; }
+
+    const W = 1000, H = 290, L = 66, R = 16, T = 16, B = 32;
+    const pw = W - L - R, ph = H - T - B;
+    const sx = (t) => L + ((t - minT) / (maxT - minT)) * pw;
+    const sy = (v) => T + ph - ((v - minV) / (maxV - minV)) * ph;
+
+    let g = "";
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const y = T + frac * ph;
+      const val = maxV - frac * (maxV - minV);
+      g += `<line x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+      g += `<text x="${L - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="11" font-family="var(--mono)">${esc(fmtNum(val))}</text>`;
+    }
+    for (let i = 0; i <= 5; i++) {
+      const frac = i / 5;
+      const x = L + frac * pw;
+      const t = minT + frac * (maxT - minT);
+      const d = new Date(t * 1000);
+      const lbl = d.toISOString().slice(11, 19);
+      g += `<line x1="${x.toFixed(1)}" y1="${T}" x2="${x.toFixed(1)}" y2="${H - B}" stroke="var(--border)" stroke-opacity="0.45"/>`;
+      g += `<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-family="var(--mono)">${lbl}</text>`;
+    }
+    for (const s of visible) {
+      const d = s.pts.map(([t, v], i) => `${i === 0 ? "M" : "L"}${sx(t).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
+      g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2"/>`;
+      if (s.pts.length === 1) {
+        g += `<circle cx="${sx(s.pts[0][0]).toFixed(1)}" cy="${sy(s.pts[0][1]).toFixed(1)}" r="3.5" fill="${s.color}"/>`;
+      }
+    }
+    g += `<line id="xhair" x1="-10" y1="${T}" x2="-10" y2="${H - B}" stroke="var(--accent)" stroke-width="1" stroke-dasharray="4,2" opacity="0"/>`;
+    g += `<g id="xdots"></g>`;
+    g += `<rect id="xpad" x="${L}" y="${T}" width="${pw}" height="${ph}" fill="transparent"/>`;
+    svg.innerHTML = g;
+
+    const pad = $("xpad"), xhair = $("xhair"), xdots = $("xdots");
+    pad.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const rx = ((ev.clientX - rect.left) / rect.width) * W;
+      const tHover = minT + ((rx - L) / pw) * (maxT - minT);
+      let snapT = tHover;
+      const hits = [];
+      for (const s of visible) {
+        let best = null, bestD = Infinity;
+        for (const p of s.pts) {
+          const d = Math.abs(p[0] - tHover);
+          if (d < bestD) { bestD = d; best = p; }
+        }
+        if (best) { hits.push({ s, p: best }); snapT = best[0]; }
+      }
+      if (!hits.length) { tip.style.display = "none"; return; }
+      const cx = sx(snapT);
+      xhair.setAttribute("x1", cx.toFixed(1));
+      xhair.setAttribute("x2", cx.toFixed(1));
+      xhair.setAttribute("opacity", "1");
+      xdots.innerHTML = hits.slice(0, 12).map(({ s, p }) =>
+        `<circle cx="${sx(p[0]).toFixed(1)}" cy="${sy(p[1]).toFixed(1)}" r="3.5" fill="${s.color}" stroke="var(--bg)" stroke-width="1.5"/>`
+      ).join("");
+      tip.innerHTML = `<div class="mono" style="color:var(--text-muted);margin-bottom:4px">${esc(fmtTs(snapT * 1000))}</div>` +
+        hits.slice(0, 8).map(({ s, p }) =>
+          `<div style="display:flex;justify-content:space-between;gap:10px;align-items:center"><span style="display:inline-flex;align-items:center;gap:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="swatch" style="background:${s.color}"></span><span class="mono">${esc(s.label)}</span></span><strong class="mono">${esc(fmtNum(p[1]))}</strong></div>`
+        ).join("");
+      tip.style.display = "block";
+      const boxW = $("chartBox").clientWidth;
+      const leftPx = ev.clientX - rect.left + 14;
+      tip.style.left = (leftPx + 260 > boxW ? Math.max(8, ev.clientX - rect.left - 250) : leftPx) + "px";
+      tip.style.top = "12px";
+    });
+    pad.addEventListener("mouseleave", () => {
+      xhair.setAttribute("opacity", "0");
+      xdots.innerHTML = "";
+      tip.style.display = "none";
+    });
+
+    leg.innerHTML = parsed.map((s) => {
+      const last = s.pts.length ? fmtNum(s.pts[s.pts.length - 1][1]) : "-";
+      const muted = state.hiddenSeries.has(s.idx) ? " muted" : "";
+      return `<div class="legend-item${muted}" data-idx="${s.idx}"><span class="swatch" style="background:${s.color}"></span><span>${esc(s.label)}</span><strong style="color:var(--accent)">${esc(last)}</strong></div>`;
+    }).join("");
+    leg.querySelectorAll(".legend-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        const idx = Number(el.dataset.idx);
+        if (state.hiddenSeries.has(idx)) state.hiddenSeries.delete(idx);
+        else state.hiddenSeries.add(idx);
+        renderChart(state.lastRangeSeries);
+      });
+    });
+  }
+
+  function renderVectorTable(rows) {
+    if (!rows.length) { $("resultTable").innerHTML = `<div class="empty">Empty result vector.</div>`; return; }
+    $("resultTable").innerHTML = `<table><thead><tr><th>Series</th><th>Timestamp</th><th>Value</th></tr></thead><tbody>` +
+      rows.map((r) => `<tr><td class="mono">${esc(fmtSeries(r.metric))}</td><td class="mono">${esc(fmtTs(Number(r.value[0]) * 1000))}</td><td class="mono"><strong>${esc(r.value[1])}</strong></td></tr>`).join("") +
+      `</tbody></table>`;
+  }
+  function renderMatrixTable(rows) {
+    if (!rows.length) { $("resultTable").innerHTML = `<div class="empty">Empty result matrix.</div>`; return; }
+    $("resultTable").innerHTML = `<table><thead><tr><th>Series</th><th>Points</th><th>Min</th><th>Max</th><th>Last</th></tr></thead><tbody>` +
+      rows.map((r) => {
+        const vs = (r.values || []).map((p) => Number(p[1])).filter(Number.isFinite);
+        const mn = vs.length ? fmtNum(Math.min(...vs)) : "-";
+        const mx = vs.length ? fmtNum(Math.max(...vs)) : "-";
+        const lst = r.values && r.values.length ? r.values[r.values.length - 1][1] : "-";
+        return `<tr><td class="mono">${esc(fmtSeries(r.metric))}</td><td class="mono">${(r.values || []).length}</td><td class="mono">${esc(mn)}</td><td class="mono">${esc(mx)}</td><td class="mono"><strong>${esc(lst)}</strong></td></tr>`;
+      }).join("") + `</tbody></table>`;
+  }
+  function renderExemplarsTable(seriesList) {
+    const flat = [];
+    for (const s of seriesList) {
+      for (const ex of (s.exemplars || [])) {
+        flat.push({ series: fmtSeries(s.seriesLabels), ex });
+      }
+    }
+    if (!flat.length) { $("resultTable").innerHTML = `<div class="empty">No exemplars matched this selector and time range.</div>`; return; }
+    $("resultTable").innerHTML = `<table><thead><tr><th>Series</th><th>Exemplar Labels (Trace / Span)</th><th>Value</th><th>Timestamp</th></tr></thead><tbody>` +
+      flat.map(({ series, ex }) => {
+        const lbls = Object.entries(ex.labels || {}).map(([k, v]) => {
+          const hi = (k === "trace_id" || k === "span_id") ? " ok" : "";
+          return `<span class="badge${hi} mono">${esc(k)}=${esc(v)}</span>`;
+        }).join(" ");
+        return `<tr><td class="mono">${esc(series)}</td><td>${lbls || "-"}</td><td class="mono"><strong>${esc(ex.value)}</strong></td><td class="mono">${esc(fmtTs(Number(ex.timestamp) * 1000))}</td></tr>`;
+      }).join("") + `</tbody></table>`;
+  }
+
+  // TAB 2: CARDINALITY ANALYZER
+  function renderBars(containerId, items, formatter) {
+    const el = $(containerId);
+    if (!items || !items.length) { el.innerHTML = `<div class="empty">No data</div>`; return; }
+    const max = Math.max(1, ...items.map((x) => Number(x.value || 0)));
+    el.innerHTML = items.map((x) => {
+      const pct = Math.max(2, Math.round((Number(x.value || 0) / max) * 100));
+      const valStr = formatter ? formatter(x.value) : fmtNum(x.value);
+      return `<div class="bar-row"><div class="bar-meta"><span class="bar-name" title="${esc(x.name)}">${esc(x.name)}</span><span>${esc(valStr)}</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+    }).join("");
+  }
+
+  $("refreshCardBtn").addEventListener("click", loadCardinality);
+  $("tsdbLimit").addEventListener("change", loadCardinality);
+  async function loadCardinality() {
+    setBanner("", "");
+    const lim = $("tsdbLimit").value || "10";
+    try {
+      const [tsdbRes, cardRes] = await Promise.all([
+        apiFetch(`/api/v1/status/tsdb?limit=${encodeURIComponent(lim)}`),
+        apiFetch("/api/v1/status/cardinality").catch(() => ({ json: null }))
+      ]);
+      const t = tsdbRes.json && tsdbRes.json.data ? tsdbRes.json.data : {};
+      const hs = t.headStats || {};
+      const c = cardRes.json && cardRes.json.data ? cardRes.json.data : null;
+      const kpis = [
+        { l: "Total Series", v: fmtNum(hs.numSeries || 0), s: "Catalog registered series" },
+        { l: "Label Pairs", v: fmtNum(hs.numLabelPairs || 0), s: "Unique label=value pairs" },
+        { l: "Chunks / Blocks", v: fmtNum(hs.chunkCount || 0), s: "Segments + active heads" },
+        { l: "Time Window", v: hs.maxTime ? `${Math.max(0, Math.round((hs.maxTime - hs.minTime) / 60000))}m` : "-", s: `${fmtTs(hs.minTime)} → ${fmtTs(hs.maxTime)}` },
+        { l: "Cardinality Rejected", v: c ? fmtNum(c.rejectedTotal || 0) : "0", s: c ? `metric=${c.rejectedMetric||0} label=${c.rejectedLabel||0} shape=${c.rejectedShape||0}` : "Limiter idle" }
+      ];
+      $("tsdbKpis").innerHTML = kpis.map((k) => `<div class="kpi"><div class="kpi-label">${esc(k.l)}</div><div class="kpi-val">${esc(k.v)}</div><div class="kpi-sub">${esc(k.s)}</div></div>`).join("");
+      renderBars("barMetrics", t.seriesCountByMetricName || []);
+      renderBars("barLabelNames", t.labelValueCountByLabelName || []);
+      renderBars("barLabelMem", t.memoryInBytesByLabelName || [], fmtBytes);
+      renderBars("barLabelPairs", t.seriesCountByLabelValuePair || []);
+
+      if (c) {
+        const lims = c.limits || {};
+        const pills = [
+          ["max_series_per_metric", lims.max_series_per_metric],
+          ["max_values_per_label", lims.max_values_per_label],
+          ["max_label_names_per_series", lims.max_label_names_per_series],
+          ["max_label_value_len", lims.max_label_value_len]
+        ].map(([k, v]) => `<span class="badge mono">${esc(k)}=${v == null ? "∞" : esc(v)}</span>`).join("");
+        $("cardLimitPills").innerHTML = pills;
+        const renderOff = (list) => list && list.length
+          ? `<table><thead><tr><th>Name</th><th>Rejections</th></tr></thead><tbody>${list.map((r) => `<tr><td class="mono">${esc(r.name)}</td><td class="mono">${esc(r.value)}</td></tr>`).join("")}</tbody></table>`
+          : `<div class="empty">None</div>`;
+        $("offendMetrics").innerHTML = renderOff(c.topOffendingMetrics);
+        $("offendLabels").innerHTML = renderOff(c.topOffendingLabels);
+        const evs = c.recentRejections || [];
+        $("recentRejects").innerHTML = evs.length
+          ? `<table><thead><tr><th>Time</th><th>Kind</th><th>Target</th><th>Reason</th></tr></thead><tbody>${evs.slice().reverse().map((e) => `<tr><td class="mono">${esc(fmtTs(e.timestampMs))}</td><td><span class="badge warn">${esc(e.kind)}</span></td><td class="mono">${esc(e.target)}</td><td>${esc(e.reason)}</td></tr>`).join("")}</tbody></table>`
+          : `<div class="empty">No recent cardinality rejections.</div>`;
+      }
+    } catch (e) {
+      setBanner("err", e.message);
+    }
+  }
+
+  // TAB 3: QUERIES
+  $("refreshQueriesBtn").addEventListener("click", loadQueries);
+  $("qAutoSelect").addEventListener("change", () => {
+    if (state.qTimer) { clearInterval(state.qTimer); state.qTimer = null; }
+    const ms = Number($("qAutoSelect").value);
+    if (ms > 0) state.qTimer = setInterval(() => { if (state.tab === "queries") loadQueries(); }, ms);
+  });
+  async function loadQueries() {
+    setBanner("", "");
+    try {
+      const { json } = await apiFetch("/api/v1/status/queries");
+      const d = json && json.data ? json.data : {};
+      const kpis = [
+        ["Active", d.activeCount || 0, "Currently executing"],
+        ["Slow", d.slowCount || 0, `Threshold ≥ ${d.thresholdMs || 1000} ms`],
+        ["Completed", d.completedCount || 0, "Total finished"],
+        ["Canceled", d.canceledCount || 0, "Operator / client canceled"],
+        ["Timed Out", d.timeoutCount || 0, "Exceeded query timeout"],
+        ["Rejected", d.rejectedCount || 0, "Quota / concurrency limit"]
+      ];
+      $("queriesKpis").innerHTML = kpis.map(([l, v, s]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
+
+      const active = d.active || [];
+      $("activeQueriesTbl").innerHTML = active.length
+        ? `<table><thead><tr><th>ID</th><th>Kind</th><th>State</th><th>Duration</th><th>Series</th><th>Query</th><th>Action</th></tr></thead><tbody>` +
+          active.map((q) => `<tr><td class="mono">${esc(q.id)}</td><td>${esc(q.kind)}</td><td><span class="badge ok">${esc(q.state)}</span></td><td class="mono">${esc(q.durationMs)} ms</td><td class="mono">${esc(q.selectedSeries)}</td><td class="mono">${esc(q.query || "-")}</td><td><button class="btn danger sm cancel-q" data-qid="${esc(q.id)}">Cancel</button></td></tr>`).join("") + `</tbody></table>`
+        : `<div class="empty">No active queries right now.</div>`;
+      $("activeQueriesTbl").querySelectorAll(".cancel-q").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiFetch(`/api/v1/admin/queries/${encodeURIComponent(btn.dataset.qid)}/cancel`, { method: "POST" });
+            setBanner("ok", `Canceled query ${btn.dataset.qid}`);
+            loadQueries();
+          } catch (e) { setBanner("err", e.message); }
+        });
+      });
+
+      const slow = d.slow || [];
+      $("slowQueriesTbl").innerHTML = slow.length
+        ? `<table><thead><tr><th>Started</th><th>Kind</th><th>Duration</th><th>Exec / Queue</th><th>Status</th><th>Series / Bytes</th><th>Cache</th><th>Query</th></tr></thead><tbody>` +
+          slow.map((q) => `<tr><td class="mono">${esc(fmtTs(q.startedMs))}</td><td>${esc(q.kind)}</td><td class="mono"><strong>${esc(q.durationMs)} ms</strong></td><td class="mono">${esc(q.executionMs)} / ${esc(q.queueMs)} ms</td><td class="mono">${esc(q.httpStatus || "-")}</td><td class="mono">${esc(q.selectedSeries)} / ${esc(fmtBytes(q.selectionBytes))}</td><td>${q.cacheHit ? '<span class="badge ok">hit</span>' : '<span class="badge">miss</span>'}</td><td class="mono">${esc(q.query || "-")}</td></tr>`).join("") + `</tbody></table>`
+        : `<div class="empty">No slow queries recorded.</div>`;
+
+      const groups = d.slowGroups || [];
+      $("slowGroupsTbl").innerHTML = groups.length
+        ? `<table><thead><tr><th>Fingerprint</th><th>Count</th><th>Total ms</th><th>Max ms</th></tr></thead><tbody>${groups.map((g) => `<tr><td class="mono">${esc(g.fingerprint)}</td><td class="mono">${esc(g.count)}</td><td class="mono">${esc(g.totalMs)} ms</td><td class="mono">${esc(g.maxMs)} ms</td></tr>`).join("")}</tbody></table>`
+        : `<div class="empty">No grouped slow fingerprints.</div>`;
+    } catch (e) {
+      setBanner("err", e.message);
+    }
+  }
+
+  // TAB 4: CLUSTER & ARCHIVE
+  $("refreshClusterBtn").addEventListener("click", loadCluster);
+  async function loadCluster() {
+    setBanner("", "");
+    const [cl, ar, us] = await Promise.all([
+      apiFetch("/api/v1/status/cluster").then((r) => ({ ok: true, data: r.json && r.json.data })).catch((e) => ({ ok: false, err: e.message })),
+      apiFetch("/api/v1/status/archive").then((r) => ({ ok: true, data: r.json && r.json.data })).catch((e) => ({ ok: false, err: e.message })),
+      apiFetch("/api/v1/status/usage").then((r) => ({ ok: true, data: r.json && r.json.data })).catch((e) => ({ ok: false, err: e.message }))
+    ]);
+
+    if (cl.ok && cl.data) {
+      const c = cl.data;
+      $("clusterModeBadge").textContent = `Cluster: ${c.cluster_id || "active"} (gen ${c.generation ?? "-"})`;
+      $("clusterModeBadge").className = "badge ok";
+      const rs = c.reshard || c.autoscale || {};
+      const phase = rs.phase || "idle";
+      $("reshardPhaseBadge").textContent = `reshard: ${phase}`;
+      $("reshardPhaseBadge").className = "badge " + (phase === "failed" ? "err" : phase === "completed" || phase === "idle" ? "ok" : "warn");
+
+      const unavail = Array.isArray(c.unavailable) ? c.unavailable.length : 0;
+      const under = Array.isArray(c.under_replicated) ? c.under_replicated.length : 0;
+      $("clusterOverview").innerHTML = `<div class="grid grid-kpi" style="margin-bottom:0">` + [
+        ["Node", c.node || "-", `write_mode=${c.write_mode || "-"}`],
+        ["Virtual Slots", c.virtual_slots ?? "-", `shards=${c.shard_count ?? "-"}`],
+        ["Under-Replicated", under, `unavailable=${unavail}`],
+        ["Active Storage", (rs.ring && rs.ring.active_storage) ?? "-", `standby=${(rs.ring && rs.ring.standby_storage) ?? 0}`]
+      ].map(([l, v, s]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("") + `</div>`;
+
+      const tot = Number(rs.total_slot_moves || 0);
+      const done = Number(rs.completed_slot_moves || 0);
+      const pct = tot > 0 ? Math.min(100, Math.round((done / tot) * 100)) : (phase === "completed" ? 100 : 0);
+      $("reshardPanel").innerHTML = `
+        <div class="row" style="justify-content:space-between;margin-bottom:4px;font-size:12px">
+          <span class="mono">Operation: ${esc(rs.operation_id || "none")} | Moves: ${done}/${tot} | Migrated: ${esc(fmtBytes(rs.bytes_migrated || 0))}</span>
+          <span class="mono">${pct}%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${rs.last_error ? `<div style="color:var(--err);font-size:12px;margin-top:6px" class="mono">Last error: ${esc(rs.last_error)}</div>` : ""}`;
+
+      const peers = (c.discovery && Array.isArray(c.discovery.peers)) ? c.discovery.peers : [];
+      $("peersTable").innerHTML = peers.length
+        ? `<table><thead><tr><th>ID</th><th>Role</th><th>Address</th><th>Zone</th><th>State</th><th>Source</th></tr></thead><tbody>${peers.map((p) => `<tr><td class="mono">${esc(p.id)}</td><td>${esc(p.role)}</td><td class="mono">${esc(p.address)}</td><td>${esc(p.zone)}</td><td><span class="badge ${p.state === "healthy" ? "ok" : "warn"}">${esc(p.state)}</span></td><td>${esc(p.source)}</td></tr>`).join("")}</tbody></table>`
+        : `<div class="empty">No discovery peer entries reported.</div>`;
+    } else {
+      $("clusterModeBadge").textContent = "Standalone Mode (or Platform auth required)";
+      $("clusterModeBadge").className = "badge";
+      $("reshardPhaseBadge").textContent = "standalone";
+      $("clusterOverview").innerHTML = `<div class="empty">Cluster status endpoint is available in cluster deployments (${esc(cl.err || "not enabled")}).</div>`;
+      $("reshardPanel").innerHTML = "";
+      $("peersTable").innerHTML = "";
+    }
+
+    $("archiveJson").textContent = ar.ok ? JSON.stringify(ar.data, null, 2) : `Unavailable: ${ar.err}`;
+    $("usageJson").textContent = us.ok ? JSON.stringify(us.data, null, 2) : `Unavailable: ${us.err}`;
+  }
+
+  // TAB 5: CONFIG & RELOAD
+  $("refreshConfigBtn").addEventListener("click", loadConfig);
+  $("cfgFilter").addEventListener("input", renderConfigYaml);
+  $("copyCfgBtn").addEventListener("click", () => {
+    if (navigator.clipboard && state.rawConfigYaml) {
+      navigator.clipboard.writeText(state.rawConfigYaml).then(() => setBanner("ok", "Copied YAML to clipboard."));
+    }
+  });
+  function renderConfigYaml() {
+    const q = ($("cfgFilter").value || "").trim().toLowerCase();
+    if (!q) { $("configYaml").textContent = state.rawConfigYaml || "(empty)"; return; }
+    const lines = (state.rawConfigYaml || "").split("\n").filter((l) => l.toLowerCase().includes(q));
+    $("configYaml").textContent = lines.length ? lines.join("\n") : "(no matching lines)";
+  }
+  async function loadConfig() {
+    setBanner("", "");
+    const [bi, cfg] = await Promise.all([
+      apiFetch("/api/v1/status/buildinfo").catch((e) => ({ err: e.message })),
+      apiFetch("/api/v1/status/config").catch((e) => ({ err: e.message }))
+    ]);
+    if (bi.json && bi.json.data) {
+      const b = bi.json.data;
+      $("buildKpis").innerHTML = [
+        ["Product", b.product || "ZeroMetrics", "Single binary engine"],
+        ["ZeroMetrics Version", b.zerometricsVersion || "-", "Core release"],
+        ["Prometheus Compat", b.version || "-", "API compatibility"],
+        ["Revision", (b.revision || "-").slice(0, 12), "Build commit"]
+      ].map(([l, v, s]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val" style="font-size:17px">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
+    }
+    if (cfg.json && cfg.json.data) {
+      state.rawConfigYaml = cfg.json.data.yaml || "";
+      renderConfigYaml();
+    } else if (cfg.err) {
+      state.rawConfigYaml = "";
+      $("configYaml").textContent = "Failed to fetch config: " + cfg.err;
+    }
+  }
+
+  async function triggerReload(bodyText) {
+    setBanner("", "");
+    const resEl = $("reloadResult");
+    resEl.innerHTML = `<span class="badge">Reloading...</span>`;
+    try {
+      const opts = { method: "POST" };
+      if (bodyText && bodyText.trim()) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = bodyText;
+      }
+      const { json } = await apiFetch("/-/reload", opts);
+      setBanner("ok", "Configuration reloaded successfully.");
+      resEl.innerHTML = `<pre class="code">${esc(JSON.stringify(json, null, 2))}</pre>`;
+      loadConfig();
+    } catch (e) {
+      setBanner("err", "Reload failed (live config unchanged): " + e.message);
+      resEl.innerHTML = `<span class="badge err">Reload failed: ${esc(e.message)}</span>`;
+    }
+  }
+  $("reloadDiskBtn").addEventListener("click", () => triggerReload(""));
+  $("applyPatchBtn").addEventListener("click", () => triggerReload($("patchInput").value));
+
+  // Initial load
+  updateExplorerVisibility();
+  refreshBootstrap();
+})();
+</script>
+</body>
+</html>

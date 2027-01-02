@@ -26,7 +26,7 @@ pub use parser::{parse_expr, parse_metric_selector};
 pub use rbac::{
     RbacMatcher, enforce_match_params_rbac, enforce_promql_rbac, enforce_selector_matchers,
 };
-pub use remote_read::{RemoteReadStatus, execute_remote_read};
+pub use remote_read::{RemoteReadStatus, execute_remote_read, execute_remote_read_scoped};
 pub use value::{
     BatchMatrix, BatchValues, CatalogView, ExtractedLabels, FPoint, HPoint, HistOverlay, KeyArena,
     Labels, MorselEval, MorselSource, MorselStats, Queryable, STALE_NAN_BITS, SelectedSeries,

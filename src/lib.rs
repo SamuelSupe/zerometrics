@@ -6,20 +6,52 @@ pub use zm_storage::{config, ingest, storage, tenant};
 
 #[doc(hidden)]
 pub mod runtime {
-    use tracing_subscriber::EnvFilter;
+    use std::sync::{Arc, OnceLock};
+    use tracing_subscriber::{
+        EnvFilter, Registry, layer::SubscriberExt, reload, util::SubscriberInitExt,
+    };
     use zm_core::io_uring::{self, IoEngine};
+
     pub const DEFAULT_LOG_FILTER: &str =
         "zerometrics=info,zm_storage=info,zm_cluster=info,zm_http=info";
+
+    type FilterHandle = reload::Handle<EnvFilter, Registry>;
+    static LOG_RELOAD: OnceLock<FilterHandle> = OnceLock::new();
+
     pub fn init_default() {
         init(DEFAULT_LOG_FILTER);
     }
+
     pub fn init(filter: &str) {
         let f = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter));
-        let b = tracing_subscriber::fmt().with_ansi(false);
-        let b = b.with_writer(std::io::stderr).log_internal_errors(false);
-        b.with_env_filter(f).init();
+        let (reload_layer, handle) = reload::Layer::new(f);
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .log_internal_errors(false);
+        if tracing_subscriber::registry()
+            .with(reload_layer)
+            .with(fmt_layer)
+            .try_init()
+            .is_ok()
+        {
+            let _ = LOG_RELOAD.set(handle);
+        }
+        zm_http::http::reload::register_log_filter_handler(Arc::new(set_log_filter));
         #[allow(deprecated)]
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    }
+
+    pub fn set_log_filter(filter: &str) -> anyhow::Result<()> {
+        zm_storage::config::validate_log_filter(filter)?;
+        let parsed = EnvFilter::try_new(filter)
+            .map_err(|e| anyhow::anyhow!("invalid log filter {filter:?}: {e}"))?;
+        if let Some(handle) = LOG_RELOAD.get() {
+            handle
+                .reload(parsed)
+                .map_err(|e| anyhow::anyhow!("failed to reload log filter: {e}"))?;
+        }
+        Ok(())
     }
     pub fn init_io_engine(
         cli: Option<IoEngine>,
@@ -344,5 +376,16 @@ mod tests {
                 .into_plan();
         assert_eq!(args.role, Some(Mode::Repair));
         assert!(args.once);
+    }
+
+    #[test]
+    fn runtime_log_filter_hot_reloads_and_rejects_invalid_directives() {
+        crate::runtime::init_default();
+        crate::runtime::set_log_filter("debug").unwrap();
+        crate::runtime::set_log_filter("zm_http=debug,zm_storage=info").unwrap();
+        crate::runtime::set_log_filter("info").unwrap();
+        assert!(crate::runtime::set_log_filter("").is_err());
+        assert!(crate::runtime::set_log_filter("zm_http=not_a_level").is_err());
+        assert!(crate::runtime::set_log_filter("bogus_level").is_err());
     }
 }

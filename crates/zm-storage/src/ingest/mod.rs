@@ -6,6 +6,10 @@ pub mod remote;
 /// regardless of whether the commit is local or crosses shard boundaries.
 pub trait Destination: Clone + Send + Sync + 'static {
     fn config(&self) -> &crate::config::Config;
+    /// Optional local storage handle for recording exemplars alongside ingested samples.
+    fn exemplar_db(&self) -> Option<&crate::storage::Database> {
+        None
+    }
     /// The wire length is counted before OTLP expansion or arena allocation.
     fn write_decoded(
         &self,
@@ -19,6 +23,9 @@ pub trait Destination: Clone + Send + Sync + 'static {
 impl Destination for crate::storage::Database {
     fn config(&self) -> &crate::config::Config {
         self.config()
+    }
+    fn exemplar_db(&self) -> Option<&crate::storage::Database> {
+        Some(self)
     }
     async fn write_decoded(
         &self,

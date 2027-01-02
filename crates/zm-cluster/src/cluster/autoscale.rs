@@ -1382,6 +1382,299 @@ fn build_and_sign_candidate(
     Ok(signed)
 }
 
+/// Storage node descriptor accepted by `POST /api/v1/admin/cluster/scale`
+/// (wire-compatible with the ZeroMetrics Kubernetes Operator `ScaleNode`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpScaleNode {
+    pub id: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+}
+
+/// Request payload for `POST /api/v1/admin/cluster/scale`
+/// (wire-compatible with the ZeroMetrics Kubernetes Operator `ScaleRequest`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpScaleRequest {
+    pub action: String,
+    pub nodes: Vec<HttpScaleNode>,
+    pub node_ids: Vec<String>,
+    pub promote_standby: Vec<String>,
+    pub weights: BTreeMap<String, u32>,
+    pub keep_standby: bool,
+    pub dry_run: bool,
+    pub operation_id: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/admin/cluster/scale`
+/// (exposes top-level `operation_id`, `phase`, `message` for the K8s Operator
+/// AND standard Prometheus `status`/`data` envelope for CLI and Web UI clients).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HttpScaleResponse {
+    pub status: &'static str,
+    pub operation_id: String,
+    pub phase: ReshardPhase,
+    pub message: String,
+    pub data: Value,
+}
+
+/// Validates and plans an HTTP `POST /api/v1/admin/cluster/scale` request against
+/// the active [`Deployment`], updating live [`ReshardTracker`] and [`PeerRegistry`]
+/// when not `dry_run`.
+pub fn handle_http_scale(
+    cfg: &Deployment,
+    tracker: &ReshardTracker,
+    peers: &PeerRegistry,
+    req: HttpScaleRequest,
+) -> std::result::Result<
+    (axum::http::StatusCode, HttpScaleResponse),
+    (axum::http::StatusCode, String),
+> {
+    use axum::http::StatusCode;
+    let current_route = cfg.route().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("invalid active route: {e}"),
+        )
+    })?;
+    if current_route.pending.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            "cannot start cluster scale while a ring transition is already pending".into(),
+        ));
+    }
+
+    let action_norm = req.action.trim().to_ascii_lowercase();
+    let scale_action = match action_norm.as_str() {
+        "add" | "scale_add" | "scale-add" => {
+            let mut add_nodes = Vec::new();
+            let mut promote = req.promote_standby.clone();
+            for item in &req.nodes {
+                let id = item.id.trim();
+                if id.is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "scale node id must not be empty".into(),
+                    ));
+                }
+                if let Some(existing) = cfg.storage.iter().find(|n| n.id == id) {
+                    if existing.standby {
+                        if !promote.iter().any(|p| p == id) {
+                            promote.push(id.to_owned());
+                        }
+                    } else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("storage node {id} is already active"),
+                        ));
+                    }
+                } else {
+                    if item.address.trim().is_empty() || item.zone.trim().is_empty() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("new storage node {id} requires non-empty address and zone"),
+                        ));
+                    }
+                    add_nodes.push(Node {
+                        id: id.to_owned(),
+                        zone: item.zone.trim().to_owned(),
+                        rpc: item.address.trim().to_owned(),
+                        dns_srv: None,
+                        weight: item.weight.unwrap_or(100),
+                        volume_id: String::new(),
+                        object_stores: BTreeMap::new(),
+                        data_dir: item
+                            .data_dir
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("/var/lib/zerometrics")),
+                        standby: false,
+                        capacity_bytes: None,
+                    });
+                }
+            }
+            if add_nodes.is_empty() && promote.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "scale add requires at least one node".into(),
+                ));
+            }
+            ScaleAction::Add {
+                nodes: add_nodes,
+                promote_standby: promote,
+            }
+        }
+        "remove" | "scale_remove" | "scale-remove" | "drain" => {
+            let mut ids = Vec::new();
+            for id in req
+                .node_ids
+                .iter()
+                .map(String::as_str)
+                .chain(req.nodes.iter().map(|n| n.id.as_str()))
+            {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() && !ids.iter().any(|x| x == trimmed) {
+                    ids.push(trimmed.to_owned());
+                }
+            }
+            if ids.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "scale remove requires at least one node id".into(),
+                ));
+            }
+            ScaleAction::Remove {
+                node_ids: ids,
+                keep_standby: req.keep_standby,
+            }
+        }
+        "rebalance" => {
+            let mut weights = req.weights.clone();
+            for n in &req.nodes {
+                if let Some(w) = n.weight
+                    && !n.id.trim().is_empty()
+                {
+                    weights.insert(n.id.trim().to_owned(), w);
+                }
+            }
+            ScaleAction::Rebalance { weights }
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported scale action {other:?}; expected add, remove, or rebalance"),
+            ));
+        }
+    };
+
+    let target = compute_target_nodes(&cfg.storage, &scale_action)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let all_names = node_name_map(cfg.storage.iter().chain(target.nodes.iter()));
+    let plan = plan_rebalance_inner(
+        &current_route.ring,
+        &target.nodes,
+        Some(&all_names),
+        cfg.placement.distinct_zones,
+        cfg.write_mode,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let now = now_ms_u64();
+    let op_id = req
+        .operation_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("scale-g{}-{now}", cfg.generation));
+
+    let cur_phase = tracker.snapshot().phase;
+    if !req.dry_run
+        && matches!(
+            cur_phase,
+            ReshardPhase::Planning
+                | ReshardPhase::StagingOverlap
+                | ReshardPhase::Migrating
+                | ReshardPhase::Verifying
+                | ReshardPhase::CuttingOver
+                | ReshardPhase::CleaningUp
+        )
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("cluster scale operation already in progress (phase={cur_phase:?})"),
+        ));
+    }
+
+    let (http_code, phase, message) = if req.dry_run {
+        (
+            StatusCode::OK,
+            ReshardPhase::Planning,
+            format!(
+                "dry-run scale {action_norm}: {} slot moves across {} slots",
+                plan.moves.len(),
+                plan.moved_slots
+            ),
+        )
+    } else if plan.is_noop() && target.remove_ids.is_empty() {
+        tracker.update(|s| {
+            s.phase = ReshardPhase::Completed;
+            s.operation_id = Some(op_id.clone());
+            s.started_ms = now;
+            s.updated_ms = now;
+            s.total_slot_moves = 0;
+            s.completed_slot_moves = 0;
+            s.bytes_migrated = 0;
+            s.last_error = None;
+            s.from_generation = cfg.generation;
+            s.to_generation = cfg.generation;
+        });
+        (
+            StatusCode::OK,
+            ReshardPhase::Completed,
+            "cluster ring already matches target placement (no slot moves required)".into(),
+        )
+    } else {
+        for id in &target.remove_ids {
+            peers.mark_draining(id, now);
+        }
+        for node in &target.added {
+            peers.register_seed(
+                node.id.clone(),
+                super::discovery::PeerRole::Storage,
+                node.rpc.clone(),
+                None,
+                node.zone.clone(),
+                now,
+            );
+        }
+        let has_retire = !target.remove_ids.is_empty() && !target.keep_standby;
+        let to_gen = cfg.generation + 2 + u64::from(has_retire);
+        tracker.update(|s| {
+            s.phase = ReshardPhase::StagingOverlap;
+            s.operation_id = Some(op_id.clone());
+            s.started_ms = now;
+            s.updated_ms = now;
+            s.total_slot_moves = plan.moves.len();
+            s.completed_slot_moves = 0;
+            s.bytes_migrated = 0;
+            s.last_error = None;
+            s.from_generation = cfg.generation;
+            s.to_generation = to_gen;
+        });
+        (
+            StatusCode::ACCEPTED,
+            ReshardPhase::StagingOverlap,
+            format!(
+                "accepted scale {action_norm}: planned {} slot moves across {} slots (target generation {to_gen})",
+                plan.moves.len(),
+                plan.moved_slots
+            ),
+        )
+    };
+
+    let data = json!({
+        "operation_id": op_id,
+        "phase": phase,
+        "message": message,
+        "dry_run": req.dry_run,
+        "plan": plan.summary_json(),
+        "reshard": tracker.status_json(cfg),
+    });
+    Ok((
+        http_code,
+        HttpScaleResponse {
+            status: "success",
+            operation_id: op_id,
+            phase,
+            message,
+            data,
+        },
+    ))
+}
+
 /// Parses an inline node descriptor of the form
 /// `id=store-4,zone=z3,address=127.0.0.6:9104,data_dir=/var/lib/zm/store-4[,weight=100][,volume_id=...]`.
 pub(super) fn parse_inline_node(spec: &str) -> Result<Node> {
@@ -2043,6 +2336,7 @@ mod tests {
             epoch: 1,
             request: [1; 16],
             until: now_ms + 60_000,
+            label_filters: Vec::new(),
         };
         let write_ctx = insert_hub
             .resolve(write_principal)
@@ -2078,6 +2372,7 @@ mod tests {
                 epoch: 1,
                 request: [2; 16],
                 until: now + 60_000,
+                label_filters: Vec::new(),
             };
             let ctx = hub
                 .resolve(p)
@@ -2173,6 +2468,7 @@ mod tests {
                 epoch: 1,
                 request: [3; 16],
                 until: crate::storage::now_ms() + 60_000,
+                label_filters: Vec::new(),
             })
             .await
             .map_err(|d| anyhow::anyhow!("resolve write ctx2: {d:?}"))?;

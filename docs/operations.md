@@ -52,7 +52,7 @@ python3 scripts/tenant_dev.py --tenant 202
 ### 数据接入约定
 
 - 同名指标按完整标签集区分序列。标签按名称字节序排列，空值等同缺失，重复名称被拒绝。每组最多 256 个标签，规范编码最长 65,535 字节。名称和值支持 UTF‑8。包含特殊字符时使用 PromQL 的引号语法。
-- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy`。v2 追加 `proto=io.prometheus.write.v2.Request`。仅支持普通模式，不接受携带 exemplar 的时序。自定义桶原生直方图走 v2。
+- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy`。v2 追加 `proto=io.prometheus.write.v2.Request`。支持在 Remote Write v1/v2 与 OTLP 中随指标采集 exemplar（受 `exemplars.mode` 控制：`store`、`drop` 或 `reject`），v2 在 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数。自定义桶原生直方图走 v2。
 - OTLP 使用原始指标名。资源中的 `service.name` 映射到 `job`，有命名空间时使用 `namespace/service`。`service.instance.id` 映射到 `instance`，其他资源属性加 `resource_`。保留作用域名称、版本、schema URL 和作用域属性。数据点属性使用原名，不能与生成的标签同名。
 - 支持 Gauge、Sum、显式桶和指数直方图、Summary。Summary 转为 count、sum 和 quantile 序列，整组冲突按一个输入点拒绝。OTLP 终点按毫秒对齐，另存起点和终点的纳秒细节。同一毫秒内的不同纳秒点会冲突。
 - Delta 必须有起点且起点早于终点。相邻区间连续累加，缺口、失效标识、直方图布局变化会重置累计基线。区间重叠会被拒绝。补上缺口后，新查询立即基于修复的时间顺序累加。一个标签集不能在 Delta 与 Cumulative 间切换。不同来源、单位或语义请使用可区分的指标名或标签。
@@ -102,7 +102,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 - `status/tsdb` 返回字典规模、前 20 个高基数指标和标签、块、WAL、合并积压与存储错误。`status/tiers` 返回每层窗口、最早积压时间、当前任务、按需计算次数和最近失败。
 - `status/queries` 展示最多 100 条活跃查询和最近 100 条慢查询，阈值为 1 秒。支持配置阈值和历史长度，按租户列出脱敏表达式、排队和执行耗时、范围、响应大小与状态。详见[慢查询分析与取消](queries.md)。`status/config` 隐去目录。`status/buildinfo` 分开返回兼容版本和 ZeroMetrics 版本。
-- 检索与辅助接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values`（支持 Prometheus 3.x `U__` UTF-8 编码标签解码）、`/api/v1/metadata`、`/api/v1/format_query` 和 `/api/v1/parse_query`；查询支持 `X-Prometheus-Use-Start-Timestamps: true` 启用 Start Timestamps 语义。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 和 `/api/v1/query_exemplars` 时获得空集合。
+- 检索与辅助接口包括 `/api/v1/series`、`/api/v1/labels`、`/api/v1/label/<标签名>/values`（支持 Prometheus 3.x `U__` UTF-8 编码标签解码）、`/api/v1/metadata`、`/api/v1/format_query`、`/api/v1/parse_query` 与 `/api/v1/query_exemplars`；查询支持 `X-Prometheus-Use-Start-Timestamps: true` 启用 Start Timestamps 语义。使用 `match[]` 和时间范围缩小扫描。Grafana 探测 `/api/v1/rules` 时返回空集合。
 - `POST /api/v1/admin/tsdb/checkpoint` 触发并等待检查点，返回最新检查点编号。仅供维护，不必随每个请求调用。
 
 下表省略指标前缀 `zerometrics_`。`_total` 是进程内计数器。进度值包含恢复的基数，重启后用同一进程的样本数比较。
@@ -170,3 +170,22 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 | 环境变量文件 | `/etc/default/zerometrics`（默认 `ZM_IO_ENGINE=auto`、`RUST_LOG=info`） |
 | 数据与日志目录 | `/var/lib/zerometrics`、`/var/log/zerometrics`（属主 `zerometrics:zerometrics`） |
 | systemd 服务单元 | `/lib/systemd/system/zerometrics.service`（RPM 位于 `/usr/lib/systemd/system/`）及集群角色单元 `zerometrics-{storage,insert,select}.service` |
+
+## v0.8.0 内嵌 Web UI、Exemplars、基数治理与配置热重载
+
+### 内嵌单二进制 Web UI（零外部 CDN）
+
+- 服务默认在 `GET /`、`GET /ui`、`GET /ui/` 提供单二进制内嵌控制台，零外部脚本与字体依赖，可直接运行于完全离线/隔离网络环境，不影响任何 `/api/v1/*`、`/v1/metrics`、`/-/healthy`、`/-/ready`、`/-/reload` 或 `/metrics` 接口。
+- 顶栏支持可选 `X-Scope-OrgID` 与 `Bearer Token`（仅存于浏览器 `sessionStorage`）及深浅色主题切换，内置 5 个视图：**PromQL Explorer**（即时/范围/Exemplars 查询、指标与标签自动补全、交互式 SVG 折线图与图例）、**Cardinality Analyzer**（`/api/v1/status/tsdb` 与 `/api/v1/status/cardinality`）、**Queries**（活跃/慢查询与一键取消）、**Cluster & Archive**（环拓扑、扩缩容进度、冷热归档与配额用量）、**Config & Reload**（脱敏配置与在线热重载）。
+
+### Exemplars、TSDB 状态与细粒度基数限流
+
+- **Exemplars**：通过 `exemplars: { mode: store|drop|reject, max_entries: 100000, retention: 6h }` 配置有界环形存储并原子持久化至 `exemplars.bin`。支持 Remote Write v1/v2 与 OTLP HTTP/gRPC（自动将二进制 `trace_id`/`span_id` 转为十六进制），通过 `GET/POST /api/v1/query_exemplars` 返回兼容 Prometheus 规范的结果。
+- **TSDB 与基数诊断**：`GET /api/v1/status/tsdb?limit=10` 返回 Prometheus 规范的 `headStats`、`seriesCountByMetricName`、`labelValueCountByLabelName`、`memoryInBytesByLabelName` 与 `seriesCountByLabelValuePair`；`GET /api/v1/status/cardinality` 返回实时生效的限流规则、分项拒绝计数与 Top 异常指标/标签。
+- **细粒度基数隔离**：`cardinality` 支持 `max_series_per_metric`、`max_values_per_label`、`max_label_names_per_series`、`max_label_value_len` 及按指标/标签覆盖（`metric_limits`、`label_limits`）。超限指标按序列独立拒绝，不阻塞同批次健康指标或已有序列写入。
+
+### 配置在线热重载（`SIGHUP` + `POST /-/reload`）
+
+- 支持向进程发送 `SIGHUP` 信号或调用鉴权后的 `POST /-/reload`（空请求体从 `--config` 磁盘重载，或携带 JSON/YAML 局部补丁），严格执行**先全量校验、后原子切换**：若新配置存在语法或语义错误，返回 HTTP `400`/`422`，现有运行状态保持 100% 不变。
+- 支持零中断热更新 `log_level`（基于 `tracing_subscriber::reload` 动态生效）、`cardinality` 限流规则、`exemplars` 模式与容量、OIDC/JWT/RBAC 校验器（无损复用 JWKS 缓存）以及 `slow_query_ms`、`query_timeout_ms`、`query_history` 等运行参数。
+- 新增 Prometheus 指标：`zerometrics_config_last_reload_successful`、`zerometrics_config_last_reload_success_timestamp_seconds`、`zerometrics_config_reloads_total`、`zerometrics_exemplars_{stored,ingested,dropped,rejected}_total`、`zerometrics_cardinality_rejected_{metric,label,shape}_total`。

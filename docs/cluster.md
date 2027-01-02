@@ -115,3 +115,22 @@ digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256
 ## 日常检查
 
 写入 503 时先查配置有效期、时钟、见证、每环 W、主机和故障域约束、可用空间及同步落盘错误。失败的请求可能已局部落盘，按原样本幂等重试。查询 503 时查各槽 R、固定视图、冷层对象和冲突，见[查询治理](queries.md)。长期未清理的冷层或临时数据要核对全量修复、保留等待、活跃视图和 GC 进度。升级及回退见[升级手册](upgrade.md)。
+
+## v0.8.0 动态节点发现、在线弹性扩缩容与 Kubernetes Operator
+
+### 动态节点发现（`static` / `seeds` / `dns_srv`）
+
+在 `resources.discovery` 中可配置 `mode: static | seeds | dns_srv`、`dns_service`、`seeds`、`poll_interval_ms` 与 `lease_ttl_ms`，配合健康探活维护节点状态（`joining` / `healthy` / `draining` / `unreachable`），并通过 `GET /api/v1/status/cluster` 的 `discovery` 字段实时暴露。
+
+### 最小迁移在线扩缩容与控制面 API
+
+- **最小迁移 RF3 重平衡**：采用加权 Rendezvous 哈希在保持三副本与跨故障域约束的同时最小化数据迁移（N→N+1 仅迁移约 `1/(N+1)` 副本，缩容仅疏散下线节点且拒绝破坏 RF3/最小可用区约束）。
+- **CLI 与 HTTP 控制面**：可通过 `zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status` 执行端到端重叠代双写、在线历史数据迁移、切流与退役；也可通过 `POST /api/v1/admin/cluster/scale`（`{"action":"add|remove|rebalance","nodes":[{"id","address","zone"}]}`）触发扩缩容计划，并通过 `GET /api/v1/status/cluster` 的 `reshard` / `autoscale` 字段轮询迁移阶段与槽进度。
+
+### Kubernetes Operator（`deploy/operator`）
+
+`deploy/operator` 提供零外部 Go 依赖的 Kubernetes Operator 与 `ZeroMetricsCluster` CRD（`zerometrics.io/v1alpha1`）：
+
+- 自动协调 Storage `StatefulSet`、Headless `Service`（用于 `dns_srv` 发现）、`zm-insert` / `zm-select` `Deployment` 与确定性哈希 `ConfigMap`。
+- **安全扩缩容门控**：扩容先等待新 Pod `Ready` 再触发 `POST /api/v1/admin/cluster/scale`；缩容先触发疏散并轮询 `GET /api/v1/status/cluster` 直到 `reshard.phase == "completed"` 后才缩减 `StatefulSet`，绝不丢失副本。
+- **零重启配置热更新**：当 `ConfigMap` 哈希变更且启用 `spec.hotReload.enabled: true` 时，自动向就绪 Pod 发起 `POST /-/reload` 而非滚动重启。

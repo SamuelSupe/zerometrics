@@ -553,6 +553,49 @@ fn fetch_jwks_blocking(url: &str) -> Result<JwkSet> {
         .map_err(|_| anyhow!("JWKS fetch thread panicked"))?
 }
 
+/// Ephemeral Ed25519 keypair + JWK helper for cross-crate OIDC/JWKS integration tests.
+#[doc(hidden)]
+pub struct TestEd25519Key {
+    kid: String,
+    enc: jsonwebtoken::EncodingKey,
+    jwk: Value,
+}
+
+impl TestEd25519Key {
+    pub fn generate(kid: &str) -> Self {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+        let enc = jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref());
+        let jwk = serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": kid,
+            "use": "sig",
+            "alg": "EdDSA",
+            "x": x,
+        });
+        Self {
+            kid: kid.to_owned(),
+            enc,
+            jwk,
+        }
+    }
+
+    pub fn jwk(&self) -> &Value {
+        &self.jwk
+    }
+
+    pub fn sign(&self, claims: &Value) -> String {
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        hdr.kid = Some(self.kid.clone());
+        jsonwebtoken::encode(&hdr, claims, &self.enc).unwrap()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;

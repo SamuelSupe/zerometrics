@@ -121,6 +121,8 @@ pub struct Hub {
     runtime: tokio::runtime::Handle,
     ingest: Arc<Semaphore>,
     range_caches: Mutex<BTreeMap<TenantId, Arc<RangeCache>>>,
+    fallback_reshard: Arc<super::autoscale::ReshardTracker>,
+    fallback_peers: Arc<super::discovery::PeerRegistry>,
 }
 impl Hub {
     pub(super) fn new(net: Arc<Network>, batch: bool) -> Arc<Self> {
@@ -129,6 +131,12 @@ impl Hub {
         let mut config = client.cfg().engine();
         config.batch_queries = batch;
         let ingest = Arc::new(Semaphore::new(config.max_ingest_mib << 20));
+        let fallback_reshard = Arc::new(super::autoscale::ReshardTracker::from_deployment(
+            client.cfg(),
+        ));
+        let fallback_peers = Arc::new(super::discovery::PeerRegistry::from_deployment(
+            client.cfg(),
+        ));
         Arc::new(Self {
             runtime: tokio::runtime::Handle::current(),
             ingest,
@@ -137,7 +145,15 @@ impl Hub {
             client: RwLock::new(client),
             config,
             range_caches: Default::default(),
+            fallback_reshard,
+            fallback_peers,
         })
+    }
+    pub(super) fn fallback_reshard(&self) -> &Arc<super::autoscale::ReshardTracker> {
+        &self.fallback_reshard
+    }
+    pub(super) fn fallback_peers(&self) -> &Arc<super::discovery::PeerRegistry> {
+        &self.fallback_peers
     }
     fn client(&self) -> Arc<Client> {
         self.client.read().clone()

@@ -231,8 +231,9 @@ fn combine(parts: Vec<(String, Option<Value>)>, lim: &NodeResources) -> Value {
     data
 }
 pub(super) async fn status(S(i): S<Inlet>) -> Response {
+    let lim = i.limits();
     match i.query_reports(None).await {
-        Ok(r) => success(combine(r, i.limits())),
+        Ok(r) => success(combine(r, &lim)),
         Err(e) => e.into_response(),
     }
 }

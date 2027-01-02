@@ -5,22 +5,29 @@ pub(super) async fn buildinfo() -> Response {
     let d = json!({"version": "3.17.0", "revision": "09044a3c117f4690a75518ae0ef591a9c7181939", "product": "ZeroMetrics", "zerometricsVersion": env!("CARGO_PKG_VERSION")});
     success(d)
 }
-pub(super) async fn tsdb(S(i): S<Inlet>) -> Response {
+pub(super) async fn tsdb(S(i): S<Inlet>, RawQuery(r): RawQuery) -> Response {
+    let p = api::Params::parse(r, Bytes::new());
+    let limit = match p.limit() {
+        Ok(0) => 10,
+        Ok(n) => n.min(1000),
+        Err(e) => return bad(e),
+    };
+    let status = i.db().snapshot().tsdb_status(limit);
     let o = i.db().overview();
-    let (l, m, p) = i.db().catalog(|c| {
-        let f = |(k, n): (&str, usize)| json!({"name": k, "value": n});
-        let ls: Vec<_> = c.label_stats().into_iter().take(20).map(f).collect();
-        let ms: Vec<_> = c.top_metrics(20).into_iter().map(f).collect();
-        (ls, ms, c.label_pairs())
-    });
-    let d = json!({"headStats": {"numSeries": o.series, "numChunks": o.blocks, "numLabelPairs": p}, "seriesCountByMetricName": m, "labelValueCountByLabelName": l, "storage": o});
-    success(d)
+    let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("storage".into(), json!(o));
+    }
+    success(val)
+}
+pub(super) async fn cardinality(S(i): S<Inlet>) -> Response {
+    success(i.db().snapshot().cardinality_status())
 }
 pub(super) async fn tiers(S(i): S<Inlet>) -> Response {
     success(i.db().rollup_stats())
 }
 pub(super) async fn config(S(i): S<Inlet>) -> Response {
-    let mut cfg = i.db().config().clone();
+    let mut cfg = i.access.live_config();
     cfg.data_dir = "<redacted>".into();
     success(json!({"yaml": serde_yaml_ng::to_string(&cfg).unwrap_or_default()}))
 }
@@ -43,6 +50,7 @@ pub(super) async fn metrics(S(i): S<Inlet>) -> Response {
     let ns = |v: &AtomicU64| v.load(Relaxed) as f64 / 1e9;
     let ld = |v: &AtomicU64| v.load(Relaxed);
     let mut t = String::with_capacity(3500);
+    let rs = i.access.reload_state();
     emit_metrics!(&mut t;
         gauge "up" => u8::from(db.ready()), gauge "uptime_seconds" => i.access.started.elapsed().as_secs_f64(), gauge "recovery_seconds" => o.startup_ms as f64 / 1000., gauge "series" => o.series, gauge "index_recovered_series" => idx,
         counter "samples_inserted_total" => o.written, gauge "samples_recovered" => o.recovered, gauge "samples_durable" => o.durable, counter "samples_rejected_total" => o.rejected, counter "samples_duplicate_total" => o.duplicates,
@@ -57,6 +65,16 @@ pub(super) async fn metrics(S(i): S<Inlet>) -> Response {
         counter "query_seconds_total" => ns(&s.query_ns), gauge "zerolang_enabled" => u8::from(crate::kernel::enabled()), gauge "io_uring_enabled" => u8::from(u.enabled), counter "io_uring_submissions_total" => u.submissions, counter "io_uring_enters_total" => u.enters,
         counter "io_uring_read_ops_total" => u.read_ops, counter "io_uring_read_bytes_total" => u.read_bytes, counter "io_uring_write_ops_total" => u.write_ops, counter "io_uring_write_bytes_total" => u.write_bytes, counter "io_uring_fsync_ops_total" => u.fsync_ops,
         counter "io_uring_fadvise_ops_total" => u.fadvise_ops, counter "io_uring_fallbacks_total" => u.fallbacks,
+        gauge "config_last_reload_successful" => u8::from(rs.last_ok()),
+        gauge "config_last_reload_success_timestamp_seconds" => rs.last_success_ts(),
+        counter "config_reloads_total" => rs.reloads_total(),
+        gauge "exemplars_stored_total" => o.exemplars_stored,
+        counter "exemplars_ingested_total" => o.exemplars_ingested,
+        counter "exemplars_dropped_total" => o.exemplars_dropped,
+        counter "exemplars_rejected_total" => o.exemplars_rejected,
+        counter "cardinality_rejected_metric_total" => ld(&s.cardinality_rejected_metric),
+        counter "cardinality_rejected_label_total" => ld(&s.cardinality_rejected_label),
+        counter "cardinality_rejected_shape_total" => ld(&s.cardinality_rejected_shape),
     );
     let hp = "zerometrics_wal_sync_duration_seconds";
     let _ = writeln!(t, "# TYPE {hp} histogram");

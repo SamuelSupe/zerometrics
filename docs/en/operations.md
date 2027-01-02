@@ -52,7 +52,7 @@ Production batch sizes are bounded by both HTTP request size and WAL frame size.
 ### Ingestion Conventions
 
 - Series with the same metric name are distinguished by their complete canonical label set. Labels are ordered lexicographically by name bytes; empty values are treated as absent; duplicate label names are rejected. Each series allows up to 256 labels and at most 65,535 bytes in canonical encoding. Both names and values support UTF-8; use PromQL quoted syntax for special characters.
-- Remote Write requires `Content-Type: application/x-protobuf` and `Content-Encoding: snappy`. Remote Write v2 adds `proto=io.prometheus.write.v2.Request`. Only regular mode is supported; series carrying exemplars are rejected. Custom-bucket native histograms require v2.
+- Remote Write requires `Content-Type: application/x-protobuf` and `Content-Encoding: snappy`. Remote Write v2 adds `proto=io.prometheus.write.v2.Request`. Exemplars are supported across Remote Write v1/v2 and OTLP (controlled by `exemplars.mode`: `store`, `drop`, or `reject`), with v2 returning the exact count in `X-Prometheus-Remote-Write-Exemplars-Written`. Custom-bucket native histograms require v2.
 - OTLP preserves original metric names. Resource attribute `service.name` maps to `job` (or `namespace/service` when `service.namespace` is set), `service.instance.id` maps to `instance`, and other resource attributes receive the `resource_` prefix. Instrumentation scope name, version, schema URL, and scope attributes are preserved. Data point attributes keep their original names and must not collide with generated labels.
 - Supported OTLP types include Gauge, Sum, explicit-bucket and exponential Histograms, and Summary. Summaries expand into count, sum, and quantile series; a conflict in any member rejects the entire input point. OTLP end timestamps align to milliseconds while preserving nanosecond start/end precision separately; distinct nanosecond points within the same millisecond conflict.
 - Delta points require a start timestamp strictly earlier than the end timestamp. Contiguous intervals accumulate continuously; gaps, staleness markers, or histogram layout changes reset the accumulation baseline. Overlapping intervals are rejected. Backfilling a gap immediately updates subsequent queries based on repaired chronological order. A single label set cannot switch between Delta and Cumulative temporality. Use distinct metric names or labels for different sources, units, or semantics.
@@ -102,7 +102,7 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 - `status/tsdb` reports dictionary cardinality, top 20 high-cardinality metrics and labels, blocks, WAL, merge backlog, and storage errors. `status/tiers` reports windows per tier, oldest backlog timestamp, active tasks, on-demand recomputation counts, and recent errors.
 - `status/queries` returns up to 100 active queries and the 100 most recent slow queries (1-second default threshold). Both threshold and history length are configurable, listing redacted expressions, queue/execution times, time ranges, response sizes, and statuses per tenant. See [Query Analysis, Cancellation, and Governance](queries.md). `status/config` redacts directory paths. `status/buildinfo` reports both Prometheus compatibility version and ZeroMetrics version separately.
-- Discovery and helper endpoints include `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<label>/values` (with Prometheus 3.x `U__` UTF-8 label decoding), `/api/v1/metadata`, `/api/v1/format_query`, and `/api/v1/parse_query`; queries accept `X-Prometheus-Use-Start-Timestamps: true` to enable Start Timestamps semantics. Narrow scans with `match[]` and time bounds. Grafana probes to `/api/v1/rules` and `/api/v1/query_exemplars` return empty sets.
+- Discovery and helper endpoints include `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<label>/values` (with Prometheus 3.x `U__` UTF-8 label decoding), `/api/v1/metadata`, `/api/v1/format_query`, `/api/v1/parse_query`, and `/api/v1/query_exemplars`; queries accept `X-Prometheus-Use-Start-Timestamps: true` to enable Start Timestamps semantics. Narrow scans with `match[]` and time bounds. Grafana probes to `/api/v1/rules` return an empty set.
 - `POST /api/v1/admin/tsdb/checkpoint` triggers and awaits a checkpoint, returning the latest checkpoint number. Intended for maintenance only—do not invoke per write request.
 
 The table below omits the `zerometrics_` metric prefix. `_total` metrics are per-process counters. Progress gauges include recovered baselines; compare counters within the same process lifecycle after restart.
@@ -170,3 +170,22 @@ Installing via the official `.deb`, `.rpm`, or `scripts/install.sh --systemd` es
 | Environment file | `/etc/default/zerometrics` (defaults to `ZM_IO_ENGINE=auto`, `RUST_LOG=info`) |
 | Data & log directories | `/var/lib/zerometrics`, `/var/log/zerometrics` (owned by `zerometrics:zerometrics`) |
 | systemd service units | `/lib/systemd/system/zerometrics.service` (`/usr/lib/systemd/system/` on RPM) plus cluster role units `zerometrics-{storage,insert,select}.service` |
+
+## v0.8.0 Embedded Web UI, Exemplars, Cardinality Limits, and Live Hot Reload
+
+### Embedded Single-Binary Web UI (Zero External CDN)
+
+- Served directly from the binary at `GET /`, `GET /ui`, and `GET /ui/` with strict CSP/security headers and zero external script, font, or stylesheet URLs (100% air-gapped ready), without interfering with `/api/v1/*`, `/v1/metrics`, `/-/healthy`, `/-/ready`, `/-/reload`, or `/metrics`.
+- Features dark/light theming, optional `X-Scope-OrgID` and Bearer token inputs stored in browser `sessionStorage`, and 5 built-in views: **PromQL Explorer** (instant/range/exemplars queries, metric/label autocomplete, interactive SVG line chart with crosshair & legend), **Cardinality Analyzer** (`/api/v1/status/tsdb` + `/api/v1/status/cardinality`), **Queries** (active & slow queries with 1-click Cancel), **Cluster & Archive** (ring topology, reshard progress, discovery peers, archive & usage), and **Config & Reload** (sanitized YAML view & live reload).
+
+### Exemplars, TSDB Status, and Granular Cardinality Protection
+
+- **Exemplars**: Bounded circular exemplar store (`exemplars: { mode: store|drop|reject, max_entries: 100000, retention: 6h }`) atomically persisted to `exemplars.bin`. Accepts exemplars from Remote Write v1/v2 and OTLP HTTP/gRPC (hex-encoding `trace_id`/`span_id`) and serves Prometheus-spec JSON on `GET/POST /api/v1/query_exemplars`.
+- **TSDB & Cardinality Status**: `GET /api/v1/status/tsdb?limit=10` returns Prometheus-spec `headStats`, `seriesCountByMetricName`, `labelValueCountByLabelName`, `memoryInBytesByLabelName`, and `seriesCountByLabelValuePair`. `GET /api/v1/status/cardinality` exposes active cardinality limits, rejection counts, and top offending metrics/labels.
+- **Per-Series Isolation**: `cardinality` supports `max_series_per_metric`, `max_values_per_label`, `max_label_names_per_series`, `max_label_value_len`, plus per-metric (`metric_limits`) and per-label (`label_limits`) overrides—rejecting runaway series cleanly without starving healthy metrics in the same batch or existing series.
+
+### Live Hot Configuration Reload (`SIGHUP` + `POST /-/reload`)
+
+- Reload live settings without restarting by sending `SIGHUP` or calling authenticated `POST /-/reload` (empty body reloads `--config` from disk; optional JSON/YAML patch body applies targeted runtime updates). Reloads strictly **validate before swap**: invalid configs return HTTP `400`/`422` and leave live state untouched.
+- Hot-reloads `log_level` (via `tracing_subscriber::reload`), `cardinality` limits, `exemplars` mode/retention/capacity, OIDC/JWT/RBAC verifiers (preserving warm JWKS caches), and `slow_query_ms` / `query_timeout_ms` / `query_history`.
+- Exposes Prometheus metrics: `zerometrics_config_last_reload_successful`, `zerometrics_config_last_reload_success_timestamp_seconds`, `zerometrics_config_reloads_total`, `zerometrics_exemplars_{stored,ingested,dropped,rejected}_total`, and `zerometrics_cardinality_rejected_{metric,label,shape}_total`.

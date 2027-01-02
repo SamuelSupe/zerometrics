@@ -171,3 +171,39 @@ curl -fsS -H @"$auth/404.operate.headers" "$base/api/v1/status/tenant"
 2. 宽限期过后须另行授权 `purge`。一旦 `purge_started_at` 存在即不可撤回。后台依据已登记引用重试，保留 ID 墓碑。`node_resources.gc_grace` 默认 1h，集群另外保护在途读票据、迁移、快照和备份。
 3. 使用新代次的 `delete` 权限查询 `GET /api/v1/status/deletion`。`logicalInaccessible` 表示业务访问已阻断。`physicalComplete` 在受管范围清理确认后才为真。`blockers` 可包括取消期限、本地 WAL 和待回收对象、旧快照、失联节点、提供方历史版本、独立租户备份等。查看 `status/tenant` 的审计区分申请人、时间、原因和结果。
 4. 归档清理不会擅自删除独立备份。宕机遗留的未发布暂存目录由带锁的清理任务识别。处理备份保留、后端对象版本或已退役卷时遵循各自保留策略，核实共享恢复链安全。运维方另行复制的文件、设备快照、外部密钥及外部备份不属于在线进程可确认的清理范围。
+
+## v0.8.0 多云无密 IAM 与 OIDC/JWKS 标签级 RBAC
+
+### 多云对象存储与无静态密钥 Ambient IAM
+
+`object_stores.<name>.service` 现已统一支持 `fs`、`s3`（兼容别名 `minio`）、`gcs`、`azblob`（别名 `azure`）、`oss`（阿里云）与 `cos`（腾讯云）。配合 `credential_mode: ambient`（别名 `iam`、`workload_identity`、`managed_identity`），可直接使用 AWS IRSA / IMDSv2、GCP Workload Identity、Azure Managed Identity、阿里云 RRSA 与腾讯云 CAM 角色，无需在容器内挂载静态密钥文件：
+
+```yaml
+object_stores:
+  cloud_archive:
+    service: gcs # 或 s3 / azblob / oss / cos
+    bucket: prod-zerometrics
+    root: archive
+    credential_mode: ambient
+```
+
+### 企业级 OIDC/JWKS 鉴权与零绕过标签级 RBAC
+
+设置 `auth.mode: oidc` 即可接入 Keycloak、Okta、Dex、Auth0 或企业 IdP 的非对称 JWKS（`RS256/384/512`、`ES256/384`、`EdDSA`，严格拒绝 `alg: none` 与对称 HMAC 混淆攻击，内置未知 `kid` 限流与轮换缓存），并按角色定义强制标签作用域（同角色内 AND、跨角色 OR、默认 fail-closed）：
+
+```yaml
+auth:
+  mode: oidc
+  issuer: https://idp.example.com
+  audience: zerometrics
+  jwks_url: https://idp.example.com/.well-known/jwks.json
+  roles_claim: realm_access.roles
+  rbac_roles:
+    team_a_ro:
+      actions: [read]
+      label_selectors:
+        - 'namespace="team-a"'
+        - 'service=~"pay-.*"'
+```
+
+标签约束在查询解析阶段注入 PromQL AST（位于 `RangeCache` 查表与写入之前，杜绝跨角色缓存串读），并同步覆盖 `/api/v1/query`、`/api/v1/query_range`、`/api/v1/series`、`/api/v1/labels`、`/api/v1/label/{name}/values`、`/api/v1/query_exemplars` 与 `/api/v1/read`（Remote Read），支持通过 `POST /-/reload` 或 `SIGHUP` 热更新角色配置。

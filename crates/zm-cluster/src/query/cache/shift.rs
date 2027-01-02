@@ -11,7 +11,7 @@ pub struct Prefix {
 }
 impl Entries {
     pub(super) fn previous(&self, key: &Key, ver: u64, before: i64) -> Option<Prefix> {
-        let p = key.2;
+        let p = key.3;
         let (step, width) = (p.step_ns / 1_000_000, p.end_ms.checked_sub(p.start_ms)?);
         let ok = p.limit == 0 && p.end_ms < before && step > 0 && p.step_ns % 1_000_000 == 0;
         if !ok || width <= 0 || width % step != 0 {
@@ -20,20 +20,20 @@ impl Entries {
         let steps = usize::try_from(width / step).ok()?.checked_add(1)?;
         let mut best: Option<(usize, i64, &bytes::Bytes, Scan)> = None;
         for (old, e) in &self.results {
-            let (Some(scan), Some(delta)) = (e.2, p.end_ms.checked_sub(old.2.end_ms)) else {
+            let (Some(scan), Some(delta)) = (e.2, p.end_ms.checked_sub(old.3.end_ms)) else {
                 continue;
             };
-            let same = old.0 == key.0 && e.0 <= ver && old.1 == key.1;
+            let same = old.0 == key.0 && old.1 == key.1 && e.0 <= ver && old.2 == key.2;
             if !same || delta <= 0 || delta % step != 0 || delta > width / 2 {
                 continue;
             }
-            let Some(s) = old.2.start_ms.checked_add(delta) else {
+            let Some(s) = old.3.start_ms.checked_add(delta) else {
                 continue;
             };
-            let Some(next) = old.2.end_ms.checked_add(step) else {
+            let Some(next) = old.3.end_ms.checked_add(step) else {
                 continue;
             };
-            let mut sh = old.2;
+            let mut sh = old.3;
             (sh.start_ms, sh.end_ms) = (s, p.end_ms);
             let adv = (delta / step) as usize;
             if p == sh && best.is_none_or(|b| adv < b.0) {

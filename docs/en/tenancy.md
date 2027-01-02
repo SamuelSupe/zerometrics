@@ -171,3 +171,39 @@ Backups hold independent data copies. `independent: true` confirms independence 
 2. Once past the grace period, explicitly authorize `purge`. Once `purge_started_at` is recorded, cleanup is irreversible. Background workers retry against registered references while preserving the tenant ID tombstone. `node_resources.gc_grace` defaults to `1h`; clusters additionally protect in-flight read tickets, migrations, snapshots, and backups.
 3. Poll `GET /api/v1/status/deletion` with the new epoch's `delete` scope. `logicalInaccessible` confirms business access is cut off; `physicalComplete` turns `true` only after all managed locations confirm removal. `blockers` may list active grace timers, local WAL or pending remote deletes, open snapshots, offline nodes, provider object versions, or standalone tenant backups. Review `status/tenant` audit records for actor, timestamp, reason, and outcome.
 4. Archive GC never silently deletes standalone backups. Unpublished staging directories left by crashes are swept by locked cleanup jobs. Handle backup retention, object-store versioning, and decommissioned volumes according to their own retention policies after verifying shared recovery chains. External copies, block snapshots, external keys, and off-system backups lie outside what live processes can confirm purged.
+
+## v0.8.0 Multi-Cloud Ambient IAM and OIDC/JWKS Label-Scoped RBAC
+
+### Multi-Cloud Object Storage with Ambient IAM (Zero Static Secrets)
+
+`object_stores.<name>.service` now supports `fs`, `s3` (alias `minio`), `gcs`, `azblob` (alias `azure`), `oss` (Alibaba Cloud), and `cos` (Tencent Cloud). Setting `credential_mode: ambient` (aliases `iam`, `workload_identity`, `managed_identity`) authenticates natively via AWS IRSA/IMDSv2, GCP Workload Identity, Azure Managed Identity, Alibaba RRSA, or Tencent CAM without static credential files:
+
+```yaml
+object_stores:
+  cloud_archive:
+    service: gcs # or s3 / azblob / oss / cos
+    bucket: prod-zerometrics
+    root: archive
+    credential_mode: ambient
+```
+
+### Enterprise OIDC/JWKS Auth and Zero-Bypass Label-Scoped RBAC
+
+Configure `auth.mode: oidc` to verify asymmetric tokens (`RS256/384/512`, `ES256/384`, `EdDSA`) against cached `https://`, `http://`, or `file:///` JWKS endpoints (strictly rejecting `alg: none` and HMAC confusion attacks, with single-flight key rotation and unknown-`kid` storm throttling). Attach mandatory label constraints per role (AND within a role, OR across roles, fail-closed by default):
+
+```yaml
+auth:
+  mode: oidc
+  issuer: https://idp.example.com
+  audience: zerometrics
+  jwks_url: https://idp.example.com/.well-known/jwks.json
+  roles_claim: realm_access.roles
+  rbac_roles:
+    team_a_ro:
+      actions: [read]
+      label_selectors:
+        - 'namespace="team-a"'
+        - 'service=~"pay-.*"'
+```
+
+Label constraints are injected into every PromQL AST selector **before** `RangeCache` lookup/storage (preventing cross-scope cache leakage) and enforced uniformly across `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/{name}/values`, `/api/v1/query_exemplars`, and `/api/v1/read` (Remote Read). Roles and JWKS settings hot-reload via `POST /-/reload` or `SIGHUP`.

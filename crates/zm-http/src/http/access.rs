@@ -25,7 +25,9 @@ pub(super) enum Backend {
 }
 pub struct Access {
     pub(super) backend: Backend,
-    pub(super) verifier: Verifier,
+    pub(super) verifier: parking_lot::RwLock<Arc<Verifier>>,
+    pub(super) node_resources: parking_lot::RwLock<NodeResources>,
+    pub(super) reload: Arc<reload::ReloadState>,
     lanes: Mutex<BTreeMap<TenantId, Arc<Lane>>>,
     pending: Semaphore,
     queries: Arc<Semaphore>,
@@ -80,14 +82,24 @@ async fn acq(s: &Arc<Semaphore>, lim: Duration) -> Result<OwnedSemaphorePermit, 
 }
 
 impl Access {
+    #[cfg(test)]
     pub(super) fn new(backend: Backend) -> Result<Arc<Self>> {
-        let (verifier, conc, q) = either!(Backend &backend;
-            n => (Verifier::new(&n.cfg.platform.auth)?, n.cfg.query_concurrency, n.cfg.platform.node_resources.query_queue_capacity);
-            h => (h.deployment().verifier()?, h.config.query_concurrency, h.platform().node_resources.query_queue_capacity)
+        Self::new_with_config_path(backend, None)
+    }
+    pub(super) fn new_with_config_path(
+        backend: Backend,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>> {
+        let (verifier, conc, nr) = either!(Backend &backend;
+            n => (Verifier::new(&n.cfg.platform.auth)?, n.cfg.query_concurrency, n.cfg.platform.node_resources.clone());
+            h => (h.deployment().verifier()?, h.config.query_concurrency, h.platform().node_resources.clone())
         );
+        let q = nr.query_queue_capacity;
         Ok(Arc::new(Self {
             backend,
-            verifier,
+            verifier: parking_lot::RwLock::new(Arc::new(verifier)),
+            node_resources: parking_lot::RwLock::new(nr),
+            reload: Arc::new(reload::ReloadState::new(config_path)),
             lanes: Default::default(),
             pending: Semaphore::new(q.saturating_add(conc)),
             queries: Arc::new(Semaphore::new(conc)),
@@ -97,18 +109,31 @@ impl Access {
     pub fn config(&self) -> &Config {
         either!(Backend &self.backend; n => &n.cfg; n => n.base())
     }
+    pub fn live_config(&self) -> Config {
+        either!(Backend &self.backend; n => n.live_config(); n => n.base().clone())
+    }
     pub fn platform(&self) -> &Platform {
         either!(Backend &self.backend; n => &n.cfg.platform; n => n.platform())
+    }
+    pub fn limits(&self) -> NodeResources {
+        self.node_resources.read().clone()
+    }
+    pub fn reload_state(&self) -> &Arc<reload::ReloadState> {
+        &self.reload
+    }
+    pub fn authenticate(&self, h: &HeaderMap, action: Action) -> Result<Principal, Denied> {
+        let v = self.verifier.read().clone();
+        v.authenticate(h, action)
     }
     pub fn ready(&self) -> bool {
         either!(Backend &self.backend; n => n.ready(); n => n.ready())
     }
     pub fn local_queries(&self, g: Grant, cancel: Option<&str>) -> Value {
-        let lim = &self.platform().node_resources;
+        let lim = self.limits();
         let l = self.lanes.lock().get(&g.tenant).cloned();
         match l.filter(|l| l.epoch == g.auth_epoch) {
-            Some(l) => l.tracker.lock().report(cancel, lim),
-            None => queries::Tracker::default().report(cancel, lim),
+            Some(l) => l.tracker.lock().report(cancel, &lim),
+            None => queries::Tracker::default().report(cancel, &lim),
         }
     }
     fn lane(&self, ctx: &TenantContext) -> Result<Arc<Lane>, Denied> {
@@ -122,7 +147,7 @@ impl Access {
                 Err(Denied::Forbidden)
             };
         }
-        let (cfg, nr) = (self.config(), &self.platform().node_resources);
+        let (cfg, nr) = (self.live_config(), self.limits());
         let q = &ctx.record.tenant.quotas;
         let slots = cap(q.concurrent_queries, cfg.query_concurrency);
         let queued = cap(q.queued_queries, nr.query_queue_capacity);
@@ -152,9 +177,13 @@ impl Access {
         }
         self.rebalance(&lanes);
     }
+    pub(super) fn rebalance_all(&self) {
+        let lanes = self.lanes.lock();
+        self.rebalance(&lanes);
+    }
     fn rebalance(&self, lanes: &BTreeMap<TenantId, Arc<Lane>>) {
         if matches!(self.backend, Backend::Local(_)) {
-            let share = RangeCache::limit(self.config().query_memory_mib) / lanes.len().max(1);
+            let share = RangeCache::limit(self.live_config().query_memory_mib) / lanes.len().max(1);
             lanes.values().for_each(|l| l.cache.resize(share));
         }
     }
@@ -185,19 +214,27 @@ impl Access {
         })
     }
     pub async fn writer(self: &Arc<Self>, h: &HeaderMap) -> Result<Inlet, Denied> {
-        self.bind(self.verifier.authenticate(h, Action::Write)?)
-            .await
+        self.bind(self.authenticate(h, Action::Write)?).await
     }
     pub(super) fn routes(self: &Arc<Self>, data: Router, manage: bool) -> Router {
         let lim = DefaultBodyLimit::max(self.config().max_request_mib << 20);
         let auth = from_fn_with_state(self.clone(), authorize);
-        let data = data.layer(lim).route_layer(auth);
+        let data = data
+            .route("/-/reload", post(reload::handle_reload))
+            .layer(lim)
+            .route_layer(auth);
         let a = self.clone();
         let ready = move || async move {
             let unav = (SC::SERVICE_UNAVAILABLE, "service unavailable\n");
             if a.ready() { (SC::OK, "ready\n") } else { unav }
         };
-        let base = routes!(Router::new(); "/-/healthy" => get(|| async { "healthy\n" }), "/-/ready" => get(ready));
+        let base = routes!(Router::new();
+            "/-/healthy" => get(|| async { "healthy\n" }),
+            "/-/ready" => get(ready),
+            "/" => get(ui::index),
+            "/ui" => get(ui::index),
+            "/ui/" => get(ui::index),
+        );
         base.merge(data)
             .merge(control::routes(self.clone(), manage))
     }
@@ -216,8 +253,8 @@ impl Inlet {
     pub(super) fn context(&self) -> &TenantContext {
         either!(Target &self.target; b => &b.context; g => &g.context)
     }
-    pub(super) fn limits(&self) -> &NodeResources {
-        &self.access.platform().node_resources
+    pub(super) fn limits(&self) -> NodeResources {
+        self.access.limits()
     }
     fn node(&self) -> &str {
         either!(Backend &self.access.backend; _ => "standalone"; h => h.name())
@@ -393,6 +430,12 @@ impl Destination for Inlet {
     fn config(&self) -> &Config {
         either!(Target &self.target; d => d.db.config(); d => &d.config)
     }
+    fn exemplar_db(&self) -> Option<&Database> {
+        match &self.target {
+            Target::Local(d) => Some(&d.db),
+            Target::Cluster(_) => None,
+        }
+    }
     async fn write_decoded(&self, b: Batch, ts: i64, bytes: usize) -> Result<Outcome, WriteError> {
         Ok(self.write_ha(b, ts, bytes).await?.0)
     }
@@ -426,17 +469,20 @@ fn matched_path(req: &Request) -> &str {
 async fn authorize(AxState(a): AxState<Arc<Access>>, req: Request, next: Next) -> RespRes {
     let act = match matched_path(&req) {
         "/api/v1/write" | "/v1/metrics" => Action::Write,
-        "/api/v1/status/cluster" | "/metrics" => Action::Platform,
+        "/api/v1/status/cluster" | "/metrics" | "/-/reload" | "/api/v1/admin/cluster/scale" => {
+            Action::Platform
+        }
         "/api/v1/status/archive" => Action::Archive,
         "/api/v1/admin/tsdb/checkpoint"
         | queries::CANCEL_PATH
         | "/api/v1/status/queries"
         | "/api/v1/status/config"
         | "/api/v1/status/tiers"
-        | "/api/v1/status/tsdb" => Action::Operate,
+        | "/api/v1/status/tsdb"
+        | "/api/v1/status/cardinality" => Action::Operate,
         _ => Action::Read,
     };
-    let inlet = a.bind(a.verifier.authenticate(req.headers(), act)?).await?;
+    let inlet = a.bind(a.authenticate(req.headers(), act)?).await?;
     let (rev, rej) = either!(Target &inlet.target; b => (b.revocation.clone(), Denied::Forbidden); g => (g.read_revocation(), Denied::Unavailable));
     if let Some(mut r) = rev {
         tokio::select! { biased; _ = r.changed() => Err(rej), v = dispatch(inlet, req, next) => v }
@@ -452,7 +498,15 @@ async fn parse_promql(i: &Inlet, req: Request, rng: bool, live: &queries::Runnin
         return Err(error(SC::PAYLOAD_TOO_LARGE, "bad_data", m));
     };
     let p = api::Params::parse(parts.uri.query().map(str::to_owned), bytes);
-    let q = p.query(rng, &parts.headers).map_err(bad)?;
+    let mut q = p.query(rng, &parts.headers).map_err(bad)?;
+    if i.context().is_label_restricted() {
+        let scopes = api::to_rbac_scopes(&i.context().label_filters);
+        // Validate syntax first so syntax errors remain HTTP 400 while RBAC denials return 403.
+        zm_promql::parse_expr(&q.expr).map_err(bad)?;
+        q.expr = zm_promql::rbac::enforce_promql_rbac(&q.expr, &scopes)
+            .map_err(|e| error(SC::FORBIDDEN, "forbidden", e))?;
+        q.rbac_scope_hash = api::rbac_scope_hash(&scopes);
+    }
     let (span, pts) = q.extent();
     live.prepare(&q);
     let lim = &i.context().record.tenant.quotas;
@@ -471,6 +525,7 @@ async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
     let kind = match matched_path(&req) {
         "/api/v1/query" => "instant",
         "/api/v1/query_range" => "range",
+        "/api/v1/query_exemplars" => "exemplars",
         "/api/v1/read" => "remote_read",
         "/api/v1/series" => "series",
         "/api/v1/labels" => "labels",
@@ -481,7 +536,7 @@ async fn dispatch(inlet: Inlet, req: Request, next: Next) -> RespRes {
     let (c, lim) = (inlet.context(), inlet.limits());
     let q = &c.record.tenant.quotas;
     let tr = inlet.lane.tracker.clone();
-    let mut live = queries::Running::new(tr, inlet.node(), c.grant.request, kind, lim);
+    let mut live = queries::Running::new(tr, inlet.node(), c.grant.request, kind, &lim);
     let qmax = q.query_timeout_ms.unwrap_or(u64::MAX);
     let max = lim.query_timeout_ms.min(qmax).min(rem_ms(c.grant.until));
     let deadline = TInstant::from_std(live.start + Duration::from_millis(max));

@@ -107,10 +107,95 @@ pub(super) fn query_routes() -> Router {
         "/api/v1/label/{name}/values" => get(values).post(values), "/api/v1/status/queries" => get(queries::status),
     )
 }
+pub(super) fn to_rbac_scopes(
+    filters: &[Vec<crate::tenant::LabelConstraint>],
+) -> Vec<Vec<zm_promql::RbacMatcher>> {
+    filters
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|c| {
+                    let op = match c.op {
+                        crate::tenant::MatchOpKind::Eq => zm_promql::MatchOp::Equal,
+                        crate::tenant::MatchOpKind::Neq => zm_promql::MatchOp::NotEqual,
+                        crate::tenant::MatchOpKind::Re => zm_promql::MatchOp::Regexp,
+                        crate::tenant::MatchOpKind::Nre => zm_promql::MatchOp::NotRegexp,
+                    };
+                    zm_promql::RbacMatcher::new(c.name.clone(), op, c.value.clone())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn rbac_scope_hash(scopes: &[Vec<zm_promql::RbacMatcher>]) -> u64 {
+    if scopes.is_empty() {
+        return 0;
+    }
+    let bytes = serde_json::to_vec(scopes).unwrap_or_default();
+    let h = xxhash_rust::xxh3::xxh3_64(&bytes);
+    if h == 0 { 1 } else { h }
+}
+
+fn collect_selector_strings(expr: &zm_promql::ast::Expr, out: &mut Vec<String>) {
+    use zm_promql::ast::Expr;
+    match expr {
+        Expr::NumberLiteral(..) | Expr::StringLiteral(..) => {}
+        Expr::VectorSelector(vs) => {
+            let mut clean = vs.clone();
+            clean.offset_ms = 0;
+            clean.offset_expr = None;
+            clean.timestamp_ms = None;
+            clean.start_or_end = None;
+            clean.anchored = false;
+            clean.smoothed = false;
+            out.push(zm_promql::format_expr(&Expr::VectorSelector(clean)));
+        }
+        Expr::MatrixSelector(ms) => {
+            let mut clean = ms.vector.clone();
+            clean.offset_ms = 0;
+            clean.offset_expr = None;
+            clean.timestamp_ms = None;
+            clean.start_or_end = None;
+            clean.anchored = false;
+            clean.smoothed = false;
+            out.push(zm_promql::format_expr(&Expr::VectorSelector(clean)));
+        }
+        Expr::Subquery(sq) => collect_selector_strings(&sq.expr, out),
+        Expr::Paren(inner, _) => collect_selector_strings(inner, out),
+        Expr::Unary { expr: inner, .. } => collect_selector_strings(inner, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_selector_strings(lhs, out);
+            collect_selector_strings(rhs, out);
+        }
+        Expr::Aggregate {
+            expr: inner, param, ..
+        } => {
+            if let Some(p) = param {
+                collect_selector_strings(p, out);
+            }
+            collect_selector_strings(inner, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_selector_strings(a, out);
+            }
+        }
+    }
+}
+
 pub(super) fn cluster_routes(insert: bool) -> Router {
+    let metrics = |S(i): S<Inlet>| async move {
+        let mut body = i.gw().prometheus();
+        body.push_str(&i.access.reload_state().prometheus_metrics());
+        let ct = "text/plain; version=0.0.4; charset=utf-8";
+        ([(header::CONTENT_TYPE, ct)], body).into_response()
+    };
     let base = routes!(Router::new();
-        "/metrics" => get(|S(i): S<Inlet>| async move { i.gw().prometheus() }),
+        "/metrics" => get(metrics),
         "/api/v1/status/cluster" => get(|S(i): S<Inlet>| async move { success(i.gw().status()) }),
+        "/api/v1/admin/cluster/scale" => post(cluster_scale),
         "/api/v1/status/buildinfo" => get(diagnostics::buildinfo),
     );
     if insert {
@@ -118,6 +203,24 @@ pub(super) fn cluster_routes(insert: bool) -> Router {
     } else {
         base.merge(query_routes())
             .route("/api/v1/status/archive", get(cluster_archive))
+    }
+}
+
+async fn cluster_scale(S(i): S<Inlet>, b: Bytes) -> Response {
+    let req: crate::cluster::HttpScaleRequest = match serde_json::from_slice(&b) {
+        Ok(r) => r,
+        Err(e) => return bad(format!("invalid scale request: {e}")),
+    };
+    let access::Backend::Cluster(hub) = &i.access.backend else {
+        return error(
+            SC::BAD_REQUEST,
+            "bad_data",
+            "cluster scale endpoint is only available in cluster mode",
+        );
+    };
+    match hub.handle_scale(req) {
+        Ok((code, resp)) => (code, Json(resp)).into_response(),
+        Err((code, msg)) => error(code, "bad_data", msg),
     }
 }
 
@@ -164,9 +267,13 @@ async fn remote_read(S(i): S<Inlet>, S(w): S<Ex>, h: HeaderMap, b: Bytes) -> Res
         return error(SC::UNSUPPORTED_MEDIA_TYPE, "bad_data", m);
     }
     let inp = either!(Target &i.target; b => remote::Input::Local(b.db.snapshot()); g => remote::Input::Cluster(g.clone()));
+    let rbac_scopes = i
+        .context()
+        .is_label_restricted()
+        .then(|| to_rbac_scopes(&i.context().label_filters));
     let job = spawn_blocking(move || {
         let _p = w.3;
-        remote::read(inp, &b, w.2, w.1, w.0)
+        remote::read_scoped(inp, &b, w.2, w.1, w.0, rbac_scopes.as_deref())
     });
     match job.await {
         Ok(Ok(mut d)) if !d.chunks => {
@@ -208,7 +315,19 @@ async fn dispatch_info(i: Inlet, w: Ex, p: Params, kind: Option<Info>) -> Respon
             let f = p.get("metric").filter(|s| !s.is_empty()).map(str::to_owned);
             Ok(InfoReq::Meta(lim.unwrap_or(usize::MAX), f))
         })(),
-        Some(k) => p.info_query(&k).map(|q| InfoReq::Match(k, q)),
+        Some(k) => p
+            .info_query(&k)
+            .map(|mut q| {
+                if i.context().is_label_restricted() {
+                    let scopes = to_rbac_scopes(&i.context().label_filters);
+                    match zm_promql::rbac::enforce_match_params_rbac(&q.0, &scopes) {
+                        Ok(enforced) => q.0 = enforced,
+                        Err(e) => return Err(anyhow::anyhow!(e)),
+                    }
+                }
+                Ok(InfoReq::Match(k, q))
+            })
+            .and_then(|r| r),
     };
     match parsed {
         Ok(req) => run_info(i, req, w).await,
@@ -221,16 +340,67 @@ async fn values(S(i): S<Inlet>, S(w): S<Ex>, Path(n): P, RawQuery(r): Q, b: Byte
         Err(e) => bad(e),
     }
 }
-fn validate_exemplars(p: &Params) -> Result<()> {
+fn parse_exemplars_req(p: &Params, i: &Inlet) -> Result<(Vec<String>, i64, i64, usize)> {
     let (lo, hi) = (p.at("start", i64::MIN)?, p.at("end", i64::MAX)?);
     ensure!(lo <= hi, "end timestamp must not be before start timestamp");
-    let q = p.get("query").filter(|v| !v.is_empty());
-    query::validate_expr(q.context("missing query")?)
+    let lim = p.limit()?;
+    let q = p
+        .get("query")
+        .filter(|v| !v.is_empty())
+        .context("missing query")?;
+    let ast = zm_promql::parse_expr(q)?;
+    let mut raw_sels = Vec::new();
+    collect_selector_strings(&ast, &mut raw_sels);
+    if raw_sels.is_empty() {
+        return Ok((raw_sels, lo, hi, lim));
+    }
+    if i.context().is_label_restricted() {
+        let scopes = to_rbac_scopes(&i.context().label_filters);
+        raw_sels = zm_promql::rbac::enforce_match_params_rbac(&raw_sels, &scopes)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    Ok((raw_sels, lo, hi, lim))
 }
-async fn exemplars(RawQuery(r): RawQuery, b: Bytes) -> Response {
-    match validate_exemplars(&Params::parse(r, b)) {
-        Ok(()) => success([(); 0]),
-        Err(e) => bad(e),
+async fn exemplars(S(i): S<Inlet>, S(w): S<Ex>, RawQuery(r): RawQuery, b: Bytes) -> Response {
+    let p = Params::parse(r, b);
+    let (raw_sels, lo, hi, lim) = match parse_exemplars_req(&p, &i) {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    if raw_sels.is_empty() {
+        return success([(); 0]);
+    }
+    let sels: Sels = match raw_sels
+        .iter()
+        .map(|s| query::compile_selector(s))
+        .collect()
+    {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    match &i.target {
+        Target::Local(local) => {
+            if let Err(e) = check_live(&w.1, w.2) {
+                return query_err(None, e, SC::BAD_REQUEST, "bad_data");
+            }
+            let snap = local.db.snapshot();
+            let job = spawn_blocking(move || {
+                let _p = w.3;
+                check_live(&w.1, w.2)?;
+                let refs: Vec<_> = sels
+                    .iter()
+                    .map(|s| {
+                        (&s.matchers[..], move |idx: usize, v: &str| {
+                            s.matches(idx, v)
+                        })
+                    })
+                    .collect();
+                let res = snap.query_exemplars(&refs, lo, hi, lim)?;
+                Ok::<_, anyhow::Error>(success(res))
+            });
+            finish_local(job.await, SC::BAD_REQUEST, "bad_data")
+        }
+        Target::Cluster(_) => success([(); 0]),
     }
 }
 

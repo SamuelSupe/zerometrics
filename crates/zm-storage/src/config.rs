@@ -341,12 +341,46 @@ config_struct! {
         zerolang: bool = true,
         exemplars: ExemplarConfig = ExemplarConfig::default(),
         cardinality: CardinalityConfig = CardinalityConfig::default(),
+        log_level: Option<String> = None,
         tiers: Vec<Tier> = Vec::new(),
     ],
 }
 
 fn whole_ms(d: Duration) -> bool {
     d.as_millis() < i64::MAX as u128 && d.subsec_nanos().is_multiple_of(1_000_000)
+}
+
+pub fn validate_log_filter(filter: &str) -> Result<()> {
+    let trimmed = filter.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 1024 && !trimmed.chars().any(char::is_control),
+        "invalid log_level filter"
+    );
+    let is_level = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "trace" | "debug" | "info" | "warn" | "error" | "off"
+        )
+    };
+    let is_target = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.' | b'[' | b']')
+            })
+    };
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        ensure!(!p.is_empty(), "empty directive in log_level filter");
+        if let Some((target, level)) = p.split_once('=') {
+            ensure!(
+                is_target(target.trim()) && is_level(level.trim()),
+                "invalid log_level directive {p:?}"
+            );
+        } else {
+            ensure!(is_level(p), "invalid log_level directive {p:?}");
+        }
+    }
+    Ok(())
 }
 
 impl Config {
@@ -428,6 +462,9 @@ impl Config {
         }
         self.exemplars.validate()?;
         self.cardinality.validate()?;
+        if let Some(level) = &self.log_level {
+            validate_log_filter(level)?;
+        }
         let mut names = HashSet::new();
         for tier in &self.tiers {
             let ta = tier.storage.evict_after;

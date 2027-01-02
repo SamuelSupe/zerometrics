@@ -5,11 +5,17 @@ mod diagnostics;
 mod otlp;
 mod promql_api;
 mod queries;
+pub mod reload;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v08;
 mod transport;
+mod ui;
 pub use access::{Access, Inlet};
-pub use transport::{gateway, serve_http, standalone};
+pub use transport::{
+    gateway, gateway_with_config_path, serve_http, standalone, standalone_with_config_path,
+};
 
 use crate::cluster::{Args, BoxFuture as BoxFut, Gateway, HttpBridge, Hub, Options, run_with_http};
 use crate::config::Config;
@@ -55,17 +61,23 @@ macro_rules! either {
 }
 use {either, routes};
 
-pub struct ClusterHttp;
+#[derive(Default)]
+pub struct ClusterHttp {
+    config_path: Option<std::path::PathBuf>,
+}
 impl HttpBridge for ClusterHttp {
     fn serve_storage<'a>(&'a self, w: Tcp, a: Router, u: &'a Auth) -> Res<'a> {
         Box::pin(serve_http(w, a, u, std::future::pending()))
     }
     fn serve_gateway<'a>(&'a self, h: Arc<Hub>, w: Tcp, g: OptAddr, s: Done<'a>) -> Res<'a> {
-        Box::pin(gateway(h, w, g, s))
+        let path = self.config_path.clone();
+        Box::pin(gateway_with_config_path(h, w, g, path, s))
     }
 }
 pub async fn run_cluster(a: Args, o: Options, s: impl Future<Output = ()> + Send) -> Result<()> {
-    run_with_http(a, o, &ClusterHttp, s).await
+    let config_path = (!o.path.as_os_str().is_empty()).then(|| o.path.clone());
+    let bridge = ClusterHttp { config_path };
+    run_with_http(a, o, &bridge, s).await
 }
 
 #[derive(Serialize)]
@@ -128,6 +140,7 @@ fn local_routes() -> Router {
     routes!(api::query_routes();
         "/metrics" => get(diagnostics::metrics), "/api/v1/write" => post(write), "/v1/metrics" => post(otlp::write),
         "/api/v1/status/buildinfo" => get(diagnostics::buildinfo), "/api/v1/status/tsdb" => get(diagnostics::tsdb),
+        "/api/v1/status/cardinality" => get(diagnostics::cardinality),
         "/api/v1/status/tiers" => get(diagnostics::tiers), "/api/v1/status/archive" => get(arch),
         "/api/v1/status/config" => get(diagnostics::config), "/api/v1/admin/tsdb/checkpoint" => post(diagnostics::checkpoint),
     )
@@ -145,7 +158,10 @@ fn v2_headers(mut r: Response, o: &Outcome, v: Version) -> Response {
         hs.insert("x-prometheus-remote-write-samples-written", o.floats.into());
         let h = "x-prometheus-remote-write-histograms-written";
         hs.insert(h, o.histograms.into());
-        hs.insert("x-prometheus-remote-write-exemplars-written", 0usize.into());
+        hs.insert(
+            "x-prometheus-remote-write-exemplars-written",
+            o.exemplars_written.into(),
+        );
     }
     r
 }
@@ -158,16 +174,52 @@ async fn write(S(app): S<Inlet>, h: HeaderMap, b: Bytes) -> Result<Response, Res
         return Err((mt, "Remote Write requires Snappy block compression").into_response());
     }
     let max = app.max_body();
-    let job = decode_body(b, move |b| remote::decode_sized(&b, v, max)).await;
+    let ex_mode = either!(Target &app.target;
+        d => d.db.exemplar_config().mode;
+        g => g.config.exemplars.mode
+    );
+    let job = decode_body(b, move |b| {
+        remote::decode_with_exemplars(&b, v, max, ex_mode)
+    })
+    .await;
     let dec = job.map_err(|e| storage_error(WriteError::Unavailable(e.to_string())))?;
     let v2e = |c, e: String| v2_headers((c, e).into_response(), &Outcome::default(), v);
-    let (batch, bytes) = dec.map_err(|e| v2e(SC::BAD_REQUEST, e.to_string()))?;
-    let (out, drop) = app.write_ha(batch, ts, bytes).await.map_err(|e| match e {
-        WriteError::TooLarge | WriteError::MetadataTooLarge => {
-            v2e(SC::PAYLOAD_TOO_LARGE, e.to_string())
+    let decoded = match dec {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = e.to_string();
+            if ex_mode == crate::config::ExemplarMode::Reject
+                && msg.contains("exemplars are rejected")
+                && let access::Target::Local(d) = &app.target
+            {
+                d.db.record_rejected_exemplars(1);
+            }
+            return Err(v2e(SC::BAD_REQUEST, msg));
         }
-        e => storage_error(e),
-    })?;
+    };
+    let (mut out, drop) = if decoded.batch.is_empty() {
+        (Outcome::default(), 0)
+    } else {
+        app.write_ha(decoded.batch, ts, decoded.decoded_bytes)
+            .await
+            .map_err(|e| match e {
+                WriteError::TooLarge | WriteError::MetadataTooLarge => {
+                    v2e(SC::PAYLOAD_TOO_LARGE, e.to_string())
+                }
+                e => storage_error(e),
+            })?
+    };
+    if let access::Target::Local(d) = &app.target {
+        if decoded.exemplars_dropped > 0 {
+            d.db.record_dropped_exemplars(decoded.exemplars_dropped);
+        }
+        if !decoded.exemplars.is_empty() {
+            match d.db.record_exemplars_at(&decoded.exemplars, ts) {
+                Ok(ex_out) => out.exemplars_written = ex_out.stored,
+                Err(e) => return Err(v2e(SC::BAD_REQUEST, e.to_string())),
+            }
+        }
+    }
     let mut r = if out.rejected > 0 {
         let why = out.first_error.as_deref().unwrap_or("invalid sample");
         let msg = format!("{} samples rejected: {why}", out.rejected);

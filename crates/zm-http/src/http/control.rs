@@ -110,7 +110,7 @@ impl Access {
         either!(Backend &self.backend; n => Ok(n.record(id)); n => n.record(id).await)
     }
     async fn inspect(&self, h: &HeaderMap, act: Action) -> Result<(Principal, Record), Denied> {
-        let p = self.verifier.authenticate(h, act)?;
+        let p = self.authenticate(h, act)?;
         let r = self.record(p.id).await?.ok_or(Denied::Forbidden)?;
         (p.epoch == r.auth_epoch)
             .then_some((p, r))
@@ -120,8 +120,8 @@ impl Access {
         self.local()?.audit(a).await.map_err(CtrlErr::fail)
     }
     fn backup_root(&self) -> Result<PathBuf, Denied> {
-        if let Some(p) = &self.platform().node_resources.backup_dir {
-            return Ok(p.clone());
+        if let Some(p) = self.limits().backup_dir {
+            return Ok(p);
         }
         either!(Backend &self.backend; n => Ok(n.cfg.data_dir.join("backups")); _ => Err(Denied::Unavailable))
     }
@@ -236,7 +236,7 @@ struct Change {
     expires_at_ms: Option<i64>,
 }
 fn revision(a: &Access, p: Principal, o: Option<&Record>, op: &str, b: Change) -> Result<Revision> {
-    let (at, nr) = (now_ms(), &a.platform().node_resources);
+    let (at, nr) = (now_ms(), a.limits());
     let next = if matches!(op, "create" | "update") {
         let spec = b.tenant.context("tenant definition is required")?;
         ensure!(spec.id == p.id, "wrong target tenant");
@@ -301,7 +301,7 @@ async fn change(Shared(a): SharedA, Path(op): Path<String>, h: HeaderMap, b: Byt
         "grant-read" | "revoke-read" => Action::Grant,
         _ => Action::Operate,
     };
-    let p = a.verifier.authenticate(&h, act)?;
+    let p = a.authenticate(&h, act)?;
     let old = a.record(p.id).await?;
     let ep = old.as_ref().map(|r| r.auth_epoch);
     let want = if op == "create" { None } else { Some(p.epoch) };
@@ -330,7 +330,7 @@ struct Restore {
 }
 
 async fn backup(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
-    let p = a.verifier.authenticate(&h, Action::Export)?;
+    let p = a.authenticate(&h, Action::Export)?;
     let Backup { reason } = parse_json(&b, "invalid backup request")?;
     if !valid_reason(&reason) {
         return Err(CtrlErr::bad("a reason is required"));
@@ -348,7 +348,7 @@ async fn backup(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
 }
 
 async fn restore(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
-    let p = a.verifier.authenticate(&h, Action::Restore)?;
+    let p = a.authenticate(&h, Action::Restore)?;
     let req: Restore = parse_json(&b, "invalid restore request")?;
     if !valid_reason(&req.reason) || req.tenant.id != p.id || req.source_tenant == p.id {
         return Err(CtrlErr::bad("invalid target or reason"));

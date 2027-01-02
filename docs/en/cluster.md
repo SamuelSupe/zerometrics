@@ -115,3 +115,22 @@ Restoring onto an existing non-empty volume is rejected. After restore completes
 ## Routine Checks
 
 On ingest HTTP 503, inspect configuration expiry, clock skew, majority witnesses, per-ring `W`, host and failure-domain constraints, free disk space, and synchronous flush errors. Failed writes may have committed partially—retry idempotently with the original samples. On query HTTP 503, check per-slot `R`, pinned views, cold-tier objects, and conflicts; see [Query Governance](queries.md). If cold objects or temporary handoff data remain unreclaimed for long periods, inspect full repair runs, retention grace periods, active snapshots, and GC progress. For upgrades and rollback, see the [Rolling Upgrade Guide](upgrade.md).
+
+## v0.8.0 Dynamic Discovery, Online Autoscale Resharding, and Kubernetes Operator
+
+### Dynamic Peer Discovery (`static` / `seeds` / `dns_srv`)
+
+Configure `resources.discovery` with `mode: static | seeds | dns_srv`, `dns_service`, `seeds`, `poll_interval_ms`, and `lease_ttl_ms` to track live peer health (`joining` / `healthy` / `draining` / `unreachable`) and expose topology state under `discovery` on `GET /api/v1/status/cluster`.
+
+### Minimal-Movement Online RF3 Resharding & Scale Control Plane
+
+- **Minimal-Movement Placement**: Weighted rendezvous placement preserves RF3 and distinct host/zone constraints while moving only `~1/(N+1)` of slot replicas on scale-out (`N -> N+1`), evacuating only departing nodes on scale-in, and rejecting unsafe shrinks below RF3 or `min_zones`.
+- **CLI & HTTP API**: Run end-to-end overlap dual-write, online slot migration, cutover, and retirement via `zm-ops --role zm-admin --operation scale-add|scale-remove|rebalance|scale-status`, or call `POST /api/v1/admin/cluster/scale` (`{"action":"add|remove|rebalance","nodes":[{"id","address","zone"}]}`) and monitor live progress via `reshard` / `autoscale` in `GET /api/v1/status/cluster`.
+
+### Kubernetes Operator (`deploy/operator`)
+
+`deploy/operator` ships a zero-external-dependency Go Kubernetes Operator managing the `ZeroMetricsCluster` CRD (`zerometrics.io/v1alpha1`):
+
+- Reconciles Storage `StatefulSet`, Headless `Service` (for `dns_srv` discovery), stateless `zm-insert`/`zm-select` `Deployment`s, and deterministically hashed `ConfigMap`s.
+- **Safe Reshard Gating**: On scale-out, waits for new storage pods to become `Ready` before invoking `POST /api/v1/admin/cluster/scale`; on scale-in, drains departing pods and polls `GET /api/v1/status/cluster` until `reshard.phase == "completed"` before shrinking the `StatefulSet`.
+- **Zero-Restart Hot Reload**: When `spec.hotReload.enabled: true` and the `ConfigMap` hash changes, triggers live `POST /-/reload` across ready pods instead of destructive pod restarts.

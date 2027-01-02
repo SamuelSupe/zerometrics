@@ -80,6 +80,7 @@ pub struct Profile {
 pub struct Query {
     pub profile: Arc<Profile>,
     pub expr: String,
+    pub rbac_scope_hash: u64,
     pub(crate) params: Parameters,
     stats: String,
     pub timeout: Duration,
@@ -89,6 +90,7 @@ impl Query {
         Self {
             profile: Default::default(),
             expr: expr.to_owned(),
+            rbac_scope_hash: 0,
             params,
             stats: stats.into(),
             timeout,
@@ -231,7 +233,10 @@ impl Context {
         self.selections.fetch_add(1, Relaxed);
         self.profile.selectors.fetch_add(1, Relaxed);
         self.read_through.fetch_max(hi, Relaxed);
-        let limit = self.snapshot.meta().0.query_memory_mib << 20;
+        let limit = match &self.snapshot {
+            Source::Local(cat) => cat.0.runtime_controls().query_memory_mib << 20,
+            Source::Cluster(r) => r.gateway.config.query_memory_mib << 20,
+        };
         let budget = limit.saturating_sub(self.bytes.load(Relaxed));
         let (out, charged) = match &self.snapshot {
             Source::Cluster(r) => {
@@ -243,7 +248,7 @@ impl Context {
             Source::Local(cat) => {
                 self.wait_test_query_gate()?;
                 let (snap, m) = (&cat.0, to_catalog_matchers(&sel.matchers));
-                let lim = snap.config().query_max_series;
+                let lim = snap.runtime_controls().query_max_series;
                 let ids = snap.try_matching(&m, lim, |i, v| sel.matches(i, v), || self.check())?;
                 let (mut charged, mut plain) = (5usize, true);
                 let mut out = Vec::with_capacity(ids.len().min(1024));
@@ -338,7 +343,10 @@ impl Queryable for Context {
         self.snapshot.meta().1.active_batch.load(Relaxed).max(1)
     }
     fn query_memory_bytes(&self) -> usize {
-        let limit = self.snapshot.meta().0.query_memory_mib << 20;
+        let limit = match &self.snapshot {
+            Source::Local(cat) => cat.0.runtime_controls().query_memory_mib << 20,
+            Source::Cluster(r) => r.gateway.config.query_memory_mib << 20,
+        };
         limit.saturating_sub(self.bytes.load(Relaxed))
     }
     fn try_cluster_window_json(&self, p: &BatchPlan, _: &Sel) -> Option<Result<Vec<u8>>> {

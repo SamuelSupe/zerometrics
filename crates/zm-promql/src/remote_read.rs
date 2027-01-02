@@ -3,6 +3,7 @@ use crate::{
     histogram::{BucketSpan, FloatHistogram, PbCount, PbHistogram, PbSpan, PbZeroCount},
     matcher::{CompiledSelector, MatchOp, Matcher},
     options::SAMPLE_LIMIT,
+    rbac::{RbacMatcher, enforce_selector_matchers},
     value::{FPoint, HPoint, Queryable, SelectedSeries},
 };
 use bytes::{Bytes, BytesMut};
@@ -154,6 +155,26 @@ pub fn execute_remote_read(
     max_series: u64,
     output_limit: usize,
 ) -> RemoteReadStatus {
+    execute_remote_read_scoped(
+        db,
+        raw_request,
+        max_span,
+        max_points,
+        max_series,
+        output_limit,
+        None,
+    )
+}
+
+pub fn execute_remote_read_scoped(
+    db: &dyn Queryable,
+    raw_request: &[u8],
+    max_span: u64,
+    max_points: u64,
+    max_series: u64,
+    output_limit: usize,
+    rbac_scopes: Option<&[Vec<RbacMatcher>]>,
+) -> RemoteReadStatus {
     use RemoteReadStatus as S;
     let run = || -> Result<S, S> {
         check_field_budget(raw_request, true, &mut 65536).ok_or(S::BadRequest)?;
@@ -201,9 +222,31 @@ pub fn execute_remote_read(
                 };
                 ms.push(Matcher::new(m.name.clone(), op, m.value.clone()));
             }
-            let sel = CompiledSelector::from_matchers(ms).map_err(|_| S::BadRequest)?;
-            let mut rows = db.select(t0, t1, &sel).map_err(|_| S::Unavailable)?;
+            let mut rows = match rbac_scopes {
+                None => {
+                    let sel = CompiledSelector::from_matchers(ms).map_err(|_| S::BadRequest)?;
+                    db.select(t0, t1, &sel).map_err(|_| S::Unavailable)?
+                }
+                Some([]) => return Err(S::BadRequest),
+                Some(scopes) if scopes.iter().any(Vec::is_empty) => {
+                    let sel = CompiledSelector::from_matchers(ms).map_err(|_| S::BadRequest)?;
+                    db.select(t0, t1, &sel).map_err(|_| S::Unavailable)?
+                }
+                Some(scopes) => {
+                    let mut combined = Vec::new();
+                    for scope in scopes {
+                        let mut scoped = ms.clone();
+                        enforce_selector_matchers(&mut scoped, scope);
+                        let sel =
+                            CompiledSelector::from_matchers(scoped).map_err(|_| S::BadRequest)?;
+                        let part = db.select(t0, t1, &sel).map_err(|_| S::Unavailable)?;
+                        combined.extend(part);
+                    }
+                    combined
+                }
+            };
             rows.sort_by(|a, b| a.metric.cmp(&b.metric));
+            rows.dedup_by(|a, b| a.metric == b.metric);
             series_tot = series_tot.saturating_add(rows.len() as u64);
             for r in &rows {
                 let mut hs = r.floats.len() as u64;

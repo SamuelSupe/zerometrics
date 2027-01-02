@@ -5,7 +5,7 @@ use anyhow::bail;
 use bytes::Bytes;
 use snap::raw::{Decoder, Encoder, decompress_len};
 use tokio::time::Instant;
-use zm_promql::{RemoteReadStatus as S, execute_remote_read};
+use zm_promql::{RbacMatcher, RemoteReadStatus as S, execute_remote_read_scoped};
 
 pub struct Encoded {
     pub chunks: bool,
@@ -26,6 +26,16 @@ pub fn read(
     cancel: Arc<AtomicBool>,
     profile: Arc<Profile>,
 ) -> Result<Encoded> {
+    read_scoped(input, body, until, cancel, profile, None)
+}
+pub fn read_scoped(
+    input: Input,
+    body: &[u8],
+    until: Instant,
+    cancel: Arc<AtomicBool>,
+    profile: Arc<Profile>,
+    rbac_scopes: Option<&[Vec<RbacMatcher>]>,
+) -> Result<Encoded> {
     let (now, c) = (crate::storage::now_ms(), cancel.clone());
     let src = match input {
         Input::Local(s) => Source::Local(morsel::LocalCatalogView(s)),
@@ -42,7 +52,7 @@ pub fn read(
     let max = |v: Option<u64>| v.unwrap_or(u64::MAX);
     let (mr, mp) = (max(q.query_max_range_ms), max(q.query_max_points));
     let (ms, rem) = (cfg.query_max_series as u64, budget - size);
-    let status = execute_remote_read(&ctx, &req, mr, mp, ms, rem);
+    let status = execute_remote_read_scoped(&ctx, &req, mr, mp, ms, rem, rbac_scopes);
     ctx.check_result().and_then(|()| ctx.check())?;
     let (chunks, frames, bytes) = match status {
         S::Samples(raw) => {

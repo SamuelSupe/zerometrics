@@ -28,7 +28,7 @@ local_types! {
     #[derive(Default)]
     struct Slot { gate: Arc<Barrier<()>>, readers: watch::Sender<()>, writers: Arc<Barrier<()>>, db: Mutex<Option<Database>>, blocker: Mutex<Option<String>> }
     pub struct Local {
-        pub cfg: Config, dir: PathBuf, state: RwLock<Directory>, audits: Mutex<AuditStore>,
+        pub cfg: Config, live_cfg: RwLock<Config>, dir: PathBuf, state: RwLock<Directory>, audits: Mutex<AuditStore>,
         ledgers: Arc<RwLock<LedgerMap>>, ledger_writer: LedgerWriter,
         slots: Mutex<BTreeMap<TenantId, Arc<Slot>>>, pool: Pool, objects: Arc<crate::storage::object::Pool>, _lock: File,
     }
@@ -105,8 +105,10 @@ impl Local {
             Mutex::new(audits),
             Default::default(),
         );
+        let live_cfg = RwLock::new(cfg.clone());
         let node = Arc::new(Self {
             cfg,
+            live_cfg,
             dir,
             state,
             audits,
@@ -142,7 +144,51 @@ impl Local {
         self.slots.lock().entry(id).or_default().clone()
     }
     pub fn has_room(&self) -> bool {
-        self.cfg.platform.has_room(&self.state.read().records)
+        self.live_cfg
+            .read()
+            .platform
+            .has_room(&self.state.read().records)
+    }
+    pub fn live_config(&self) -> Config {
+        self.live_cfg.read().clone()
+    }
+    pub fn update_runtime_config(&self, next: &Config) -> Result<usize> {
+        let base_controls = crate::config::RuntimeControls::from_config(next);
+        base_controls.validate()?;
+        let records = self.state.read().records.clone();
+        let open_dbs: Vec<(TenantId, Database)> = self
+            .slots
+            .lock()
+            .iter()
+            .filter_map(|(&id, slot)| slot.db.lock().clone().map(|db| (id, db)))
+            .collect();
+        let mut updates = Vec::with_capacity(open_dbs.len());
+        for (id, db) in open_dbs {
+            let mut ctrl = base_controls.clone();
+            if let Some(rec) = records.get(&id) {
+                let q = &rec.tenant.quotas;
+                if let Some(v) = q.query_memory_mib {
+                    ctrl.query_memory_mib = ctrl.query_memory_mib.min(v as usize).max(1);
+                }
+                if let Some(v) = q.query_max_series {
+                    ctrl.query_max_series = ctrl.query_max_series.min(v as usize).max(1);
+                }
+                if let Some(v) = q.concurrent_queries {
+                    ctrl.query_concurrency = ctrl.query_concurrency.min(v as usize).max(1);
+                }
+                if let Some(v) = q.query_timeout_ms {
+                    ctrl.query_timeout_ms = ctrl.query_timeout_ms.min(v).max(1);
+                }
+            }
+            ctrl.validate()?;
+            updates.push((db, ctrl));
+        }
+        let count = updates.len();
+        for (db, ctrl) in updates {
+            db.update_runtime_config(ctrl)?;
+        }
+        *self.live_cfg.write() = next.clone();
+        Ok(count)
     }
     pub fn record(&self, id: TenantId) -> Option<Record> {
         self.state.read().records.get(&id).cloned()
@@ -158,7 +204,8 @@ impl Local {
         if let Some(d) = db.as_ref() {
             return Ok(d.clone());
         }
-        let mut cfg = rec.engine(&self.cfg, 0, 1);
+        let base = self.live_cfg.read().clone();
+        let mut cfg = rec.engine(&base, 0, 1);
         self.objects.attach(&mut cfg, rec)?;
         cfg.data_dir = self.path(rec.id());
         for dir in ["shards", "shards/0000", "shards/0000/tenants"] {

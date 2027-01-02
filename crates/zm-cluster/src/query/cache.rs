@@ -15,7 +15,7 @@ use std::time::Instant;
 
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
 #[derive(Eq, PartialEq, Hash)]
-struct Key(u64, String, Parameters);
+struct Key(u64, u64, String, Parameters);
 struct Entry(u64, Bytes, Option<Scan>);
 #[derive(Default)]
 struct Entries {
@@ -29,7 +29,7 @@ impl Entries {
             return false;
         };
         if let Some(old) = self.results.remove(&k) {
-            self.bytes = self.bytes.saturating_sub(k.1.len() + old.1.len());
+            self.bytes = self.bytes.saturating_sub(k.2.len() + old.1.len());
         }
         true
     }
@@ -72,7 +72,7 @@ impl RangeCache {
         }
         let mut p = q.params;
         p.timeout_ns = 0;
-        Some(Key(epoch, q.expr.clone(), p))
+        Some(Key(epoch, q.rbac_scope_hash, q.expr.clone(), p))
     }
     fn key(snap: &Snapshot, q: &Query, cancel: &AtomicBool) -> Option<(Key, i64)> {
         let (epoch, before) = snap.range_boundary()?;
@@ -90,7 +90,7 @@ impl RangeCache {
         self.lookup(&e, &key, snap.version())
     }
     fn store_entry(&self, key: Key, ver: u64, before: i64, eval: Evaluation) -> (u16, Bytes) {
-        let bytes = eval.body.len() + key.1.len();
+        let bytes = eval.body.len() + key.2.len();
         let cap = self.capacity.load(Relaxed).min(MAX_ENTRY_BYTES);
         let ok =
             eval.status == 200 && eval.through != i64::MIN && eval.through < before && bytes <= cap;
@@ -107,7 +107,7 @@ impl RangeCache {
                     && e.evict_oldest()
                 {}
                 e.bytes = e.bytes.saturating_add(bytes);
-                let scan = eval.scan.filter(|_| eval.through == key.2.end_ms);
+                let scan = eval.scan.filter(|_| eval.through == key.3.end_ms);
                 let key = Arc::new(key);
                 e.order.push_back(key.clone());
                 e.results.insert(key, Entry(ver, body.clone(), scan));
