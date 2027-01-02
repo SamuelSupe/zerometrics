@@ -2,6 +2,7 @@
 //! Writes `MIN2` (`0x4D49_4E32`) and maintains full backward read compatibility for v0.7.0 `MINI` (`0x4D49_4E49`).
 use super::Value;
 use crate::{
+    kernel,
     model::{Point, SampleRef, SeriesId},
     storage::journal::{le_u32, le_u64},
 };
@@ -19,6 +20,9 @@ const HEADER_LEN: usize = 28;
 const SERIES_OVERHEAD_V1: usize = 9; // 4B series_id + 1B packed(count|flags) + 4B first_ts_rel
 const SERIES_OVERHEAD: usize = 10; // 4B series_id + 1B count + 1B meta + 4B first_ts_rel
 const BLOCK_SIZE: usize = 64;
+/// Minimum run length batch-untransposed via the byte-plane kernels; shorter runs keep the
+/// direct scalar plane gathers so tiny (1-7 element) series add zero overhead.
+const UNTRANSPOSE_MIN: usize = 8;
 
 const MINI_STEP_HINT: u8 = 0x01;
 const MINI_CONST_VAL: u8 = 0x02;
@@ -131,15 +135,61 @@ fn read_u64_plane(p: &[u8], s: usize, i: usize) -> u64 {
     ])
 }
 
+#[inline]
 fn push_transposed_u32(out: &mut Vec<u8>, vals: &[u32]) {
-    for b in 0..4 {
-        out.extend(vals.iter().map(|&v| (v >> (b * 8)) as u8));
-    }
+    kernel::miniblock::transpose_u32(vals, out);
 }
+#[inline]
 fn push_transposed_u64(out: &mut Vec<u8>, vals: &[u64]) {
-    for b in 0..8 {
-        out.extend(vals.iter().map(|&v| (v >> (b * 8)) as u8));
+    kernel::miniblock::transpose_u64(vals, out);
+}
+
+/// Gathers `dst.len()` consecutive `u32`s starting at element `start` from 4 byte planes of
+/// `stride` elements each. Bounds are validated up front (no panics on corrupt pages).
+#[inline]
+fn gather_u32_plane(p: &[u8], stride: usize, start: usize, dst: &mut [u32]) -> Result<()> {
+    let n = dst.len();
+    ensure!(
+        start.checked_add(n).is_some_and(|e| e <= stride)
+            && stride.checked_mul(4).is_some_and(|l| l <= p.len()),
+        "miniblock stream offset out of bounds"
+    );
+    if n >= UNTRANSPOSE_MIN {
+        kernel::miniblock::untranspose_u32(p, stride, start, dst);
+    } else {
+        for (k, d) in dst.iter_mut().enumerate() {
+            *d = read_u32_plane(p, stride, start + k);
+        }
     }
+    Ok(())
+}
+/// Gathers `dst.len()` consecutive `u64`s starting at element `start` from 8 byte planes of
+/// `stride` elements each. Bounds are validated up front (no panics on corrupt pages).
+#[inline]
+fn gather_u64_plane(p: &[u8], stride: usize, start: usize, dst: &mut [u64]) -> Result<()> {
+    let n = dst.len();
+    ensure!(
+        start.checked_add(n).is_some_and(|e| e <= stride)
+            && stride.checked_mul(8).is_some_and(|l| l <= p.len()),
+        "miniblock stream offset out of bounds"
+    );
+    if n >= UNTRANSPOSE_MIN {
+        kernel::miniblock::untranspose_u64(p, stride, start, dst);
+    } else {
+        for (k, d) in dst.iter_mut().enumerate() {
+            *d = read_u64_plane(p, stride, start + k);
+        }
+    }
+    Ok(())
+}
+
+/// Advances `cur` by a strictly positive timestamp delta, rejecting zero deltas and overflow.
+#[inline]
+fn advance_ts(cur: &mut i128, d: u32) -> Result<i64> {
+    ensure!(d > 0, "invalid miniblock timestamp delta");
+    *cur += d as i128;
+    ensure!(*cur <= i64::MAX as i128, "miniblock timestamp overflow");
+    Ok(*cur as i64)
 }
 
 #[derive(Default)]
@@ -456,12 +506,17 @@ impl MiniHeader {
                     ensure!(step > 0, "invalid miniblock timestamp delta");
                     cur += (count - 1) as i128 * step as i128;
                     ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+                } else if count > UNTRANSPOSE_MIN {
+                    let mut deltas = [0u32; MINI_MAX_POINTS];
+                    let deltas = &mut deltas[..count - 1];
+                    gather_u32_plane(ts_delta_planes, n_ts_deltas, *ts_sum, deltas)?;
+                    for &d in deltas.iter() {
+                        advance_ts(&mut cur, d)?;
+                    }
                 } else {
                     for k in 0..count - 1 {
                         let d = read_u32_plane(ts_delta_planes, n_ts_deltas, *ts_sum + k);
-                        ensure!(d > 0, "invalid miniblock timestamp delta");
-                        cur += d as i128;
-                        ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+                        advance_ts(&mut cur, d)?;
                     }
                 }
             }
@@ -659,22 +714,30 @@ impl<'a> MiniPageView<'a> {
             + Self::read_u32_plane(self.first_ts_planes, self.h.n_series, idx) as i128;
         ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
         times[0] = cur as i64;
-        if count > 1 {
-            let fixed_step = (meta & (MINI_STEP_HINT | MINI_CUSTOM_STEP) != 0).then(|| {
-                if meta & MINI_STEP_HINT != 0 {
-                    self.h.step_hint
-                } else {
-                    Self::read_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off)
-                }
-            });
-            for (k, slot) in times[1..count].iter_mut().enumerate() {
-                let d = fixed_step.unwrap_or_else(|| {
-                    Self::read_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off + k)
-                });
-                ensure!(d > 0, "invalid miniblock timestamp delta");
-                cur += d as i128;
-                ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
-                *slot = cur as i64;
+        if count == 1 {
+            return Ok(count);
+        }
+        let slots = &mut times[1..count];
+        if meta & (MINI_STEP_HINT | MINI_CUSTOM_STEP) != 0 {
+            let step = if meta & MINI_STEP_HINT != 0 {
+                self.h.step_hint
+            } else {
+                Self::read_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off)
+            };
+            for slot in slots {
+                *slot = advance_ts(&mut cur, step)?;
+            }
+        } else if slots.len() >= UNTRANSPOSE_MIN {
+            let mut deltas = [0u32; MINI_MAX_POINTS];
+            let deltas = &mut deltas[..slots.len()];
+            gather_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off, deltas)?;
+            for (slot, &d) in slots.iter_mut().zip(deltas.iter()) {
+                *slot = advance_ts(&mut cur, d)?;
+            }
+        } else {
+            for (k, slot) in slots.iter_mut().enumerate() {
+                let d = Self::read_u32_plane(self.ts_delta_planes, self.h.n_ts_deltas, ts_off + k);
+                *slot = advance_ts(&mut cur, d)?;
             }
         }
         Ok(count)
@@ -815,8 +878,32 @@ impl<'a> MiniPageView<'a> {
             return Ok(());
         }
         let max_k = hits.last().unwrap().0;
-        let mut bits = base_bits;
         let mut hi = 0usize;
+        if max_k + 1 >= UNTRANSPOSE_MIN {
+            let mut vals = [0u64; MINI_MAX_POINTS];
+            let vals = &mut vals[..=max_k];
+            gather_u64_plane(self.val_planes, self.h.n_values, val_off, vals)?;
+            let mut bits = 0u64;
+            for v in vals.iter_mut() {
+                bits ^= *v;
+                *v = bits;
+            }
+            for (k, &bits) in vals.iter().enumerate() {
+                if hits[hi].0 == k {
+                    out.push(Point {
+                        ts: hits[hi].1,
+                        bits,
+                        detail: Box::default(),
+                    });
+                    hi += 1;
+                    if hi == hits.len() {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut bits = base_bits;
         for k in 0..=max_k {
             if k > 0 {
                 bits ^= Self::read_u64_plane(self.val_planes, self.h.n_values, val_off + k);
@@ -854,9 +941,25 @@ impl<'a> MiniPageView<'a> {
         if times[0] > hi || times[count - 1] < lo {
             return Ok(());
         }
-        let mut bits = Self::read_u64_plane(self.val_planes, self.h.n_values, val_off);
         let is_const = meta & MINI_CONST_VAL != 0;
         let start_out = out.len();
+        if !is_const && count >= UNTRANSPOSE_MIN {
+            let mut xors = [0u64; MINI_MAX_POINTS];
+            let xors = &mut xors[..count];
+            gather_u64_plane(self.val_planes, self.h.n_values, val_off, xors)?;
+            let mut bits = 0u64;
+            for (&t, &x) in times[..count].iter().zip(xors.iter()) {
+                bits ^= x;
+                if t >= lo && t <= hi {
+                    if last_only {
+                        out.truncate(start_out);
+                    }
+                    out.push(T::pair(t, bits));
+                }
+            }
+            return Ok(());
+        }
+        let mut bits = Self::read_u64_plane(self.val_planes, self.h.n_values, val_off);
         for (k, &t) in times[..count].iter().enumerate() {
             if k > 0 && !is_const {
                 bits ^= Self::read_u64_plane(self.val_planes, self.h.n_values, val_off + k);
@@ -1648,6 +1751,255 @@ mod tests {
                     [(base + 10_000) as u64, f64::MAX.to_bits()],
                 ]
             );
+        }
+    }
+
+    /// Scalar reference byte-plane transposition (the pre-kernel `MINI`/`MIN2` writer).
+    fn ref_transpose_u32(out: &mut Vec<u8>, vals: &[u32]) {
+        for b in 0..4 {
+            out.extend(vals.iter().map(|&v| (v >> (b * 8)) as u8));
+        }
+    }
+    fn ref_transpose_u64(out: &mut Vec<u8>, vals: &[u64]) {
+        for b in 0..8 {
+            out.extend(vals.iter().map(|&v| (v >> (b * 8)) as u8));
+        }
+    }
+
+    fn mix(i: u64) -> u64 {
+        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    const EDGE_BITS: [u64; 8] = [
+        0x8000_0000_0000_0000, // -0.0
+        0x7ff8_0000_0000_0000, // NaN
+        0x7ff8_dead_beef_0001, // NaN with payload
+        kernel::STALE_BITS,
+        0x7ff0_0000_0000_0000, // +Inf
+        0xfff0_0000_0000_0000, // -Inf
+        1,                     // min subnormal
+        u64::MAX,
+    ];
+
+    #[test]
+    fn transpose_and_gather_kernels_match_scalar_planes_bit_exact() {
+        for n in 0..=300usize {
+            let v32: Vec<u32> = (0..n as u64).map(|i| mix(i ^ 0x55) as u32).collect();
+            let v64: Vec<u64> = (0..n as u64)
+                .map(|i| {
+                    if i % 7 == 3 {
+                        EDGE_BITS[i as usize % EDGE_BITS.len()]
+                    } else {
+                        mix(i)
+                    }
+                })
+                .collect();
+            // Non-empty prefix exercises appending at an unaligned base offset.
+            let (mut got32, mut want32) = (vec![0xa5u8; 3], vec![0xa5u8; 3]);
+            push_transposed_u32(&mut got32, &v32);
+            ref_transpose_u32(&mut want32, &v32);
+            assert_eq!(got32, want32, "u32 transpose n={n}");
+            let (mut got64, mut want64) = (vec![0x5au8; 5], vec![0x5au8; 5]);
+            push_transposed_u64(&mut got64, &v64);
+            ref_transpose_u64(&mut want64, &v64);
+            assert_eq!(got64, want64, "u64 transpose n={n}");
+            if n == 0 {
+                continue;
+            }
+            let (p32, p64) = (&want32[3..], &want64[5..]);
+            for start in [0usize, 1, n / 3, n.saturating_sub(9)] {
+                for len in [1usize, 7, 8, 9, 15, 16, 17, 63, 64] {
+                    if start + len > n || len > MINI_MAX_POINTS {
+                        continue;
+                    }
+                    let mut d32 = [0u32; MINI_MAX_POINTS];
+                    gather_u32_plane(p32, n, start, &mut d32[..len]).unwrap();
+                    let mut d64 = [0u64; MINI_MAX_POINTS];
+                    gather_u64_plane(p64, n, start, &mut d64[..len]).unwrap();
+                    for k in 0..len {
+                        assert_eq!(d32[k], read_u32_plane(p32, n, start + k));
+                        assert_eq!(d64[k], read_u64_plane(p64, n, start + k));
+                        assert_eq!(d64[k], v64[start + k]);
+                    }
+                }
+            }
+            // Out-of-range gathers are rejected, never panic.
+            let mut d = [0u64; MINI_MAX_POINTS];
+            assert!(gather_u64_plane(p64, n, n, &mut d[..1]).is_err());
+            assert!(gather_u64_plane(p64, n + 1, 0, &mut d[..8.min(n)]).is_err());
+            assert!(gather_u32_plane(p32, n, usize::MAX, &mut [0u32; 8]).is_err());
+        }
+    }
+
+    /// Builds every eligible series shape for lengths `1..=max_pts` (irregular/custom/hinted
+    /// timestamps x varying/constant values, with IEEE-754 edge bit patterns).
+    fn simd_parity_cases(max_pts: usize, id_base: u32) -> Vec<(SeriesId, Vec<(i64, u64)>)> {
+        let base_ts = 1_700_000_000_000i64;
+        let mut cases = Vec::new();
+        let mut id = id_base;
+        for n in 1..=max_pts {
+            for shape in 0..5u64 {
+                let pts: Vec<(i64, u64)> = (0..n as i64)
+                    .map(|k| {
+                        let ts = match shape {
+                            0 | 2 => base_ts + k * 15_000,
+                            1 => base_ts + k * 7_000,
+                            _ => base_ts + k * 10_000 + k * k * 13 + (mix(k as u64) % 97) as i64,
+                        };
+                        let bits = match shape {
+                            2 | 4 => EDGE_BITS[n % EDGE_BITS.len()],
+                            _ if k % 5 == 4 => EDGE_BITS[(k as usize + n) % EDGE_BITS.len()],
+                            _ => mix(((n as u64) << 8) | (k as u64) | (shape << 20)),
+                        };
+                        (ts, bits)
+                    })
+                    .collect();
+                let refs: Vec<_> = pts
+                    .iter()
+                    .map(|&(ts, bits)| SampleRef {
+                        ts,
+                        bits,
+                        detail: &[],
+                    })
+                    .collect();
+                if max_pts == MINI_V1_MAX_POINTS || eligible(&refs) {
+                    cases.push((id, pts));
+                    id += 1;
+                }
+            }
+        }
+        cases
+    }
+
+    fn assert_view_parity(raw: &[u8], cases: &[(SeriesId, Vec<(i64, u64)>)], label: &str) {
+        let view = MiniPageView::parse(raw).unwrap();
+        assert_eq!(view.series_count(), cases.len());
+        let (mut cur, mut pcur, mut got) =
+            (MiniCursor::default(), MiniCursor::default(), Vec::new());
+        for (i, (id, pts)) in cases.iter().enumerate() {
+            assert_eq!(view.find_id(*id), Some(i));
+            view.decode_all_pairs_cursor(i, &mut cur, &mut got).unwrap();
+            let want: Vec<[u64; 2]> = pts.iter().map(|&(t, b)| [t as u64, b]).collect();
+            assert_eq!(got, want, "{label}: id={id} len={}", pts.len());
+            // Cursor-free sub-range + last-only decode.
+            let n = pts.len();
+            let (lo, hi) = (pts[n / 4].0, pts[(3 * n) / 4].0);
+            let mut sub: Vec<[u64; 2]> = Vec::new();
+            view.decode_series(i, lo, hi, &mut sub, false).unwrap();
+            let want_sub: Vec<[u64; 2]> = want
+                .iter()
+                .copied()
+                .filter(|p| (p[0] as i64) >= lo && (p[0] as i64) <= hi)
+                .collect();
+            assert_eq!(sub, want_sub, "{label}: subrange id={id}");
+            sub.clear();
+            view.decode_series(i, lo, hi, &mut sub, true).unwrap();
+            assert_eq!(sub, vec![*want_sub.last().unwrap()]);
+            assert!(view.has_point_in(i, lo, hi).unwrap());
+            assert!(!view.has_point_in(i, pts[n - 1].0 + 1, i64::MAX).unwrap());
+            // Point probes: every 3rd timestamp plus the last one and a few misses.
+            let mut targets: Vec<i64> = pts.iter().step_by(3).map(|p| p.0).collect();
+            targets.push(pts[n - 1].0);
+            targets.push(pts[n - 1].0 + 1);
+            targets.sort_unstable();
+            targets.dedup();
+            let mut probed = Vec::new();
+            view.probe_ts_sorted(i, Some(&mut pcur), &targets, &mut probed)
+                .unwrap();
+            let want_probe: Vec<(i64, u64)> = pts
+                .iter()
+                .copied()
+                .filter(|p| targets.binary_search(&p.0).is_ok())
+                .collect();
+            let got_probe: Vec<(i64, u64)> = probed.iter().map(|p| (p.ts, p.bits)).collect();
+            assert_eq!(got_probe, want_probe, "{label}: probe id={id}");
+        }
+    }
+
+    #[test]
+    fn min2_and_mini_v1_simd_untranspose_decode_parity_all_lengths() {
+        // MIN2: every eligible shape for 1..=64 points/series.
+        let cases = simd_parity_cases(MINI_MAX_POINTS, 1);
+        assert!(cases.iter().any(|c| c.1.len() == MINI_MAX_POINTS));
+        let mut b = MiniPageBuilder::new();
+        for (id, pts) in &cases {
+            let refs: Vec<_> = pts
+                .iter()
+                .map(|&(ts, bits)| SampleRef {
+                    ts,
+                    bits,
+                    detail: &[],
+                })
+                .collect();
+            b.push(*id, &refs);
+        }
+        let (mut raw, mut ids) = (Vec::new(), Vec::new());
+        b.finish(&mut raw, &mut ids).unwrap();
+        assert_eq!(le_u32(&raw), MINI_MAGIC);
+        assert_view_parity(&raw, &cases, "min2");
+
+        // Legacy v0.7.0 MINI: every shape for 1..=16 points/series (straddles the 8-elem gate).
+        let v1_cases = simd_parity_cases(MINI_V1_MAX_POINTS, 1);
+        let (v1_raw, _) = encode_v1_page(&v1_cases).unwrap();
+        assert_eq!(le_u32(&v1_raw), MINI_MAGIC_V1);
+        assert_eq!(
+            MiniHeader::parse(&v1_raw).unwrap().version(),
+            MiniVersion::V1
+        );
+        assert_view_parity(&v1_raw, &v1_cases, "mini-v1");
+    }
+
+    #[test]
+    fn min2_simd_untranspose_parity_1_to_8192_series_per_page() {
+        let base_ts = 1_700_000_000_000i64;
+        for n_series in [1usize, 7, 8, 63, 64, 65, 1000, MINI_MAX_SERIES] {
+            let cases: Vec<(SeriesId, Vec<(i64, u64)>)> = (0..n_series)
+                .map(|s| {
+                    let n = 1 + (mix(s as u64) % 42) as usize;
+                    let irregular = s % 3 != 0;
+                    let pts = (0..n as i64)
+                        .map(|k| {
+                            let ts = base_ts
+                                + (s as i64 % 17) * 1_000
+                                + k * 15_000
+                                + if irregular { k * k * 11 } else { 0 };
+                            let bits = if (s + k as usize).is_multiple_of(11) {
+                                EDGE_BITS[(s + k as usize) % EDGE_BITS.len()]
+                            } else {
+                                mix(((s as u64) << 16) | (k as u64))
+                            };
+                            (ts, bits)
+                        })
+                        .collect();
+                    (s as u32 * 3 + 1, pts)
+                })
+                .collect();
+            let mut b = MiniPageBuilder::new();
+            for (id, pts) in &cases {
+                let refs: Vec<_> = pts
+                    .iter()
+                    .map(|&(ts, bits)| SampleRef {
+                        ts,
+                        bits,
+                        detail: &[],
+                    })
+                    .collect();
+                assert!(eligible(&refs));
+                b.push(*id, &refs);
+            }
+            let mut raw = Vec::new();
+            b.finish(&mut raw, &mut Vec::new()).unwrap();
+            let view = MiniPageView::parse(&raw).unwrap();
+            assert_eq!(view.series_count(), n_series);
+            let (mut cur, mut got) = (MiniCursor::default(), Vec::new());
+            for (i, (id, pts)) in cases.iter().enumerate() {
+                view.decode_all_pairs_cursor(i, &mut cur, &mut got).unwrap();
+                let want: Vec<[u64; 2]> = pts.iter().map(|&(t, b)| [t as u64, b]).collect();
+                assert_eq!(got, want, "n_series={n_series} id={id}");
+            }
         }
     }
 }

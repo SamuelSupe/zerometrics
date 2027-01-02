@@ -22,9 +22,9 @@ const MAX_BLOCK_POINTS: usize = 1_000_000;
 
 const POW10: [f64; 10] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
 const MAX_SCALED: f64 = 4_503_599_627_370_495.0; // (1i64 << 52) - 1
-const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
-const EXP_INF_MASK: u64 = 0x7ff0_0000_0000_0000;
 const SCALED_ORDER2: u8 = 0x10;
+/// Stack chunk (zero heap allocation) of decoded SCALED_DOD deltas fed to the reconstruct kernel.
+const SCALED_DECODE_CHUNK: usize = 512;
 
 thread_local! {
     static SCALED_SCRATCH: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
@@ -77,55 +77,52 @@ fn read_var(s: &mut &[u8]) -> Result<u64> {
 }
 #[inline]
 fn scale_word(bits: u64, k: usize) -> Option<i64> {
-    if bits == NEG_ZERO_BITS || (bits & EXP_INF_MASK) == EXP_INF_MASK {
-        return None;
-    }
-    let p = POW10[k];
-    let s = (f64::from_bits(bits) * p).round();
-    (s.is_finite() && s.abs() <= MAX_SCALED)
-        .then_some(s as i64)
-        .filter(|&si| ((si as f64) / p).to_bits() == bits)
+    kernel::codec::scale_word(bits, POW10[k], MAX_SCALED)
 }
 
 /// Lossless decimal-scaled integer delta / delta-of-delta encoder (0-ULP IEEE-754 exact).
+///
+/// The decimal exponent `k` is the legacy monotone scan result: the smallest `k` accepted by
+/// `words[0]`, advanced past every later word that rejects the current `k`; all words must then
+/// scale exactly at that final `k`. The common case (every word scales at `words[0]`'s minimal
+/// `k`) is a single vectorized `scaled_dod_check` pass; only rejections replay the scalar scan.
 fn try_encode_scaled_dod(words: &[u64], max_bytes: usize, out: &mut Vec<u8>) -> bool {
     if words.len() < 4 {
         return false;
     }
-    let mut k = 0usize;
-    for &bits in words {
-        while k < POW10.len() && scale_word(bits, k).is_none() {
-            k += 1;
-        }
-        if k == POW10.len() {
-            return false;
-        }
-    }
+    let Some(k0) = (0..POW10.len()).find(|&k| scale_word(words[0], k).is_some()) else {
+        return false;
+    };
     SCALED_SCRATCH.with(|cell| {
         let mut scaled = cell.borrow_mut();
         scaled.clear();
-        scaled.reserve(words.len());
-        let (mut b1, mut b2, mut prev, mut prev_d) = (0usize, 0usize, 0i64, 0i64);
-        for (i, &bits) in words.iter().enumerate() {
-            let Some(si) = scale_word(bits, k) else {
-                return false;
-            };
-            scaled.push(si);
-            if i == 0 {
-                let b = varint_len(zz_enc(si));
-                (b1, b2) = (b, b);
-            } else {
-                let d1 = si.wrapping_sub(prev);
-                let l1 = varint_len(zz_enc(d1));
-                b1 += l1;
-                b2 += if i == 1 {
-                    l1
-                } else {
-                    varint_len(zz_enc(d1.wrapping_sub(prev_d)))
-                };
-                prev_d = d1;
+        let mut k = k0;
+        if !kernel::codec::scaled_dod_check(words, POW10[k], MAX_SCALED, &mut scaled) {
+            for &bits in &words[1..] {
+                while k < POW10.len() && scale_word(bits, k).is_none() {
+                    k += 1;
+                }
+                if k == POW10.len() {
+                    return false;
+                }
             }
-            prev = si;
+            if !kernel::codec::scaled_dod_check(words, POW10[k], MAX_SCALED, &mut scaled) {
+                return false;
+            }
+        }
+        debug_assert_eq!(scaled.len(), words.len());
+        let b0 = varint_len(zz_enc(scaled[0]));
+        let (mut b1, mut b2, mut prev_d) = (b0, b0, 0i64);
+        for (i, w) in scaled.windows(2).enumerate() {
+            let d1 = w[1].wrapping_sub(w[0]);
+            let l1 = varint_len(zz_enc(d1));
+            b1 += l1;
+            b2 += if i == 0 {
+                l1
+            } else {
+                varint_len(zz_enc(d1.wrapping_sub(prev_d)))
+            };
+            prev_d = d1;
         }
         let order2 = scaled.len() >= 3 && b2 < b1;
         let payload = 1 + if order2 { b2 } else { b1 };
@@ -171,16 +168,29 @@ fn decode_scaled_dod_words<'a>(
     out.clear();
     out.reserve(n);
     out.push(((acc as f64) / scale).to_bits());
-    let mut delta = 0i64;
-    for i in 1..n {
-        let v = zz_dec(read_var(&mut data)?);
-        delta = if order2 && i > 1 {
-            delta.wrapping_add(v)
-        } else {
-            v
-        };
-        acc = acc.wrapping_add(delta);
-        out.push(((acc as f64) / scale).to_bits());
+    if n <= 1 {
+        return Ok(data);
+    }
+    // i == 1 seeds `delta` for both orders (order-2 accumulates only from i == 2 onward).
+    let mut delta = zz_dec(read_var(&mut data)?);
+    acc = acc.wrapping_add(delta);
+    out.push(((acc as f64) / scale).to_bits());
+    let mut chunk = [0i64; SCALED_DECODE_CHUNK];
+    let mut rem = n - 2;
+    while rem > 0 {
+        let c = rem.min(SCALED_DECODE_CHUNK);
+        for slot in &mut chunk[..c] {
+            *slot = zz_dec(read_var(&mut data)?);
+        }
+        kernel::codec::scaled_dod_reconstruct(
+            &chunk[..c],
+            &mut acc,
+            &mut delta,
+            scale,
+            order2,
+            out,
+        );
+        rem -= c;
     }
     Ok(data)
 }
@@ -1762,5 +1772,294 @@ mod tests {
             probe_ts_sorted(&buf, &miss_targets, &mut probed).unwrap();
             assert!(probed.is_empty(), "{label} probe_ts_sorted misses");
         }
+    }
+
+    // ---- SCALED_DOD kernel wiring: verbatim pre-kernel scalar references ----
+    fn mix(i: u64) -> u64 {
+        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+    const EXP_INF_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+    fn ref_scale_word(bits: u64, k: usize) -> Option<i64> {
+        if bits == NEG_ZERO_BITS || (bits & EXP_INF_MASK) == EXP_INF_MASK {
+            return None;
+        }
+        let p = POW10[k];
+        let s = (f64::from_bits(bits) * p).round();
+        (s.is_finite() && s.abs() <= MAX_SCALED)
+            .then_some(s as i64)
+            .filter(|&si| ((si as f64) / p).to_bits() == bits)
+    }
+
+    fn ref_try_encode_scaled_dod(words: &[u64], max_bytes: usize, out: &mut Vec<u8>) -> bool {
+        if words.len() < 4 {
+            return false;
+        }
+        let mut k = 0usize;
+        for &bits in words {
+            while k < POW10.len() && ref_scale_word(bits, k).is_none() {
+                k += 1;
+            }
+            if k == POW10.len() {
+                return false;
+            }
+        }
+        let mut scaled = Vec::with_capacity(words.len());
+        let (mut b1, mut b2, mut prev, mut prev_d) = (0usize, 0usize, 0i64, 0i64);
+        for (i, &bits) in words.iter().enumerate() {
+            let Some(si) = ref_scale_word(bits, k) else {
+                return false;
+            };
+            scaled.push(si);
+            if i == 0 {
+                let b = varint_len(zz_enc(si));
+                (b1, b2) = (b, b);
+            } else {
+                let d1 = si.wrapping_sub(prev);
+                let l1 = varint_len(zz_enc(d1));
+                b1 += l1;
+                b2 += if i == 1 {
+                    l1
+                } else {
+                    varint_len(zz_enc(d1.wrapping_sub(prev_d)))
+                };
+                prev_d = d1;
+            }
+            prev = si;
+        }
+        let order2 = scaled.len() >= 3 && b2 < b1;
+        let payload = 1 + if order2 { b2 } else { b1 };
+        if payload >= max_bytes {
+            return false;
+        }
+        out.push((k as u8) | (u8::from(order2) * SCALED_ORDER2));
+        varint(out, zz_enc(scaled[0]));
+        let mut pd = 0i64;
+        for (i, w) in scaled.windows(2).enumerate() {
+            let d = w[1].wrapping_sub(w[0]);
+            varint(
+                out,
+                zz_enc(if order2 && i > 0 {
+                    d.wrapping_sub(pd)
+                } else {
+                    d
+                }),
+            );
+            pd = d;
+        }
+        true
+    }
+
+    fn ref_decode_scaled_dod_words<'a>(
+        mut data: &'a [u8],
+        n: usize,
+        out: &mut Vec<u64>,
+    ) -> Result<&'a [u8]> {
+        let (&mode, rest) = data
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("truncated scaled column"))?;
+        data = rest;
+        let (k, order2) = ((mode & 0x0f) as usize, mode & SCALED_ORDER2 != 0);
+        ensure!(
+            k < POW10.len() && (mode & !(0x0f | SCALED_ORDER2)) == 0,
+            "invalid scaled column mode"
+        );
+        let scale = POW10[k];
+        let mut acc = zz_dec(read_var(&mut data)?);
+        out.clear();
+        out.push(((acc as f64) / scale).to_bits());
+        let mut delta = 0i64;
+        for i in 1..n {
+            let v = zz_dec(read_var(&mut data)?);
+            delta = if order2 && i > 1 {
+                delta.wrapping_add(v)
+            } else {
+                v
+            };
+            acc = acc.wrapping_add(delta);
+            out.push(((acc as f64) / scale).to_bits());
+        }
+        Ok(data)
+    }
+
+    /// Asserts identical accept/reject, byte-for-byte encoding, and 0-ULP decode round-trip.
+    fn assert_scaled_parity(words: &[u64], label: &str) -> Option<u8> {
+        for max_bytes in [usize::MAX, words.len() * 6, words.len() * 2] {
+            let (mut got, mut want) = (vec![0xeeu8], vec![0xeeu8]);
+            let ok = try_encode_scaled_dod(words, max_bytes, &mut got);
+            let ok_ref = ref_try_encode_scaled_dod(words, max_bytes, &mut want);
+            assert_eq!(
+                ok, ok_ref,
+                "{label}: accept mismatch (max_bytes={max_bytes})"
+            );
+            if !ok {
+                continue;
+            }
+            assert_eq!(
+                got, want,
+                "{label}: encoding mismatch (max_bytes={max_bytes})"
+            );
+            let mut payload = got[1..].to_vec();
+            payload.extend_from_slice(&[0xab, 0xcd]);
+            let mut dec = Vec::new();
+            let rest = decode_scaled_dod_words(&payload, words.len(), &mut dec).unwrap();
+            assert_eq!(rest, &[0xab, 0xcd], "{label}: consumed mismatch");
+            assert_eq!(dec, words, "{label}: decode mismatch");
+            if max_bytes == usize::MAX {
+                return Some(got[1]);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn scaled_dod_kernel_encode_decode_matches_scalar_reference_bit_exact() {
+        let lens = [4usize, 5, 7, 8, 9, 64, 513, 2000];
+        let (mut seen_order1, mut seen_order2) = ([false; 10], [false; 10]);
+        for (k, &p) in POW10.iter().enumerate() {
+            for &n in &lens {
+                // Order-1 friendly: pseudo-random walk (varying deltas, signs, magnitudes).
+                let walk: Vec<u64> = (0..n as u64)
+                    .map(|i| {
+                        let m = (mix(i ^ ((k as u64) << 32)) % 2_000_001) as i64;
+                        ((m - 1_000_000) as f64 / p).to_bits()
+                    })
+                    .collect();
+                if let Some(mode) = assert_scaled_parity(&walk, &format!("walk k={k} n={n}")) {
+                    seen_order1[(mode & 0x0f) as usize] |= mode & SCALED_ORDER2 == 0;
+                }
+                // Order-2 friendly: counter with a steady increment.
+                let ctr: Vec<u64> = (0..n as i64)
+                    .map(|i| ((1_000_003 + i * 1_237 + (i % 3)) as f64 / p).to_bits())
+                    .collect();
+                if let Some(mode) = assert_scaled_parity(&ctr, &format!("ctr k={k} n={n}")) {
+                    seen_order2[(mode & 0x0f) as usize] |= mode & SCALED_ORDER2 != 0;
+                }
+                // Extreme magnitudes: +/-MAX_SCALED (wrapping-scale deltas near 2^53).
+                let max_s = MAX_SCALED as i64;
+                let ext: Vec<u64> = (0..n as i64)
+                    .map(|i| {
+                        let v = match i % 4 {
+                            0 => max_s,
+                            1 => -max_s,
+                            2 => 0,
+                            _ => max_s - i,
+                        };
+                        ((v as f64) / p).to_bits()
+                    })
+                    .collect();
+                assert_scaled_parity(&ext, &format!("extreme k={k} n={n}"));
+            }
+        }
+        assert!(
+            seen_order1.iter().all(|&s| s),
+            "order1 coverage {seen_order1:?}"
+        );
+        assert!(
+            seen_order2.iter().all(|&s| s),
+            "order2 coverage {seen_order2:?}"
+        );
+
+        // Edge floats anywhere in the column: all must reject identically.
+        for special in [
+            (-0.0_f64).to_bits(),
+            f64::NAN.to_bits(),
+            0x7ff8_dead_beef_0001,
+            kernel::STALE_BITS,
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            f64::from_bits(1).to_bits(),
+            (0.1_f64 + 0.2_f64).to_bits(),
+            (MAX_SCALED + 1.0).to_bits(),
+        ] {
+            for pos in [0usize, 1, 3, 7, 8, 63] {
+                let mut w: Vec<u64> = (0..64).map(|i| (i as f64 * 0.25).to_bits()).collect();
+                w[pos] = special;
+                assert_eq!(
+                    assert_scaled_parity(&w, &format!("special pos={pos}")),
+                    None
+                );
+            }
+        }
+        // `k` advances mid-column (words[0] minimal k=0 -> final k=3).
+        let mut adv: Vec<u64> = (0..100).map(|i| (i as f64).to_bits()).collect();
+        adv[40] = 0.5f64.to_bits();
+        adv[77] = 0.125f64.to_bits();
+        assert_eq!(
+            assert_scaled_parity(&adv, "advance").map(|m| m & 0x0f),
+            Some(3)
+        );
+        // Advancing `k` breaks an earlier word (4e15 * 10 > MAX_SCALED): reject identically.
+        let mut broken: Vec<u64> = (0..16).map(|i| (i as f64).to_bits()).collect();
+        broken[0] = 4e15f64.to_bits();
+        broken[9] = 0.5f64.to_bits();
+        assert_eq!(assert_scaled_parity(&broken, "broken"), None);
+        // Columns shorter than 4 words are never encoded.
+        for n in 0..4 {
+            let w: Vec<u64> = (0..n).map(|i| (i as f64).to_bits()).collect();
+            assert_eq!(assert_scaled_parity(&w, "short"), None);
+        }
+        // Deterministic fuzz over mixed decimal magnitudes.
+        for seed in 0..400u64 {
+            let n = 4 + (mix(seed) % 300) as usize;
+            let k = (mix(seed ^ 0xabc) % 10) as usize;
+            let w: Vec<u64> = (0..n as u64)
+                .map(|i| {
+                    let r = mix((seed << 20) | i);
+                    let kk = if r.is_multiple_of(53) {
+                        (k + 1) % 10
+                    } else {
+                        k
+                    };
+                    (((r >> 8) % 1_000_000_007) as i64 - 500_000_000) as f64 / POW10[kk]
+                })
+                .map(f64::to_bits)
+                .collect();
+            assert_scaled_parity(&w, &format!("fuzz seed={seed}"));
+        }
+    }
+
+    #[test]
+    fn scaled_dod_kernel_decode_matches_scalar_reference_for_raw_and_wrapping_streams() {
+        for k in 0..POW10.len() {
+            for order2 in [false, true] {
+                let mode = (k as u8) | (u8::from(order2) * SCALED_ORDER2);
+                for n in [1usize, 2, 3, 4, 5, 64, 511, 512, 513, 514, 1025, 2000] {
+                    for variant in 0..3u64 {
+                        let mut stream = vec![mode];
+                        for i in 0..n as u64 {
+                            let v: i64 = match variant {
+                                // Small deltas.
+                                0 => (mix(i) % 201) as i64 - 100,
+                                // Full-range wrapping deltas.
+                                1 => mix(i ^ 0x77) as i64,
+                                // Saturating extremes.
+                                _ => [i64::MAX, i64::MIN, -1, 1][(i % 4) as usize],
+                            };
+                            varint(&mut stream, zz_enc(v));
+                        }
+                        stream.push(0x42);
+                        let (mut got, mut want) = (Vec::new(), Vec::new());
+                        let r1 = decode_scaled_dod_words(&stream, n, &mut got).unwrap();
+                        let r2 = ref_decode_scaled_dod_words(&stream, n, &mut want).unwrap();
+                        assert_eq!(r1, r2);
+                        assert_eq!(r1, &[0x42]);
+                        assert_eq!(got, want, "k={k} order2={order2} n={n} variant={variant}");
+                        // Truncated streams are rejected by both, never panic.
+                        let cut = &stream[..stream.len() - 2];
+                        assert!(decode_scaled_dod_words(cut, n, &mut got).is_err());
+                        assert!(ref_decode_scaled_dod_words(cut, n, &mut want).is_err());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        assert!(decode_scaled_dod_words(&[], 4, &mut out).is_err());
+        assert!(decode_scaled_dod_words(&[0x0a, 0], 4, &mut out).is_err());
+        assert!(decode_scaled_dod_words(&[0x20, 0], 1, &mut out).is_err());
     }
 }
