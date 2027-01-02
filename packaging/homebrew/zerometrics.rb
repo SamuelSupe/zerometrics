@@ -10,12 +10,10 @@ class Zerometrics < Formula
   on_linux do
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
       url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2/zerometrics-0.8.2-linux-aarch64.tar.gz"
-      # Updated by Stage 2 after building final v0.8.2 release tarballs
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "c58894893b08f018dcd0ba2620e999d8364306a09213bfb2c46746b42a278e08"
     elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
       url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.2/zerometrics-0.8.2-linux-x86_64.tar.gz"
-      # Updated by Stage 2 after building final v0.8.2 release tarballs
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "eefa8eb1508800a274b3409e1466f4b07d5501baf33044e4d391d43756bad56c"
     end
   end
 
