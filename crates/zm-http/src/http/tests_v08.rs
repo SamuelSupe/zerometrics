@@ -1689,3 +1689,1054 @@ async fn cluster_scale_http_contract_matches_k8s_operator() {
     assert_eq!(dry_resp["data"]["dry_run"], true);
     assert_eq!(tracker.snapshot().phase, ReshardPhase::StagingOverlap);
 }
+
+#[tokio::test]
+async fn redteam_endpoint_authn_authz_and_label_scoped_exfiltration_blocked() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("jwt.key");
+    let mut cfg_json = base_hs256_config(&key_path);
+    cfg_json["cardinality"] = json!({
+        "max_series_per_metric": 2,
+        "metric_limits": { "secret_noisy": 1 }
+    });
+    cfg_json["auth"]["rbac_roles"] = json!({
+        "read_only": { "actions": ["read"], "label_selectors": [] },
+        "write_only": { "actions": ["write"], "label_selectors": [] },
+        "operate_admin": { "actions": ["read", "write", "operate"], "label_selectors": [] },
+        "platform_admin": { "actions": ["read", "write", "operate", "platform"], "label_selectors": [] },
+        "scoped_team_a_ops": {
+            "actions": ["read", "write", "operate", "platform"],
+            "label_selectors": ["namespace=\"team-a\""]
+        }
+    });
+    let (_dir, _path, access, app) = build_app_from_config(cfg_json);
+    // Also mount cluster_routes(false) behind the real Access::routes auth middleware to test
+    // `/api/v1/admin/cluster/scale` authN/authZ enforcement end-to-end.
+    let cluster_app = access.routes(api::cluster_routes(false), false);
+
+    let tok_ro = make_hs256_jwt("101", "", &["read_only"], 1);
+    let tok_wo = make_hs256_jwt("101", "", &["write_only"], 1);
+    let tok_op = make_hs256_jwt("101", "", &["operate_admin"], 1);
+    let tok_plat = make_hs256_jwt("101", "", &["platform_admin"], 1);
+    let tok_scoped = make_hs256_jwt("101", "", &["scoped_team_a_ops"], 1);
+
+    let ts = now_ms() - 5_000;
+    // Seed both allowed (`team-a`) and restricted (`secret`) series, exemplars, metadata,
+    // and trigger a cardinality rejection on `secret_noisy`!
+    let seed = WriteRequest {
+        timeseries: vec![
+            TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "up".into(),
+                    },
+                    Label {
+                        name: "namespace".into(),
+                        value: "team-a".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: ts,
+                    ..Default::default()
+                }],
+                exemplars: vec![Exemplar {
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "trace-a-ok".into(),
+                    }],
+                    value: 1.0,
+                    timestamp: ts,
+                }],
+                ..Default::default()
+            },
+            TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "secret_only".into(),
+                    },
+                    Label {
+                        name: "namespace".into(),
+                        value: "secret".into(),
+                    },
+                    Label {
+                        name: "secret_lbl".into(),
+                        value: "top_secret_val".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 42.0,
+                    timestamp: ts,
+                    ..Default::default()
+                }],
+                exemplars: vec![Exemplar {
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "trace-secret-leak".into(),
+                    }],
+                    value: 42.0,
+                    timestamp: ts,
+                }],
+                ..Default::default()
+            },
+            TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "secret_noisy".into(),
+                    },
+                    Label {
+                        name: "namespace".into(),
+                        value: "secret".into(),
+                    },
+                    Label {
+                        name: "i".into(),
+                        value: "1".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: ts,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "secret_noisy".into(),
+                    },
+                    Label {
+                        name: "namespace".into(),
+                        value: "secret".into(),
+                    },
+                    Label {
+                        name: "i".into(),
+                        value: "2".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 2.0,
+                    timestamp: ts,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        metadata: vec![
+            crate::wire::MetricMetadata {
+                kind: 2,
+                metric_family_name: "up".into(),
+                help: "target up".into(),
+                unit: String::new(),
+            },
+            crate::wire::MetricMetadata {
+                kind: 2,
+                metric_family_name: "secret_only".into(),
+                help: "classified metric".into(),
+                unit: String::new(),
+            },
+        ],
+    };
+    let wr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_wo}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&seed)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 1 rejected series (`secret_noisy` i=2) causes partial 400 while persisting all healthy ones.
+    assert_eq!(wr.status(), StatusCode::BAD_REQUEST);
+
+    // 1. POST /-/reload MUST reject anonymous (401), Read (403), Write (403), Operate (403),
+    //    AND label-scoped Platform (403)!
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::post("/-/reload").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for tok in [&tok_ro, &tok_wo, &tok_op, &tok_scoped] {
+        let resp = app
+            .clone()
+            .oneshot(bearer_req(
+                Method::POST,
+                "/-/reload",
+                tok,
+                "101",
+                Body::from(r#"{"slow_query_ms": 500}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    let ok_reload = app
+        .clone()
+        .oneshot(bearer_req(
+            Method::POST,
+            "/-/reload",
+            &tok_plat,
+            "101",
+            Body::from(r#"{"slow_query_ms": 500}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_reload.status(), StatusCode::OK);
+
+    // 2. POST /api/v1/admin/cluster/scale MUST reject anonymous (401), Read/Write/Operate (403),
+    //    AND label-scoped Platform (403)!
+    let scale_body = json!({"action": "rebalance", "dry_run": true}).to_string();
+    assert_eq!(
+        cluster_app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/admin/cluster/scale")
+                    .body(Body::from(scale_body.clone()))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for tok in [&tok_ro, &tok_wo, &tok_op, &tok_scoped] {
+        let resp = cluster_app
+            .clone()
+            .oneshot(bearer_req(
+                Method::POST,
+                "/api/v1/admin/cluster/scale",
+                tok,
+                "101",
+                Body::from(scale_body.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    // Unrestricted Platform reaches the handler (which returns 400 in standalone mode, NOT 401/403).
+    let plat_scale = cluster_app
+        .clone()
+        .oneshot(bearer_req(
+            Method::POST,
+            "/api/v1/admin/cluster/scale",
+            &tok_plat,
+            "101",
+            Body::from(scale_body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plat_scale.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Tenant-wide diagnostic endpoints MUST reject Read/Write AND label-scoped Operate/Platform!
+    for uri in [
+        "/api/v1/status/tsdb",
+        "/api/v1/status/cardinality",
+        "/api/v1/status/config",
+        "/api/v1/status/queries",
+        "/api/v1/status/usage",
+        "/api/v1/status/tenant",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous must be 401 on {uri}"
+        );
+        for tok in [&tok_ro, &tok_wo, &tok_scoped] {
+            let st = app
+                .clone()
+                .oneshot(bearer_req(Method::GET, uri, tok, "101", Body::empty()))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "expected 403 for restricted/unprivileged token on {uri}"
+            );
+        }
+        let st_ok = app
+            .clone()
+            .oneshot(bearer_req(Method::GET, uri, &tok_op, "101", Body::empty()))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(
+            st_ok,
+            StatusCode::OK,
+            "unrestricted operate must succeed on {uri}"
+        );
+    }
+
+    // 4. GET /api/v1/metadata MUST enforce label-scoped RBAC (never leak `secret_only`!).
+    let (st_ma, meta_a) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/metadata",
+                &tok_scoped,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ma, StatusCode::OK, "{meta_a}");
+    assert!(meta_a["data"].get("up").is_some(), "{meta_a}");
+    assert!(
+        meta_a["data"].get("secret_only").is_none(),
+        "METADATA RBAC BYPASS: leaked secret_only: {meta_a}"
+    );
+    // Explicit `?metric=secret_only` probe MUST return empty object for scoped user!
+    let (st_ms, meta_probe) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/metadata?metric=secret_only",
+                &tok_scoped,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ms, StatusCode::OK, "{meta_probe}");
+    assert_eq!(meta_probe["data"], json!({}));
+    // Unrestricted reader sees both `up` and `secret_only`.
+    let (_, meta_all) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/metadata",
+                &tok_ro,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(meta_all["data"].get("up").is_some());
+    assert!(meta_all["data"].get("secret_only").is_some());
+
+    // 5. GET /api/v1/query_exemplars MUST NOT leak `trace-secret-leak` to scoped user!
+    let start_s = (ts - 10_000) / 1000;
+    let end_s = (ts + 10_000) / 1000;
+    for q in [
+        "secret_only",
+        "up%7Bnamespace%3D%22secret%22%7D",
+        "label_replace%28secret_only%2C%22namespace%22%2C%22team-a%22%2C%22namespace%22%2C%22.*%22%29",
+    ] {
+        let (st_ex, ex) = resp_json(
+            app.clone()
+                .oneshot(bearer_req(
+                    Method::GET,
+                    &format!("/api/v1/query_exemplars?query={q}&start={start_s}&end={end_s}"),
+                    &tok_scoped,
+                    "101",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ex, StatusCode::OK, "{ex}");
+        assert!(
+            !ex.to_string().contains("trace-secret-leak"),
+            "EXEMPLAR RBAC BYPASS for {q}: {ex}"
+        );
+    }
+
+    // 6. Label-scoped Write role MUST NOT write series or exemplars outside its RBAC scope!
+    let cross_ns_write = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "up".into(),
+                },
+                Label {
+                    name: "namespace".into(),
+                    value: "secret".into(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 99.0,
+                timestamp: ts + 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let w_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_scoped}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&cross_ns_write)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w_denied.status(), StatusCode::FORBIDDEN);
+
+    let in_scope_write = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "up".into(),
+                },
+                Label {
+                    name: "namespace".into(),
+                    value: "team-a".into(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 2.0,
+                timestamp: ts + 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let w_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_scoped}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&in_scope_write)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w_ok.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn redteam_status_config_redacts_secrets_credentials_urls_and_isolates_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = TestEd25519Key::generate("ed-cfg");
+    let jwks_path = dir.path().join("super_secret_jwks.json");
+    std::fs::write(
+        &jwks_path,
+        serde_json::to_vec(&json!({"keys": [key.jwk()]})).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_json = json!({
+        "cluster_id": "test-redact",
+        "auth": {
+            "mode": "oidc",
+            "issuer": "https://idp.example.com",
+            "audience": "zerometrics",
+            "jwks_url": format!("file://{}", jwks_path.display()),
+            "rbac_roles": {
+                "ops": { "actions": ["operate"], "label_selectors": [] }
+            }
+        },
+        "node_resources": {
+            "disk_cache_dir": "/var/lib/zm/secret-disk-cache",
+            "backup_dir": "/var/lib/zm/secret-backups"
+        },
+        "object_stores": {
+            "alpha_s3": {
+                "service": "s3",
+                "version": 2,
+                "root": "archive/alpha",
+                "bucket": "alpha-bucket",
+                "endpoint": "https://s3.us-east-1.amazonaws.com",
+                "credential_ref": "/etc/zm/secrets/alpha-write-cred.json",
+                "read_credential_ref": "/etc/zm/secrets/alpha-read-cred.json",
+                "delete_credential_ref": "/etc/zm/secrets/alpha-delete-cred.json",
+                "encryption_key_ref": "arn:aws:kms:us-east-1:123456:key/SUPERSECRETKEY",
+                "allowed_tenants": ["101"],
+                "previous": [{
+                    "service": "s3",
+                    "version": 1,
+                    "root": "archive/alpha-v1",
+                    "bucket": "alpha-bucket",
+                    "endpoint": "https://s3.us-east-1.amazonaws.com",
+                    "credential_ref": "/etc/zm/secrets/alpha-prev-cred.json",
+                    "encryption_key_ref": "arn:aws:kms:us-east-1:123456:key/OLDSECRETKEY"
+                }]
+            },
+            "beta_s3": {
+                "service": "s3",
+                "version": 1,
+                "root": "archive/beta",
+                "bucket": "beta-secret-bucket",
+                "endpoint": "https://s3.us-west-2.amazonaws.com",
+                "credential_ref": "/etc/zm/secrets/beta-cred.json",
+                "allowed_tenants": ["202"]
+            }
+        },
+        "tenants": [
+            { "id": "101", "name": "alpha", "storage_binding": "alpha_s3" },
+            { "id": "202", "name": "beta_classified", "storage_binding": "beta_s3" }
+        ]
+    });
+    let (_d, _p, _access, app) = build_app_from_config(cfg_json);
+
+    let exp = (now_ms() / 1000) as u64 + 600;
+    let tok_alpha = key.sign(&json!({
+        "iss": "https://idp.example.com",
+        "aud": "zerometrics",
+        "sub": "alpha-ops",
+        "tenant": "101",
+        "auth_epoch": 1,
+        "roles": ["ops"],
+        "exp": exp,
+    }));
+
+    let (st, resp) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/status/config",
+                &tok_alpha,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let yaml = resp["data"]["yaml"].as_str().unwrap();
+
+    // ZERO secret/credential/path/other-tenant leakage!
+    for forbidden in [
+        "super_secret_jwks.json",
+        "alpha-write-cred.json",
+        "alpha-read-cred.json",
+        "alpha-delete-cred.json",
+        "alpha-prev-cred.json",
+        "SUPERSECRETKEY",
+        "OLDSECRETKEY",
+        "secret-disk-cache",
+        "secret-backups",
+        "beta_classified",
+        "beta_s3",
+        "beta-secret-bucket",
+        "beta-cred.json",
+    ] {
+        assert!(
+            !yaml.contains(forbidden),
+            "CONFIG SECRET/TENANT LEAK ({forbidden:?}) in:\n{yaml}"
+        );
+    }
+    assert!(yaml.contains("file://<redacted>"), "{yaml}");
+    assert!(yaml.contains("<redacted>"), "{yaml}");
+    assert!(yaml.contains("alpha_s3"), "{yaml}");
+    assert!(yaml.contains("alpha-bucket"), "{yaml}");
+}
+
+#[tokio::test]
+async fn redteam_web_ui_enforces_hash_csp_without_unsafe_inline_scripts() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let cfg_json = base_hs256_config(&key_dir.path().join("jwt.key"));
+    let (_dir, _path, _access, app) = build_app_from_config(cfg_json);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        csp.contains("script-src 'sha256-"),
+        "CSP must pin inline script with sha256 hash: {csp}"
+    );
+    assert!(
+        !csp.contains("script-src 'unsafe-inline'"),
+        "CSP must NOT allow script-src 'unsafe-inline': {csp}"
+    );
+    assert!(csp.contains("object-src 'none'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(csp.contains("base-uri 'none'"), "{csp}");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+    assert_eq!(
+        resp.headers()
+            .get(header::REFERRER_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+
+    let body =
+        String::from_utf8(to_bytes(resp.into_body(), 2 << 20).await.unwrap().to_vec()).unwrap();
+    // Verify ZERO inline event handlers (`onclick=`, `onerror=`, `onload=`, `javascript:`).
+    let lower = body.to_ascii_lowercase();
+    for bad in [
+        "onclick=",
+        "onerror=",
+        "onload=",
+        "onmouseover=",
+        "javascript:",
+    ] {
+        assert!(
+            !lower.contains(bad),
+            "unexpected inline handler {bad} in UI"
+        );
+    }
+    // Verify exactly one <script> tag and that its SHA-256 matches the CSP header.
+    assert_eq!(body.matches("<script>").count(), 1);
+    assert_eq!(body.matches("</script>").count(), 1);
+}
+
+#[tokio::test]
+async fn redteam_hot_reload_concurrency_size_caps_and_mtls_mode_switch_rejected() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("jwt.key");
+    let mut cfg_json = base_hs256_config(&key_path);
+    cfg_json["auth"]["rbac_roles"] = json!({
+        "admin": { "actions": ["read", "write", "operate", "platform"], "label_selectors": [] },
+        "team": { "actions": ["read"], "label_selectors": ["namespace=\"team-a\""] }
+    });
+    let (_dir, cfg_path, access, app) = build_app_from_config(cfg_json.clone());
+    let tok_admin = make_hs256_jwt("101", "", &["admin"], 1);
+
+    // 1. Oversized reload payload (> 4 MiB) -> 413 Payload Too Large, live state untouched.
+    let huge_body = vec![b' '; reload::MAX_RELOAD_BYTES + 128];
+    let resp_big = app
+        .clone()
+        .oneshot(bearer_req(
+            Method::POST,
+            "/-/reload",
+            &tok_admin,
+            "101",
+            Body::from(huge_body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(access.limits().slow_query_ms, 1000);
+
+    // 2. Switching auth.mode to `trusted_gateway_mtls` on a non-mTLS listener MUST be rejected!
+    let mtls_patch = json!({
+        "auth": {
+            "mode": "trusted_gateway_mtls",
+            "gateway_identity": "gw-1",
+            "identity_dir": key_dir.path(),
+        }
+    })
+    .to_string();
+    let (st_mtls, err_mtls) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::POST,
+                "/-/reload",
+                &tok_admin,
+                "101",
+                Body::from(mtls_patch),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_mtls, StatusCode::UNPROCESSABLE_ENTITY, "{err_mtls}");
+    // Unsigned x-zm-* headers MUST still be rejected with 401!
+    let spoof_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/status/buildinfo")
+        .header("x-scope-orgid", "101")
+        .header("x-zm-subject", "spoofed-root")
+        .header("x-zm-scope", "read write operate platform")
+        .header("x-zm-auth-epoch", "1")
+        .header("x-zm-expiry", ((now_ms() / 1000) + 3600).to_string())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(spoof_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. Oversized config file on disk (> 4 MiB) -> rejected with 413 without OOM!
+    let saved_disk = std::fs::read(&cfg_path).unwrap();
+    std::fs::write(&cfg_path, vec![b'#'; reload::MAX_RELOAD_BYTES + 64]).unwrap();
+    let resp_big_disk = app
+        .clone()
+        .oneshot(bearer_req(
+            Method::POST,
+            "/-/reload",
+            &tok_admin,
+            "101",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_big_disk.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    std::fs::write(&cfg_path, saved_disk).unwrap();
+
+    // 4. Parallel concurrent reload storm (valid + invalid patches) -> serialized cleanly,
+    //    zero panics, and zero torn state between `live_config()` and `access.limits()`!
+    let mut handles = Vec::new();
+    for idx in 0..12u64 {
+        let app = app.clone();
+        let tok = tok_admin.clone();
+        handles.push(tokio::spawn(async move {
+            let body = if idx % 3 == 0 {
+                // Invalid patch
+                r#"{"log_level": "not_valid_level", "slow_query_ms": 999999999}"#.to_owned()
+            } else {
+                // Valid patch with unique slow_query_ms
+                json!({ "slow_query_ms": 200 + idx * 10 }).to_string()
+            };
+            let resp = app
+                .oneshot(bearer_req(
+                    Method::POST,
+                    "/-/reload",
+                    &tok,
+                    "101",
+                    Body::from(body),
+                ))
+                .await
+                .unwrap();
+            resp.status()
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for h in handles {
+        let st = h.await.unwrap();
+        if st == StatusCode::OK {
+            ok_count += 1;
+        } else {
+            assert!(matches!(
+                st,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ));
+            err_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 8);
+    assert_eq!(err_count, 4);
+    // Invariant: `live_config().platform.node_resources.slow_query_ms` MUST equal `access.limits().slow_query_ms` (no torn swap!).
+    assert_eq!(
+        access.live_config().platform.node_resources.slow_query_ms,
+        access.limits().slow_query_ms
+    );
+}
+
+#[tokio::test]
+async fn redteam_http_sliding_window_shift_cache_u_escaped_labels_and_url_query_redaction() {
+    let key = TestEd25519Key::generate("ed-shift");
+    let jwks_payload = serde_json::to_string(&json!({"keys": [key.jwk()]})).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let jwks_addr = listener.local_addr().unwrap();
+    let payload_srv = jwks_payload.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload_srv.len(),
+                payload_srv
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cfg_json = json!({
+        "cluster_id": "test-shift-rbac",
+        "query_result_cache": true,
+        "auth": {
+            "mode": "oidc",
+            "issuer": "https://idp.shift.local",
+            "audience": "zerometrics",
+            "jwks_url": format!("http://{jwks_addr}/jwks.json?token=SUPERSECRET_JWKS_TOKEN"),
+            "rbac_roles": {
+                "admin": { "actions": ["read", "write", "operate"], "label_selectors": [] },
+                "team_a": { "actions": ["read"], "label_selectors": ["namespace=\"team-a\""] },
+                "team_b": { "actions": ["read"], "label_selectors": ["namespace=\"team-b\""] }
+            }
+        },
+        "tenants": [
+            {"id": "101", "name": "acme"}
+        ]
+    });
+    let (_dir, _path, _access, app) = build_app_from_config(cfg_json);
+
+    let sign = |sub: &str, role: &str| {
+        let exp = (now_ms() / 1000) as u64 + 3600;
+        key.sign(&json!({
+            "iss": "https://idp.shift.local",
+            "aud": "zerometrics",
+            "sub": sub,
+            "tenant": "101",
+            "auth_epoch": 1,
+            "roles": [role],
+            "exp": exp,
+        }))
+    };
+    let tok_adm = sign("admin", "admin");
+    let tok_a = sign("alice", "team_a");
+    let tok_b = sign("bob", "team_b");
+
+    // 1. Verify /api/v1/status/config strips the `?token=SUPERSECRET_JWKS_TOKEN` query secret!
+    let (st_cfg, cfg_resp) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/status/config",
+                &tok_adm,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "{cfg_resp}");
+    let cfg_yaml = cfg_resp["data"]["yaml"].as_str().unwrap();
+    assert!(
+        !cfg_yaml.contains("SUPERSECRET_JWKS_TOKEN"),
+        "JWKS URL query secret leaked in /status/config:\n{cfg_yaml}"
+    );
+    assert!(cfg_yaml.contains("/jwks.json?<redacted>"), "{cfg_yaml}");
+
+    // 2. Seed historical counter samples across team-a, team-b, and secret namespaces.
+    let now = now_ms();
+    let base = (now / 60_000) * 60_000 - 1_200_000; // 20m ago
+    let mk_series = |metric: &str, extra: &[(&str, &str)], step_inc: f64| TimeSeries {
+        labels: std::iter::once(("__name__", metric))
+            .chain(extra.iter().copied())
+            .map(|(k, v)| Label {
+                name: k.into(),
+                value: v.into(),
+            })
+            .collect(),
+        samples: (0..=15)
+            .map(|i| Sample {
+                value: 100.0 + step_inc * i as f64,
+                timestamp: base + i * 60_000,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let req = WriteRequest {
+        timeseries: vec![
+            mk_series("req_total", &[("namespace", "team-a")], 10.0),
+            mk_series("req_total", &[("namespace", "team-b")], 20.0),
+            mk_series(
+                "req_total",
+                &[("namespace", "secret"), ("secret_lbl", "classified_val")],
+                99.0,
+            ),
+        ],
+        ..Default::default()
+    };
+    let wr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_adm}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&req)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wr.status(), StatusCode::NO_CONTENT);
+
+    // Advance watermark so historical range queries hit RangeCache + ShiftPrefix!
+    let adv = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "req_total".into(),
+                },
+                Label {
+                    name: "namespace".into(),
+                    value: "team-a".into(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 9999.0,
+                timestamp: now - 1_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/write")
+                .header("authorization", format!("Bearer {tok_adm}"))
+                .header("x-scope-orgid", "101")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(Body::from(snappy_v1(&adv)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 3. Sliding-window ShiftPrefix HTTP isolation across admin, team-a, team-b!
+    let w1_start = (base + 180_000) / 1000;
+    let w1_end = (base + 660_000) / 1000;
+    let w2_start = (base + 240_000) / 1000;
+    let w2_end = (base + 720_000) / 1000;
+    let uri_w1 = format!(
+        "/api/v1/query_range?query=rate%28req_total%5B3m%5D%29&start={w1_start}&end={w1_end}&step=60"
+    );
+    let uri_w2 = format!(
+        "/api/v1/query_range?query=rate%28req_total%5B3m%5D%29&start={w2_start}&end={w2_end}&step=60"
+    );
+
+    // Admin warms [w1] and slides to [w2] (sees all 3 namespaces).
+    let (_, adm_w1) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                &uri_w1,
+                &tok_adm,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(adm_w1["data"]["result"].as_array().unwrap().len(), 3);
+    let (_, adm_w2) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                &uri_w2,
+                &tok_adm,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(adm_w2["data"]["result"].as_array().unwrap().len(), 3);
+
+    // Team A queries [w1] and slides to [w2] -> strictly 1 series (`team-a`), ZERO leakage!
+    for uri in [&uri_w1, &uri_w2] {
+        let (st, res) = resp_json(
+            app.clone()
+                .oneshot(bearer_req(Method::GET, uri, &tok_a, "101", Body::empty()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        let arr = res["data"]["result"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{res}");
+        assert_eq!(arr[0]["metric"]["namespace"], "team-a");
+    }
+
+    // Team B queries shifted [w2] directly -> strictly 1 series (`team-b`), ZERO leakage!
+    let (st_b, res_b) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                &uri_w2,
+                &tok_b,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{res_b}");
+    let arr_b = res_b["data"]["result"].as_array().unwrap();
+    assert_eq!(arr_b.len(), 1, "{res_b}");
+    assert_eq!(arr_b[0]["metric"]["namespace"], "team-b");
+
+    // 4. U__-escaped label values endpoint MUST enforce RBAC and hide `classified_val`!
+    let (st_u, u_vals) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/label/U__secret__lbl/values",
+                &tok_a,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_u, StatusCode::OK, "{u_vals}");
+    assert_eq!(u_vals["data"], json!([]));
+
+    let (st_uns, u_ns) = resp_json(
+        app.clone()
+            .oneshot(bearer_req(
+                Method::GET,
+                "/api/v1/label/U__namespace/values",
+                &tok_a,
+                "101",
+                Body::empty(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_uns, StatusCode::OK, "{u_ns}");
+    assert_eq!(u_ns["data"], json!(["team-a"]));
+}

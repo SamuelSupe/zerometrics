@@ -1,4 +1,4 @@
-use super::oidc::JwksCache;
+use super::oidc::{JwksCache, MAX_JWT_BYTES};
 use super::rbac::{LabelConstraint, RbacDecision, RbacRole, evaluate_roles};
 use super::{Auth, AuthMode, Record, State, TenantId};
 use crate::storage::now_ms;
@@ -8,7 +8,10 @@ use axum::response::{IntoResponse, Response};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::{fmt, sync::Arc};
+
+const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 
 macro_rules! auth_defs {
     {
@@ -50,6 +53,8 @@ auth_defs! {
             pub roles: Vec<String>,
             pub auth_epoch: u64,
             exp: u64,
+            #[serde(default)]
+            nbf: Option<u64>,
         }
         #[derive(Clone, Debug)]
         pub struct Principal {
@@ -210,6 +215,35 @@ fn one<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
 fn err_id<E>(_: E) -> Denied {
     Denied::Identity
 }
+fn valid_bearer(h: &HeaderMap) -> Result<&str, Denied> {
+    let raw = one(h, "authorization")
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(Denied::Identity)?;
+    if raw.is_empty() || raw.len() > MAX_JWT_BYTES || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(Denied::Identity);
+    }
+    Ok(raw)
+}
+
+fn read_bounded_key(path: &std::path::Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "JWT key_ref must be a regular file");
+    ensure!(
+        meta.len() <= MAX_KEY_FILE_BYTES as u64,
+        "JWT key file exceeds {MAX_KEY_FILE_BYTES} bytes"
+    );
+    let mut key = Vec::with_capacity((meta.len() as usize).min(MAX_KEY_FILE_BYTES));
+    file.take((MAX_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut key)?;
+    ensure!(
+        key.len() <= MAX_KEY_FILE_BYTES,
+        "JWT key file exceeds {MAX_KEY_FILE_BYTES} bytes"
+    );
+    ensure!(key.len() >= 32, "JWT key file must hold at least 32 bytes");
+    Ok(key)
+}
+
 impl Verifier {
     fn jwt_cfg(auth: &Auth, key: DecodingKey, alg: Algorithm) -> (DecodingKey, Validation) {
         let mut v = Validation::new(alg);
@@ -227,8 +261,9 @@ impl Verifier {
         }
         let jwt = (auth.mode == AuthMode::Jwt)
             .then(|| -> Result<_> {
-                let key = std::fs::read(&auth.key_ref)?;
-                ensure!(key.len() >= 32, "JWT key file must hold at least 32 bytes");
+                ensure!(!auth.issuer.is_empty(), "JWT issuer is required");
+                ensure!(!auth.audience.is_empty(), "JWT audience is required");
+                let key = read_bounded_key(&auth.key_ref)?;
                 let k = DecodingKey::from_secret(&key);
                 Ok(Self::jwt_cfg(auth, k, Algorithm::HS256))
             })
@@ -299,21 +334,21 @@ impl Verifier {
     pub fn authenticate(&self, h: &HeaderMap, action: Action) -> Result<Principal, Denied> {
         let now = now_ms();
         let (subject, scope, roles, epoch, exp, bound_tenants) = if let Some(oidc) = &self.oidc {
-            let jwt = one(h, "authorization")
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .ok_or(Denied::Identity)?;
+            let jwt = valid_bearer(h)?;
             let c = oidc.verify(jwt).map_err(err_id)?;
             (c.subject, c.scope, c.roles, c.auth_epoch, c.exp, c.tenants)
         } else if let Some((key, val)) = &self.jwt {
-            let jwt = one(h, "authorization")
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .ok_or(Denied::Identity)?;
+            let jwt = valid_bearer(h)?;
             let tk = one(h, "x-scope-orgid")
                 .and_then(|v| v.parse().ok())
                 .and_then(|t| self.tenant_keys.get(&t));
             let c = jsonwebtoken::decode::<Claims>(jwt, tk.unwrap_or(key), val)
                 .map_err(err_id)?
                 .claims;
+            let now_secs = u64::try_from(now / 1000).unwrap_or(0);
+            if c.nbf.is_some_and(|n| n > now_secs) {
+                return Err(Denied::Identity);
+            }
             (
                 c.sub,
                 c.scope,
@@ -326,17 +361,25 @@ impl Verifier {
             let g = |k| one(h, k).ok_or(Denied::Identity);
             let ep = g("x-zm-auth-epoch")?.parse().map_err(err_id)?;
             let ex = g("x-zm-expiry")?.parse().map_err(err_id)?;
-            let roles = one(h, "x-zm-roles")
-                .map(|r| {
+            let raw_scope = g("x-zm-scope")?;
+            if raw_scope.len() > 4096 || raw_scope.chars().any(char::is_control) {
+                return Err(Denied::Identity);
+            }
+            let roles = match one(h, "x-zm-roles") {
+                Some(r) => {
+                    if r.len() > 4096 || r.chars().any(char::is_control) {
+                        return Err(Denied::Identity);
+                    }
                     r.split(|c: char| c.is_ascii_whitespace() || c == ',')
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                         .collect()
-                })
-                .unwrap_or_default();
+                }
+                None => Vec::new(),
+            };
             (
                 g("x-zm-subject")?.to_owned(),
-                g("x-zm-scope")?.to_owned(),
+                raw_scope.to_owned(),
                 roles,
                 ep,
                 ex,
@@ -348,7 +391,7 @@ impl Verifier {
             .and_then(|t| t.checked_mul(1000))
             .ok_or(Denied::Identity)?;
         let bad = exp <= now
-            || subject.is_empty()
+            || subject.trim().is_empty()
             || subject.len() > 256
             || subject.chars().any(char::is_control);
         if bad {
@@ -668,5 +711,152 @@ mod tests {
             .authenticate(&make_headers(&tok_multi, "42"), Action::Write)
             .unwrap();
         assert_eq!(p_after.label_filters.len(), 1);
+    }
+
+    #[test]
+    fn jwt_verifier_rejects_oversized_tokens_bad_nbf_whitespace_sub_and_missing_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("jwt.key");
+        let secret = b"0123456789abcdef0123456789abcdef";
+        std::fs::write(&key_path, secret).unwrap();
+
+        let mut rbac_roles = BTreeMap::new();
+        rbac_roles.insert(
+            "reader".into(),
+            RbacRole {
+                actions: vec![Action::Read],
+                label_selectors: vec![LabelConstraint::new("namespace", MatchOpKind::Eq, "team-a")],
+            },
+        );
+        rbac_roles.insert(
+            "writer".into(),
+            RbacRole {
+                actions: vec![Action::Write],
+                label_selectors: vec![],
+            },
+        );
+
+        let auth = Auth {
+            mode: AuthMode::Jwt,
+            issuer: "https://issuer.local".into(),
+            audience: "zerometrics".into(),
+            key_ref: key_path,
+            rbac_roles,
+            ..Default::default()
+        };
+        let verifier = Verifier::new(&auth).unwrap();
+        let exp = (now_ms() / 1000) as u64 + 600;
+        let enc = jsonwebtoken::EncodingKey::from_secret(secret);
+        let mk_hdrs = |tok: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h.insert("x-scope-orgid", "42".parse().unwrap());
+            h
+        };
+
+        // Oversized Authorization Bearer (> 16 KiB) rejected with Identity.
+        let huge_tok = "a".repeat(MAX_JWT_BYTES + 10);
+        assert_eq!(
+            verifier
+                .authenticate(&mk_hdrs(&huge_tok), Action::Read)
+                .unwrap_err(),
+            Denied::Identity
+        );
+
+        // Invalid nbf type ("bad") rejected.
+        let tok_bad_nbf = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &json!({
+                "iss": "https://issuer.local",
+                "aud": "zerometrics",
+                "sub": "alice",
+                "tenant": "42",
+                "auth_epoch": 1,
+                "roles": ["reader"],
+                "nbf": "bad",
+                "exp": exp,
+            }),
+            &enc,
+        )
+        .unwrap();
+        assert_eq!(
+            verifier
+                .authenticate(&mk_hdrs(&tok_bad_nbf), Action::Read)
+                .unwrap_err(),
+            Denied::Identity
+        );
+
+        // Whitespace-only sub rejected.
+        let tok_ws_sub = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &json!({
+                "iss": "https://issuer.local",
+                "aud": "zerometrics",
+                "sub": "   ",
+                "tenant": "42",
+                "auth_epoch": 1,
+                "roles": ["reader"],
+                "exp": exp,
+            }),
+            &enc,
+        )
+        .unwrap();
+        assert_eq!(
+            verifier
+                .authenticate(&mk_hdrs(&tok_ws_sub), Action::Read)
+                .unwrap_err(),
+            Denied::Identity
+        );
+
+        // Multi-role merge: unrestricted Write role + scoped Read role MUST NOT grant
+        // unrestricted Read or any Operate privilege!
+        let tok_both = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &json!({
+                "iss": "https://issuer.local",
+                "aud": "zerometrics",
+                "sub": "alice",
+                "tenant": "42",
+                "auth_epoch": 1,
+                "roles": ["reader", "writer"],
+                "exp": exp,
+            }),
+            &enc,
+        )
+        .unwrap();
+        let p_read = verifier
+            .authenticate(&mk_hdrs(&tok_both), Action::Read)
+            .unwrap();
+        assert!(p_read.is_label_restricted());
+        assert_eq!(p_read.label_filters.len(), 1);
+        assert_eq!(
+            verifier
+                .authenticate(&mk_hdrs(&tok_both), Action::Operate)
+                .unwrap_err(),
+            Denied::Forbidden
+        );
+
+        // Empty roles fail closed.
+        let tok_norole = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &json!({
+                "iss": "https://issuer.local",
+                "aud": "zerometrics",
+                "sub": "alice",
+                "tenant": "42",
+                "auth_epoch": 1,
+                "roles": [],
+                "scope": "read write operate platform",
+                "exp": exp,
+            }),
+            &enc,
+        )
+        .unwrap();
+        assert_eq!(
+            verifier
+                .authenticate(&mk_hdrs(&tok_norole), Action::Read)
+                .unwrap_err(),
+            Denied::Forbidden
+        );
     }
 }

@@ -140,6 +140,9 @@ fn normalize_scopes(
     }
     for scope in allowed_scopes {
         for m in scope {
+            if m.name.is_empty() || m.name.chars().any(char::is_control) {
+                return Err(format!("invalid RBAC label name {:?}", m.name));
+            }
             CompiledMatcher::new(m.to_matcher())
                 .map_err(|e| format!("invalid RBAC matcher for label {:?}: {e}", m.name))?;
         }
@@ -250,6 +253,45 @@ fn ensure_non_empty_selector(vs: &mut VectorSelector) -> Result<(), String> {
     Ok(())
 }
 
+fn unwrap_matrix_selector(expr: &Expr) -> Option<&crate::ast::MatrixSelector> {
+    match expr {
+        Expr::MatrixSelector(ms) => Some(ms),
+        Expr::Paren(inner, _) => unwrap_matrix_selector(inner),
+        _ => None,
+    }
+}
+
+/// Fold a non-empty list of vector expressions with `or` into a balanced binary tree
+/// so multi-scope OR-unions add `O(log N)` AST depth instead of linear `O(N)`.
+fn fold_or_balanced(mut exprs: Vec<Expr>, pos: usize) -> Expr {
+    debug_assert!(!exprs.is_empty());
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut it = exprs.into_iter();
+        while let Some(lhs) = it.next() {
+            if let Some(rhs) = it.next() {
+                next.push(Expr::Binary {
+                    op: BinOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    matching: Some(VectorMatching {
+                        card: crate::ast::MatchCardinality::ManyToMany,
+                        matching_labels: Vec::new(),
+                        on: false,
+                        include: Vec::new(),
+                    }),
+                    return_bool: false,
+                    pos,
+                });
+            } else {
+                next.push(lhs);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop().expect("non-empty exprs")
+}
+
 fn build_scoped_vs(base: &VectorSelector, scopes: &[Vec<RbacMatcher>]) -> Expr {
     debug_assert!(!scopes.is_empty());
     if scopes.len() == 1 {
@@ -258,26 +300,15 @@ fn build_scoped_vs(base: &VectorSelector, scopes: &[Vec<RbacMatcher>]) -> Expr {
         return Expr::VectorSelector(vs);
     }
     let pos = base.pos;
-    let mut iter = scopes.iter().map(|scope| {
-        let mut vs = base.clone();
-        inject_scope_into_vs(&mut vs, scope);
-        Expr::VectorSelector(vs)
-    });
-    let first = iter.next().expect("non-empty scopes");
-    let combined = iter.fold(first, |lhs, rhs| Expr::Binary {
-        op: BinOp::Or,
-        lhs: Box::new(lhs),
-        rhs: Box::new(rhs),
-        matching: Some(VectorMatching {
-            card: crate::ast::MatchCardinality::ManyToMany,
-            matching_labels: Vec::new(),
-            on: false,
-            include: Vec::new(),
-        }),
-        return_bool: false,
-        pos,
-    });
-    Expr::Paren(Box::new(combined), pos)
+    let branches: Vec<Expr> = scopes
+        .iter()
+        .map(|scope| {
+            let mut vs = base.clone();
+            inject_scope_into_vs(&mut vs, scope);
+            Expr::VectorSelector(vs)
+        })
+        .collect();
+    Expr::Paren(Box::new(fold_or_balanced(branches, pos)), pos)
 }
 
 fn rewrite_expr(expr: &mut Expr, scopes: &[Vec<RbacMatcher>]) -> Result<(), String> {
@@ -320,11 +351,12 @@ fn rewrite_expr(expr: &mut Expr, scopes: &[Vec<RbacMatcher>]) -> Result<(), Stri
         }
         Expr::Call { func, args, pos } => {
             // For heterogeneous multi-scope OR-unions inside range functions
-            // (e.g. `rate(m[5m])` or `absent_over_time(m[5m])`), expand per-scope cleanly.
+            // (e.g. `rate(m[5m])`, `rate((m[5m]))`, or `absent_over_time(m[5m])`),
+            // expand per-scope cleanly.
             if scopes.len() > 1
                 && let Some(ms_idx) = args
                     .iter()
-                    .position(|a| matches!(a, Expr::MatrixSelector(_)))
+                    .position(|a| unwrap_matrix_selector(a).is_some())
             {
                 let func_name = func.clone();
                 let call_pos = *pos;
@@ -334,36 +366,25 @@ fn rewrite_expr(expr: &mut Expr, scopes: &[Vec<RbacMatcher>]) -> Result<(), Stri
                         rewrite_expr(arg, scopes)?;
                     }
                 }
-                let base_ms = match &args[ms_idx] {
-                    Expr::MatrixSelector(ms) => ms.clone(),
-                    _ => unreachable!(),
-                };
+                let base_ms = unwrap_matrix_selector(&args[ms_idx])
+                    .expect("matrix selector verified above")
+                    .clone();
                 if func_name == "absent_over_time" {
                     // `absent_over_time(m[r])` under S1 OR S2 is exact as:
                     // `absent((present_over_time(m{S1}[r]) or present_over_time(m{S2}[r])))`
-                    let mut iter = scopes.iter().map(|scope| {
-                        let mut ms = base_ms.clone();
-                        inject_scope_into_vs(&mut ms.vector, scope);
-                        Expr::Call {
-                            func: "present_over_time".into(),
-                            args: vec![Expr::MatrixSelector(ms)],
-                            pos: call_pos,
-                        }
-                    });
-                    let first = iter.next().expect("non-empty scopes");
-                    let union = iter.fold(first, |lhs, rhs| Expr::Binary {
-                        op: BinOp::Or,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                        matching: Some(VectorMatching {
-                            card: crate::ast::MatchCardinality::ManyToMany,
-                            matching_labels: Vec::new(),
-                            on: false,
-                            include: Vec::new(),
-                        }),
-                        return_bool: false,
-                        pos: call_pos,
-                    });
+                    let branches: Vec<Expr> = scopes
+                        .iter()
+                        .map(|scope| {
+                            let mut ms = base_ms.clone();
+                            inject_scope_into_vs(&mut ms.vector, scope);
+                            Expr::Call {
+                                func: "present_over_time".into(),
+                                args: vec![Expr::MatrixSelector(ms)],
+                                pos: call_pos,
+                            }
+                        })
+                        .collect();
+                    let union = fold_or_balanced(branches, call_pos);
                     *expr = Expr::Call {
                         func: "absent".into(),
                         args: vec![Expr::Paren(Box::new(union), call_pos)],
@@ -375,31 +396,21 @@ fn rewrite_expr(expr: &mut Expr, scopes: &[Vec<RbacMatcher>]) -> Result<(), Stri
                 // so distributing across `or` preserves exact per-series values without
                 // duplicate emission.
                 let base_args = args.clone();
-                let mut iter = scopes.iter().map(|scope| {
-                    let mut call_args = base_args.clone();
-                    let mut ms = base_ms.clone();
-                    inject_scope_into_vs(&mut ms.vector, scope);
-                    call_args[ms_idx] = Expr::MatrixSelector(ms);
-                    Expr::Call {
-                        func: func_name.clone(),
-                        args: call_args,
-                        pos: call_pos,
-                    }
-                });
-                let first = iter.next().expect("non-empty scopes");
-                let union = iter.fold(first, |lhs, rhs| Expr::Binary {
-                    op: BinOp::Or,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                    matching: Some(VectorMatching {
-                        card: crate::ast::MatchCardinality::ManyToMany,
-                        matching_labels: Vec::new(),
-                        on: false,
-                        include: Vec::new(),
-                    }),
-                    return_bool: false,
-                    pos: call_pos,
-                });
+                let branches: Vec<Expr> = scopes
+                    .iter()
+                    .map(|scope| {
+                        let mut call_args = base_args.clone();
+                        let mut ms = base_ms.clone();
+                        inject_scope_into_vs(&mut ms.vector, scope);
+                        call_args[ms_idx] = Expr::MatrixSelector(ms);
+                        Expr::Call {
+                            func: func_name.clone(),
+                            args: call_args,
+                            pos: call_pos,
+                        }
+                    })
+                    .collect();
+                let union = fold_or_balanced(branches, call_pos);
                 *expr = Expr::Paren(Box::new(union), call_pos);
                 return Ok(());
             }
@@ -867,5 +878,181 @@ mod tests {
         assert!(matchers.contains(&Matcher::new("namespace", MatchOp::Equal, "other")));
         assert!(matchers.contains(&Matcher::new("namespace", MatchOp::Equal, "team-a")));
         assert!(matchers.contains(&Matcher::new("service", MatchOp::Regexp, "pay-.*")));
+    }
+
+    #[test]
+    fn redteam_label_replace_label_join_vector_scalar_cannot_bypass_rbac() {
+        let db = MemDb::new();
+        let scope = vec![vec![eq("namespace", "team-a")]];
+
+        // label_replace attempting to forge namespace="team-a" on restricted series MUST NOT leak!
+        for expr in [
+            r#"label_replace(up, "namespace", "team-a", "namespace", ".*")"#,
+            r#"label_replace(up{namespace="other"}, "namespace", "team-a", "namespace", ".*")"#,
+            r#"label_replace(secret_only, "namespace", "team-a", "namespace", ".*")"#,
+            r#"label_join(up{namespace="other"}, "namespace", "", "pod")"#,
+            r#"label_join(secret_only, "namespace", "-", "env", "pod")"#,
+        ] {
+            let rewritten = enforce_promql_rbac(expr, &scope).unwrap();
+            let body = db.eval_instant(&rewritten);
+            assert!(
+                !body.contains("o-1") && !body.contains("b-1") && !body.contains("secret_only"),
+                "BYPASS via {expr} -> {rewritten}: {body}"
+            );
+        }
+
+        // vector(1) reads no series and stays valid; scalar(secret_only) yields NaN (zero leak).
+        let v1 = enforce_promql_rbac("vector(1)", &scope).unwrap();
+        let v1_body = db.eval_instant(&v1);
+        assert!(v1_body.contains(r#""1"]"#), "{v1_body}");
+
+        let sc = enforce_promql_rbac("scalar(secret_only)", &scope).unwrap();
+        let sc_body = db.eval_instant(&sc);
+        assert!(sc_body.contains(r#""NaN"]"#), "{sc_body}");
+
+        let vs = enforce_promql_rbac("vector(scalar(secret_only))", &scope).unwrap();
+        let vs_body = db.eval_instant(&vs);
+        assert!(vs_body.contains(r#""NaN"]"#), "{vs_body}");
+    }
+
+    #[test]
+    fn redteam_utf8_quoted_metrics_at_modifiers_offsets_and_parenthesized_ranges() {
+        let mut db = MemDb::new();
+        db.series.push(fseries(
+            &[
+                ("__name__", "utf8.secret.metric"),
+                ("namespace", "other"),
+                ("my.label", "classified"),
+            ],
+            77.0,
+            0.0,
+        ));
+        db.series.push(fseries(
+            &[
+                ("__name__", "utf8.secret.metric"),
+                ("namespace", "team-a"),
+                ("my.label", "visible"),
+            ],
+            12.0,
+            0.0,
+        ));
+
+        let scope = vec![vec![eq("namespace", "team-a")]];
+
+        // UTF-8 quoted metric names and __name__ selectors cannot bypass RBAC.
+        for expr in [
+            r#"{"__name__"="secret_only"}"#,
+            r#"{"__name__"="utf8.secret.metric"}"#,
+            r#"{"utf8.secret.metric"}"#,
+            r#"{"utf8.secret.metric", "my.label"="classified"}"#,
+        ] {
+            let rewritten = enforce_promql_rbac(expr, &scope).unwrap();
+            let body = db.eval_instant(&rewritten);
+            assert!(
+                !body.contains("classified") && !body.contains(r#""namespace":"other""#),
+                "UTF-8 BYPASS for {expr} -> {rewritten}: {body}"
+            );
+        }
+
+        // UTF-8 quoted allowed metric still returns team-a series!
+        let q_utf8 = enforce_promql_rbac(r#"{"utf8.secret.metric"}"#, &scope).unwrap();
+        let b_utf8 = db.eval_instant(&q_utf8);
+        assert!(b_utf8.contains(r#""my.label":"visible""#), "{b_utf8}");
+        assert!(!b_utf8.contains("classified"), "{b_utf8}");
+
+        // @ start(), @ 0, offset, nested subqueries, and parenthesized matrix selectors
+        // under BOTH single-scope and heterogeneous multi-scope RBAC!
+        let hetero = vec![
+            vec![eq("namespace", "team-a"), eq("env", "prod")],
+            vec![eq("namespace", "team-b"), eq("env", "staging")],
+        ];
+        for expr in [
+            "up @ start()",
+            "up @ 0",
+            "up offset 2m",
+            "rate((http_requests_total[5m]))",
+            "rate((http_requests_total[5m] offset 1m))",
+            "rate(http_requests_total[5m] @ start())",
+            "max_over_time(avg_over_time(http_requests_total[2m])[6m:1m] offset 1m)",
+            "http_requests_total and up",
+            "up / on(pod) group_right(namespace) http_requests_total",
+            r#"up{namespace=~".*"}"#,
+        ] {
+            let rewritten = enforce_promql_rbac(expr, &hetero).unwrap();
+            let body = db.eval_instant(&rewritten);
+            assert!(
+                !body.contains(r#""namespace":"other""#) && !body.contains("o-1"),
+                "BYPASS for {expr} -> {rewritten}: {body}"
+            );
+        }
+
+        // Parenthesized absent_over_time((secret_only[5m])) under heterogeneous multi-scope!
+        let abs_paren =
+            enforce_promql_rbac("absent_over_time((secret_only[5m]))", &hetero).unwrap();
+        let abs_body = db.eval_instant(&abs_paren);
+        assert!(abs_body.contains(r#""1"]"#), "{abs_body}");
+
+        // Conflicting absent(up{namespace="other"}) MUST report absent (1), never leak existence!
+        let abs_other = enforce_promql_rbac(r#"absent(up{namespace="other"})"#, &scope).unwrap();
+        let abs_other_body = db.eval_instant(&abs_other);
+        assert!(abs_other_body.contains(r#""1"]"#), "{abs_other_body}");
+    }
+
+    #[test]
+    fn redteam_regex_metacharacters_in_rbac_values_and_many_scopes() {
+        let mut db = MemDb::new();
+        // Series whose namespace contains regex metacharacters literally vs a decoy that
+        // would falsely match an unescaped `.` / `+` / `.*`!
+        db.series.push(fseries(
+            &[("__name__", "m"), ("namespace", "team.a+1(prod)")],
+            1.0,
+            0.0,
+        ));
+        db.series.push(fseries(
+            &[("__name__", "m"), ("namespace", "teamXa1prod")],
+            2.0,
+            0.0,
+        ));
+        db.series.push(fseries(
+            &[("__name__", "m"), ("namespace", "team_b[0]|evil")],
+            3.0,
+            0.0,
+        ));
+        db.series.push(fseries(
+            &[("__name__", "m"), ("namespace", "evil")],
+            4.0,
+            0.0,
+        ));
+
+        // Multi-scope same-label merge MUST regex-escape literal Equal values!
+        let scopes = vec![
+            vec![eq("namespace", "team.a+1(prod)")],
+            vec![eq("namespace", "team_b[0]|evil")],
+        ];
+        let q = enforce_promql_rbac("m", &scopes).unwrap();
+        let body = db.eval_instant(&q);
+        assert!(body.contains(r#""namespace":"team.a+1(prod)""#), "{body}");
+        assert!(body.contains(r#""namespace":"team_b[0]|evil""#), "{body}");
+        assert!(
+            !body.contains(r#""namespace":"teamXa1prod""#)
+                && !body.contains(r#""namespace":"evil""#),
+            "REGEX METACHAR ESCAPE BYPASS in {q}: {body}"
+        );
+
+        // Control characters in RBAC label names must fail closed.
+        let ctrl_scope = vec![vec![eq("ns\n", "team-a")]];
+        assert!(enforce_promql_rbac("up", &ctrl_scope).is_err());
+
+        // Balanced OR-tree supports 32 heterogeneous scopes without blowing MAX_AST_DEPTH.
+        let many_hetero: Vec<Vec<RbacMatcher>> = (0..32)
+            .map(|i| {
+                vec![
+                    eq("namespace", &format!("ns-{i}")),
+                    eq("env", &format!("env-{i}")),
+                ]
+            })
+            .collect();
+        let q_many = enforce_promql_rbac("rate(http_requests_total[5m])", &many_hetero).unwrap();
+        assert!(parse_expr(&q_many).is_ok());
     }
 }

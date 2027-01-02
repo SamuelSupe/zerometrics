@@ -173,3 +173,205 @@ impl RangeCache {
         }
     }
 }
+
+#[cfg(test)]
+mod rbac_isolation_tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        model::{Batch, NAME, SampleRef},
+        storage::Database,
+    };
+
+    #[test]
+    fn cluster_cache_isolates_exact_hits_and_shift_prefixes_across_rbac_scope_hashes() {
+        let cache = RangeCache::new(4);
+        let cancel = AtomicBool::new(false);
+        let opts_w1 = [("start", "10"), ("end", "20"), ("step", "1")].into();
+        let opts_w2 = [("start", "12"), ("end", "22"), ("step", "1")].into();
+
+        // Two queries with IDENTICAL PromQL `expr` and timestamps, differing ONLY in `rbac_scope_hash`.
+        let mut q_admin_w1 = Query::from_http("up", &opts_w1, true, 60_000, "").unwrap();
+        q_admin_w1.rbac_scope_hash = 0;
+
+        let mut q_team_a_w1 = Query::from_http("up", &opts_w1, true, 60_000, "").unwrap();
+        q_team_a_w1.rbac_scope_hash = 0xaaaa_bbbb_cccc_dddd;
+
+        let mut q_team_b_w1 = Query::from_http("up", &opts_w1, true, 60_000, "").unwrap();
+        q_team_b_w1.rbac_scope_hash = 0x1111_2222_3333_4444;
+
+        let mut q_admin_w2 = Query::from_http("up", &opts_w2, true, 60_000, "").unwrap();
+        q_admin_w2.rbac_scope_hash = 0;
+
+        let mut q_team_a_w2 = Query::from_http("up", &opts_w2, true, 60_000, "").unwrap();
+        q_team_a_w2.rbac_scope_hash = 0xaaaa_bbbb_cccc_dddd;
+
+        let mut q_team_b_w2 = Query::from_http("up", &opts_w2, true, 60_000, "").unwrap();
+        q_team_b_w2.rbac_scope_hash = 0x1111_2222_3333_4444;
+
+        let admin_body = br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"namespace":"secret"},"values":[[10,"1"]]}]}}"#;
+        let team_a_body = br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"namespace":"team-a"},"values":[[10,"1"]]}]}}"#;
+
+        // Store admin's shift-eligible entry (with Scan metadata and through == end_ms).
+        cache.store_cluster(
+            1,
+            30_000,
+            &q_admin_w1,
+            Evaluation {
+                status: 200,
+                body: admin_body.to_vec(),
+                through: 20_000,
+                scan: Some(Scan(1024, 1, 100_000)),
+            },
+        );
+        // Store team-a's shift-eligible entry.
+        cache.store_cluster(
+            1,
+            30_000,
+            &q_team_a_w1,
+            Evaluation {
+                status: 200,
+                body: team_a_body.to_vec(),
+                through: 20_000,
+                scan: Some(Scan(512, 1, 100_000)),
+            },
+        );
+
+        // 1. Exact cache hit isolation: admin gets admin, team-a gets team-a, team-b gets MISS!
+        let (hit_adm, _) = cache.lookup_cluster(1, 30_000, &q_admin_w1, true, &cancel);
+        assert_eq!(hit_adm.as_deref(), Some(&admin_body[..]));
+
+        let (hit_a, _) = cache.lookup_cluster(1, 30_000, &q_team_a_w1, true, &cancel);
+        assert_eq!(hit_a.as_deref(), Some(&team_a_body[..]));
+
+        let (hit_b, pfx_b) = cache.lookup_cluster(1, 30_000, &q_team_b_w1, true, &cancel);
+        assert!(hit_b.is_none(), "team-b MUST NOT hit admin or team-a cache");
+        assert!(pfx_b.is_none());
+
+        // 2. Sliding-window ShiftPrefix isolation:
+        //    - admin & team-a each get their OWN shift prefix (next_ms == 21_000)
+        //    - team-b MUST NOT receive a ShiftPrefix from admin OR team-a!
+        let (h_adm2, pfx_adm2) = cache.lookup_cluster(1, 30_000, &q_admin_w2, true, &cancel);
+        assert!(h_adm2.is_none());
+        assert_eq!(pfx_adm2.as_ref().map(|p| p.next_ms), Some(21_000));
+
+        let (h_a2, pfx_a2) = cache.lookup_cluster(1, 30_000, &q_team_a_w2, true, &cancel);
+        assert!(h_a2.is_none());
+        assert_eq!(pfx_a2.as_ref().map(|p| p.next_ms), Some(21_000));
+
+        let (h_b2, pfx_b2) = cache.lookup_cluster(1, 30_000, &q_team_b_w2, true, &cancel);
+        assert!(h_b2.is_none());
+        assert!(
+            pfx_b2.is_none(),
+            "team-b MUST NOT borrow ShiftPrefix from another rbac_scope_hash!"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_range_cache_shift_prefix_never_crosses_rbac_scope_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(Config {
+            data_dir: dir.path().into(),
+            expected_series: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut batch = Batch::default();
+        for (ns, val) in [("team-a", 10.0), ("team-b", 20.0)] {
+            let key = batch
+                .key(&mut [(NAME, "req_total"), ("namespace", ns)])
+                .unwrap();
+            for t in 1..=40 {
+                batch
+                    .push(key, SampleRef::float(t * 1000, val * t as f64))
+                    .unwrap();
+            }
+        }
+        db.write_at(batch, 90_000).await.unwrap();
+        // Advance unchanged_before watermark so [10s..25s] is cacheable & shift-eligible.
+        let mut tick = Batch::default();
+        let k = tick
+            .key(&mut [(NAME, "req_total"), ("namespace", "team-a")])
+            .unwrap();
+        tick.push(k, SampleRef::float(80_000, 999.0)).unwrap();
+        db.write_at(tick, 90_000).await.unwrap();
+
+        let cache = RangeCache::new(8);
+        let mk_q = |start: &str, end: &str, expr: &str, hash: u64| {
+            let opts = [("start", start), ("end", end), ("step", "1")].into();
+            let mut q = Query::from_http(expr, &opts, true, 90_000, "").unwrap();
+            q.rbac_scope_hash = hash;
+            q
+        };
+
+        // Warm cache with unrestricted admin query [10..23] and shift [12..25] (1 shift).
+        let (_, b_adm1) = cache
+            .evaluate(
+                db.snapshot(),
+                mk_q("10", "23", "rate(req_total[5s])", 0),
+                Arc::default(),
+            )
+            .unwrap();
+        let s_adm1 = String::from_utf8(b_adm1.to_vec()).unwrap();
+        assert!(s_adm1.contains("team-a") && s_adm1.contains("team-b"));
+
+        let (_, b_adm2) = cache
+            .evaluate(
+                db.snapshot(),
+                mk_q("12", "25", "rate(req_total[5s])", 0),
+                Arc::default(),
+            )
+            .unwrap();
+        assert!(
+            String::from_utf8(b_adm2.to_vec())
+                .unwrap()
+                .contains("team-b")
+        );
+        assert_eq!(cache.usage().2, 1, "admin sliding window should shift-hit");
+
+        // Now a restricted scope queries [10..23] and [12..25] with its OWN hash and scoped expr.
+        let shifts_before = cache.usage().2;
+        let (_, b_a1) = cache
+            .evaluate(
+                db.snapshot(),
+                mk_q("10", "23", r#"rate(req_total{namespace="team-a"}[5s])"#, 42),
+                Arc::default(),
+            )
+            .unwrap();
+        let s_a1 = String::from_utf8(b_a1.to_vec()).unwrap();
+        assert!(s_a1.contains("team-a") && !s_a1.contains("team-b"));
+
+        // Different scope hash with identical expr string MUST NOT shift-hit admin's entry!
+        let shifts_mid = cache.usage().2;
+        assert_eq!(shifts_mid, shifts_before);
+        let (_, b_a2) = cache
+            .evaluate(
+                db.snapshot(),
+                mk_q("12", "25", r#"rate(req_total{namespace="team-a"}[5s])"#, 42),
+                Arc::default(),
+            )
+            .unwrap();
+        let s_a2 = String::from_utf8(b_a2.to_vec()).unwrap();
+        assert!(s_a2.contains("team-a") && !s_a2.contains("team-b"));
+        assert_eq!(
+            cache.usage().2,
+            shifts_mid + 1,
+            "same-scope sliding window should shift-hit cleanly"
+        );
+
+        // A third scope hash (99) querying the SAME shifted window [12..25] MUST NOT shift-hit hash 42!
+        let shifts_before_99 = cache.usage().2;
+        let _ = cache
+            .evaluate(
+                db.snapshot(),
+                mk_q("12", "25", r#"rate(req_total{namespace="team-a"}[5s])"#, 99),
+                Arc::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            cache.usage().2,
+            shifts_before_99,
+            "different rbac_scope_hash MUST NOT shift-hit hash 42"
+        );
+    }
+}

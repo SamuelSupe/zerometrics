@@ -14,17 +14,23 @@ use super::{Auth, TenantId, valid_jwks_url};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::{
-    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse,
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use opendal::raw::oio::ReadStream as _;
 use opendal::{Buffer, HttpTransport};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAX_JWKS_BYTES: usize = 2 << 20;
+pub(crate) const MAX_JWT_BYTES: usize = 16 * 1024;
+const MAX_JWKS_BYTES: usize = 1 << 20;
+const MAX_JWKS_KEYS: usize = 1024;
+const MAX_KID_BYTES: usize = 256;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_UNKNOWN_KID_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -73,6 +79,7 @@ struct CachedJwks {
 #[derive(Default)]
 struct RefreshGuard {
     last_attempt: Option<Instant>,
+    last_failure: Option<Instant>,
 }
 
 /// Thread-safe cached JWKS verifier with TTL refresh and single-flight unknown-`kid` protection.
@@ -80,6 +87,8 @@ pub struct JwksCache {
     cfg: OidcConfigKey,
     ttl: Duration,
     unknown_kid_cooldown: Duration,
+    connect_timeout: Duration,
+    fetch_timeout: Duration,
     state: RwLock<CachedJwks>,
     refresh_lock: Mutex<RefreshGuard>,
 }
@@ -106,6 +115,8 @@ impl JwksCache {
             cfg: OidcConfigKey::from_auth(auth),
             ttl: Duration::from_secs(auth.jwks_refresh_secs),
             unknown_kid_cooldown: DEFAULT_UNKNOWN_KID_COOLDOWN,
+            connect_timeout: HTTP_CONNECT_TIMEOUT,
+            fetch_timeout: HTTP_FETCH_TIMEOUT,
             state: RwLock::new(CachedJwks::default()),
             refresh_lock: Mutex::new(RefreshGuard::default()),
         };
@@ -119,11 +130,18 @@ impl JwksCache {
     pub fn from_jwk_set(auth: &Auth, jwks: JwkSet) -> Result<Self> {
         ensure!(!auth.issuer.is_empty(), "OIDC issuer is required");
         ensure!(!auth.audience.is_empty(), "OIDC audience is required");
+        ensure!(!jwks.keys.is_empty(), "JWKS contains zero keys");
+        ensure!(
+            jwks.keys.len() <= MAX_JWKS_KEYS,
+            "JWKS exceeds {MAX_JWKS_KEYS} keys"
+        );
         let now = Instant::now();
         Ok(Self {
             cfg: OidcConfigKey::from_auth(auth),
             ttl: Duration::from_secs(auth.jwks_refresh_secs.max(1)),
             unknown_kid_cooldown: DEFAULT_UNKNOWN_KID_COOLDOWN,
+            connect_timeout: HTTP_CONNECT_TIMEOUT,
+            fetch_timeout: HTTP_FETCH_TIMEOUT,
             state: RwLock::new(CachedJwks {
                 keys: Some(jwks),
                 fetched_at: Some(now),
@@ -142,23 +160,34 @@ impl JwksCache {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, connect: Duration, total: Duration) -> Self {
+        self.connect_timeout = connect;
+        self.fetch_timeout = total;
+        self
+    }
+
     /// Asynchronously fetch and replace the cached JWKS set.
     pub async fn refresh_async(&self) -> Result<()> {
-        let jwks = fetch_jwks_async(&self.cfg.jwks_url).await?;
+        let jwks =
+            fetch_jwks_async(&self.cfg.jwks_url, self.connect_timeout, self.fetch_timeout).await?;
         let now = Instant::now();
         {
             let mut st = self.state.write();
             st.keys = Some(jwks);
             st.fetched_at = Some(now);
         }
-        self.refresh_lock.lock().last_attempt = Some(now);
+        let mut g = self.refresh_lock.lock();
+        g.last_attempt = Some(now);
+        g.last_failure = None;
         Ok(())
     }
 
     /// Synchronously fetch and replace the cached JWKS set (safe from any sync or Tokio thread).
     pub fn refresh_blocking(&self) -> Result<()> {
         let mut guard = self.refresh_lock.lock();
-        let jwks = fetch_jwks_blocking(&self.cfg.jwks_url)?;
+        let jwks =
+            fetch_jwks_blocking(&self.cfg.jwks_url, self.connect_timeout, self.fetch_timeout)?;
         let now = Instant::now();
         {
             let mut st = self.state.write();
@@ -166,10 +195,11 @@ impl JwksCache {
             st.fetched_at = Some(now);
         }
         guard.last_attempt = Some(now);
+        guard.last_failure = None;
         Ok(())
     }
 
-    /// Single-flight refresh honoring TTL or unknown-`kid` cooldown.
+    /// Single-flight refresh honoring TTL, unknown-`kid` cooldown, and transient-outage backoff.
     fn maybe_refresh(&self, missing_kid: Option<&str>) -> Result<()> {
         let mut guard = self.refresh_lock.lock();
         let now = Instant::now();
@@ -188,26 +218,41 @@ impl JwksCache {
             }
         }
 
-        // Apply cooldown against unknown-`kid` refresh storms (never block initial cold load).
+        // Apply cooldown against unknown-`kid` refresh storms and repeated dead-IdP retries
+        // when cached keys are already available (never block initial cold load).
         let has_keys = self.state.read().keys.is_some();
-        if has_keys
-            && missing_kid.is_some()
-            && guard
-                .last_attempt
-                .is_some_and(|t| now.saturating_duration_since(t) < self.unknown_kid_cooldown)
-        {
-            return Ok(());
+        if has_keys {
+            if missing_kid.is_some()
+                && guard
+                    .last_attempt
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.unknown_kid_cooldown)
+            {
+                return Ok(());
+            }
+            if missing_kid.is_none()
+                && guard.last_failure.is_some_and(|t| {
+                    now.saturating_duration_since(t) < self.unknown_kid_cooldown.min(self.ttl)
+                })
+            {
+                return Ok(());
+            }
         }
 
-        guard.last_attempt = Some(now);
-        match fetch_jwks_blocking(&self.cfg.jwks_url) {
+        let res = fetch_jwks_blocking(&self.cfg.jwks_url, self.connect_timeout, self.fetch_timeout);
+        // Record completion timestamp AFTER fetch so slow upstreams cannot cause immediate
+        // back-to-back storms among threads waiting on `refresh_lock`.
+        let finished = Instant::now();
+        guard.last_attempt = Some(finished);
+        match res {
             Ok(jwks) => {
                 let mut st = self.state.write();
                 st.keys = Some(jwks);
-                st.fetched_at = Some(Instant::now());
+                st.fetched_at = Some(finished);
+                guard.last_failure = None;
                 Ok(())
             }
             Err(e) => {
+                guard.last_failure = Some(finished);
                 // If we still hold keys from an earlier fetch, keep serving them on transient
                 // upstream outage while returning the error if completely empty.
                 if self.state.read().keys.is_some() {
@@ -231,7 +276,17 @@ impl JwksCache {
         let st = self.state.read();
         let set = st.keys.as_ref()?;
         match kid {
-            Some(k) => set.find(k).cloned(),
+            Some(k) => {
+                let mut compatible = set.keys.iter().filter(|j| {
+                    j.common.key_id.as_deref() == Some(k) && jwk_compatible(j, alg).is_ok()
+                });
+                let first = compatible.next()?;
+                // Reject ambiguous duplicate compatible keys sharing the same kid.
+                if compatible.next().is_some() {
+                    return None;
+                }
+                Some(first.clone())
+            }
             None => {
                 let mut compatible = set.keys.iter().filter(|j| jwk_compatible(j, alg).is_ok());
                 let first = compatible.next()?;
@@ -250,6 +305,12 @@ impl JwksCache {
         let header =
             jsonwebtoken::decode_header(token).map_err(|e| anyhow!("invalid JWT header: {e}"))?;
         ensure!(header.alg == alg, "JWT algorithm mismatch");
+        if let Some(kid) = header.kid.as_deref() {
+            ensure!(
+                !kid.is_empty() && kid.len() <= MAX_KID_BYTES && !kid.chars().any(char::is_control),
+                "invalid JWT kid header"
+            );
+        }
 
         if self.is_expired() {
             self.maybe_refresh(None)?;
@@ -284,14 +345,27 @@ impl JwksCache {
     }
 }
 
-/// Parse the raw JWT header JSON first to explicitly reject `"alg": "none"` and any algorithm
-/// outside the strict asymmetric allowlist (`RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `EdDSA`).
+/// Parse the raw JWT header JSON first to explicitly reject oversized/malformed tokens,
+/// `"alg": "none"`, and any algorithm outside the strict asymmetric allowlist
+/// (`RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `EdDSA`).
 fn inspect_and_allow_alg(token: &str) -> Result<Algorithm> {
+    ensure!(
+        !token.is_empty() && token.len() <= MAX_JWT_BYTES,
+        "JWT exceeds maximum allowed size"
+    );
+    ensure!(
+        !token.bytes().any(|b| b <= 0x20 || b == 0x7f),
+        "JWT contains disallowed whitespace or control characters"
+    );
     let mut parts = token.split('.');
     let hdr_b64 = parts.next().context("malformed JWT: missing header")?;
-    let _payload_b64 = parts.next().context("malformed JWT: missing payload")?;
+    let payload_b64 = parts.next().context("malformed JWT: missing payload")?;
     let sig_b64 = parts.next().context("malformed JWT: missing signature")?;
     ensure!(parts.next().is_none(), "malformed JWT: extra segments");
+    ensure!(
+        !hdr_b64.is_empty() && !payload_b64.is_empty(),
+        "empty JWT segment"
+    );
     ensure!(!sig_b64.is_empty(), "unsigned JWT rejected");
 
     let hdr_bytes = URL_SAFE_NO_PAD
@@ -325,6 +399,12 @@ fn jwk_compatible(jwk: &Jwk, alg: Algorithm) -> Result<()> {
         ensure!(
             *use_kind == PublicKeyUse::Signature,
             "JWK public key use must be signature"
+        );
+    }
+    if let Some(ops) = &jwk.common.key_operations {
+        ensure!(
+            ops.contains(&KeyOperations::Verify),
+            "JWK key_ops does not allow signature verification"
         );
     }
     if let Some(jwk_alg) = jwk.common.key_algorithm {
@@ -455,13 +535,36 @@ fn extract_claims(cfg: &OidcConfigKey, claims: &Map<String, Value>) -> Result<Ve
     let subject = claims
         .get("sub")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("missing sub claim"))?
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .ok_or_else(|| anyhow!("missing or invalid sub claim"))?
         .to_owned();
+    let iss = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing or invalid iss claim"))?;
+    ensure!(iss == cfg.issuer, "issuer claim mismatch");
+    let aud_ok = match claims.get("aud") {
+        Some(Value::String(s)) => !s.is_empty() && s == &cfg.audience,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s == cfg.audience)),
+        _ => false,
+    };
+    ensure!(aud_ok, "missing or invalid aud claim");
+
+    let now_secs = u64::try_from(crate::storage::now_ms() / 1000).unwrap_or(0);
     let exp = claims
         .get("exp")
         .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("missing exp claim"))?;
+        .ok_or_else(|| anyhow!("missing or invalid exp claim"))?;
+    ensure!(exp > now_secs, "JWT is expired");
+    if let Some(nbf_val) = claims.get("nbf") {
+        let nbf = nbf_val
+            .as_u64()
+            .ok_or_else(|| anyhow!("invalid nbf claim"))?;
+        ensure!(nbf <= now_secs, "JWT nbf is in the future");
+    }
+
     let auth_epoch = claims
         .get("auth_epoch")
         .and_then(Value::as_u64)
@@ -492,17 +595,53 @@ fn jwks_file_path(url: &str) -> Option<PathBuf> {
     url.strip_prefix("file://").map(PathBuf::from)
 }
 
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open JWKS file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat JWKS file {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "JWKS path {} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= max_bytes as u64,
+        "JWKS file {} exceeds {max_bytes} bytes",
+        path.display()
+    );
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read JWKS file {}", path.display()))?;
+    ensure!(
+        raw.len() <= max_bytes,
+        "JWKS file {} exceeds {max_bytes} bytes",
+        path.display()
+    );
+    Ok(raw)
+}
+
 fn parse_jwks_bytes(bytes: &[u8]) -> Result<JwkSet> {
-    ensure!(bytes.len() <= MAX_JWKS_BYTES, "JWKS document exceeds 2 MiB");
+    ensure!(bytes.len() <= MAX_JWKS_BYTES, "JWKS document exceeds 1 MiB");
     let set: JwkSet = serde_json::from_slice(bytes).context("invalid JWKS JSON document")?;
     ensure!(!set.keys.is_empty(), "JWKS contains zero keys");
+    ensure!(
+        set.keys.len() <= MAX_JWKS_KEYS,
+        "JWKS exceeds {MAX_JWKS_KEYS} keys"
+    );
     Ok(set)
 }
 
-async fn fetch_jwks_async(url: &str) -> Result<JwkSet> {
+async fn fetch_jwks_async(
+    url: &str,
+    connect_timeout: Duration,
+    fetch_timeout: Duration,
+) -> Result<JwkSet> {
+    ensure!(valid_jwks_url(url), "invalid OIDC jwks_url {url:?}");
     if let Some(path) = jwks_file_path(url) {
-        let raw = std::fs::read(&path)
-            .with_context(|| format!("failed to read JWKS file {}", path.display()))?;
+        let raw = read_bounded_file(&path, MAX_JWKS_BYTES)?;
         return parse_jwks_bytes(&raw);
     }
     #[allow(deprecated)]
@@ -513,7 +652,10 @@ async fn fetch_jwks_async(url: &str) -> Result<JwkSet> {
         .header("accept", "application/json")
         .body(Buffer::new())
         .context("failed to build JWKS HTTP request")?;
-    let resp = tokio::time::timeout(HTTP_FETCH_TIMEOUT, ReqwestTransport::default().fetch(req))
+    let now = tokio::time::Instant::now();
+    let total_deadline = now + fetch_timeout;
+    let connect_deadline = now + connect_timeout.min(fetch_timeout);
+    let resp = tokio::time::timeout_at(connect_deadline, ReqwestTransport::default().fetch(req))
         .await
         .context("JWKS HTTP fetch timed out")?
         .map_err(|e| anyhow!("JWKS HTTP fetch failed: {e}"))?;
@@ -522,17 +664,44 @@ async fn fetch_jwks_async(url: &str) -> Result<JwkSet> {
         "JWKS HTTP fetch returned status {}",
         resp.status()
     );
-    let buf = tokio::time::timeout(HTTP_FETCH_TIMEOUT, resp.into_body().to_buffer())
-        .await
-        .context("JWKS HTTP body read timed out")?
-        .map_err(|e| anyhow!("JWKS HTTP body read failed: {e}"))?;
-    parse_jwks_bytes(&buf.to_bytes())
+    if let Some(cl) = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        ensure!(
+            cl <= MAX_JWKS_BYTES as u64,
+            "JWKS HTTP Content-Length {cl} exceeds 1 MiB"
+        );
+    }
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout_at(total_deadline, body.read())
+            .await
+            .context("JWKS HTTP body read timed out")?
+            .map_err(|e| anyhow!("JWKS HTTP body read failed: {e}"))?;
+        if chunk.is_empty() {
+            break;
+        }
+        ensure!(
+            out.len().saturating_add(chunk.len()) <= MAX_JWKS_BYTES,
+            "JWKS HTTP response body exceeds 1 MiB"
+        );
+        out.extend_from_slice(&chunk.to_bytes());
+    }
+    parse_jwks_bytes(&out)
 }
 
-fn fetch_jwks_blocking(url: &str) -> Result<JwkSet> {
+fn fetch_jwks_blocking(
+    url: &str,
+    connect_timeout: Duration,
+    fetch_timeout: Duration,
+) -> Result<JwkSet> {
+    ensure!(valid_jwks_url(url), "invalid OIDC jwks_url {url:?}");
     if let Some(path) = jwks_file_path(url) {
-        let raw = std::fs::read(&path)
-            .with_context(|| format!("failed to read JWKS file {}", path.display()))?;
+        let raw = read_bounded_file(&path, MAX_JWKS_BYTES)?;
         return parse_jwks_bytes(&raw);
     }
     let owned_url = url.to_owned();
@@ -545,7 +714,7 @@ fn fetch_jwks_blocking(url: &str) -> Result<JwkSet> {
                 .enable_all()
                 .build()
                 .context("failed to build JWKS fetch runtime")?;
-            rt.block_on(fetch_jwks_async(&owned_url))
+            rt.block_on(fetch_jwks_async(&owned_url, connect_timeout, fetch_timeout))
         })
         .context("failed to spawn JWKS fetch thread")?;
     handle
@@ -903,5 +1072,186 @@ mod tests {
         let verified = cache.verify(&tok2).unwrap();
         assert_eq!(verified.subject, "bob");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rejects_oversized_jwks_http_body_and_stalled_jwks_server() {
+        let (ed_enc, _ed_jwk) = ed25519_test_key("k1");
+        let claims = json!({
+            "iss": "https://idp.example.com",
+            "aud": "zerometrics",
+            "sub": "alice",
+            "tenant": "1",
+            "exp": future_exp(),
+        });
+        let tok = sign_jwt(Algorithm::EdDSA, "k1", &ed_enc, &claims);
+
+        // 1. Streaming chunked JWKS body exceeding 1 MiB (without Content-Length) must be aborted!
+        let big_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                let chunk = vec![b' '; 64 * 1024];
+                let hdr = format!("{:x}\r\n", chunk.len());
+                // Stream 2 MiB (> 1 MiB limit); client must drop early!
+                for _ in 0..32 {
+                    if stream.write_all(hdr.as_bytes()).is_err()
+                        || stream.write_all(&chunk).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+        let auth_big = base_auth(format!("http://{big_addr}/jwks.json"));
+        let cache_big = JwksCache::from_auth(&auth_big).unwrap();
+        let err = cache_big.verify(&tok).unwrap_err().to_string();
+        assert!(
+            err.contains("1 MiB"),
+            "expected 1 MiB size error, got: {err}"
+        );
+
+        // 2. Stalled/tarpit JWKS server must fail within bounded timeout without hanging!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = slow_listener.accept() {
+                // Hold connection open without sending any response bytes.
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let auth_slow = base_auth(format!("http://{slow_addr}/jwks.json"));
+        let cache_slow = JwksCache::from_auth(&auth_slow)
+            .unwrap()
+            .with_timeouts(Duration::from_millis(200), Duration::from_millis(300));
+        let started = Instant::now();
+        let err_slow = cache_slow.verify(&tok).unwrap_err().to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled JWKS fetch took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err_slow.contains("timed out"),
+            "expected timeout error, got: {err_slow}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_jwt_control_chars_invalid_claims_and_concurrent_kid_flood() {
+        let (ed_enc, ed_jwk) = ed25519_test_key("ed-ok");
+        let mut enc_ops_jwk = ed_jwk.clone();
+        enc_ops_jwk["kid"] = json!("ed-enc-ops");
+        enc_ops_jwk["key_ops"] = json!(["encrypt"]);
+
+        let jwks_payload = serde_json::to_string(&json!({"keys": [ed_jwk, enc_ops_jwk]})).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    jwks_payload.len(),
+                    jwks_payload
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let auth = base_auth(format!("http://{addr}/jwks.json"));
+        let cache = Arc::new(
+            JwksCache::from_auth(&auth)
+                .unwrap()
+                .with_cooldown(Duration::from_secs(30)),
+        );
+        cache.refresh_blocking().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Oversized JWT (> 16 KiB) rejected before decode.
+        let huge = format!(
+            "{}.{}.{}",
+            "A".repeat(8192),
+            "B".repeat(9000),
+            "C".repeat(64)
+        );
+        assert!(cache.verify(&huge).is_err());
+
+        // Control chars / CRLF in JWT rejected.
+        let valid_claims = json!({
+            "iss": "https://idp.example.com",
+            "aud": "zerometrics",
+            "sub": "alice",
+            "tenant": "1",
+            "exp": future_exp(),
+        });
+        let good_tok = sign_jwt(Algorithm::EdDSA, "ed-ok", &ed_enc, &valid_claims);
+        assert!(cache.verify(&format!("{good_tok}\r\n")).is_err());
+        assert!(cache.verify(&format!("{good_tok} extra")).is_err());
+
+        // Empty kid and control-char kid rejected without triggering refresh.
+        let empty_kid_tok = sign_jwt(Algorithm::EdDSA, "", &ed_enc, &valid_claims);
+        assert!(cache.verify(&empty_kid_tok).is_err());
+        let ctrl_kid_tok = sign_jwt(Algorithm::EdDSA, "bad\nkid", &ed_enc, &valid_claims);
+        assert!(cache.verify(&ctrl_kid_tok).is_err());
+
+        // key_ops=["encrypt"] JWK rejected for signature verification.
+        let enc_ops_tok = sign_jwt(Algorithm::EdDSA, "ed-enc-ops", &ed_enc, &valid_claims);
+        assert!(cache.verify(&enc_ops_tok).is_err());
+
+        // Missing/empty/whitespace sub, missing exp/iss/aud, invalid nbf types rejected.
+        for bad_claims in [
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "   ", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "alice", "tenant": "1"}),
+            json!({"aud": "zerometrics", "sub": "alice", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "sub": "alice", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": [], "sub": "alice", "tenant": "1", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "alice", "tenant": "1", "nbf": "not-a-num", "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "alice", "tenant": "1", "nbf": -10, "exp": future_exp()}),
+            json!({"iss": "https://idp.example.com", "aud": "zerometrics", "sub": "alice", "tenant": "1", "nbf": null, "exp": future_exp()}),
+        ] {
+            let tok = sign_jwt(Algorithm::EdDSA, "ed-ok", &ed_enc, &bad_claims);
+            assert!(
+                cache.verify(&tok).is_err(),
+                "expected rejection for claims: {bad_claims}"
+            );
+        }
+
+        // Concurrent unknown-kid flood across 16 threads x 20 requests -> zero panics,
+        // zero deadlocks, and cooldown keeps HTTP hits strictly at 1!
+        std::thread::scope(|s| {
+            for t in 0..16 {
+                let cache = cache.clone();
+                let tok = sign_jwt(
+                    Algorithm::EdDSA,
+                    &format!("unknown-kid-{t}"),
+                    &ed_enc,
+                    &valid_claims,
+                );
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        assert!(cache.verify(&tok).is_err());
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent unknown-kid flood bypassed cooldown"
+        );
     }
 }

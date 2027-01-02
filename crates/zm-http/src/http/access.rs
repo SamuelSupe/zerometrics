@@ -352,6 +352,13 @@ impl Inlet {
         Ok((out, dropped))
     }
     pub(super) async fn write_ha(&self, b: Batch, ts: i64, bytes: usize) -> WriteRes {
+        if self.context().is_label_restricted()
+            && !api::batch_matches_rbac(&b, &self.context().label_filters)
+        {
+            return Err(WriteError::Unavailable(
+                "write violates RBAC label scope".into(),
+            ));
+        }
         let (batch, dropped) = self.ha(b).await?;
         if dropped > 0 && batch.is_empty() {
             return Ok((Outcome::default(), dropped));
@@ -431,6 +438,9 @@ impl Destination for Inlet {
         either!(Target &self.target; d => d.db.config(); d => &d.config)
     }
     fn exemplar_db(&self) -> Option<&Database> {
+        if self.context().is_label_restricted() {
+            return None;
+        }
         match &self.target {
             Target::Local(d) => Some(&d.db),
             Target::Cluster(_) => None,
@@ -482,7 +492,13 @@ async fn authorize(AxState(a): AxState<Arc<Access>>, req: Request, next: Next) -
         | "/api/v1/status/cardinality" => Action::Operate,
         _ => Action::Read,
     };
-    let inlet = a.bind(a.authenticate(req.headers(), act)?).await?;
+    let principal = a.authenticate(req.headers(), act)?;
+    // Label-scoped RBAC roles only govern series-level Read/Write paths; never permit
+    // label-restricted principals to access tenant-wide or platform-wide diagnostic/admin routes.
+    if principal.is_label_restricted() && !matches!(act, Action::Read | Action::Write) {
+        return Err(Denied::Forbidden);
+    }
+    let inlet = a.bind(principal).await?;
     let (rev, rej) = either!(Target &inlet.target; b => (b.revocation.clone(), Denied::Forbidden); g => (g.read_revocation(), Denied::Unavailable));
     if let Some(mut r) = rev {
         tokio::select! { biased; _ = r.changed() => Err(rej), v = dispatch(inlet, req, next) => v }

@@ -111,6 +111,9 @@ impl Access {
     }
     async fn inspect(&self, h: &HeaderMap, act: Action) -> Result<(Principal, Record), Denied> {
         let p = self.authenticate(h, act)?;
+        if p.is_label_restricted() {
+            return Err(Denied::Forbidden);
+        }
         let r = self.record(p.id).await?.ok_or(Denied::Forbidden)?;
         (p.epoch == r.auth_epoch)
             .then_some((p, r))
@@ -302,6 +305,9 @@ async fn change(Shared(a): SharedA, Path(op): Path<String>, h: HeaderMap, b: Byt
         _ => Action::Operate,
     };
     let p = a.authenticate(&h, act)?;
+    if p.is_label_restricted() {
+        return Err(Denied::Forbidden.into());
+    }
     let old = a.record(p.id).await?;
     let ep = old.as_ref().map(|r| r.auth_epoch);
     let want = if op == "create" { None } else { Some(p.epoch) };
@@ -331,6 +337,9 @@ struct Restore {
 
 async fn backup(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
     let p = a.authenticate(&h, Action::Export)?;
+    if p.is_label_restricted() {
+        return Err(Denied::Forbidden.into());
+    }
     let Backup { reason } = parse_json(&b, "invalid backup request")?;
     if !valid_reason(&reason) {
         return Err(CtrlErr::bad("a reason is required"));
@@ -349,6 +358,9 @@ async fn backup(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
 
 async fn restore(Shared(a): SharedA, h: HeaderMap, b: Bytes) -> Reply {
     let p = a.authenticate(&h, Action::Restore)?;
+    if p.is_label_restricted() {
+        return Err(Denied::Forbidden.into());
+    }
     let req: Restore = parse_json(&b, "invalid restore request")?;
     if !valid_reason(&req.reason) || req.tenant.id != p.id || req.source_tenant == p.id {
         return Err(CtrlErr::bad("invalid target or reason"));

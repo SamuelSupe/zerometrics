@@ -6,13 +6,17 @@ use super::{
 use crate::config::{
     CardinalityConfig, Config, ExemplarConfig, RuntimeControls, validate_log_filter,
 };
-use crate::tenant::{Auth, NodeResources};
+use crate::tenant::{Auth, AuthMode, NodeResources};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, OnceLock};
+
+/// Hard ceiling (4 MiB) on both HTTP reload request bodies and disk config reloads.
+pub const MAX_RELOAD_BYTES: usize = 4 << 20;
 
 type LogFilterHook = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
@@ -41,6 +45,7 @@ pub fn apply_log_filter(filter: &str) -> Result<()> {
 
 /// Thread-safe reload state and Prometheus telemetry counters.
 pub struct ReloadState {
+    reload_lock: Mutex<()>,
     config_path: RwLock<Option<PathBuf>>,
     last_ok: AtomicBool,
     last_success_ts: AtomicI64,
@@ -51,6 +56,7 @@ pub struct ReloadState {
 impl ReloadState {
     pub fn new(config_path: Option<PathBuf>) -> Self {
         Self {
+            reload_lock: Mutex::new(()),
             config_path: RwLock::new(config_path),
             last_ok: AtomicBool::new(true),
             last_success_ts: AtomicI64::new(now_ms() / 1000),
@@ -155,6 +161,59 @@ impl ReloadError {
             message: msg.to_string(),
         }
     }
+    fn too_large(msg: impl Display) -> Self {
+        Self {
+            status: SC::PAYLOAD_TOO_LARGE,
+            message: msg.to_string(),
+        }
+    }
+}
+
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, ReloadError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| ReloadError::bad(format!("failed to open {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReloadError::bad(format!("failed to stat {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(ReloadError::bad(format!(
+            "config path {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_RELOAD_BYTES as u64 {
+        return Err(ReloadError::too_large(format!(
+            "config file {} exceeds {} MiB reload limit",
+            path.display(),
+            MAX_RELOAD_BYTES >> 20
+        )));
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_RELOAD_BYTES));
+    file.take((MAX_RELOAD_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| ReloadError::bad(format!("failed to read {}: {e}", path.display())))?;
+    if raw.len() > MAX_RELOAD_BYTES {
+        return Err(ReloadError::too_large(format!(
+            "config file {} exceeds {} MiB reload limit",
+            path.display(),
+            MAX_RELOAD_BYTES >> 20
+        )));
+    }
+    Ok(raw)
+}
+
+fn validate_transport_auth_mode(
+    startup_mode: AuthMode,
+    next_mode: AuthMode,
+) -> Result<(), ReloadError> {
+    let startup_mtls = startup_mode == AuthMode::TrustedGatewayMtls;
+    let next_mtls = next_mode == AuthMode::TrustedGatewayMtls;
+    if startup_mtls != next_mtls {
+        return Err(ReloadError::invalid(
+            "auth.mode cannot switch to/from trusted_gateway_mtls during live reload; restart required",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_node_resources(r: &NodeResources, min_tenants: usize) -> Result<()> {
@@ -266,6 +325,19 @@ fn trim_body(body: Option<&[u8]>) -> Option<&[u8]> {
 ///
 /// Any parse or validation error leaves live state 100% untouched.
 pub fn reload_config(access: &Access, body: Option<&[u8]>) -> Result<Value, ReloadError> {
+    let _guard = access.reload.reload_lock.lock();
+    reload_config_locked(access, body)
+}
+
+fn reload_config_locked(access: &Access, body: Option<&[u8]>) -> Result<Value, ReloadError> {
+    if let Some(b) = body
+        && b.len() > MAX_RELOAD_BYTES
+    {
+        return Err(ReloadError::too_large(format!(
+            "reload payload exceeds {} MiB limit",
+            MAX_RELOAD_BYTES >> 20
+        )));
+    }
     let raw = trim_body(body);
     match &access.backend {
         Backend::Local(local) => reload_local(access, local, raw),
@@ -304,8 +376,9 @@ fn reload_local(
             .reload
             .config_path()
             .ok_or_else(|| ReloadError::bad("no --config file path configured for reload"))?;
-        let (mut loaded, _) = Config::load_checked(&path)
-            .map_err(|e| ReloadError::bad(format!("failed to load config file: {e:#}")))?;
+        let raw_file = read_bounded_file(&path)?;
+        let mut loaded = parse_full_config_bytes(&raw_file)
+            .map_err(|e| ReloadError::bad(format!("failed to parse config file: {e:#}")))?;
         if !current.cluster_id.is_empty() && loaded.cluster_id != current.cluster_id {
             return Err(ReloadError::invalid(
                 "cluster_id cannot be changed during live reload",
@@ -314,6 +387,9 @@ fn reload_local(
         preserve_immutable_fields(&mut loaded, &current);
         loaded
     };
+
+    // Never allow switching to/from transport-level mTLS mode without restarting listener.
+    validate_transport_auth_mode(access.platform().auth.mode, next.platform.auth.mode)?;
 
     // Keep auth mode / tenant header invariants explicit and validated before mutating live state.
     next.validate().map_err(ReloadError::invalid)?;
@@ -334,15 +410,15 @@ fn reload_local(
         .map_err(ReloadError::invalid)?;
 
     // Validation succeeded: atomically swap live state!
-    if let Some(level) = &next.log_level {
-        apply_log_filter(level).map_err(ReloadError::invalid)?;
-    }
     let updated_tenants = local
         .update_runtime_config(&next)
         .map_err(ReloadError::invalid)?;
     *access.verifier.write() = Arc::new(next_verifier);
     *access.node_resources.write() = next.platform.node_resources.clone();
     access.rebalance_all();
+    if let Some(level) = &next.log_level {
+        let _ = apply_log_filter(level);
+    }
     next.data_dir = "<redacted>".into();
 
     Ok(json!({
@@ -375,8 +451,7 @@ fn reload_cluster(
             .reload
             .config_path()
             .ok_or_else(|| ReloadError::bad("no --config file path configured for reload"))?;
-        std::fs::read(&path)
-            .map_err(|e| ReloadError::bad(format!("failed to read {}: {e}", path.display())))?
+        read_bounded_file(&path)?
     };
 
     if raw.is_some() {
@@ -409,12 +484,7 @@ fn reload_cluster(
         if let Some(auth_val) = val.get("auth") {
             let parsed_auth: Auth = serde_yaml_ng::from_value(auth_val.clone())
                 .map_err(|e| ReloadError::bad(format!("invalid auth config: {e}")))?;
-            if parsed_auth.mode == crate::tenant::AuthMode::Oidc
-                || !parsed_auth.key_ref.as_os_str().is_empty()
-                || parsed_auth.mode == crate::tenant::AuthMode::TrustedGatewayMtls
-            {
-                next_auth = Some(parsed_auth);
-            }
+            next_auth = Some(parsed_auth);
         }
     }
 
@@ -424,19 +494,23 @@ fn reload_cluster(
         validate_log_filter(level).map_err(ReloadError::invalid)?;
     }
     let next_verifier = if let Some(auth) = &next_auth {
+        validate_transport_auth_mode(hub.platform().auth.mode, auth.mode)?;
+        if !auth.tenant_header.eq_ignore_ascii_case("X-Scope-OrgID") {
+            return Err(ReloadError::invalid("invalid tenant header"));
+        }
         let cur_v = access.verifier.read().clone();
         Some(cur_v.reload(auth).map_err(ReloadError::invalid)?)
     } else {
         None
     };
 
-    if let Some(level) = &next_log {
-        apply_log_filter(level).map_err(ReloadError::invalid)?;
-    }
     if let Some(v) = next_verifier {
         *access.verifier.write() = Arc::new(v);
     }
     *access.node_resources.write() = next_nr.clone();
+    if let Some(level) = &next_log {
+        let _ = apply_log_filter(level);
+    }
 
     Ok(json!({
         "reloaded": true,
@@ -448,9 +522,10 @@ fn reload_cluster(
     }))
 }
 
-/// Execute reload and update Prometheus reload telemetry counters atomically.
+/// Execute reload under the single-flight reload mutex and update Prometheus reload telemetry atomically.
 pub fn execute_reload(access: &Access, body: Option<&[u8]>) -> Result<Value, ReloadError> {
-    match reload_config(access, body) {
+    let _guard = access.reload.reload_lock.lock();
+    match reload_config_locked(access, body) {
         Ok(mut val) => {
             access.reload.record_success();
             if let Some(obj) = val.as_object_mut() {
@@ -471,6 +546,19 @@ pub fn execute_reload(access: &Access, body: Option<&[u8]>) -> Result<Value, Rel
 
 /// `POST /-/reload` HTTP handler (authenticated with `Action::Platform`).
 pub(super) async fn handle_reload(S(i): S<Inlet>, b: Bytes) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
+    if b.len() > MAX_RELOAD_BYTES {
+        return error(
+            SC::PAYLOAD_TOO_LARGE,
+            "bad_data",
+            format!(
+                "reload payload exceeds {} MiB limit",
+                MAX_RELOAD_BYTES >> 20
+            ),
+        );
+    }
     let access = i.access.clone();
     let body = (!b.is_empty()).then_some(b);
     let job = spawn_blocking(move || execute_reload(&access, body.as_deref()));

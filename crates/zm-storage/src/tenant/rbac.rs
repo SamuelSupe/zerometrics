@@ -68,8 +68,10 @@ impl LabelConstraint {
             self.name
         );
         if matches!(self.op, MatchOpKind::Re | MatchOpKind::Nre) {
-            let pat = format!("^(?:{})$", self.value);
-            regex::Regex::new(&pat)
+            let pat = format!("^(?s:(?:{}))$", self.value);
+            regex::RegexBuilder::new(&pat)
+                .size_limit(1 << 20)
+                .build()
                 .map_err(|e| anyhow::anyhow!("invalid RBAC regex {:?}: {e}", self.value))?;
         }
         Ok(())
@@ -88,14 +90,38 @@ impl FromStr for LabelConstraint {
     fn from_str(input: &str) -> Result<Self> {
         let s = input.trim();
         ensure!(!s.is_empty(), "empty RBAC label constraint");
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() && !matches!(bytes[i], b'=' | b'!' | b' ' | b'\t') {
-            i += 1;
-        }
-        let name = s[..i].trim();
+        let (name, rest) = if let Some(after_open) = s.strip_prefix('"') {
+            let mut end = None;
+            let mut escaped = false;
+            for (idx, ch) in after_open.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            let end_idx =
+                end.ok_or_else(|| anyhow::anyhow!("unterminated quoted label name in {s:?}"))?;
+            let quoted_label = &s[..end_idx + 2];
+            let parsed_name = parse_quoted_value(quoted_label)?;
+            (parsed_name, s[end_idx + 2..].trim_start())
+        } else {
+            let bytes = s.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() && !matches!(bytes[i], b'=' | b'!' | b' ' | b'\t') {
+                i += 1;
+            }
+            let raw_name = &s[..i];
+            ensure!(
+                !raw_name.chars().any(char::is_control),
+                "control character in RBAC label name {s:?}"
+            );
+            (raw_name.trim().to_owned(), s[i..].trim_start())
+        };
         ensure!(!name.is_empty(), "missing label name in constraint {s:?}");
-        let rest = s[i..].trim_start();
         let (op, after_op) = if let Some(r) = rest.strip_prefix("=~") {
             (MatchOpKind::Re, r)
         } else if let Some(r) = rest.strip_prefix("!~") {
@@ -109,11 +135,7 @@ impl FromStr for LabelConstraint {
         };
         let val_raw = after_op.trim();
         let value = parse_quoted_value(val_raw)?;
-        let c = Self {
-            name: name.to_owned(),
-            op,
-            value,
-        };
+        let c = Self { name, op, value };
         c.validate()?;
         Ok(c)
     }
@@ -129,7 +151,9 @@ fn parse_quoted_value(raw: &str) -> Result<String> {
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(ch) = chars.next() {
-            if ch == '\\' {
+            if ch == '"' {
+                bail!("unescaped double quote inside constraint value {raw:?}");
+            } else if ch == '\\' {
                 match chars.next() {
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
@@ -153,13 +177,23 @@ fn parse_quoted_value(raw: &str) -> Result<String> {
             raw.len() >= 2 && raw.ends_with('`'),
             "unterminated backtick value in constraint {raw:?}"
         );
-        Ok(raw[1..raw.len() - 1].to_owned())
+        let inner = &raw[1..raw.len() - 1];
+        ensure!(
+            !inner.contains('`'),
+            "unescaped backtick inside constraint value {raw:?}"
+        );
+        Ok(inner.to_owned())
     } else if raw.starts_with('\'') {
         ensure!(
             raw.len() >= 2 && raw.ends_with('\''),
             "unterminated single-quoted value in constraint {raw:?}"
         );
-        Ok(raw[1..raw.len() - 1].to_owned())
+        let inner = &raw[1..raw.len() - 1];
+        ensure!(
+            !inner.contains('\''),
+            "unescaped single quote inside constraint value {raw:?}"
+        );
+        Ok(inner.to_owned())
     } else {
         bail!("constraint value must be quoted (e.g. `namespace=\"team-a\"`), got {raw:?}")
     }
@@ -310,12 +344,65 @@ label_selectors:
             "namespace=unquoted",
             "=\"val\"",
             "service=~\"[unclosed\"",
+            "namespace=\"a\" or namespace=\"b\"",
+            "namespace='a' 'b'",
+            "namespace=`a` `b`",
+            "\"unterminated=\"val\"",
+            "ns\n=\"val\"",
         ] {
             assert!(
                 bad.parse::<LabelConstraint>().is_err(),
                 "expected error for {bad:?}"
             );
         }
+
+        // UTF-8 quoted label name parses cleanly.
+        let utf8: LabelConstraint = "\"my.tenant/ns\"=\"team-a\"".parse().unwrap();
+        assert_eq!(utf8.name, "my.tenant/ns");
+        assert_eq!(utf8.op, MatchOpKind::Eq);
+        assert_eq!(utf8.value, "team-a");
+    }
+
+    #[test]
+    fn multi_role_merge_never_escalates_across_disjoint_actions() {
+        let mut defs = BTreeMap::new();
+        defs.insert(
+            "team-a-ro".into(),
+            RbacRole {
+                actions: vec![Action::Read],
+                label_selectors: vec![LabelConstraint::new("namespace", MatchOpKind::Eq, "team-a")],
+            },
+        );
+        defs.insert(
+            "unrestricted-writer".into(),
+            RbacRole {
+                actions: vec![Action::Write],
+                label_selectors: vec![],
+            },
+        );
+
+        // Holding unrestricted Write MUST NOT widen scoped Read to Unrestricted!
+        assert_eq!(
+            evaluate_roles(
+                &defs,
+                &["team-a-ro".into(), "unrestricted-writer".into()],
+                Action::Read
+            ),
+            RbacDecision::Scoped(vec![vec![LabelConstraint::new(
+                "namespace",
+                MatchOpKind::Eq,
+                "team-a"
+            )]])
+        );
+        // Empty roles list fails closed.
+        assert_eq!(
+            evaluate_roles(&defs, &[], Action::Read),
+            RbacDecision::Denied
+        );
+        assert_eq!(
+            evaluate_roles(&defs, &["team-a-ro".into()], Action::Operate),
+            RbacDecision::Denied
+        );
     }
 
     #[test]

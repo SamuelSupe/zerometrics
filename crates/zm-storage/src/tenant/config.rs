@@ -133,28 +133,78 @@ pub fn identifier(s: &str) -> bool {
     (1..=63).contains(&s.len()) && s.bytes().all(ok)
 }
 
+fn valid_http_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || addr.contains('[') {
+            return false;
+        }
+        return match tail {
+            "" => true,
+            t => t
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p > 0),
+        };
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
 fn valid_http_endpoint(ep: &str) -> bool {
-    let rest = ep
+    if ep.len() > 2048 || ep.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = ep
         .strip_prefix("https://")
-        .or_else(|| ep.strip_prefix("http://"));
-    let Some(host) = rest else {
+        .or_else(|| ep.strip_prefix("http://"))
+    else {
         return false;
     };
-    !host.is_empty() && !ep.contains(['@', '?', '#']) && !ep.chars().any(char::is_whitespace)
+    if ep.contains(['@', '?', '#', '\\']) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    valid_http_authority(authority)
 }
 
 pub(crate) fn valid_jwks_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if url.is_empty()
+        || url.len() > 2048
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
     if let Some(rest) = url.strip_prefix("file:///") {
-        return !rest.is_empty();
+        return !rest.is_empty()
+            && !rest.contains(['\\', '\0', '?', '#'])
+            && rest.split('/').all(|seg| seg != "..");
     }
-    if let Some(host) = url
+    if let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     {
-        return !host.is_empty() && !url.contains('@');
+        if rest.contains(['#', '\\']) {
+            return false;
+        }
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        return valid_http_authority(authority);
     }
     false
 }
@@ -673,5 +723,54 @@ key_ref: /tmp/jwt.key
         assert_eq!(legacy.scope_claim, "scope");
         assert!(legacy.rbac_roles.is_empty());
         cfg.platform.auth = legacy;
+    }
+
+    #[test]
+    fn valid_jwks_url_and_endpoint_reject_smuggled_and_malformed_urls() {
+        for ok in [
+            "https://idp.example.com/.well-known/jwks.json",
+            "https://idp.example.com:8443/keys?v=1",
+            "http://127.0.0.1:8080/jwks.json",
+            "http://[::1]:8080/jwks.json",
+            "file:///etc/zerometrics/jwks.json",
+        ] {
+            assert!(valid_jwks_url(ok), "expected valid jwks_url: {ok:?}");
+        }
+
+        for bad in [
+            "",
+            "ftp://idp.example.com/jwks.json",
+            "javascript:alert(1)",
+            "https://",
+            "https:///jwks.json",
+            "https://:8443/jwks.json",
+            "https://idp.example.com:0/jwks.json",
+            "https://idp.example.com:99999/jwks.json",
+            "https://user:pass@idp.example.com/jwks.json",
+            "https://idp.example.com/jwks.json#frag",
+            "https://idp.example.com/jwks.json\r\nX-Injected: 1",
+            "https://idp.example.com\\@evil.com/jwks.json",
+            "file://relative/jwks.json",
+            "file:///",
+            "file:///etc/../etc/passwd",
+            "file:///etc/jwks.json\0.txt",
+        ] {
+            assert!(!valid_jwks_url(bad), "expected rejected jwks_url: {bad:?}");
+        }
+
+        assert!(valid_http_endpoint("https://s3.us-east-1.amazonaws.com"));
+        assert!(valid_http_endpoint("http://[::1]:9000"));
+        for bad_ep in [
+            "https:///bucket",
+            "https://:9000",
+            "https://user:pass@s3.example.com",
+            "https://s3.example.com\r\nInject: 1",
+            "https://s3.example.com?token=secret",
+        ] {
+            assert!(
+                !valid_http_endpoint(bad_ep),
+                "expected rejected endpoint: {bad_ep:?}"
+            );
+        }
     }
 }

@@ -1,11 +1,110 @@
 use super::*;
+use crate::tenant::{Service, Store};
 use std::fmt::Write;
+
+const REDACTED: &str = "<redacted>";
+
+fn sanitize_url(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    if url.starts_with("file://") {
+        return format!("file://{REDACTED}");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return REDACTED.into();
+    };
+    let (before_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let (base, has_query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, !q.is_empty()),
+        None => (before_frag, false),
+    };
+    let (authority, path) = match base.find('/') {
+        Some(idx) => (&base[..idx], &base[idx..]),
+        None => (base, ""),
+    };
+    // Strip any embedded userinfo (e.g. `user:pass@host`) from authority.
+    let clean_host = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    if clean_host.is_empty() {
+        return format!("{scheme}://{REDACTED}");
+    }
+    if has_query {
+        format!("{scheme}://{clean_host}{path}?{REDACTED}")
+    } else {
+        format!("{scheme}://{clean_host}{path}")
+    }
+}
+
+fn sanitize_store(store: &mut Store, tenant_id: TenantId) {
+    if !store.credential_ref.as_os_str().is_empty() {
+        store.credential_ref = REDACTED.into();
+    }
+    if store.read_credential_ref.is_some() {
+        store.read_credential_ref = Some(REDACTED.into());
+    }
+    if store.delete_credential_ref.is_some() {
+        store.delete_credential_ref = Some(REDACTED.into());
+    }
+    if store.encryption_key_ref.is_some() {
+        store.encryption_key_ref = Some(REDACTED.into());
+    }
+    if !store.endpoint.is_empty() {
+        store.endpoint = sanitize_url(&store.endpoint);
+    }
+    if store.service == Service::Fs && !store.root.is_empty() {
+        store.root = REDACTED.into();
+    }
+    store.allowed_tenants.retain(|id| *id == tenant_id);
+    for prev in &mut store.previous {
+        sanitize_store(prev, tenant_id);
+    }
+}
+
+fn sanitize_config(mut cfg: Config, tenant_id: TenantId) -> Config {
+    cfg.data_dir = REDACTED.into();
+    if !cfg.platform.auth.key_ref.as_os_str().is_empty() {
+        cfg.platform.auth.key_ref = REDACTED.into();
+    }
+    if !cfg.platform.auth.identity_dir.as_os_str().is_empty() {
+        cfg.platform.auth.identity_dir = REDACTED.into();
+    }
+    if !cfg.platform.auth.jwks_url.is_empty() {
+        cfg.platform.auth.jwks_url = sanitize_url(&cfg.platform.auth.jwks_url);
+    }
+    if cfg.platform.node_resources.disk_cache_dir.is_some() {
+        cfg.platform.node_resources.disk_cache_dir = Some(REDACTED.into());
+    }
+    if cfg.platform.node_resources.backup_dir.is_some() {
+        cfg.platform.node_resources.backup_dir = Some(REDACTED.into());
+    }
+    // Strictly scope tenant and object-store entries to the calling tenant.
+    cfg.platform.tenants.retain(|t| t.id == tenant_id);
+    let bound: BTreeSet<String> = cfg
+        .platform
+        .tenants
+        .iter()
+        .filter_map(|t| t.storage_binding.clone())
+        .collect();
+    cfg.platform
+        .object_stores
+        .retain(|name, _| bound.contains(name));
+    for store in cfg.platform.object_stores.values_mut() {
+        sanitize_store(store, tenant_id);
+    }
+    cfg
+}
 
 pub(super) async fn buildinfo() -> Response {
     let d = json!({"version": "3.17.0", "revision": "09044a3c117f4690a75518ae0ef591a9c7181939", "product": "ZeroMetrics", "zerometricsVersion": env!("CARGO_PKG_VERSION")});
     success(d)
 }
 pub(super) async fn tsdb(S(i): S<Inlet>, RawQuery(r): RawQuery) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
     let p = api::Params::parse(r, Bytes::new());
     let limit = match p.limit() {
         Ok(0) => 10,
@@ -21,17 +120,28 @@ pub(super) async fn tsdb(S(i): S<Inlet>, RawQuery(r): RawQuery) -> Response {
     success(val)
 }
 pub(super) async fn cardinality(S(i): S<Inlet>) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
     success(i.db().snapshot().cardinality_status())
 }
 pub(super) async fn tiers(S(i): S<Inlet>) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
     success(i.db().rollup_stats())
 }
 pub(super) async fn config(S(i): S<Inlet>) -> Response {
-    let mut cfg = i.access.live_config();
-    cfg.data_dir = "<redacted>".into();
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
+    let cfg = sanitize_config(i.access.live_config(), i.context().grant.tenant);
     success(json!({"yaml": serde_yaml_ng::to_string(&cfg).unwrap_or_default()}))
 }
 pub(super) async fn checkpoint(S(i): S<Inlet>) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
     match i.db().checkpoint().await {
         Ok(id) => success(json!({"checkpoint": id})),
         Err(e) => unavail("unavailable", e),
@@ -43,6 +153,9 @@ macro_rules! emit_metrics {
     }};
 }
 pub(super) async fn metrics(S(i): S<Inlet>) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
     let (db, u) = (i.db(), zm_core::io_uring::metrics());
     let (o, s) = (db.overview(), db.stats());
     let ((hits, cb, sh), (live, slow)) = (i.lane.cache.usage(), i.lane.tracker.lock().counts());

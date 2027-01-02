@@ -77,7 +77,7 @@ pub(super) enum Info {
 }
 struct InfoQuery(Vec<String>, i64, i64, usize);
 enum InfoReq {
-    Meta(usize, Option<String>),
+    Meta(usize, Option<String>, Option<Vec<String>>),
     Match(Info, InfoQuery),
 }
 
@@ -133,9 +133,102 @@ pub(super) fn rbac_scope_hash(scopes: &[Vec<zm_promql::RbacMatcher>]) -> u64 {
     if scopes.is_empty() {
         return 0;
     }
-    let bytes = serde_json::to_vec(scopes).unwrap_or_default();
-    let h = xxhash_rust::xxh3::xxh3_64(&bytes);
+    // Canonicalize matcher and scope ordering so equivalent role sets hash identically.
+    let mut canon: Vec<Vec<(&str, u8, &str)>> = scopes
+        .iter()
+        .map(|group| {
+            let mut g: Vec<(&str, u8, &str)> = group
+                .iter()
+                .map(|m| (m.name.as_str(), m.op as u8, m.value.as_str()))
+                .collect();
+            g.sort_unstable();
+            g.dedup();
+            g
+        })
+        .collect();
+    canon.sort_unstable();
+    canon.dedup();
+    let mut buf = b"zm-rbac-v1\0".to_vec();
+    if let Ok(bytes) = serde_json::to_vec(&canon) {
+        buf.extend_from_slice(&bytes);
+    }
+    let h = xxhash_rust::xxh3::xxh3_64(&buf);
     if h == 0 { 1 } else { h }
+}
+
+fn compile_rbac_selectors(
+    filters: &[Vec<crate::tenant::LabelConstraint>],
+) -> Result<Vec<zm_promql::CompiledSelector>> {
+    ensure!(!filters.is_empty(), "empty RBAC label filters");
+    let scopes = to_rbac_scopes(filters);
+    let mut compiled = Vec::with_capacity(scopes.len());
+    for group in scopes {
+        ensure!(!group.is_empty(), "empty RBAC scope group");
+        let matchers: Vec<zm_promql::Matcher> = group.iter().map(|m| m.to_matcher()).collect();
+        compiled.push(zm_promql::CompiledSelector::from_matchers(matchers)?);
+    }
+    Ok(compiled)
+}
+
+fn selector_matches_key(sel: &zm_promql::CompiledSelector, key: &[u8]) -> bool {
+    sel.matchers
+        .iter()
+        .enumerate()
+        .all(|(i, m)| sel.matches(i, model::label(key, &m.name)))
+}
+
+fn selector_matches_pairs(sel: &zm_promql::CompiledSelector, labels: &[(String, String)]) -> bool {
+    sel.matchers.iter().enumerate().all(|(i, m)| {
+        let v = labels
+            .iter()
+            .find(|(k, _)| k == &m.name)
+            .map_or("", |(_, v)| v.as_str());
+        sel.matches(i, v)
+    })
+}
+
+pub(super) fn batch_matches_rbac(
+    batch: &crate::model::Batch,
+    filters: &[Vec<crate::tenant::LabelConstraint>],
+) -> bool {
+    let Ok(sels) = compile_rbac_selectors(filters) else {
+        return false;
+    };
+    for pts in batch.points.chunk_by(|a, b| a.key == b.key) {
+        let key = batch.key_bytes(pts[0].key);
+        if !sels.iter().any(|sel| selector_matches_key(sel, key)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn write_allowed_by_rbac(
+    batch: &crate::model::Batch,
+    exemplars: &[crate::storage::ExemplarInput],
+    filters: &[Vec<crate::tenant::LabelConstraint>],
+) -> bool {
+    if !batch.metadata.is_empty() && batch.points.is_empty() {
+        return false;
+    }
+    let Ok(sels) = compile_rbac_selectors(filters) else {
+        return false;
+    };
+    for pts in batch.points.chunk_by(|a, b| a.key == b.key) {
+        let key = batch.key_bytes(pts[0].key);
+        if !sels.iter().any(|sel| selector_matches_key(sel, key)) {
+            return false;
+        }
+    }
+    for ex in exemplars {
+        if !sels
+            .iter()
+            .any(|sel| selector_matches_pairs(sel, &ex.series_labels))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_selector_strings(expr: &zm_promql::ast::Expr, out: &mut Vec<String>) {
@@ -207,6 +300,16 @@ pub(super) fn cluster_routes(insert: bool) -> Router {
 }
 
 async fn cluster_scale(S(i): S<Inlet>, b: Bytes) -> Response {
+    if i.context().is_label_restricted() {
+        return Denied::Forbidden.into_response();
+    }
+    if b.len() > (1 << 20) {
+        return error(
+            SC::PAYLOAD_TOO_LARGE,
+            "bad_data",
+            "cluster scale payload exceeds 1 MiB",
+        );
+    }
     let req: crate::cluster::HttpScaleRequest = match serde_json::from_slice(&b) {
         Ok(r) => r,
         Err(e) => return bad(format!("invalid scale request: {e}")),
@@ -308,31 +411,68 @@ fn parse_lim(v: Option<&str>, p: &str) -> Result<Option<i64>> {
         .map_err(|_| anyhow::anyhow!("{p} must be a number"))
 }
 async fn dispatch_info(i: Inlet, w: Ex, p: Params, kind: Option<Info>) -> Response {
-    let parsed = match kind {
-        None => (|| -> Result<InfoReq> {
-            let lim = parse_lim(p.get("limit"), "limit")?.and_then(|n| usize::try_from(n).ok());
-            let _ = parse_lim(p.get("limit_per_metric"), "limit_per_metric")?;
-            let f = p.get("metric").filter(|s| !s.is_empty()).map(str::to_owned);
-            Ok(InfoReq::Meta(lim.unwrap_or(usize::MAX), f))
-        })(),
-        Some(k) => p
-            .info_query(&k)
-            .map(|mut q| {
-                if i.context().is_label_restricted() {
-                    let scopes = to_rbac_scopes(&i.context().label_filters);
-                    match zm_promql::rbac::enforce_match_params_rbac(&q.0, &scopes) {
-                        Ok(enforced) => q.0 = enforced,
-                        Err(e) => return Err(anyhow::anyhow!(e)),
+    let req = match kind {
+        None => {
+            let parsed = (|| -> Result<(usize, Option<String>)> {
+                let lim = parse_lim(p.get("limit"), "limit")?.and_then(|n| usize::try_from(n).ok());
+                let _ = parse_lim(p.get("limit_per_metric"), "limit_per_metric")?;
+                let f = p.get("metric").filter(|s| !s.is_empty()).map(str::to_owned);
+                Ok((lim.unwrap_or(usize::MAX), f))
+            })();
+            let (lim, f) = match parsed {
+                Ok(v) => v,
+                Err(e) => return bad(e),
+            };
+            let rbac_sels = if i.context().is_label_restricted() {
+                let scopes = to_rbac_scopes(&i.context().label_filters);
+                let base_match: Vec<String> = match &f {
+                    Some(metric) => {
+                        let vs = zm_promql::ast::VectorSelector {
+                            matchers: vec![zm_promql::Matcher::new(
+                                model::NAME,
+                                zm_promql::MatchOp::Equal,
+                                metric.clone(),
+                            )],
+                            ..Default::default()
+                        };
+                        vec![zm_promql::format_expr(
+                            &zm_promql::ast::Expr::VectorSelector(vs),
+                        )]
                     }
+                    None => Vec::new(),
+                };
+                match zm_promql::rbac::enforce_match_params_rbac(&base_match, &scopes) {
+                    Ok(sels) => Some(sels),
+                    Err(e) => return error(SC::FORBIDDEN, "forbidden", e),
                 }
-                Ok(InfoReq::Match(k, q))
-            })
-            .and_then(|r| r),
+            } else {
+                None
+            };
+            InfoReq::Meta(lim, f, rbac_sels)
+        }
+        Some(k) => {
+            let mut q = match p.info_query(&k) {
+                Ok(q) => q,
+                Err(e) => return bad(e),
+            };
+            // Validate user match[] syntax before RBAC so syntax errors remain 400 while
+            // RBAC denials return 403.
+            for raw in &q.0 {
+                if let Err(e) = zm_promql::parse_metric_selector(raw) {
+                    return bad(format!("invalid match[] selector {raw:?}: {e}"));
+                }
+            }
+            if i.context().is_label_restricted() {
+                let scopes = to_rbac_scopes(&i.context().label_filters);
+                match zm_promql::rbac::enforce_match_params_rbac(&q.0, &scopes) {
+                    Ok(enforced) => q.0 = enforced,
+                    Err(e) => return error(SC::FORBIDDEN, "forbidden", e),
+                }
+            }
+            InfoReq::Match(k, q)
+        }
     };
-    match parsed {
-        Ok(req) => run_info(i, req, w).await,
-        Err(e) => bad(e),
-    }
+    run_info(i, req, w).await
 }
 async fn values(S(i): S<Inlet>, S(w): S<Ex>, Path(n): P, RawQuery(r): Q, b: Bytes) -> Response {
     match promql_api::normalize_label_name(&n) {
@@ -340,24 +480,34 @@ async fn values(S(i): S<Inlet>, S(w): S<Ex>, Path(n): P, RawQuery(r): Q, b: Byte
         Err(e) => bad(e),
     }
 }
-fn parse_exemplars_req(p: &Params, i: &Inlet) -> Result<(Vec<String>, i64, i64, usize)> {
-    let (lo, hi) = (p.at("start", i64::MIN)?, p.at("end", i64::MAX)?);
-    ensure!(lo <= hi, "end timestamp must not be before start timestamp");
-    let lim = p.limit()?;
+fn parse_exemplars_req(
+    p: &Params,
+    i: &Inlet,
+) -> std::result::Result<(Vec<String>, i64, i64, usize), Response> {
+    let (lo, hi) = (
+        p.at("start", i64::MIN).map_err(bad)?,
+        p.at("end", i64::MAX).map_err(bad)?,
+    );
+    if lo > hi {
+        return Err(bad("end timestamp must not be before start timestamp"));
+    }
+    let lim = p.limit().map_err(bad)?;
     let q = p
         .get("query")
         .filter(|v| !v.is_empty())
-        .context("missing query")?;
-    let ast = zm_promql::parse_expr(q)?;
+        .ok_or_else(|| bad("missing query"))?;
+    let ast = zm_promql::parse_expr(q).map_err(bad)?;
     let mut raw_sels = Vec::new();
     collect_selector_strings(&ast, &mut raw_sels);
+    raw_sels.sort_unstable();
+    raw_sels.dedup();
     if raw_sels.is_empty() {
         return Ok((raw_sels, lo, hi, lim));
     }
     if i.context().is_label_restricted() {
         let scopes = to_rbac_scopes(&i.context().label_filters);
         raw_sels = zm_promql::rbac::enforce_match_params_rbac(&raw_sels, &scopes)
-            .map_err(|e| anyhow::anyhow!(e))?;
+            .map_err(|e| error(SC::FORBIDDEN, "forbidden", e))?;
     }
     Ok((raw_sels, lo, hi, lim))
 }
@@ -365,7 +515,7 @@ async fn exemplars(S(i): S<Inlet>, S(w): S<Ex>, RawQuery(r): RawQuery, b: Bytes)
     let p = Params::parse(r, b);
     let (raw_sels, lo, hi, lim) = match parse_exemplars_req(&p, &i) {
         Ok(v) => v,
-        Err(e) => return bad(e),
+        Err(resp) => return resp,
     };
     if raw_sels.is_empty() {
         return success([(); 0]);
@@ -611,6 +761,58 @@ fn finish_local(res: JoinRes, st: SC, kind: &str) -> Response {
     }
 }
 
+fn parse_visible_names_json(raw: &[u8]) -> Result<BTreeSet<String>> {
+    #[derive(serde::Deserialize)]
+    struct NamesResp {
+        data: Vec<String>,
+    }
+    let parsed: NamesResp = serde_json::from_slice(raw)?;
+    Ok(parsed.data.into_iter().collect())
+}
+
+fn select_scoped_metadata(
+    snap: Snapshot,
+    lim: usize,
+    f: Option<String>,
+    sels: Sels,
+    w: Ex,
+) -> Result<Response> {
+    let (_p, check) = (w.3, || check_live(&w.1, w.2));
+    check()?;
+    let refs: Vec<_> = sels
+        .iter()
+        .map(|s| {
+            (&s.matchers[..], move |idx: usize, v: &str| {
+                s.matches(idx, v)
+            })
+        })
+        .collect();
+    let mut derived = BTreeSet::new();
+    if snap.has_rollups() {
+        let mem = snap.config().query_memory_mib << 20;
+        let max = snap.config().query_max_series;
+        for s in &sels {
+            let ex = snap.derived(
+                &s.matchers,
+                i64::MIN,
+                i64::MAX,
+                mem,
+                |idx, v| s.matches(idx, v),
+                check,
+            )?;
+            derived.extend(ex.into_iter().map(|(k, _)| k));
+            ensure!(derived.len() <= max, "too many derived series");
+        }
+    }
+    let ex: Vec<Vec<u8>> = derived.into_iter().collect();
+    let names_json =
+        snap.label_values_matching_json(model::NAME, &refs, i64::MIN, i64::MAX, 0, &ex, check)?;
+    let allowed = parse_visible_names_json(&names_json)?;
+    let meta = snap.metadata();
+    let filtered = meta.iter().filter(|(k, _)| allowed.contains(k.as_str()));
+    Ok(format_meta(lim, f.as_deref(), filtered))
+}
+
 async fn run_info(i: Inlet, req: InfoReq, w: Ex) -> Response {
     match &i.target {
         Target::Local(b) => {
@@ -619,9 +821,22 @@ async fn run_info(i: Inlet, req: InfoReq, w: Ex) -> Response {
             }
             let snap = b.db.snapshot();
             let (kind, req) = match req {
-                InfoReq::Meta(lim, f) => {
+                InfoReq::Meta(lim, f, None) => {
                     let _p = w.3;
                     return format_meta(lim, f.as_deref(), &*snap.metadata());
+                }
+                InfoReq::Meta(lim, f, Some(rbac_sels)) => {
+                    let compiled: Sels = match rbac_sels
+                        .iter()
+                        .map(|s| query::compile_selector(s))
+                        .collect()
+                    {
+                        Ok(c) => c,
+                        Err(e) => return error(SC::FORBIDDEN, "forbidden", e),
+                    };
+                    let job =
+                        spawn_blocking(move || select_scoped_metadata(snap, lim, f, compiled, w));
+                    return finish_local(job.await, SC::BAD_REQUEST, "bad_data");
                 }
                 InfoReq::Match(k, q) => (k, q),
             };
@@ -635,7 +850,9 @@ async fn run_info(i: Inlet, req: InfoReq, w: Ex) -> Response {
         }
         Target::Cluster(gw) => {
             let (spec, lim, series, meta) = match req {
-                InfoReq::Meta(lim, f) => (Scan::Metadata, 0, false, Some((lim, f))),
+                InfoReq::Meta(lim, f, rbac_sels) => {
+                    (Scan::Metadata, 0, false, Some((lim, f, rbac_sels)))
+                }
                 InfoReq::Match(k, InfoQuery(selectors, lo, hi, lim)) => {
                     for s in &selectors {
                         if let Err(e) = query::parse_selector(s) {
@@ -657,13 +874,44 @@ async fn run_info(i: Inlet, req: InfoReq, w: Ex) -> Response {
                 }
             };
             let _p = w.3;
+            let allowed_metrics = if let Some((_, _, Some(ref selectors))) = meta {
+                let lv_spec = Scan::LabelValues {
+                    name: model::NAME.into(),
+                    selectors: selectors.clone(),
+                    lo: i64::MIN,
+                    hi: i64::MAX,
+                };
+                let lv = match timeout_at(w.2, gw.scan(lv_spec, w.2, w.1.clone())).await {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(_)) if w.1.load(Relaxed) => {
+                        return unavail("canceled", "query canceled");
+                    }
+                    Ok(Err(e)) => return gw_err(gw, e),
+                    Err(_) => return unavail("timeout", "query timed out"),
+                };
+                let set: BTreeSet<String> = lv
+                    .derived
+                    .into_iter()
+                    .filter_map(|s| String::from_utf8(s).ok())
+                    .collect();
+                Some(set)
+            } else {
+                None
+            };
             let data = match timeout_at(w.2, gw.scan(spec, w.2, w.1.clone())).await {
                 Ok(Ok(d)) => d,
                 Ok(Err(_)) if w.1.load(Relaxed) => return unavail("canceled", "query canceled"),
                 Ok(Err(e)) => return gw_err(gw, e),
                 Err(_) => return unavail("timeout", "query timed out"),
             };
-            if let Some((lim, f)) = meta {
+            if let Some((lim, f, _)) = meta {
+                if let Some(allowed) = allowed_metrics {
+                    let filtered = data
+                        .metadata
+                        .iter()
+                        .filter(|(k, _)| allowed.contains(k.as_str()));
+                    return format_meta(lim, f.as_deref(), filtered);
+                }
                 return format_meta(lim, f.as_deref(), &data.metadata);
             }
             if !series {

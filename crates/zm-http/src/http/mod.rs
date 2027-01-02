@@ -197,6 +197,15 @@ async fn write(S(app): S<Inlet>, h: HeaderMap, b: Bytes) -> Result<Response, Res
             return Err(v2e(SC::BAD_REQUEST, msg));
         }
     };
+    if app.context().is_label_restricted()
+        && !api::write_allowed_by_rbac(
+            &decoded.batch,
+            &decoded.exemplars,
+            &app.context().label_filters,
+        )
+    {
+        return Err(v2e(SC::FORBIDDEN, "write violates RBAC label scope".into()));
+    }
     let (mut out, drop) = if decoded.batch.is_empty() {
         (Outcome::default(), 0)
     } else {
