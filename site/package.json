@@ -1,10 +1,10 @@
 {
   "name": "zerometrics-docs",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "description": "ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 VitePress documentation site",
+  "description": "ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 VitePress documentation site",
   "scripts": {
     "sync": "node scripts/sync-docs.mjs",
     "docs:dev": "node scripts/sync-docs.mjs && vitepress dev",

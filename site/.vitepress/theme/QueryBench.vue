@@ -7,7 +7,7 @@ defineProps<{ embedded?: boolean }>()
 const { lang } = useData()
 const isEn = computed(() => lang.value.startsWith('en'))
 
-type SuiteKey = 'tsdb' | 'agent'
+type SuiteKey = 'tsdb' | 'tsdb-v081' | 'agent'
 
 type MetricDef = {
   key: 'cold' | 'nocacheWarm' | 'cachedWarm' | 'ingest' | 'storageBps' | 'warmRss'
@@ -40,7 +40,7 @@ type ScaleBench = {
   honestNote: string
 }
 
-type AgentMetricCard = {
+type CompareMetricCard = {
   key: string
   name: string
   unit: string
@@ -52,17 +52,17 @@ type AgentMetricCard = {
   rows: { label: string; cls: 'za-v2' | 'za-v1' | 'vm'; value: number; note?: string }[]
 }
 
-type AgentBench = {
+type ScenarioBench = {
   id: string
   label: string
   subtitle: string
   workload: string
   summaryCards: { label: string; strong: string; small: string }[]
-  metrics: AgentMetricCard[]
+  metrics: CompareMetricCard[]
   honestNote: string
 }
 
-// Verified bare-metal numbers: ZeroMetrics 0.8.0 (490faf7) vs VictoriaMetrics v1.159.0 on unmodified ninedb-bench.
+// Verified bare-metal numbers: ZeroMetrics 0.8.x (490faf7 baseline + v0.8.1 2263390/d698e14 hardening) vs VictoriaMetrics v1.159.0 on unmodified ninedb-bench.
 const scales = computed<ScaleBench[]>(() => isEn.value
   ? [
       {
@@ -79,11 +79,11 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [3.91, 6.556],
         storageNote: ['', '268.4 MiB'],
         warmRss: [1028.8, 1484.0],
-        v08Delta: 'Cold -15.9% (508.9 → 428.0 ms) · Warm -20.0% (289.5 → 231.5 ms) · Q86 42.1 ms (-48.7%) · RSS -117.4 MiB',
+        v08Delta: 'Cold 428.0 ms (15.46× vs VM) · Warm 231.5 ms (21.16×) · Q86 42.1 ms · v0.8.1 adds 0-OOM streaming & W3 -80.3% RSS',
         oracleZm: '160 / 160 semantic parity (0 real diffs)',
         oracleVm: '106 / 160 semantic parity (54 real diffs)',
         oracleNote: 'Combined across medium + 500k vs live Prometheus 3.17.0; Prometheus skipped at 1.14m',
-        ioUring: 'Core-aware io_uring waves + MIN2 64-pt byte-budgeted pages; fallbacks=0; cold syscr -95.6%',
+        ioUring: 'Core-aware io_uring waves + deadlock-free Blocks singleflight + MIN2 64-pt pages; fallbacks=0; cold syscr -95.6%',
         honestNote: 'At 1.14M scale ZM leads across cold/warm/cached speed, high-cardinality disk (-40.4%), and peak RSS (-30.7%); VM retains slightly faster cold-restart WaitReady P50 (103.8 ms vs 133.2 ms).',
       },
       {
@@ -100,7 +100,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [2.106, 3.720],
         storageNote: ['115.3 MiB', '203.7 MiB'],
         warmRss: [989.5, 783.3],
-        v08Delta: 'Cold 8.18× vs VM · Warm 13.24× vs VM · Disk 2.106 B/s (-43.4% vs VM)',
+        v08Delta: 'Cold 8.18× vs VM · Warm 13.24× vs VM · Disk 2.106 B/s (-43.4% vs VM) · v0.8.1 adds +17.0× limit=100 labels',
         oracleZm: '88 / 92 exact · 92 / 92 semantic (0 real diffs)',
         oracleVm: '53 / 92 exact · 57 / 92 semantic (35 real diffs)',
         oracleNote: 'All 4 ZM diffs are non-deterministic topk ties or limit=1000 truncation order',
@@ -121,7 +121,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [1.921, 1.725],
         storageNote: ['107.8 MiB', '96.8 MiB'],
         warmRss: [681.1, 261.4],
-        v08Delta: 'Cold -16.3% (335.4 → 280.6 ms) · Cold P99 26.2 ms (-45.0%) · Warm 53.4 ms (9.14× vs VM)',
+        v08Delta: 'Cold 280.6 ms (3.02× vs VM) · Cold P99 26.2 ms (-45.0%) · Warm 53.4 ms (9.14× vs VM)',
         oracleZm: '68 / 68 exact match (0 diffs)',
         oracleVm: '48 / 68 exact · 49 / 68 semantic (19 real diffs)',
         oracleNote: 'Point-by-point verification across all 68 queries against live Prometheus 3.17.0',
@@ -144,11 +144,11 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [3.91, 6.556],
         storageNote: ['', '268.4 MiB'],
         warmRss: [1028.8, 1484.0],
-        v08Delta: '冷查 -15.9%（508.9 → 428.0 ms）· 热查 -20.0%（289.5 → 231.5 ms）· Q86 42.1 ms（-48.7%）· 峰值 RSS -117.4 MiB',
+        v08Delta: '冷查 428.0 ms（15.46× vs VM）· 热查 231.5 ms（21.16×）· Q86 42.1 ms · v0.8.1 新增 0 OOM 流式退还与 W3 RSS -80.3%',
         oracleZm: '160 / 160 语义一致（0 实质偏差）',
         oracleVm: '106 / 160 语义一致（54 项实质偏差）',
         oracleNote: '两档（medium + 500k）对 live Prometheus 3.17.0 合计；1.14m 未跑 Prometheus',
-        ioUring: '核心感知 io_uring 预取波次 + MIN2 64 点字节预算页；fallbacks=0；冷读 syscr -95.6%',
+        ioUring: '核心感知 io_uring 预取波次 + 无死锁 Blocks singleflight + MIN2 64 点页；fallbacks=0；冷读 syscr -95.6%',
         honestNote: '百万级规模下 ZM 在冷查/热查/缓存速度、高基数占盘（-40.4%）与峰值 RSS（-30.7%）全面领先；冷重启 WaitReady P50 为 VM 略快（103.8 ms vs 133.2 ms）。',
       },
       {
@@ -165,7 +165,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [2.106, 3.720],
         storageNote: ['115.3 MiB', '203.7 MiB'],
         warmRss: [989.5, 783.3],
-        v08Delta: '冷查 8.18× vs VM · 热查 13.24× vs VM · 占盘 2.106 B/s（较 VM 省 43.4%）',
+        v08Delta: '冷查 8.18× vs VM · 热查 13.24× vs VM · 占盘 2.106 B/s（省 43.4%）· v0.8.1 新增 limit=100 标签值 +17.0×',
         oracleZm: '88 / 92 精确 · 92 / 92 语义（0 实质偏差）',
         oracleVm: '53 / 92 精确 · 57 / 92 语义（35 项实质偏差）',
         oracleNote: 'ZM 的 4 项差异均为 topk 等值并列或 limit=1000 截断序',
@@ -186,7 +186,7 @@ const scales = computed<ScaleBench[]>(() => isEn.value
         storageBps: [1.921, 1.725],
         storageNote: ['107.8 MiB', '96.8 MiB'],
         warmRss: [681.1, 261.4],
-        v08Delta: '冷查 -16.3%（335.4 → 280.6 ms）· 冷查 P99 26.2 ms（-45.0%）· 热查 53.4 ms（9.14× vs VM）',
+        v08Delta: '冷查 280.6 ms（3.02× vs VM）· 冷查 P99 26.2 ms（-45.0%）· 热查 53.4 ms（9.14× vs VM）',
         oracleZm: '68 / 68 精确一致（0 偏差）',
         oracleVm: '48 / 68 精确 · 49 / 68 语义（19 项实质偏差）',
         oracleNote: '对 live Prometheus 3.17.0 逐点比对全部 68 条查询',
@@ -215,166 +215,489 @@ const metrics = computed<MetricDef[]>(() => isEn.value
     ]
 )
 
-// Verified ZeroAgent 0.8.0 (a95e0e1, 4 threads) vs vmagent-prod v1.159.0 benchmarks.
-const agentBenches = computed<AgentBench[]>(() => isEn.value
+// Verified v0.8.1 TSDB W1–W7 adversarial workloads: v0.8.1 (2263390) vs v0.8.0 (197ae34), OrbStack Linux aarch64, --no-query-cache.
+const tsdbV081Benches = computed<ScenarioBench[]>(() => isEn.value
   ? [
       {
-        id: 'pull-50k',
-        label: 'Bench 1 · 50k/s Pull',
-        subtitle: 'Prometheus scrape → Remote Write',
-        workload: '50k samples/s sustained scrape · 4 worker threads · RW v1 Snappy & RW v2 Zstd vs vmagent-prod v1.159.0',
+        id: 'w1-w4',
+        label: 'W1–W4 · 0 OOM & RSS',
+        subtitle: '20M dense · 300k churn/regex · 10k native hist',
+        workload: 'OrbStack Linux (17 vCPU aarch64, --no-query-cache) · v0.8.1 (2263390) vs v0.8.0 (197ae34) · 0 timeouts, 0 deadlocks, 0 false 422 OOMs',
         metrics: [
           {
-            key: 'wire',
-            name: 'Wire Bandwidth',
-            unit: 'B/sample',
-            direction: 'Lower is better',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA v2 Zstd 19.7× less',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 0.87 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 5.77 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 17.27 },
-            ],
-          },
-          {
-            key: 'rss',
-            name: 'Peak RSS Memory',
+            key: 'w3-rss',
+            name: 'W3 · 300k Series QueryPeak RSS',
             unit: 'MiB',
             direction: 'Lower is better',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'ZA -39% to -47%',
+            badgeText: 'v0.8.1 -80.3% (5.1× less)',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 46.35 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 52.96 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 86.68 },
+              { label: 'ZeroMetrics 0.8.1 (singleflight)', cls: 'za-v2', value: 219.03 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 1113.37 },
             ],
           },
           {
-            key: 'ready',
-            name: 'Cold Startup WaitReady',
+            key: 'w3-stats',
+            name: 'W3 · stats=all (namespace!~...)',
             unit: 'ms',
             direction: 'Lower is better',
             lowerIsBetter: true,
             digits: 1,
-            badgeText: 'ZA 1.7×–3.3× faster',
+            badgeText: 'v0.8.1 46.7× faster',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 13.6 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 26.7 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 44.3 },
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 8.7 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 406.9 },
             ],
           },
           {
-            key: 'tput',
-            name: 'Sustained Pull Rate',
-            unit: 's/s',
-            direction: 'Target 50k/s parity',
-            lowerIsBetter: false,
-            digits: 0,
-            badgeText: 'Target Parity',
+            key: 'w2-limit',
+            name: 'W2 · label/pod/values?limit=100 (Warm)',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 17.0× faster',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 50712 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 50493 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 50686 },
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 0.36, note: 'cold 2.63 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 6.11, note: 'cold 7.68 ms' },
             ],
           },
           {
-            key: 'binary',
-            name: 'Binary Footprint',
+            key: 'w2-stats',
+            name: 'W2 · stats=all Instant sum(rate)',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 21.5× faster',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 3.7 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 79.0 },
+            ],
+          },
+          {
+            key: 'w1-rss',
+            name: 'W1 · 20M-pt 33h QueryPeak RSS',
             unit: 'MiB',
             direction: 'Lower is better',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'ZA -45% smaller',
+            badgeText: 'v0.8.1 -43.6% · 0 OOM',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (pure zm-core)', cls: 'za-v2', value: 11.52 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.93 },
+              { label: 'ZeroMetrics 0.8.1 (@256 MiB OK)', cls: 'za-v2', value: 393.23 },
+              { label: 'ZeroMetrics 0.8.0 (422 OOM)', cls: 'vm', value: 697.34 },
             ],
           },
           {
-            key: 'cpu',
-            name: 'Process CPU Time',
-            unit: 's',
+            key: 'w4-rss',
+            name: 'W4 · Classic+Native Hist Peak RSS',
+            unit: 'MiB',
             direction: 'Lower is better',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'vmagent 2.0× lower',
-            zaWins: false,
+            badgeText: 'v0.8.1 -49.7% · 0 OOM',
+            zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 2.23 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 2.28 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 1.10 },
+              { label: 'ZeroMetrics 0.8.1 (all 3 OK)', cls: 'za-v2', value: 323.49 },
+              { label: 'ZeroMetrics 0.8.0 (3× 422 OOM)', cls: 'vm', value: 643.43 },
             ],
           },
         ],
         summaryCards: [
-          { label: 'Wire Compression Win', strong: '19.7× less WAN traffic', small: 'RW v2 symbols + Zstd: 0.87 B/s vs vmagent 17.27 B/s' },
-          { label: 'Memory Efficiency', strong: '46.35–52.96 vs 86.68 MiB', small: '39%–47% lower RSS with zero GC pauses' },
-          { label: 'Binary & Cold Boot', strong: '11.52 MiB (-45%) · 13.6 ms', small: 'Standalone zm-core binary starts up to 3.3× faster' },
+          { label: '0 False 422 OOM @ Default 256 MiB', strong: 'W1 33h + W4 3× Native Hist → 200 OK', small: 'Streaming wave memory refund + Wave-1 adaptive sizing (050e27c)' },
+          { label: 'Deadlock-Free Singleflight (2263390)', strong: '16× → 1× Cold Page Deduplication', small: 'Eliminates 293×17 miss storm & cross-wave AB-BA / Rayon deadlocks' },
+          { label: 'stats=all Columnar Fast Path', strong: 'Up to 46.7× Faster Diagnostics', small: 'W3 neg_ns 406.9→8.7 ms · W2 79.0→3.7 ms · W4 classic 89.5→6.8 ms' },
         ],
-        honestNote: 'vmagent uses less process CPU on the 50k/s Pull run (1.10s vs ZeroAgent 2.23–2.28s); ZeroAgent wins decisively on wire bandwidth (19.7× less with RW v2 Zstd), peak RSS (-39%–47%), WaitReady, and binary size (-45%).',
+        honestNote: 'Under lower lazy-page RSS (W1 -43.6%, W3 -80.3%), several uncached warm P50 queries trade modest CPU overhead (e.g. W1 avg_6h 2.62 → 4.67 ms, W3 multibranch 2.75 → 6.90 ms) while eliminating false OOMs and 5× RSS blowups.',
       },
       {
-        id: 'push-16c',
-        label: 'Bench 2 · Push 16c×2k',
-        subtitle: 'High-concurrency Remote Write fan-in',
-        workload: '16 concurrent push clients × 2,000 samples/batch · 4 worker threads · RW v1 Snappy & RW v2 Zstd vs vmagent-prod v1.159.0',
+        id: 'w5-w7',
+        label: 'W5–W7 · Late Write & Mixed',
+        subtitle: '15% late writes · heavy PromQL · mixed RW+Meta',
+        workload: 'W5 (6.5M heavy PromQL) · W6 (50k×150 with 15.3% late writes) · W7 (8 writers + 16 readers + 2 meta pollers)',
         metrics: [
           {
-            key: 'rss',
-            name: 'Peak RSS Memory',
-            unit: 'MiB',
-            direction: 'Lower is better',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA 3.7×–4.4× lower',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 28.00 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 33.25 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 123.93 },
-            ],
-          },
-          {
-            key: 'wire',
-            name: 'Outbound Wire Bandwidth',
-            unit: 'B/sample',
-            direction: 'Lower is better',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA v2 Zstd 2.75× less',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 7.05 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 19.43 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 19.36 },
-            ],
-          },
-          {
-            key: 'tput',
-            name: 'Peak Push Throughput',
+            key: 'w6-late',
+            name: 'W6 · 15% Out-of-Order Late Ingest',
             unit: 'M/s',
             direction: 'Higher is better',
             lowerIsBetter: false,
             digits: 2,
-            badgeText: 'vmagent 1.73× faster',
-            zaWins: false,
+            badgeText: 'v0.8.1 26.2× faster',
+            zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 5.81 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 5.69 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 10.04 },
+              { label: 'ZeroMetrics 0.8.1 (batched probe)', cls: 'za-v2', value: 3.41, note: '2.20s wall' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 0.13, note: '58.82s wall' },
+            ],
+          },
+          {
+            key: 'w6-cpu',
+            name: 'W6 · Late-Write Ingest CPU Time',
+            unit: 's',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 13.2× less CPU',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 4.07 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 53.60 },
+            ],
+          },
+          {
+            key: 'w7-meta-qps',
+            name: 'W7 · Mixed Load Metadata Lane QPS',
+            unit: 'qps',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'v0.8.1 3.81× QPS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1 (meta_queries)', cls: 'za-v2', value: 229.52, note: 'P50 3.50 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 60.25, note: 'P50 22.24 ms' },
+            ],
+          },
+          {
+            key: 'w7-pod',
+            name: 'W7 · Concurrent label/pod/values P50',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 10.5× faster',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 3.44 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 36.15 },
+            ],
+          },
+          {
+            key: 'w7-ex',
+            name: 'W7 · Concurrent query_exemplars P50',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 2.68× faster',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1 (indexed)', cls: 'za-v2', value: 16.09 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 43.19 },
+            ],
+          },
+          {
+            key: 'w5-topk',
+            name: 'W5 · topk(10) range60 stats=all',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 8.36× faster',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 9.8, note: 'warm 10.15 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 81.5, note: 'warm 14.74 ms' },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'W6 Late-Write Cliff Eliminated', strong: '0.13 → 3.41 M/s (+26.2×)', small: 'Pre-lock cached page probing + retired-segment cache eviction (RSS -33.6%)' },
+          { label: 'W7 Metadata & Exemplar Isolation', strong: '229.52 qps · 0 Errors', small: 'Dedicated meta_queries lane stops heavy PromQL from starving Grafana UI' },
+          { label: 'W5 Parallel Heavy PromQL', strong: 'topk 1.45–1.62× · join/replace 1.20×', small: 'Fused wave topk + parallel join/label_replace/JSON sort (-13.8% RSS)' },
+        ],
+        honestNote: 'In W7 mixed load, serving 3.81× more concurrent metadata/exemplar traffic alongside lazy-page decoding trades modest CPU headroom on background writers (445.2k vs 490.8k s/s, 0 errors).',
+      },
+    ]
+  : [
+      {
+        id: 'w1-w4',
+        label: 'W1–W4 · 0 OOM 与低内存',
+        subtitle: '20M 稠密 · 300k 换代/正则 · 10k 原生直方图',
+        workload: 'OrbStack Linux（17 vCPU aarch64，关闭查询缓存）· v0.8.1（2263390）对比 v0.8.0（197ae34）· 0 超时、0 死锁、0 误报 422 OOM',
+        metrics: [
+          {
+            key: 'w3-rss',
+            name: 'W3 · 30 万序列查询峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 降 80.3%（省 5.1×）',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（singleflight）', cls: 'za-v2', value: 219.03 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 1113.37 },
+            ],
+          },
+          {
+            key: 'w3-stats',
+            name: 'W3 · stats=all（namespace!~...）',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 快 46.7×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 8.7 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 406.9 },
+            ],
+          },
+          {
+            key: 'w2-limit',
+            name: 'W2 · label/pod/values?limit=100（热查）',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 快 17.0×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 0.36, note: '冷查 2.63 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 6.11, note: '冷查 7.68 ms' },
+            ],
+          },
+          {
+            key: 'w2-stats',
+            name: 'W2 · stats=all 即时 sum(rate)',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 快 21.5×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 3.7 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 79.0 },
+            ],
+          },
+          {
+            key: 'w1-rss',
+            name: 'W1 · 2000 万点 33h 查询峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 降 43.6% · 0 OOM',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（256 MiB 正常）', cls: 'za-v2', value: 393.23 },
+              { label: 'ZeroMetrics 0.8.0（422 OOM）', cls: 'vm', value: 697.34 },
+            ],
+          },
+          {
+            key: 'w4-rss',
+            name: 'W4 · 经典+原生直方图峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 降 49.7% · 0 OOM',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（3 题全通过）', cls: 'za-v2', value: 323.49 },
+              { label: 'ZeroMetrics 0.8.0（3× 422 OOM）', cls: 'vm', value: 643.43 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: '默认 256 MiB 限额 0 误 OOM', strong: 'W1 33h + W4 3× 原生直方图 → 200 OK', small: '流式波次内存配额 RAII 退还 + Wave-1 自适应分波（050e27c）' },
+          { label: '无死锁 Blocks Singleflight (2263390)', strong: '冷页读取 16× → 1× 精确去重', small: '根除 293×17 惊群风暴与跨波次 AB-BA / 嵌套 Rayon 死锁' },
+          { label: 'stats=all 恢复列存快路径', strong: '排障查询提速最高 46.7×', small: 'W3 neg_ns 406.9→8.7 ms · W2 79.0→3.7 ms · W4 89.5→6.8 ms' },
+        ],
+        honestNote: '在显著压低峰值 RSS（W1 -43.6%、W3 -80.3%）的惰性解码策略下，部分无缓存热查 P50 有温和回升（如 W1 avg_6h 2.62 → 4.67 ms、W3 multibranch 2.75 → 6.90 ms），换取零误 OOM 与 5× 内存节省。',
+      },
+      {
+        id: 'w5-w7',
+        label: 'W5–W7 · 迟到写与混合负载',
+        subtitle: '15% 乱序迟到 · 重型 PromQL · 混合读写+元数据',
+        workload: 'W5（650 万点重型 PromQL）· W6（50k×150 含 15.3% 迟到写）· W7（8 写 + 16 读 + 2 元数据并发）',
+        metrics: [
+          {
+            key: 'w6-late',
+            name: 'W6 · 15% 乱序迟到写入吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'v0.8.1 快 26.2×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（批量缓存探针）', cls: 'za-v2', value: 3.41, note: '耗时 2.20s' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 0.13, note: '耗时 58.82s' },
+            ],
+          },
+          {
+            key: 'w6-cpu',
+            name: 'W6 · 迟到写入进程 CPU 耗时',
+            unit: 's',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 CPU 低 13.2×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 4.07 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 53.60 },
+            ],
+          },
+          {
+            key: 'w7-meta-qps',
+            name: 'W7 · 混合负载元数据泳道 QPS',
+            unit: 'qps',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'v0.8.1 QPS 提速 3.81×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（meta_queries）', cls: 'za-v2', value: 229.52, note: 'P50 3.50 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 60.25, note: 'P50 22.24 ms' },
+            ],
+          },
+          {
+            key: 'w7-pod',
+            name: 'W7 · 高并发 label/pod/values P50',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 快 10.5×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 3.44 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 36.15 },
+            ],
+          },
+          {
+            key: 'w7-ex',
+            name: 'W7 · 高并发 query_exemplars P50',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 快 2.68×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1（倒排索引）', cls: 'za-v2', value: 16.09 },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 43.19 },
+            ],
+          },
+          {
+            key: 'w5-topk',
+            name: 'W5 · topk(10) range60 stats=all',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 快 8.36×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroMetrics 0.8.1', cls: 'za-v2', value: 9.8, note: '热查 10.15 ms' },
+              { label: 'ZeroMetrics 0.8.0 (197ae34)', cls: 'vm', value: 81.5, note: '热查 14.74 ms' },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'W6 乱序迟到悬崖彻底消除', strong: '0.13 → 3.41 M/s（+26.2×）', small: '写锁外批量页缓存探针 + 退役段缓存即时驱逐（RSS -33.6%）' },
+          { label: 'W7 元数据与 Exemplar 独立泳道', strong: '229.52 qps · 0 错误', small: '独立 meta_queries 信号量避免重型 PromQL 饿死 Grafana 下拉框' },
+          { label: 'W5 重型 PromQL 多核并行化', strong: 'topk 1.45–1.62× · join/replace 1.20×', small: '流式融合堆 topk + 并行 join / label_replace / JSON 排序（RSS -13.8%）' },
+        ],
+        honestNote: 'W7 混合负载下，元数据泳道释放了 3.81× 并发吞吐，与惰性页解码共同分摊 CPU，使后台写入略微回落（445.2k vs 490.8k s/s，全程 0 错误）。',
+      },
+    ]
+)
+
+// Verified ZeroAgent 0.8.1 (2263390 / d698e14, 4 threads) vs vmagent-prod v1.159.0 benchmarks.
+const agentBenches = computed<ScenarioBench[]>(() => isEn.value
+  ? [
+      {
+        id: 'pull-a1',
+        label: 'A1 · Pull 50k–400k',
+        subtitle: 'Pull CPU 2.5×–3.4× lower than vmagent',
+        workload: '4 threads (TOKIO_WORKER_THREADS=4 / GOMAXPROCS=4) · A1a 100×500 (50k@1s) & A1b 200×2k (400k@2s) · ZeroAgent 0.8.1 (2263390) vs vmagent v1.159.0',
+        metrics: [
+          {
+            key: 'a1b-cpu',
+            name: 'A1b · 400k@2s Pull Process CPU',
+            unit: 's',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'ZA 3.25×–3.37× lower CPU',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v2 Zstd)', cls: 'za-v2', value: 0.78 },
+              { label: 'ZeroAgent 0.8.1 (RW v1 Snappy)', cls: 'za-v1', value: 0.81 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 2.63 },
+            ],
+          },
+          {
+            key: 'a1a-cpu',
+            name: 'A1a · 50k@1s Raw Pull CPU',
+            unit: 's',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'ZA 2.53× lower CPU',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v1 Snappy)', cls: 'za-v2', value: 0.32 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 0.81 },
+            ],
+          },
+          {
+            key: 'a1b-wire',
+            name: 'A1b · 400k@2s Outbound Wire',
+            unit: 'B/sample',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'ZA v2 Zstd 11.2× less',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v2 Zstd)', cls: 'za-v2', value: 1.85 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.74 },
+            ],
+          },
+          {
+            key: 'a1a-gzip-rss',
+            name: 'A1a · 50k@1s Gzip Peak RSS',
+            unit: 'MiB',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA 1.88× lower RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (Gzip v1)', cls: 'za-v2', value: 39.6, note: 'CPU 0.53s vs 0.80s' },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 74.5 },
+            ],
+          },
+          {
+            key: 'a1a-raw-rss',
+            name: 'A1a · 50k@1s Raw Peak RSS',
+            unit: 'MiB',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA -24% RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (Raw v1)', cls: 'za-v1', value: 52.8 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 69.7 },
             ],
           },
           {
             key: 'binary',
-            name: 'Binary Footprint',
+            name: 'Standalone Binary Size',
             unit: 'MiB',
             direction: 'Lower is better',
             lowerIsBetter: true,
@@ -382,23 +705,192 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA -45% smaller',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (pure zm-core)', cls: 'za-v2', value: 11.52 },
+              { label: 'ZeroAgent 0.8.1 (pure zm-core)', cls: 'za-v2', value: 11.52 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.93 },
             ],
           },
         ],
         summaryCards: [
-          { label: 'RSS Under Push Load', strong: '28.00–33.25 vs 123.93 MiB', small: '3.7×–4.4× lower memory footprint at 5.7M–5.8M samples/s' },
-          { label: 'WAN Egress Savings', strong: '7.05 vs 19.36 B/sample', small: '2.75× lower outbound traffic using RW v2 + Zstd' },
-          { label: 'Throughput Trade-Off', strong: '5.81M vs 10.04M samples/s', small: 'vmagent leads raw synthetic push ceiling; ZeroAgent trades peak for 4.4× lower RSS' },
+          { label: 'Pull CPU Lead Over vmagent', strong: '2.53×–3.37× Lower CPU', small: 'FlatBatch byte arena + mimalloc cuts A1b CPU from 2.04–2.19s to 0.78–0.81s' },
+          { label: 'WAN Wire Bandwidth Savings', strong: '11.2×–19.7× Less Egress', small: 'RW v2 Zstd: 1.85 B/s @ 400k (vs 20.74) · 0.87 B/s @ 50k (vs 17.27)' },
+          { label: 'OpenMetrics + Exemplars Fast Path', strong: 'A1c RW v2 CPU 2.76× Lower', small: 'Native inline exemplar encoding drops A1c v2 CPU from 1.05s to 0.38s' },
         ],
-        honestNote: 'vmagent reaches higher peak synthetic Push throughput (10.04M vs ZeroAgent 5.81M/5.69M samples/s); ZeroAgent stays at 28.00–33.25 MiB RSS (3.7×–4.4× lower than vmagent 123.93 MiB) and cuts egress wire bytes by 2.75× with RW v2 Zstd.',
+        honestNote: 'On A1b 400k@2s Pull, vmagent holds slightly lower peak RSS (99.0 vs ZeroAgent 110.8 MiB), while ZeroAgent 0.8.1 uses 3.25×–3.37× less CPU and up to 11.2× less wire traffic.',
+      },
+      {
+        id: 'push-a2',
+        label: 'A2 · Multi-Protocol Push',
+        subtitle: '34.6M–37.9M RW · OTLP/Influx/TSDB lead',
+        workload: '4 threads · ZeroAgent 0.8.1 (2263390) vs vmagent-prod v1.159.0 across RW v1/v2, OTLP/HTTP, InfluxDB, OpenTSDB & Graphite',
+        metrics: [
+          {
+            key: 'rw-tput',
+            name: 'Remote Write Push Throughput',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA v2 37.90M (5.01× vs 0.8.0)',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v2→v2 Zstd)', cls: 'za-v2', value: 37.90, note: '19.7 MiB RSS' },
+              { label: 'ZeroAgent 0.8.1 (RW v1→v1)', cls: 'za-v1', value: 34.58, note: '12.9s CPU' },
+              { label: 'vmagent-prod v1.159.0 (RW v1)', cls: 'vm', value: 39.74, note: '21.2s CPU' },
+            ],
+          },
+          {
+            key: 'rw-cpu',
+            name: 'RW v1→v1 Process CPU Time',
+            unit: 's',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA 1.64× lower CPU',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v1→v1)', cls: 'za-v2', value: 12.9 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 21.2 },
+            ],
+          },
+          {
+            key: 'otlp',
+            name: 'OTLP/HTTP Push Throughput',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA +28% · 2.75× less RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (38.5 MiB RSS)', cls: 'za-v2', value: 11.72, note: 'P99 2.9 ms' },
+              { label: 'vmagent-prod v1.159.0 (105.8 MiB)', cls: 'vm', value: 9.15, note: 'P99 5.5 ms' },
+            ],
+          },
+          {
+            key: 'influx',
+            name: 'InfluxDB Line Protocol Push',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA +3% · 2.25× less RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (38.3 MiB RSS)', cls: 'za-v2', value: 11.80, note: 'P99 2.9 ms' },
+              { label: 'vmagent-prod v1.159.0 (86.3 MiB)', cls: 'vm', value: 11.46, note: 'P99 5.3 ms' },
+            ],
+          },
+          {
+            key: 'opentsdb',
+            name: 'OpenTSDB HTTP Push',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA +53% · 2.58× less RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (32.6 MiB RSS)', cls: 'za-v2', value: 10.94, note: 'P99 1.7 ms' },
+              { label: 'vmagent-prod v1.159.0 (84.2 MiB)', cls: 'vm', value: 7.14, note: 'P99 4.6 ms' },
+            ],
+          },
+          {
+            key: 'graphite',
+            name: 'Graphite TCP Push',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'vmagent 2.2× (ZA 3.6× RSS)',
+            zaWins: false,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (18.5 MiB RSS)', cls: 'za-v1', value: 5.01 },
+              { label: 'vmagent-prod v1.159.0 (65.9 MiB)', cls: 'vm', value: 11.24 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'RW Pass-Through & Zero-prost', strong: '34.58M RW v1 · 37.90M RW v2 Zstd', small: '3.80×–5.01× vs v0.8.0 with strict parity & coalescing guard (d698e14)' },
+          { label: 'Multi-Protocol Victory vs vmagent', strong: 'OTLP +28% · Influx +3% · TSDB +53%', small: 'Simultaneously 2.25×–2.75× lower RSS and ~2× lower P99 latency' },
+          { label: 'Zero Heap Allocation Decode', strong: '13.25 → 0.00 Allocs / Sample', small: 'RW v1 decode 128.5 → 18.9 ns (6.80×); OTLP/gRPC 4.56M s/s (1.93×)' },
+        ],
+        honestNote: 'vmagent retains a higher synthetic ceiling on raw RW v1→v1 push (39.74M vs ZeroAgent 34.58M s/s, though ZeroAgent uses 1.64× less CPU) and Graphite TCP (11.24M vs 5.01M s/s, where ZeroAgent uses 3.56× less RSS).',
+      },
+      {
+        id: 'scale-a3a6',
+        label: 'A3–A6 · 100-Tenant & 20k SD',
+        subtitle: '-24.3× RSS · 0 STALE_NAN reload',
+        workload: 'ZeroAgent 0.8.1 (2263390) vs ZeroAgent 0.8.0 (197ae34) across A3 Relabel/100-Tenant, A4 StreamAggr, A5 1→4 Fanout & A6 20k SD Reload',
+        metrics: [
+          {
+            key: 'a3-rss',
+            name: 'A3 · 100-Tenant Split Peak RSS',
+            unit: 'MiB',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 24.3× less RSS',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (bounded buffer)', cls: 'za-v2', value: 61.8 },
+              { label: 'ZeroAgent 0.8.0 (197ae34)', cls: 'vm', value: 1500.0 },
+            ],
+          },
+          {
+            key: 'a3-tput',
+            name: 'A3 · 100-Tenant Split Throughput',
+            unit: 'M/s',
+            direction: 'Higher is better',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'v0.8.1 3.40× · 19.0× P99',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (P99 16.8 ms)', cls: 'za-v2', value: 6.61 },
+              { label: 'ZeroAgent 0.8.0 (P99 319 ms)', cls: 'vm', value: 1.95 },
+            ],
+          },
+          {
+            key: 'a6-targets',
+            name: 'A6 · 20k file_sd /api/v1/targets',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 5.14× · 0 STALE_NAN',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (active=2,523)', cls: 'za-v2', value: 14.8 },
+              { label: 'ZeroAgent 0.8.0 (active=0 storm)', cls: 'vm', value: 76.3 },
+            ],
+          },
+          {
+            key: 'a5-hol',
+            name: 'A5 · 1→4 Paced 500k HOL P50',
+            unit: 'ms',
+            direction: 'Lower is better',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 7.88× · 5.72× CPU',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (CPU 1.43s)', cls: 'za-v2', value: 0.94 },
+              { label: 'ZeroAgent 0.8.0 (CPU 8.18s)', cls: 'vm', value: 7.41 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'A3 Relabel & Multi-Tenant', strong: '20-Rule 2.88× · 100-Tenant -24.3× RSS', small: '1,500 → 61.8 MiB RSS · 20-rule + 100-tenant 3.94× sps / 8.6× less RSS' },
+          { label: 'A4 StreamAggr + SplitMix64', strong: '100k CPU 1.98× · Max 4.1× Lower', small: 'Sharded lock-free group hashing (0 allocs/s) + SplitMix64 quantile RNG' },
+          { label: 'A6 20k SD Hot Reload Safety', strong: '0 STALE_NAN Storm · -33%–39% RSS', small: 'Retains active targets across reload (0→2,523 active); 5.1× faster /targets' },
+        ],
+        honestNote: 'In A5 1→4 fan-out with 1 downed target (503), ZeroAgent 0.8.1 sustains 8.52M s/s (99.1% of 4-healthy speed, 0 HOL loss) while spooling 452 MiB asynchronously.',
       },
       {
         id: 'outage-4s',
-        label: 'Bench 3 · 4s Outage',
+        label: 'Outage · 4s Spool',
         subtitle: '200k/s push with 4s backend outage',
-        workload: '200k samples/s sustained push · 4-second full downstream outage · 1.398M total samples · 0 lost',
+        workload: '200k samples/s sustained push · 4-second full downstream outage · 1.398M total samples · 0 lost (ZeroAgent vs vmagent v1.159.0)',
         metrics: [
           {
             key: 'drain',
@@ -410,8 +902,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA 3.1× faster (<1ms net)',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 1.000, note: '<1ms net' },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 1.000, note: '<1ms net' },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 1.000, note: '<1ms net' },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 1.000, note: '<1ms net' },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 3.130, note: '2.13s net' },
             ],
           },
@@ -425,8 +917,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA 4.1×–4.5× lower',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 19.77 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 21.61 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 19.77 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 21.61 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 89.53 },
             ],
           },
@@ -440,14 +932,14 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA v2 Zstd 3.0× smaller',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 5.85 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 16.28 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 5.85 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 16.28 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 17.30 },
             ],
           },
           {
             key: 'cpu',
-            name: 'Process CPU Time',
+            name: 'Outage Process CPU (v0.8.0 baseline)',
             unit: 's',
             direction: 'Lower is better',
             lowerIsBetter: true,
@@ -455,8 +947,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'vmagent 1.5× lower',
             zaWins: false,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 1.53 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 1.59 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 1.53 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 1.59 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 1.05 },
             ],
           },
@@ -466,167 +958,90 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
           { label: 'Outage Recovery Speed', strong: '1.000s total (<1ms net)', small: '3.1× faster total recovery vs vmagent 3.13s (2.13s net)' },
           { label: 'Memory & Disk Spool', strong: '19.77 MiB RSS · 5.85 MiB spool', small: '4.5× lower RSS and 3.0× smaller disk buffer vs vmagent' },
         ],
-        honestNote: 'vmagent uses slightly less CPU during the outage run (1.05s vs ZeroAgent 1.53–1.59s); ZeroAgent drains 3.1× faster (1.000s total / <1ms net vs 3.13s / 2.13s net) with 0 samples lost, 4.1×–4.5× lower RSS, and 3.0× smaller disk spool.',
+        honestNote: 'In the 4s outage baseline (a95e0e1), ZeroAgent drains 3.1× faster (1.000s total / <1ms net vs 3.13s / 2.13s net) with 0 lost samples, 4.1×–4.5× lower RSS, and 3.0× smaller disk spool; v0.8.1 further improves 1→4 fan-out HOL resilience (see A3–A6 tab).',
       },
     ]
   : [
       {
-        id: 'pull-50k',
-        label: 'Bench 1 · 50k/s Pull',
-        subtitle: 'Prometheus 抓取 → Remote Write',
-        workload: '5 万样本/秒持续抓取 · 4 线程 · ZeroAgent RW v1 Snappy & RW v2 Zstd 对比 vmagent-prod v1.159.0',
+        id: 'pull-a1',
+        label: 'A1 · Pull 50k–400k',
+        subtitle: 'Pull CPU 比 vmagent 低 2.5×–3.4×',
+        workload: '4 线程（TOKIO_WORKER_THREADS=4 / GOMAXPROCS=4）· A1a 100×500 (50k@1s) 与 A1b 200×2k (400k@2s) · ZeroAgent 0.8.1 (2263390) 对比 vmagent v1.159.0',
         metrics: [
           {
-            key: 'wire',
-            name: '网络线缆带宽',
-            unit: 'B/样本',
-            direction: '越低越好',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA v2 Zstd 省 19.7×',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 0.87 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 5.77 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 17.27 },
-            ],
-          },
-          {
-            key: 'rss',
-            name: '峰值 RSS 内存',
-            unit: 'MiB',
-            direction: '越低越好',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA 低 39%–47%',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 46.35 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 52.96 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 86.68 },
-            ],
-          },
-          {
-            key: 'ready',
-            name: '冷启动 WaitReady',
-            unit: 'ms',
-            direction: '越低越好',
-            lowerIsBetter: true,
-            digits: 1,
-            badgeText: 'ZA 快 1.7×–3.3×',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 13.6 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 26.7 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 44.3 },
-            ],
-          },
-          {
-            key: 'tput',
-            name: '稳态拉取吞吐',
-            unit: 's/s',
-            direction: '50k/s 稳态达标',
-            lowerIsBetter: false,
-            digits: 0,
-            badgeText: '满速达标',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 50712 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 50493 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 50686 },
-            ],
-          },
-          {
-            key: 'binary',
-            name: '二进制体积',
-            unit: 'MiB',
-            direction: '越低越好',
-            lowerIsBetter: true,
-            digits: 2,
-            badgeText: 'ZA 减小 45%',
-            zaWins: true,
-            rows: [
-              { label: 'ZeroAgent 0.8（纯 zm-core）', cls: 'za-v2', value: 11.52 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.93 },
-            ],
-          },
-          {
-            key: 'cpu',
-            name: '进程 CPU 耗时',
+            key: 'a1b-cpu',
+            name: 'A1b · 400k@2s 拉取进程 CPU',
             unit: 's',
             direction: '越低越好',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'vmagent 低 2.0×',
-            zaWins: false,
+            badgeText: 'ZA CPU 低 3.25×–3.37×',
+            zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 2.23 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 2.28 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 1.10 },
+              { label: 'ZeroAgent 0.8.1 (RW v2 Zstd)', cls: 'za-v2', value: 0.78 },
+              { label: 'ZeroAgent 0.8.1 (RW v1 Snappy)', cls: 'za-v1', value: 0.81 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 2.63 },
             ],
           },
-        ],
-        summaryCards: [
-          { label: '跨机房带宽节省', strong: '19.7× 更低线缆流量', small: 'RW v2 符号表 + Zstd：0.87 vs vmagent 17.27 B/样本' },
-          { label: '内存占用优势', strong: '46.35–52.96 vs 86.68 MiB', small: 'RSS 降低 39%–47%，纯 Rust 无 GC 抖动' },
-          { label: '体积与启动速度', strong: '11.52 MiB（-45%）· 13.6 ms', small: '仅依赖 zm-core，冷启动快达 3.3×' },
-        ],
-        honestNote: '50k/s Pull 场景下 vmagent 的 CPU 耗时更低（1.10s vs ZeroAgent 2.23–2.28s）；ZeroAgent 在传输带宽（RW v2 Zstd 低 19.7×）、峰值 RSS（低 39%–47%）、WaitReady 与二进制体积（-45%）大幅领先。',
-      },
-      {
-        id: 'push-16c',
-        label: 'Bench 2 · Push 16c×2k',
-        subtitle: '高并发 Remote Write 推送汇聚',
-        workload: '16 并发推送客户端 × 2,000 样本/批 · 4 线程 · ZeroAgent RW v1/v2 对比 vmagent-prod v1.159.0',
-        metrics: [
           {
-            key: 'rss',
-            name: '峰值 RSS 内存',
-            unit: 'MiB',
+            key: 'a1a-cpu',
+            name: 'A1a · 50k@1s 原始拉取 CPU',
+            unit: 's',
             direction: '越低越好',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'ZA 低 3.7×–4.4×',
+            badgeText: 'ZA CPU 低 2.53×',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 28.00 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 33.25 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 123.93 },
+              { label: 'ZeroAgent 0.8.1 (RW v1 Snappy)', cls: 'za-v2', value: 0.32 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 0.81 },
             ],
           },
           {
-            key: 'wire',
-            name: '出口网络带宽',
+            key: 'a1b-wire',
+            name: 'A1b · 400k@2s 出口线缆带宽',
             unit: 'B/样本',
             direction: '越低越好',
             lowerIsBetter: true,
             digits: 2,
-            badgeText: 'ZA v2 Zstd 省 2.75×',
+            badgeText: 'ZA v2 Zstd 省 11.2×',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 7.05 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 19.43 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 19.36 },
+              { label: 'ZeroAgent 0.8.1 (RW v2 Zstd)', cls: 'za-v2', value: 1.85 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.74 },
             ],
           },
           {
-            key: 'tput',
-            name: '峰值 Push 吞吐',
-            unit: 'M/s',
-            direction: '越高越好',
-            lowerIsBetter: false,
-            digits: 2,
-            badgeText: 'vmagent 快 1.73×',
-            zaWins: false,
+            key: 'a1a-gzip-rss',
+            name: 'A1a · 50k@1s Gzip 峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA RSS 低 1.88×',
+            zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 5.81 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 5.69 },
-              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 10.04 },
+              { label: 'ZeroAgent 0.8.1 (Gzip v1)', cls: 'za-v2', value: 39.6, note: 'CPU 0.53s vs 0.80s' },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 74.5 },
+            ],
+          },
+          {
+            key: 'a1a-raw-rss',
+            name: 'A1a · 50k@1s Raw 峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA RSS 降 24%',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (Raw v1)', cls: 'za-v1', value: 52.8 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 69.7 },
             ],
           },
           {
             key: 'binary',
-            name: '二进制体积',
+            name: '独立二进制体积',
             unit: 'MiB',
             direction: '越低越好',
             lowerIsBetter: true,
@@ -634,23 +1049,192 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA 减小 45%',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8（纯 zm-core）', cls: 'za-v2', value: 11.52 },
+              { label: 'ZeroAgent 0.8.1（纯 zm-core）', cls: 'za-v2', value: 11.52 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 20.93 },
             ],
           },
         ],
         summaryCards: [
-          { label: '高并发内存优势', strong: '28.00–33.25 vs 123.93 MiB', small: '在 5.7M–5.8M/s 吞吐下内存低 3.7×–4.4×' },
-          { label: '出口带宽压缩', strong: '7.05 vs 19.36 B/样本', small: 'RW v2 + Zstd 出口带宽节省 2.75×' },
-          { label: '吞吐边界说明', strong: '5.81M vs 10.04M 样本/秒', small: 'vmagent 合成极限 Push 吞吐更高；ZeroAgent 内存占用低 4.4×' },
+          { label: 'Pull CPU 全面反超 vmagent', strong: 'CPU 降低 2.53×–3.37×', small: 'FlatBatch 内存池 + mimalloc 将 A1b CPU 从 2.04–2.19s 压至 0.78–0.81s' },
+          { label: '跨机房线缆带宽锐减', strong: '出口流量节省 11.2×–19.7×', small: 'RW v2 Zstd：400k 仅 1.85 B/s（vs 20.74）· 50k 仅 0.87 B/s（vs 17.27）' },
+          { label: 'OpenMetrics + Exemplars 快路径', strong: 'A1c RW v2 CPU 降 2.76×', small: '快路径原生内联编码 Exemplars，A1c v2 CPU 从 1.05s 降至 0.38s' },
         ],
-        honestNote: '极限合成 Push 吞吐场景中 vmagent 领先（10.04M vs ZeroAgent 5.81M/5.69M s/s）；ZeroAgent 峰值 RSS 仅 28.00–33.25 MiB（比 vmagent 123.93 MiB 低 3.7×–4.4×），且 RW v2 Zstd 出口流量低 2.75×。',
+        honestNote: '在 A1b 400k@2s Pull 场景中，vmagent 的峰值 RSS 略低（99.0 vs ZeroAgent 110.8 MiB），而 ZeroAgent 0.8.1 的 CPU 耗时低 3.25×–3.37× 且出口线缆流量低 11.2×。',
+      },
+      {
+        id: 'push-a2',
+        label: 'A2 · 多协议推送',
+        subtitle: 'RW 34.6M–37.9M · OTLP/Influx/TSDB 反超',
+        workload: '4 线程 · ZeroAgent 0.8.1 (2263390) 对比 vmagent-prod v1.159.0（RW v1/v2、OTLP/HTTP、InfluxDB、OpenTSDB、Graphite）',
+        metrics: [
+          {
+            key: 'rw-tput',
+            name: 'Remote Write 推送吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA v2 37.90M（5.01× vs 0.8.0）',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v2→v2 Zstd)', cls: 'za-v2', value: 37.90, note: '19.7 MiB RSS' },
+              { label: 'ZeroAgent 0.8.1 (RW v1→v1)', cls: 'za-v1', value: 34.58, note: 'CPU 12.9s' },
+              { label: 'vmagent-prod v1.159.0 (RW v1)', cls: 'vm', value: 39.74, note: 'CPU 21.2s' },
+            ],
+          },
+          {
+            key: 'rw-cpu',
+            name: 'RW v1→v1 进程 CPU 耗时',
+            unit: 's',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'ZA CPU 低 1.64×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (RW v1→v1)', cls: 'za-v2', value: 12.9 },
+              { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 21.2 },
+            ],
+          },
+          {
+            key: 'otlp',
+            name: 'OTLP/HTTP 推送吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA 快 28% · RSS 低 2.75×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (38.5 MiB RSS)', cls: 'za-v2', value: 11.72, note: 'P99 2.9 ms' },
+              { label: 'vmagent-prod v1.159.0 (105.8 MiB)', cls: 'vm', value: 9.15, note: 'P99 5.5 ms' },
+            ],
+          },
+          {
+            key: 'influx',
+            name: 'InfluxDB 行协议推送吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA 快 3% · RSS 低 2.25×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (38.3 MiB RSS)', cls: 'za-v2', value: 11.80, note: 'P99 2.9 ms' },
+              { label: 'vmagent-prod v1.159.0 (86.3 MiB)', cls: 'vm', value: 11.46, note: 'P99 5.3 ms' },
+            ],
+          },
+          {
+            key: 'opentsdb',
+            name: 'OpenTSDB HTTP 推送吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'ZA 快 53% · RSS 低 2.58×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (32.6 MiB RSS)', cls: 'za-v2', value: 10.94, note: 'P99 1.7 ms' },
+              { label: 'vmagent-prod v1.159.0 (84.2 MiB)', cls: 'vm', value: 7.14, note: 'P99 4.6 ms' },
+            ],
+          },
+          {
+            key: 'graphite',
+            name: 'Graphite TCP 推送吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'vmagent 快 2.2×（ZA RSS 低 3.6×）',
+            zaWins: false,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (18.5 MiB RSS)', cls: 'za-v1', value: 5.01 },
+              { label: 'vmagent-prod v1.159.0 (65.9 MiB)', cls: 'vm', value: 11.24 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: '校验透传 + 零 prost 解码', strong: 'RW v1 34.58M · RW v2 Zstd 37.90M', small: '较 v0.8.0 提速 3.80×–5.01×，含微批合并与严格语义对齐（d698e14）' },
+          { label: '多协议全面领先 vmagent', strong: 'OTLP +28% · Influx +3% · TSDB +53%', small: '同时内存低 2.25×–2.75×、P99 延迟低约 2×' },
+          { label: '零堆分配解码热路径', strong: '每样本分配 13.25 → 0.00 次', small: 'RW v1 解码 128.5→18.9 ns（6.80×）；OTLP/gRPC 4.56M s/s（1.93×）' },
+        ],
+        honestNote: 'vmagent 在合成极限 RW v1→v1 推送峰值（39.74M vs ZeroAgent 34.58M s/s，但 ZeroAgent CPU 低 1.64×）与 Graphite TCP 吞吐（11.24M vs 5.01M s/s，ZeroAgent RSS 低 3.56×）上保持上限领先。',
+      },
+      {
+        id: 'scale-a3a6',
+        label: 'A3–A6 · 100 租户与 20k SD',
+        subtitle: '内存降 24.3× · 热重载 0 STALE_NAN',
+        workload: 'ZeroAgent 0.8.1 (2263390) 对比 v0.8.0 (197ae34)：A3 20 规则/100 租户、A4 流式聚合、A5 1→4 扇出与 A6 20k SD 热重载',
+        metrics: [
+          {
+            key: 'a3-rss',
+            name: 'A3 · 100 租户分流峰值 RSS',
+            unit: 'MiB',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 内存低 24.3×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1（全局缓冲上限）', cls: 'za-v2', value: 61.8 },
+              { label: 'ZeroAgent 0.8.0 (197ae34)', cls: 'vm', value: 1500.0 },
+            ],
+          },
+          {
+            key: 'a3-tput',
+            name: 'A3 · 100 租户分流吞吐',
+            unit: 'M/s',
+            direction: '越高越好',
+            lowerIsBetter: false,
+            digits: 2,
+            badgeText: 'v0.8.1 快 3.40× · P99 快 19.0×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (P99 16.8 ms)', cls: 'za-v2', value: 6.61 },
+              { label: 'ZeroAgent 0.8.0 (P99 319 ms)', cls: 'vm', value: 1.95 },
+            ],
+          },
+          {
+            key: 'a6-targets',
+            name: 'A6 · 20k file_sd /api/v1/targets',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 1,
+            badgeText: 'v0.8.1 快 5.14× · 0 STALE_NAN',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (active=2,523)', cls: 'za-v2', value: 14.8 },
+              { label: 'ZeroAgent 0.8.0 (active=0 风暴)', cls: 'vm', value: 76.3 },
+            ],
+          },
+          {
+            key: 'a5-hol',
+            name: 'A5 · 1→4 500k 队头隔离 P50',
+            unit: 'ms',
+            direction: '越低越好',
+            lowerIsBetter: true,
+            digits: 2,
+            badgeText: 'v0.8.1 快 7.88× · CPU 低 5.72×',
+            zaWins: true,
+            rows: [
+              { label: 'ZeroAgent 0.8.1 (CPU 1.43s)', cls: 'za-v2', value: 0.94 },
+              { label: 'ZeroAgent 0.8.0 (CPU 8.18s)', cls: 'vm', value: 7.41 },
+            ],
+          },
+        ],
+        summaryCards: [
+          { label: 'A3 重型 Relabel 与百租户分流', strong: '20 规则快 2.88× · 百租户 RSS 降 24.3×', small: '1,500 → 61.8 MiB；20 规则+百租户吞吐 3.94× / 内存省 8.6×' },
+          { label: 'A4 StreamAggr + SplitMix64', strong: '100k CPU 降 1.98× · Max 降 4.1×', small: '分片零分配组哈希（稳态 0 allocs/s）+ SplitMix64 分位数蓄水池采样' },
+          { label: 'A6 2 万目标零风暴热重载', strong: '0 STALE_NAN 风暴 · RSS 降 33%–39%', small: '重载期间平滑保留旧目标（active 0→2,523），/targets 快 5.1×' },
+        ],
+        honestNote: '在 A5 1→4 扇出（3 路正常 + 1 路 503 宕机）中，ZeroAgent 0.8.1 保持 8.52M s/s（达到 4 路全健康速率的 99.1%，零队头阻塞），同时异步落盘 452 MiB 缓冲。',
       },
       {
         id: 'outage-4s',
-        label: 'Bench 3 · 4s 断网缓冲',
+        label: '断网 · 4s 磁盘缓冲',
         subtitle: '200k/s 推送期间后端断网 4 秒',
-        workload: '20 万样本/秒持续推送 · 后端断网 4 秒 · 合计 139.8 万样本 · 0 丢失',
+        workload: '20 万样本/秒持续推送 · 后端断网 4 秒 · 合计 139.8 万样本 · 0 丢失（ZeroAgent 对比 vmagent v1.159.0）',
         metrics: [
           {
             key: 'drain',
@@ -662,8 +1246,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA 快 3.1×（净排空 <1ms）',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 1.000, note: '净 <1ms' },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 1.000, note: '净 <1ms' },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 1.000, note: '净 <1ms' },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 1.000, note: '净 <1ms' },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 3.130, note: '净 2.13s' },
             ],
           },
@@ -677,8 +1261,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA 低 4.1×–4.5×',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 19.77 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 21.61 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 19.77 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 21.61 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 89.53 },
             ],
           },
@@ -692,14 +1276,14 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'ZA v2 Zstd 小 3.0×',
             zaWins: true,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 5.85 },
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 16.28 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 5.85 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 16.28 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 17.30 },
             ],
           },
           {
             key: 'cpu',
-            name: '进程 CPU 耗时',
+            name: '断网进程 CPU（v0.8.0 基线）',
             unit: 's',
             direction: '越低越好',
             lowerIsBetter: true,
@@ -707,8 +1291,8 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
             badgeText: 'vmagent 低 1.5×',
             zaWins: false,
             rows: [
-              { label: 'ZeroAgent 0.8 (RW v1 Snappy)', cls: 'za-v1', value: 1.53 },
-              { label: 'ZeroAgent 0.8 (RW v2 Zstd)', cls: 'za-v2', value: 1.59 },
+              { label: 'ZeroAgent (RW v1 Snappy)', cls: 'za-v1', value: 1.53 },
+              { label: 'ZeroAgent (RW v2 Zstd)', cls: 'za-v2', value: 1.59 },
               { label: 'vmagent-prod v1.159.0', cls: 'vm', value: 1.05 },
             ],
           },
@@ -718,18 +1302,20 @@ const agentBenches = computed<AgentBench[]>(() => isEn.value
           { label: '恢复排空速度', strong: '总耗时 1.000s（净 <1ms）', small: '总恢复快 3.1×（vmagent 总 3.13s / 净 2.13s）' },
           { label: '内存与落盘缓冲', strong: '19.77 MiB RSS · 5.85 MiB 缓冲', small: 'RSS 低 4.5×，RW v2 Zstd 磁盘缓冲小 3.0×' },
         ],
-        honestNote: '断网演练中 vmagent 的 CPU 耗时略低（1.05s vs ZeroAgent 1.53–1.59s）；ZeroAgent 实现 139.8 万样本 0 丢失、恢复排空快 3.1×（总 1.000s / 净 <1ms vs 3.13s / 2.13s）、峰值 RSS 低 4.1×–4.5× 且磁盘缓冲小 3.0×。',
+        honestNote: '在 4 秒断网基线（a95e0e1）中，ZeroAgent 实现 139.8 万样本 0 丢失、恢复排空快 3.1×（总 1.000s / 净 <1ms vs 3.13s / 2.13s）、峰值 RSS 低 4.1×–4.5× 且磁盘缓冲小 3.0×；v0.8.1 进一步大幅增强了 1→4 扇出队头隔离（见 A3–A6 标签页）。',
       },
     ]
 )
 
 const ui = computed(() => isEn.value
   ? {
-      heading: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 Bare-Metal Benchmarks',
-      leadTsdb: 'ZeroMetrics 0.8.0 (490faf7) vs VictoriaMetrics v1.159.0 on unmodified ninedb-bench with real drop_caches before every cold query category.',
-      leadAgent: 'ZeroAgent 0.8.0 (a95e0e1, 4 threads) vs vmagent-prod v1.159.0 across Pull (50k/s), Push (16c×2k), and 4s Backend Outage (@200k/s).',
-      suiteTsdb: 'TSDB · ZeroMetrics 0.8 vs VictoriaMetrics',
-      suiteAgent: 'Collector · ZeroAgent 0.8 vs vmagent',
+      heading: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 Bare-Metal Benchmarks',
+      leadTsdb: 'ZeroMetrics 0.8.x vs VictoriaMetrics v1.159.0 on unmodified 3-scale ninedb-bench (real drop_caches before every cold query category).',
+      leadTsdbV081: 'ZeroMetrics 0.8.1 (2263390) vs v0.8.0 (197ae34) across 7 adversarial TSDB workloads (W1–W7): 0 false OOMs, +26.2× late writes, +46.7× stats=all, -80.3% W3 RSS.',
+      leadAgent: 'ZeroAgent 0.8.1 (2263390, 4 threads) vs vmagent-prod v1.159.0 across 6 collector workloads (A1–A6) and 4s outage recovery.',
+      suiteTsdb: 'TSDB · ninedb-bench vs VM',
+      suiteTsdbV081: 'TSDB · v0.8.1 W1–W7 Stress',
+      suiteAgent: 'Collector · ZeroAgent 0.8.1 vs vmagent',
       suiteAria: 'Select benchmark suite',
       fullLinkText: 'View full benchmark',
       fullLinkUrl: '/en/benchmarks.html',
@@ -737,17 +1323,19 @@ const ui = computed(() => isEn.value
       pdfUrl: '/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf',
       tabsAria: 'Select benchmark scenario',
       metaRuns: '8 writers · median of 3 runs',
-      v08Label: 'v0.8.0 (490faf7) Verified Gains',
+      v08Label: 'v0.8.x Verified Gains',
       oracleLabel: 'Prometheus 3.17.0 Oracle Correctness',
       ioUringLabel: 'Native Linux io_uring & Adaptive MIN2',
       honestLabel: 'Honest Trade-Offs: ',
     }
   : {
-      heading: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 裸机实测对比',
-      leadTsdb: 'ZeroMetrics 0.8.0（490faf7）对比 VictoriaMetrics v1.159.0：未修改 ninedb-bench 套件，每次冷查前真实 drop_caches。',
-      leadAgent: 'ZeroAgent 0.8.0（a95e0e1，4 线程）对比 vmagent-prod v1.159.0：覆盖 50k/s Pull、16c×2k Push 与 200k/s 4 秒断网缓冲。',
-      suiteTsdb: 'TSDB · ZeroMetrics 0.8 vs VictoriaMetrics',
-      suiteAgent: '采集代理 · ZeroAgent 0.8 vs vmagent',
+      heading: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 裸机实测对比',
+      leadTsdb: 'ZeroMetrics 0.8.x 对比 VictoriaMetrics v1.159.0：未修改三档 ninedb-bench 套件，每次冷查前真实 drop_caches。',
+      leadTsdbV081: 'ZeroMetrics 0.8.1（2263390）对比 v0.8.0（197ae34）7 类对抗型 TSDB 负载（W1–W7）：0 误 OOM、迟到写 +26.2×、stats=all +46.7×、W3 RSS -80.3%。',
+      leadAgent: 'ZeroAgent 0.8.1（2263390，4 线程）对比 vmagent-prod v1.159.0：覆盖 A1–A6 6 类采集/推送/多租户/热重载与 4 秒断网恢复。',
+      suiteTsdb: 'TSDB · ninedb-bench vs VM',
+      suiteTsdbV081: 'TSDB · v0.8.1 W1–W7 压测',
+      suiteAgent: '采集代理 · ZeroAgent 0.8.1 vs vmagent',
       suiteAria: '选择对比测试套件',
       fullLinkText: '查看全量对比',
       fullLinkUrl: '/benchmarks.html',
@@ -755,20 +1343,37 @@ const ui = computed(() => isEn.value
       pdfUrl: '/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf',
       tabsAria: '选择测试场景',
       metaRuns: '8 写线程 · 3 轮中位数',
-      v08Label: 'v0.8.0（490faf7）实测跃升',
+      v08Label: 'v0.8.x 实测跃升',
       oracleLabel: 'Prometheus 3.17.0 Oracle 正确性',
       ioUringLabel: '原生 Linux io_uring 与自适应 MIN2',
       honestLabel: '客观边界说明：',
     }
 )
 
-const engines = ['ZeroMetrics 0.8.0', 'VictoriaMetrics v1.159.0'] as const
+const engines = ['ZeroMetrics 0.8.1', 'VictoriaMetrics v1.159.0'] as const
 const activeSuite = ref<SuiteKey>('tsdb')
 const selectedScaleId = ref<string>('highcard-1.14m')
-const selectedAgentId = ref<string>('pull-50k')
+const selectedV081Id = ref<string>('w1-w4')
+const selectedAgentId = ref<string>('pull-a1')
 
 const selectedScale = computed(() => scales.value.find(item => item.id === selectedScaleId.value) ?? scales.value[0])
+const selectedV081 = computed(() => tsdbV081Benches.value.find(item => item.id === selectedV081Id.value) ?? tsdbV081Benches.value[0])
 const selectedAgent = computed(() => agentBenches.value.find(item => item.id === selectedAgentId.value) ?? agentBenches.value[0])
+const activeScenario = computed(() => activeSuite.value === 'tsdb-v081' ? selectedV081.value : selectedAgent.value)
+const activeScenarioList = computed(() => activeSuite.value === 'tsdb-v081' ? tsdbV081Benches.value : agentBenches.value)
+const activeLead = computed(() => {
+  if (activeSuite.value === 'tsdb') return ui.value.leadTsdb
+  if (activeSuite.value === 'tsdb-v081') return ui.value.leadTsdbV081
+  return ui.value.leadAgent
+})
+
+function selectScenario(id: string) {
+  if (activeSuite.value === 'tsdb-v081') {
+    selectedV081Id.value = id
+  } else {
+    selectedAgentId.value = id
+  }
+}
 
 function fmt(value: number, digits: number) {
   return new Intl.NumberFormat('en-US', {
@@ -836,7 +1441,7 @@ function barWidth(values: number[], idx: number) {
       <div v-if="!embedded" class="qb-header">
         <div>
           <h2>{{ ui.heading }}</h2>
-          <p class="qb-lead">{{ activeSuite === 'tsdb' ? ui.leadTsdb : ui.leadAgent }}</p>
+          <p class="qb-lead">{{ activeLead }}</p>
         </div>
         <div class="qb-links">
           <a class="qb-link" :href="withBase(ui.fullLinkUrl)">{{ ui.fullLinkText }} <span class="vpi-arrow-right" aria-hidden="true" /></a>
@@ -847,6 +1452,9 @@ function barWidth(values: number[], idx: number) {
       <div class="qb-suite-bar" role="group" :aria-label="ui.suiteAria">
         <button type="button" :aria-pressed="activeSuite === 'tsdb'" @click="activeSuite = 'tsdb'">
           {{ ui.suiteTsdb }}
+        </button>
+        <button type="button" :aria-pressed="activeSuite === 'tsdb-v081'" @click="activeSuite = 'tsdb-v081'">
+          {{ ui.suiteTsdbV081 }}
         </button>
         <button type="button" :aria-pressed="activeSuite === 'agent'" @click="activeSuite = 'agent'">
           {{ ui.suiteAgent }}
@@ -933,24 +1541,24 @@ function barWidth(values: number[], idx: number) {
         <div class="qb-controls">
           <div class="qb-tabs" role="group" :aria-label="ui.tabsAria">
             <button
-              v-for="item in agentBenches"
+              v-for="item in activeScenarioList"
               :key="item.id"
               type="button"
-              :aria-pressed="selectedAgent.id === item.id"
-              @click="selectedAgentId = item.id"
+              :aria-pressed="activeScenario.id === item.id"
+              @click="selectScenario(item.id)"
             >
               <strong>{{ item.label }}</strong>
               <span>{{ item.subtitle }}</span>
             </button>
           </div>
           <div class="qb-meta">
-            <span>{{ selectedAgent.workload }}</span>
+            <span>{{ activeScenario.workload }}</span>
           </div>
         </div>
 
         <div aria-live="polite" aria-atomic="true">
-          <div class="qb-grid" :class="selectedAgent.metrics.length === 4 ? 'qb-grid-2' : ''">
-            <figure v-for="metric in selectedAgent.metrics" :key="metric.key" class="qb-card">
+          <div class="qb-grid" :class="activeScenario.metrics.length === 4 ? 'qb-grid-2' : ''">
+            <figure v-for="metric in activeScenario.metrics" :key="metric.key" class="qb-card">
               <figcaption class="qb-card-head">
                 <div>
                   <span class="qb-card-title">{{ metric.name }}</span>
@@ -977,7 +1585,7 @@ function barWidth(values: number[], idx: number) {
           </div>
 
           <div class="qb-summary-strip">
-            <div v-for="card in selectedAgent.summaryCards" :key="card.label" class="qb-summary-cell">
+            <div v-for="card in activeScenario.summaryCards" :key="card.label" class="qb-summary-cell">
               <span class="qb-sum-label">{{ card.label }}</span>
               <strong>{{ card.strong }}</strong>
               <small>{{ card.small }}</small>
@@ -985,7 +1593,7 @@ function barWidth(values: number[], idx: number) {
           </div>
 
           <p class="qb-honest">
-            <strong>{{ ui.honestLabel }}</strong>{{ selectedAgent.honestNote }}
+            <strong>{{ ui.honestLabel }}</strong>{{ activeScenario.honestNote }}
           </p>
         </div>
       </template>

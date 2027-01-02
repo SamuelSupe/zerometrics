@@ -1,10 +1,10 @@
 ---
-description: ZeroMetrics 0.8.0 统一 SoA 向量化 PromQL 引擎用法、原生持久化 Exemplars、TSDB 基数诊断、AST 零绕过标签级 RBAC 与 Prometheus 3.17.0 0-ULP 兼容性验证。
+description: ZeroMetrics 0.8.1 统一 SoA 向量化 PromQL 引擎用法、0 误 OOM 高基数流式聚合、stats=all 列存快路径、原生持久化 Exemplars、TSDB 基数诊断、AST 零绕过标签级 RBAC 与 Prometheus 3.17.0 0-ULP 兼容性验证。
 ---
 
 # PromQL、Exemplars 与兼容性
 
-先用 `vector(1)` 检查租户凭据和查询入口，再用 `up` 验证写入样本。**ZeroMetrics 0.8.0** 在进程内使用统一的纯 Rust SoA 向量化引擎（`crates/zm-promql` + `SeriesBatch`，零 Go / 零 CGO），叠加 v0.8.0 自适应 64 点字节预算 `MIN2` 列存与核心感知 `io_uring` 预取，百万序列冷查较 VictoriaMetrics 快达 **15.46×**、无缓存热查快达 **21.16×**，同时以 **Prometheus 3.17.0** 为 0-ULP 语义基线。
+先用 `vector(1)` 检查租户凭据和查询入口，再用 `up` 验证写入样本。**ZeroMetrics 0.8.1** 在进程内使用统一的纯 Rust SoA 向量化引擎（`crates/zm-promql` + `SeriesBatch`，零 Go / 零 CGO），叠加自适应 64 点字节预算 `MIN2` 列存、核心感知 `io_uring` 预取、无死锁 `Blocks` singleflight 与流式波次内存退还机制，百万序列冷查较 VictoriaMetrics 快达 **15.46×**、无缓存热查快达 **21.16×**，同时以 **Prometheus 3.17.0** 为 0-ULP 语义基线。
 
 ## 执行即时与范围查询
 
@@ -31,10 +31,12 @@ curl -fsSG -H @"$auth" "$base/api/v1/query_range" \
 - `rate(http_requests_total[5m])` 中的 `[5m]` 决定每次求值回看窗口；即时向量选择器默认回看 5 分钟，子查询省略步长默认 60 秒。
 - 若查询触发租户配额或内存/样本硬预算，参见[慢查询与资源治理](./docs/queries.md)。
 
-## v0.8.0 查询引擎与企业能力亮点
+## v0.8.1 查询引擎与企业能力亮点
 
-- **自适应 `MIN2` 与核心感知波次加速**：v0.8.0（`490faf7`）消除 4 类启发式偏差，`medium` 冷查降至 **`280.6 ms`**（-16.3%，P99 **`26.2 ms`** -45.0%），`highcard-1.14m` 冷查降至 **`428.0 ms`**（**15.46×** vs VM）、无缓存热查 **`231.5 ms`**（**21.16×** vs VM）、`Q86` 降至 **`42.1 ms`**（-48.7%），无缓存热查峰值 RSS 下降 `117.4 MiB` 至 **`1,028.8 MiB`**（较 VM 低 30.7%）。
-- **原生持久化 Exemplars（`ZMEX0001`）**：v0.8.0 全面支持在 Remote Write v1/v2 与 OTLP 中采集 Exemplars（受 `exemplars.mode: store|drop|reject` 控制，自动将 OTLP 二进制 `trace_id`/`span_id` 转为十六进制），通过原子快照 `exemplars.bin` 持久化，并用标准 `/api/v1/query_exemplars` 供 Grafana 跳转链路追踪。
+- **100k–500k 高基数流式查询 0 误 OOM & 峰值 RSS 锐降**：v0.8.1 在 `eval_fused_morsel_agg` 与 `eval_fused_morsel_topk` 引入波次瞬态内存配额 RAII 退还与 Wave-1 自适应分波，彻底消除 `W1`（33.3h 2,000 万点）与 `W4`（10k 原生直方图 60 步）在默认 `256 MiB` 限额下的 HTTP 422 误报 OOM；配合无死锁 `Blocks` singleflight（`16× → 1×` 冷页去重）与多核 `decode_pool()`，将 `W3` 30 万序列查询峰值 RSS 压降 **`-80.3%`**（`1,113.37 → 219.03 MiB`）。
+- **`stats=all`、`limit=100` 与重型算子多核加速**：恢复 `stats=all` 列存与融合波次快路径，使 `W3` 排障查询提速最高 **`+46.7×`**（`406.9 → 8.7 ms`）；`/api/v1/label/*/values?limit=100` 流式提前截断提速 **`+17.0×`**（`6.11 → 0.36 ms`）；并行化 `topk`、`group_left`、`label_replace` 与大结果集 JSON 排序；新增独立 `meta_queries` 信号量泳道，混合负载下元数据 QPS 提升 **`3.81×`**、`label_pod_values` P50 快 **`10.5×`**。
+- **自适应 `MIN2` 与核心感知波次**：延续 `ninedb-bench` 三档全胜表现，`medium` 冷查 **`280.6 ms`**（P99 **`26.2 ms`**），`highcard-1.14m` 冷查 **`428.0 ms`**（**15.46×** vs VM）、无缓存热查 **`231.5 ms`**（**21.16×** vs VM）、`Q86` **`42.1 ms`**、无缓存热查峰值 RSS **`1,028.8 MiB`**（较 VM 低 30.7%）。
+- **原生持久化 Exemplars（`ZMEX0001`）**：支持在 Remote Write v1/v2 与 OTLP 中采集 Exemplars（受 `exemplars.mode: store|drop|reject` 控制，自动将 OTLP 二进制 `trace_id`/`span_id` 转为十六进制），通过原子快照 `exemplars.bin` 持久化；v0.8.1 为 `ExemplarStore` 引入轻量倒排索引与锁外规范化，高并发 `/api/v1/query_exemplars` P50 提速 **`2.68×`**。
 - **AST 层零绕过标签级 RBAC**：启用 `auth.mode: oidc` + `rbac_roles` 后，角色的 `label_selectors` 在 PromQL AST 解析阶段强制注入（位于 `RangeCache` 查表与写入之前，杜绝跨角色缓存串读），同步覆盖 `/query`、`/query_range`、`/series`、`/labels`、`/label/<name>/values`、`/query_exemplars` 与 `/read`。
 - **实时 TSDB 与基数诊断**：`/api/v1/status/tsdb` 返回 Prometheus 规范的 `headStats`、指标/标签基数 Top 榜单；`/api/v1/status/cardinality` 返回生效的按指标/按标签限流规则与分项拒绝计数。
 
@@ -88,7 +90,7 @@ curl -fsSG -H @"$auth" "$base/api/v1/query_exemplars" \
 
 ## 复验兼容性与 0-ULP 正确性
 
-ZeroMetrics 0.8.0 在单机、集群与裸机 `ninedb-bench` 上持续通过严格的 Prometheus 3.17.0 实时比对（详细数据见[性能对比 · Oracle 章节](./benchmarks.md#oracle)与[构建与验证](./docs/testing.md)）：
+ZeroMetrics 0.8.1 在单机、集群与裸机 `ninedb-bench` 上持续通过严格的 Prometheus 3.17.0 实时比对（详细数据见[性能对比 · Oracle 章节](./benchmarks.md#oracle)与[构建与验证](./docs/testing.md)）：
 
 | 检查套件 | 实测结果 | 核对内容 |
 | --- | --- | --- |

@@ -1,14 +1,14 @@
 ---
-description: 通过 ZeroAgent 0.8.0、Prometheus Remote Write v1/v2（Zstd/Snappy + Exemplars）或 OpenTelemetry OTLP 写入真实样本，并在内置 Web UI 或 Grafana 中可视化查询。
+description: 通过 ZeroAgent 0.8.1、Prometheus Remote Write v1/v2（Zstd/Snappy + Exemplars）或 OpenTelemetry OTLP 写入真实样本，并在内置 Web UI 或 Grafana 中可视化查询。
 ---
 
 # 接入指标与看板
 
-完成[快速开始](./start.md)后，保持 ZeroMetrics 0.8.0 单机实例运行。下面汇总所有读写入口与推荐采集路径（生产环境优先推荐轻量级 **[ZeroAgent 0.8.0](./zeroagent.md)**，支持 RW v2 + Zstd 节省高达 19.7× 线缆带宽与断网零丢失磁盘缓冲）：
+完成[快速开始](./start.md)后，保持 ZeroMetrics 0.8.1 单机实例运行。下面汇总所有读写入口与推荐采集路径（生产环境优先推荐轻量级 **[ZeroAgent 0.8.1](./zeroagent.md)**，支持 `34.58M–37.90M s/s` RW 转发、比 `vmagent` 低 `2.5–3.4×` 的 Pull CPU、RW v2 + Zstd 节省高达 `19.7×` 线缆带宽与断网零丢失磁盘缓冲）：
 
 | 客户端 / 协议 | 单机地址 | 压缩 / 特性 | 租户 101 使用的凭据 |
 | --- | --- | --- | --- |
-| **ZeroAgent 0.8.0**（推荐） | `http://127.0.0.1:8428/api/v1/write` | RW v2 + **Zstd** / Snappy · Exemplars · 原生直方图 · `ZMSPOOL1` | `101.write.token` |
+| **ZeroAgent 0.8.1**（推荐） | `http://127.0.0.1:8428/api/v1/write` | RW v2 + **Zstd** / Snappy · Exemplars · 原生直方图 · `ZMSPOOL1` | `101.write.token` |
 | Prometheus Remote Write v1 / v2 | `http://127.0.0.1:8428/api/v1/write` | 支持 **`Content-Encoding: zstd` 与 `snappy`**、Exemplars、Start Timestamps | `101.write.token` |
 | Prometheus 抓取服务指标 | `http://127.0.0.1:8428/metrics` | Prometheus 文本暴露格式 | `101.platform.token` |
 | OpenTelemetry OTLP/gRPC | `127.0.0.1:4317` | Gauge / Sum / Histogram / ExpHistogram / Summary + **Exemplars** | `101.write.token` |
@@ -17,10 +17,10 @@ description: 通过 ZeroAgent 0.8.0、Prometheus Remote Write v1/v2（Zstd/Snapp
 | Grafana Prometheus 数据源 | `http://127.0.0.1:8428` | 0-ULP PromQL + `/api/v1/query_exemplars` | `101.read.token` 或 OIDC Bearer |
 
 ::: tip 生产鉴权：OIDC/JWKS 与标签级 RBAC
-除本地签发令牌外，ZeroMetrics 0.8.0 原生支持 `auth.mode: oidc`（Keycloak / Okta / Dex / Auth0 非对称 JWKS `RS/ES/EdDSA` 验签）与 AST 层零绕过**标签级 RBAC**，可将不同研发团队的查询自动限定在指定 `namespace` / `service` 作用域内。详见[多云无密 IAM 与 OIDC RBAC](./docs/tenancy.md)。
+除本地签发令牌外，ZeroMetrics 0.8.1 原生支持 `auth.mode: oidc`（Keycloak / Okta / Dex / Auth0 非对称 JWKS `RS/ES/EdDSA` 验签）与 AST 层零绕过**标签级 RBAC**，可将不同研发团队的查询自动限定在指定 `namespace` / `service` 作用域内。详见[多云无密 IAM 与 OIDC RBAC](./docs/tenancy.md)。
 :::
 
-## 用 ZeroAgent 0.8.0 采集并转发（推荐） {#zeroagent}
+## 用 ZeroAgent 0.8.1 采集并转发（推荐） {#zeroagent}
 
 `zeroagent` 直接兼容 `prometheus.yml`，并内置 6 种服务发现、6 类推送接入（RW v1/v2、OTLP HTTP/gRPC、InfluxDB、Graphite TCP、OpenTSDB）、边缘流式聚合、基数防护与 `ZMSPOOL1` 磁盘缓冲。创建最小配置 `zeroagent.yaml`：
 
@@ -58,11 +58,11 @@ remote_write:
 ./zeroagent --config zeroagent.yaml
 ```
 
-打开 `http://127.0.0.1:8429/` 可查看抓取目标健康状态（`/targets`）、Remote Write 缓冲深度（`/api/v1/status/remotewrite`）与在线 **`/relabel-debug`** 调试器；修改配置后执行 `curl -fsS -X POST http://127.0.0.1:8429/-/reload` 即可无重启生效。更多说明见 [ZeroAgent 0.8.0 产品概览](./zeroagent.md) 与 [ZeroAgent 运维手册](./docs/zeroagent.md)。
+打开 `http://127.0.0.1:8429/` 可查看抓取目标健康状态（`/targets`）、Remote Write 缓冲深度（`/api/v1/status/remotewrite`）与在线 **`/relabel-debug`** 调试器；修改配置后执行 `curl -fsS -X POST http://127.0.0.1:8429/-/reload` 即可无重启生效（v0.8.1 平滑保留活跃目标，0 `STALE_NAN` 风暴）。更多说明见 [ZeroAgent 0.8.1 产品概览](./zeroagent.md) 与 [ZeroAgent 运维手册](./docs/zeroagent.md)。
 
 ## 用 Prometheus 写入并读回 {#prometheus}
 
-[prometheus.yaml](https://github.com/SamuelSupe/zerometrics/blob/main/examples/prometheus.yaml) 每 15 秒用 `platform` 凭据抓取一次 ZeroMetrics 的 `/metrics`，再用 `write` 凭据把样本写入租户 `101`。ZeroMetrics 0.8.0 的 `/api/v1/write` 同时原生支持 **Remote Write v1 & v2** 以及 **Zstd & Snappy** 压缩（并在接收 Exemplars 时于响应头 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数）。
+[prometheus.yaml](https://github.com/SamuelSupe/zerometrics/blob/main/examples/prometheus.yaml) 每 15 秒用 `platform` 凭据抓取一次 ZeroMetrics 的 `/metrics`，再用 `write` 凭据把样本写入租户 `101`。ZeroMetrics 0.8.1 的 `/api/v1/write` 同时原生支持 **Remote Write v1 & v2** 以及 **Zstd & Snappy** 压缩（并在接收 Exemplars 时于响应头 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数）。
 
 ```bash
 export PATH="${ZMBASE:-$HOME/.cache/zerometrics}/bin:$PATH"
@@ -122,7 +122,7 @@ curl -fsSG -H @run/local/auth/101.read.headers \
 
 ## 在内置 Web UI 或 Grafana 中查看指标 {#grafana}
 
-### 方式 A：使用 ZeroMetrics 0.8.0 内置零 CDN Web UI
+### 方式 A：使用 ZeroMetrics 0.8.1 内置零 CDN Web UI
 
 直接打开 `http://127.0.0.1:8428/`（集群模式访问 `zm-select` 的 `8429`），无需额外安装任何前端依赖或公网 CDN，即可完成：
 - PromQL 即时与范围查询可视化及表达式格式化；

@@ -1,23 +1,23 @@
 ---
-description: ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 文档索引，覆盖快速安装、内置 Web UI、Exemplars、基数防爆、多云无密 IAM、OIDC+RBAC、K8s Operator 在线扩缩容与裸机性能基准对比。
+description: ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 文档索引，覆盖快速安装、内置 Web UI、Exemplars、基数防爆、多云无密 IAM、OIDC+RBAC、K8s Operator 在线扩缩容、13 类对抗压测与裸机性能基准对比。
 ---
 
 # 文档导览
 
-**ZeroMetrics 0.8.0 + ZeroAgent 0.8.0** 以统一的纯 Rust 多租户架构覆盖边缘采集、单机部署与 Shared Nothing 分布式集群，并基于 [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE) 协议开源。
+**ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** 以统一的纯 Rust 多租户架构覆盖边缘采集、单机部署与 Shared Nothing 分布式集群，并基于 [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE) 协议开源。
 
-0.8.0 在原生 `io_uring` 与自适应 64 点字节预算 `MIN2` 列存加速之上，正式发布 **ZeroAgent 0.8.0** 轻量级采集代理，并全面补齐企业级生产特性：**内置零 CDN Web UI**（`/` 与 `/ui/`）、**原生持久化 Exemplars**（`ZMEX0001`）、**细粒度基数限流器**、**多云无密 Ambient IAM**（S3/GCS/Azure/OSS/COS）、**OIDC/JWKS + AST 零绕过标签级 RBAC**、**RF3 最小迁移在线弹性扩缩容与纯 Go Kubernetes Operator**、**`SIGHUP`/`POST /-/reload` 原子热重载**，以及 **v0.7.0+ 永久磁盘向后升级兼容保证**。
+0.8.1 在原生 `io_uring`、自适应 64 点字节预算 `MIN2` 列存与 **ZeroAgent 0.8.1** 之上完成 13 类极端负载深度加速与稳定性加固（TSDB 迟到写 `+26.2×`、`W2 limit=100` `+17.0×`、`stats=all` `+46.7×`、`W3` RSS `-80.3%`、100k–500k 高基数流式查询 0 误 OOM、ZeroAgent RW v1 `34.58M` / RW v2 `37.90M s/s`、Pull CPU 较 `vmagent` 低 `2.5–3.4×`、100 租户 RSS `-24.3×`），并持续提供完整企业级能力：**内置零 CDN Web UI**（`/` 与 `/ui/`）、**原生持久化 Exemplars**（`ZMEX0001`）、**细粒度基数限流器**、**多云无密 Ambient IAM**（S3/GCS/Azure/OSS/COS）、**OIDC/JWKS + AST 零绕过标签级 RBAC**、**RF3 最小迁移在线弹性扩缩容与纯 Go Kubernetes Operator**、**`SIGHUP`/`POST /-/reload` 原子热重载**，以及 **v0.7.0+ 永久磁盘向后升级兼容保证**。
 
 ## 跑通第一条指标
 
-1. [快速开始](./start.md) · 通过一键脚本、`.deb`/`.rpm`、Docker Compose 或便携 `.tar.gz` 启动 ZeroMetrics 0.8.0 单机，访问内置 Web UI（`/`），执行第一条 PromQL 查询并验证热重载。
-2. [ZeroAgent 0.8.0 产品概览](./zeroagent.md) · 部署 11.52 MiB 纯 Rust 边缘采集代理，开启 RW v2 + Zstd（带宽节省 19.7×）与 `ZMSPOOL1` 断网零丢失缓冲。
+1. [快速开始](./start.md) · 通过一键脚本、`.deb`/`.rpm`、Docker Compose 或便携 `.tar.gz` 启动 ZeroMetrics 0.8.1 单机，访问内置 Web UI（`/`），执行第一条 PromQL 查询并验证热重载。
+2. [ZeroAgent 0.8.1 产品概览](./zeroagent.md) · 部署 11.52 MiB 纯 Rust 边缘采集代理，体验 `34.58M–37.90M s/s` RW 转发、比 `vmagent` 低 `2.5–3.4×` 的 Pull CPU、RW v2 + Zstd 带宽节省与 `ZMSPOOL1` 断网零丢失缓冲。
 3. [接入指标与看板](./connect.md) · 接入 ZeroAgent、Prometheus Remote Write v1/v2（Zstd/Snappy + Exemplars）、OpenTelemetry OTLP/gRPC（`:4317`），并在内置 Web UI 或 Grafana 中查看曲线。
-4. [PromQL、Exemplars 与兼容性](./promql.md) · 体验 160/160 Prometheus 3.17.0 0-ULP 语义一致、`/api/v1/query_exemplars` 链路关联、TSDB 基数诊断与标签级 RBAC 隔离。
+4. [PromQL、Exemplars 与兼容性](./promql.md) · 体验 160/160 Prometheus 3.17.0 0-ULP 语义一致、高基数 0 OOM 流式聚合、`/api/v1/query_exemplars` 链路关联、TSDB 基数诊断与标签级 RBAC 隔离。
 
 ## 选择部署组件与形态
 
-| 关注点 | [单机 TSDB](./docs/operations.md) | [Shared Nothing 集群](./docs/cluster.md) | [ZeroAgent 0.8 采集代理](./zeroagent.md) |
+| 关注点 | [单机 TSDB](./docs/operations.md) | [Shared Nothing 集群](./docs/cluster.md) | [ZeroAgent 0.8.1 采集代理](./zeroagent.md) |
 | --- | --- | --- | --- |
 | 常驻进程 | 单个 `zerometrics` | `zm-insert`、`zm-select`、`zm-storage` | 单个 `zeroagent`（11.52 MiB，仅依赖 `zm-core`） |
 | 默认端口 | HTTP `8428`（含 Web UI）· OTLP/gRPC `4317` | 写入 `8428` / `4317` · 查询 `8429`（含 Web UI） | HTTP `8429`（含 UI / `/relabel-debug`）· 可选 OTLP `4317` |
@@ -29,11 +29,11 @@ description: ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 文档索引，覆盖快速安�
 
 - **生产安装、Operator 与零停机升级**。按平台查阅[部署、打包与 K8s Operator](./deploy.md)；单机 Web UI、Exemplars、基数限流与热重载见[单机配置与运维](./docs/operations.md)；从 `v0.7.0+` 原地平滑升级与集群滚动升级见[v0.7.0+ 存储兼容与滚动升级](./docs/upgrade.md)。
 - **多云对象存储与零信任权限**。在[多云无密 IAM、OIDC RBAC 与分层](./docs/tenancy.md)中配置 S3/GCS/Azure/OSS/COS `credential_mode: ambient`、OIDC/JWKS 非对称验签与 AST 零绕过标签级 RBAC，并按需配置冷热分层与单租户备份。
-- **采集与边缘治理**。阅读[ZeroAgent 0.8.0 使用与运维手册](./docs/zeroagent.md)配置 6 种服务发现、一致性哈希抓取分片、6 类 Push 协议、15 种 Relabel 动作、流式聚合与 `zeroagent_*` 告警规则。
+- **采集与边缘治理**。阅读[ZeroAgent 0.8.1 使用与运维手册](./docs/zeroagent.md)配置 6 种服务发现、一致性哈希抓取分片、6 类 Push 协议、15 种 Relabel 动作、流式聚合与 `zeroagent_*` 告警规则。
 - **查询诊断与弹性扩缩容**。通过 `/api/v1/status/tsdb`、`/api/v1/status/cardinality` 与[慢查询与资源治理](./docs/queries.md)排查大查询和高基数源头；通过 `POST /api/v1/admin/cluster/scale`、Operator 或[隔离故障与在线变更](./docs/cluster-publication.md)执行在线扩缩容，跨大版本数据迁移见[导入与导出数据](./docs/migration.md)。
 
 ## 理解架构、性能与验证
 
 - **存储与集群架构**：从[数据路径与存储内核](./docs/architecture.md)了解 Rust 引擎、`ZMSEG007`（`MINI`/`MIN2`）列存与 61 个双架构 Zerolang 原生内核的分工；集群一致性与 RF3 路由见[集群路由与一致性](./docs/cluster-design.md)。
-- **TSDB + ZeroAgent 全量基准**：查看 [ZeroMetrics & ZeroAgent vs VictoriaMetrics + vmagent 裸机对比](./benchmarks.md)（含交互式双套件对比面板与完整 PDF 报告）及 [v0.8.0 架构演进与工程验证](./docs/vs-victoriametrics.md)。
+- **TSDB + ZeroAgent 全量基准**：查看 [ZeroMetrics & ZeroAgent vs VictoriaMetrics + vmagent 裸机对比](./benchmarks.md)（含交互式三套件对比面板与完整 PDF 报告）及 [v0.8.1 架构演进与工程验证](./docs/vs-victoriametrics.md)。
 - **构建与回归验证**：[构建与验证](./docs/testing.md)提供全部单元测试、属性测试、黄金二进制升级兼容测试、Prometheus 3.17.0 兼容性、双引擎（`uring`/`posix`）崩溃恢复与双架构内核复验命令。

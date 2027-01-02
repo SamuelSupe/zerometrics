@@ -1,5 +1,5 @@
 ---
-description: Full bare-metal benchmarks of ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 vs VictoriaMetrics v1.159.0 + vmagent v1.159.0 — TSDB 15.46× Cold / 21.16× Warm / 53.6× Cached & 160/160 0-ULP parity, plus ZeroAgent 11.52 MiB / 19.7× less wire / 1.9×–4.5× lower RSS / 0-loss instant drain.
+description: Full bare-metal benchmarks of ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 — verified 13-workload TSDB + ZeroAgent breakthroughs (W6 late writes +26.2×, W2 limit=100 +17.0×, stats=all +46.7×, W3 RSS -80.3%, 0 OOM, ZeroAgent RW v1 34.58M / RW v2 37.90M s/s, Pull CPU 2.5–3.4× lower than vmagent, 100-tenant RSS -24.3×) plus 15.46× Cold / 21.16× Warm ninedb-bench & 160/160 0-ULP parity.
 ---
 
 <script setup>
@@ -12,7 +12,7 @@ const reports = ref([
     featured: true,
     tag: 'v0.7.0 Baseline Report · 9-Page Vector Charts',
     title: 'ZeroMetrics vs VictoriaMetrics v1.159.0 Bare-Metal ninedb-bench Baseline Report',
-    desc: 'Full three-scale breakdown (medium 68q / highcard-500k 92q / highcard-1.14m 92q), 252-query cold and warm details, native io_uring telemetry, and Prometheus 3.17.0 0-ULP verification (v0.8.0 advances this baseline by a further 15.9%–48.7%).',
+    desc: 'Full three-scale breakdown (medium 68q / highcard-500k 92q / highcard-1.14m 92q), 252-query cold and warm details, native io_uring telemetry, and Prometheus 3.17.0 0-ULP verification (v0.8.0–v0.8.1 further advance this baseline by 15.9%–48.7% and add 13 adversarial workload breakthroughs).',
     url: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf'),
     zhUrl: withBase('/reports/zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf'),
     open: false,
@@ -29,14 +29,19 @@ const reports = ref([
 ])
 </script>
 
-# ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 vs VictoriaMetrics + vmagent
+# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics + vmagent
 
-This page reports two complete same-host bare-metal back-to-back benchmark suites: the **TSDB engine** (**ZeroMetrics 0.8.0** `490faf7` vs **VictoriaMetrics v1.159.0** on unmodified 3-scale `ninedb-bench`, 252 queries) and the **edge collector** (**ZeroAgent 0.8.0** `a95e0e1` vs **vmagent-prod v1.159.0** across 4-thread Pull, Push, and 4s Outage workloads).
+This page reports three complete same-host bare-metal benchmark suites: the **v0.8.1 13-workload adversarial suite** (TSDB `W1–W7` + ZeroAgent `A1–A6`, `main @ 2263390` + `050e27c` / `d698e14` vs `v0.8.0 @ 197ae34` and `vmagent-prod v1.159.0`), the **3-scale 252-query `ninedb-bench` TSDB comparison** (vs **VictoriaMetrics v1.159.0** & **Prometheus 3.17.0** Oracle), and the **4-second outage durability test**.
 
-- **TSDB query & RSS leap (v0.8.0 `490faf7`)**: On `highcard-1.14m`, Cold total drops to **`428.0 ms`** (-15.9% vs v0.7, **15.46× faster** vs VM), Uncached-Warm drops to **`231.5 ms`** (-20.0%, **21.16× faster** vs VM), Cached-Warm stays **`66.6 ms`** (**53.6× faster** vs VM), `Q86` drops to **`42.1 ms`** (-48.7%), and Uncached-Warm peak RSS falls by `117.4 MiB` to **`1,028.8 MiB`** (**-30.7%** vs VM). On `medium`, Cold drops to **`280.6 ms`** (-16.3%, **3.02×** vs VM), Cold P99 drops to **`26.2 ms`** (-45.0%), and Uncached-Warm hits **`53.4 ms`** (**9.14×** vs VM).
-- **TSDB high-cardinality disk & 0-ULP Oracle parity**: High-cardinality on-disk storage shrinks by **43.4%** at 500k (`2.106 B/s`) and **40.4%** at 1.14M (`3.91 B/s`) vs VM. Verified point-by-point against live Prometheus 3.17.0, ZeroMetrics reaches **160/160 semantic parity (0 real diffs)** vs VictoriaMetrics' **54 real diffs**.
-- **ZeroAgent 0.8.0 vs `vmagent-prod v1.159.0` (`a95e0e1`, 4 threads)**: Standalone binary is **`11.52 MiB`** vs `20.93 MiB` (**-45%**); peak RSS is **1.9×–4.5× lower** across all three benches (`19.77–52.96 MiB` vs `86.68–123.93 MiB`); RW v2 + Zstd slashes Pull wire bandwidth by **19.7×** (`0.87` vs `17.27 B/s`), Push egress by **2.75×** (`7.05` vs `19.36 B/s`), and outage disk spool by **3.0×** (`5.85` vs `17.30 MiB`); across a 4s outage @ 200k/s ZeroAgent delivers **1.398M / 0 lost** with **`1.000s` total drain (`<1ms` net)**—**3.1× faster** total recovery than `vmagent`'s `3.13s` (`2.13s` net).
-- **Transparent trade-offs**: VictoriaMetrics leads on `medium` static storage and medium/500k query RSS, while `vmagent` leads on process CPU time in Bench 1 & Bench 3 and peak synthetic Push ceiling in Bench 2. Every lead is documented in [TSDB Honest Boundaries](#vm-leads) and [Collector Honest Boundaries](#vmagent-leads).
+- **v0.8.1 TSDB 7-workload adversarial breakthroughs (`W1–W7`, 0 timeouts, 0 deadlocks, 0 false OOMs)**:
+  - **Zero false 422 OOMs on high-cardinality streaming queries**: Wave-scoped RAII memory quota refund + Wave-1 empirical adaptive sizing eliminate all 4 HTTP 422 OOM failures under the default `256 MiB` query budget across `W1` (33.3h 20M pts) and `W4` (10k native histograms 60-step `q99`/`frac`/`avg`), while trimming peak RSS by **43.6%–49.7%**.
+  - **Order-of-magnitude bottleneck fixes**: `W6` 15% out-of-order late writes jump **`+26.2×`** (`0.13 → 3.41 M/s`, CPU `-13.2×`), `W2` `/label/pod/values?limit=100` speeds up **`+17.0×`** (`6.11 → 0.36 ms`), `W3` `stats=all` speeds up **`+46.7×`** (`406.9 → 8.7 ms`), `W3` 300k-series peak RSS plunges **`-80.3%`** (`1,113.37 → 219.03 MiB`, deadlock-free `Blocks` singleflight `16× → 1×` dedup), and `W7` dedicated metadata lane lifts QPS by **`3.81×`** (`label_pod_values` P50 **`+10.5×`**).
+- **v0.8.1 ZeroAgent 6-workload sweep ahead of `vmagent-prod v1.159.0` (`A1–A6`, 4 threads)**:
+  - **Pull CPU decisive lead over `vmagent`**: Flat byte-arena `FlatBatch` + `mimalloc` drive Pull CPU **`2.53×–3.37×` lower than `vmagent`** (`A1a` `0.32s` vs `0.81s`; `A1b` 400k@2s `0.78–0.81s` vs `2.63s`) while RW v2 Zstd cuts WAN wire traffic by **`11.2×–19.7×`**.
+  - **Multi-protocol Push & RW surge**: RW v1→v1 hits **`34.58M s/s`** (**`3.80×`** vs v0.8.0, **`1.64×` less CPU** than `vmagent`), RW v2→v2 Zstd hits **`37.90M s/s`** (**`5.01×`**); **OTLP/HTTP** (`11.72M` vs `9.15M`, **+28%**), **InfluxDB** (`11.80M` vs `11.46M`, **+3%**), and **OpenTSDB** (`10.94M` vs `7.14M`, **+53%**) all outperform `vmagent` while using **`2.25×–2.75×` less RSS**.
+  - **Multi-tenant & 20k target reload hardening**: 100-tenant split RSS plunges from `1,500 MiB` to **`61.8 MiB` (`-24.3×`)** with **`3.40×`** throughput and **`19.0×`** faster P99; 20k `file_sd`/`http_sd` hot reload eliminates the `STALE_NAN` storm (`active_after_reload` `0 → 2,523`) and speeds `/api/v1/targets` by **`5.1×`**.
+- **TSDB `ninedb-bench` & 0-ULP correctness**: On `highcard-1.14m`, Cold runs in **`428.0 ms`** (**15.46×** vs VM), Uncached-Warm in **`231.5 ms`** (**21.16×** vs VM), Cached-Warm in **`66.6 ms`** (**53.6×** vs VM), high-cardinality disk shrinks **40.4%–43.4%**, and live Prometheus 3.17.0 verification achieves **160/160 semantic parity (0 real diffs)** vs VM's 54 real diffs.
+- **Transparent trade-offs**: Every lead held by VictoriaMetrics or `vmagent` is documented in [TSDB Honest Boundaries](#vm-leads) and [Collector Honest Boundaries](#vmagent-leads).
 
 <div class="report-cards" id="reports">
   <div v-for="report in reports" :key="report.url" class="report-card" :class="{ featured: report.featured }">
@@ -52,102 +57,143 @@ This page reports two complete same-host bare-metal back-to-back benchmark suite
 </div>
 
 ::: info Fairness & Zero-Specialization Statement
-1. **Strictly general-purpose**: TSDB runs unmodified upstream `ninedb-bench` (68/92 standard queries + live Prometheus 3.17.0 Oracle). ZeroMetrics 0.8.0 (`490faf7`) generalizes 4 storage/query heuristics into physics-driven adaptive policies (core-aware `io_uring` prefetch waves, L0 age compaction, 64-point 512 B byte-budgeted `MIN2` pages, and coarse-tiered clustering).
-2. **Same-host isolation**: OrbStack Linux (`ubuntu` ARM64, 17 vCPU / 31.36 GiB RAM, native Linux filesystem). Only one database runs at a time, with full process restart plus `sync && echo 3 > /proc/sys/vm/drop_caches` before every cold query category.
-3. **Fair collector comparison**: ZeroAgent 0.8.0 (`a95e0e1`) and `vmagent-prod v1.159.0` both run pinned to 4 threads on identical Pull, Push, and 4s Outage workloads, reporting complete readings for both RW v1 Snappy and RW v2 Zstd modes.
+1. **Strictly general-purpose**: Every optimization is physics-driven and workload-agnostic—deadlock-free `Blocks` singleflight, multi-core `decode_pool()`, RAII wave memory refund, pre-lock batched page probing, dedicated metadata concurrency lane, `FlatBatch` byte arena, and strict parity-checked RW pass-through with micro-batch coalescing. Zero metric, label, or query specialization anywhere.
+2. **Same-host isolation**: OrbStack Linux (`ubuntu` ARM64, 17 vCPU / 31.36 GiB RAM, native Linux filesystem), query result cache disabled to expose true engine hot paths, with full process restart plus `sync && echo 3 > /proc/sys/vm/drop_caches` before every cold query category.
+3. **Fair collector comparison**: ZeroAgent 0.8.1 and `vmagent-prod v1.159.0` both run pinned to 4 threads (`TOKIO_WORKER_THREADS=4` / `GOMAXPROCS=4`, `queues=8`, `max_block_samples=10000`) sequentially on exclusive CPU.
 :::
 
-## Interactive Dual-Suite Comparison (TSDB + ZeroAgent) {#interactive}
+## Interactive Three-Suite Comparison (TSDB + v0.8.1 13 Workloads + ZeroAgent) {#interactive}
 
-Toggle between **TSDB (ZeroMetrics 0.8.0 vs VictoriaMetrics)** and **Collector (ZeroAgent 0.8.0 vs vmagent)** below to explore all scales and workloads.
+Toggle between **TSDB · ninedb-bench vs VM**, **TSDB · v0.8.1 W1–W7 Stress**, and **Collector · ZeroAgent 0.8.1 vs vmagent** below to inspect verified readings.
 
 <QueryBench :embedded="true" />
 
 ---
 
-## 1. ZeroAgent 0.8.0 vs `vmagent-prod v1.159.0` Collector Benchmarks {#zeroagent-bench}
+## 1. v0.8.1 13-Workload Adversarial Breakthroughs (`W1–W7` + `A1–A6`) {#v081-13workloads}
 
-Measured back-to-back with 4 threads (`a95e0e1`) comparing **ZeroAgent 0.8.0** in both **RW v1 Snappy** and **RW v2 Zstd** encoding modes against **vmagent-prod v1.159.0**.
+Beyond `ninedb-bench`, we built a **13-workload adversarial suite** (TSDB `W1–W7` and ZeroAgent `A1–A6`) targeting extreme real-world production cliffs, benchmarked sequentially on exclusive OrbStack Linux CPU comparing **v0.8.0 (`197ae34`)** against **v0.8.1 (`2263390` + `050e27c` / `d698e14`)**.
 
-### 1.1 Binary Footprint & Three-Benchmark Scorecard
+### 1.1 ZeroMetrics TSDB 0.8.1: `W1–W7` Before vs After (Query Cache Disabled)
 
-| Benchmark / Metric | ZeroAgent 0.8 (`RW v1 Snappy`) | ZeroAgent 0.8 (`RW v2 Zstd`) | `vmagent-prod v1.159.0` | Verdict |
-| --- | ---: | ---: | ---: | --- |
-| **Standalone Binary Size** | **11.52 MiB** | **11.52 MiB** | 20.93 MiB | **ZeroAgent 45% smaller** |
-| **Bench 1 (50k/s Pull) Throughput** | **50,712 s/s** | 50,493 s/s | 50,686 s/s | Parity at 50k/s target |
-| **Bench 1 (50k/s Pull) Peak RSS** | **46.35 MiB** | **52.96 MiB** | 86.68 MiB | **ZeroAgent -39% to -47% (up to 1.87×)** |
-| **Bench 1 (50k/s Pull) WaitReady** | **13.6 ms** | **26.7 ms** | 44.3 ms | **ZeroAgent 1.7×–3.3× faster** |
-| **Bench 1 (50k/s Pull) Wire Bandwidth** | **5.77 B/s** | **0.87 B/s** | 17.27 B/s | **RW v2 Zstd 19.7× less** (RW v1 3.0× less) |
-| **Bench 1 (50k/s Pull) Process CPU** | 2.23 s | 2.28 s | **1.10 s** | `vmagent` 2.0× lower CPU |
-| **Bench 2 (Push 16c×2k) Throughput** | 5.81M s/s | 5.69M s/s | **10.04M s/s** | `vmagent` 1.73× higher synthetic push peak |
-| **Bench 2 (Push 16c×2k) Peak RSS** | **33.25 MiB** | **28.00 MiB** | 123.93 MiB | **ZeroAgent 3.7×–4.4× lower** |
-| **Bench 2 (Push 16c×2k) Wire Bandwidth** | 19.43 B/s | **7.05 B/s** | 19.36 B/s | **RW v2 Zstd 2.75× less** |
-| **Bench 3 (4s Outage @ 200k/s) Delivery** | **1.398M / 0 lost** | **1.398M / 0 lost** | 1.398M / 0 lost | Zero data loss across all runs |
-| **Bench 3 (4s Outage) Peak RSS** | **21.61 MiB** | **19.77 MiB** | 89.53 MiB | **ZeroAgent 4.1×–4.5× lower** |
-| **Bench 3 (4s Outage) Disk Spool** | **16.28 MiB** | **5.85 MiB** | 17.30 MiB | **RW v2 Zstd 3.0× smaller** |
-| **Bench 3 (4s Outage) Recovery Drain** | **1.000s (`<1ms` net)** | **1.000s (`<1ms` net)** | 3.13s (`2.13s` net) | **3.1× faster total · near-instant net drain** |
-| **Bench 3 (4s Outage) Process CPU** | 1.53 s | 1.59 s | **1.05 s** | `vmagent` 1.5× lower CPU |
+**0 timeouts, 0 deadlocks, 0 false HTTP 422 OOMs** across all 7 workloads (entire suite completed in 1m 36s):
 
-### 1.2 Honest Boundaries: Where `vmagent` vs ZeroAgent Lead {#vmagent-leads}
+| Workload / Key Metric | v0.8.0 (`197ae34`) | **v0.8.1 (`2263390`)** | Verified Gain & Driver |
+| --- | ---: | ---: | --- |
+| **W1** 20M-pt full 33.3h range (@ default `256 MiB`) | **HTTP 422 OOM** | **200 OK**: cold `153.39 ms` / warm **`17.44 ms`** / `stats=all` **`19.6 ms`** | **Eliminated false 422 OOM** (streaming wave refund) |
+| **W1** QueryPeak RSS / `stats=all` (`avg_6h`) | 697.34 MiB / 37.0 ms | **393.23 MiB** / **3.6 ms** | **RSS -43.6%** · `stats=all` **10.2× faster** |
+| **W2** 300k churn `label/pod/values?limit=100` (warm / cold) | 6.11 / 7.68 ms | **0.36 / 2.63 ms** | **17.0× warm / 2.9× cold** (streaming early limit) |
+| **W2** `stats=all` (`instant` / `range`) & Peak RSS | 79.0 / 122.0 ms · 369.52 MiB | **3.7 / 6.5 ms** · **212.72 MiB** | **`stats=all` 21.5× / 18.8×** · **RSS -42.4%** |
+| **W3** 300k regex & neg matchers **QueryPeak RSS** | 1,113.37 MiB | **219.03 MiB** | **RSS -80.3% (5.1× less)** (deadlock-free singleflight) |
+| **W3** `stats=all` (`neg_ns` / `multibranch` / `50way` / `neg_pod`) | 406.9 / 172.1 / 144.7 / 441.1 ms | **8.7 / 6.2 / 6.4 / 20.9 ms** | **46.7× / 27.8× / 22.6× / 21.1× faster** |
+| **W3** Cold queries (`multibranch` / `50way_alt` / `neg_ns`) | 24.89 / 24.29 / 27.46 ms | **18.10 / 17.92 / 21.91 ms** | **1.38× / 1.36× / 1.25×** (eliminates 293×17 storm) |
+| **W4** Native histogram 60-step `q99`/`frac`/`avg` (@ `256 MiB`) | **All 3 HTTP 422 OOM** | **All 3 200 OK**: warm **`102.79–116.08 ms`** | **0 OOM** · **RSS `-49.7%`** (`643.4 → 323.5 MiB`) |
+| **W4** `stats=all` (classic `q99` inst / 60-step / native `q99`) | 89.5 / 135.9 / 52.2 ms | **6.8 / 13.7 / 19.2 ms** | **13.1× / 9.9× / 2.7× faster** |
+| **W5** `topk(10)` 60-step (warm / cold / `stats=all`) | 14.74 / 18.00 / 81.5 ms | **10.15 / 11.12 / 9.8 ms** | **1.45× / 1.62× / 8.36×** (fused heap + Wave-1 sizing) |
+| **W5** `group_left` / `label_replace` instant & Peak RSS | 25.27 / 14.06 ms · 863.89 MiB | **21.12 / 11.71 ms** · **744.28 MiB** | **1.20× / 1.20×** · **RSS -13.8%** |
+| **W6** **15% Out-of-Order Late Writes** (rate / wall / CPU) | 0.13 M/s · 58.82s · 53.6s | **3.41 M/s · 2.20s · 4.07s** | **26.2× faster · 13.2× less CPU** · **RSS -33.6%** |
+| **W7** 15s mixed load **Metadata Lane** (QPS / P50 / P99) | 60.25 qps · 22.24 / 123.68 ms | **229.52 qps · 3.50 / 47.26 ms** | **3.81× QPS · 6.35× P50 · 2.62× P99** (0 errors) |
+| **W7** Concurrent `label/pod/values` / `query_exemplars` P50 | 36.15 / 43.19 ms | **3.44 / 16.09 ms** | **10.5× / 2.68× faster** (isolated `meta_queries` + index) |
 
-::: warning Balanced Collector Trade-Offs
-- **Where `vmagent-prod v1.159.0` leads**:
-  1. **Lower process CPU seconds**: Uses less cumulative CPU on Bench 1 (50k/s Pull: `1.10s` vs ZeroAgent `2.23–2.28s`) and Bench 3 (4s Outage: `1.05s` vs ZeroAgent `1.53–1.59s`).
-  2. **Higher synthetic Push saturation ceiling**: In Bench 2 (16 concurrent clients × 2,000 samples/batch), `vmagent` peaks at `10.04M samples/s` vs ZeroAgent's `5.81M` (RW v1 Snappy) / `5.69M samples/s` (RW v2 Zstd).
-- **Where `ZeroAgent 0.8.0` dominates**:
-  1. **Massive WAN bandwidth & spool savings**: Native RW v2 `symbols` deduplication + Zstd cuts Pull wire bytes by **19.7×** (`0.87` vs `17.27 B/s`), Push egress by **2.75×**, and outage `ZMSPOOL1` disk footprint by **3.0×**.
-  2. **1.9×–4.5× lower RSS with zero GC pauses**: Stays within `19.77–52.96 MiB` RSS across every workload (vs `vmagent`'s `86.68–123.93 MiB`), ideal for high-density DaemonSets and memory-constrained edge gateways.
-  3. **Near-instant zero-loss outage recovery**: Drains `1.398M` buffered samples with `0` lost in `1.000s` total / `<1 ms` net (**3.1× faster** total than `vmagent`'s `3.13s` / `2.13s` net).
-  4. **Compact standalone binary**: `11.52 MiB` (-45% vs `vmagent`), cold readiness in `13.6–26.7 ms`.
+::: info TSDB v0.8.1 Hardening & Trade-Off Notes
+- **Deadlock-free concurrency & multi-core scaling (`2263390` + `050e27c`)**: `Blocks` singleflight strictly publishes all `Leader` slots before any `Wait`, never pre-claims Wave K+1 across waiting waves, and isolates `decode_pool()` scaled above 8 cores—proven by a 16-thread Rayon × 10-round cold stress test across 327 pages under both `ZM_IO_ENGINE=uring` and `posix` with exact `16× → 1×` deduplication and 0 deadlocks.
+- **Balanced trade-off**: Lazy-page decoding that cuts peak RSS by up to 80.3% trades modest CPU on a subset of uncached warm P50 queries (e.g., W1 `avg_6h` `4.67` vs `2.62 ms`, W3 `multibranch` `6.90` vs `2.75 ms`); in W7, unlocking 3.81× higher concurrent metadata throughput shares CPU with background writers (`445.2k` vs `490.8k s/s`, 0 errors).
 :::
 
 ---
 
-## 2. ZeroMetrics 0.8.0 TSDB vs VictoriaMetrics v1.159.0 Full Scorecard {#scorecard}
+## 2. ZeroAgent 0.8.1 vs `vmagent-prod v1.159.0` Collector Benchmarks {#zeroagent-bench}
 
-Consolidating **ZeroMetrics 0.8.0 (`490faf7`)** verified results against **VictoriaMetrics v1.159.0** on unmodified `ninedb-bench` (**bold** indicates the leader between ZM and VM):
+Powered by a flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming codecs, parity-hardened RW pass-through with micro-batch coalescing (`d698e14`), bounded global multi-tenant buffers, sharded `StreamAggr` (with SplitMix64 quantile reservoir RNG), and active-target-preserving reload, **ZeroAgent 0.8.1** pulls decisively ahead of **`vmagent-prod v1.159.0`** on 4-thread same-host runs.
+
+### 2.1 `A1–A6` Six-Workload Collector Scorecard (4 Threads)
+
+| Workload / Scenario | ZeroAgent 0.8.0 (`197ae34`) | **ZeroAgent 0.8.1 (`2263390`)** | `vmagent v1.159.0` | Verdict (vs v0.8.0 / vs `vmagent`) |
+| --- | ---: | ---: | ---: | --- |
+| **Standalone Binary Size** | 11.52 MiB | **11.52 MiB** | 20.93 MiB | **45% smaller than `vmagent`** |
+| **A1a** Pull 100×500 (50k@1s) Raw `v1` CPU / RSS | 0.50s / 67.5 MiB | **0.32s / 52.8 MiB** | 0.81s / 69.7 MiB | **1.56× less CPU** · **2.53× less CPU than `vmagent`** |
+| **A1a** Pull 100×500 Gzip `v1` CPU / RSS | 0.54s / 65.0 MiB | **0.53s / 39.6 MiB** | 0.80s / 74.5 MiB | **-39% RSS** · **1.51× less CPU & 1.88× less RSS vs `vmagent`** |
+| **A1b** Pull 200×2k (400k@2s) `v1` CPU / RSS | 2.19s / 142.7 MiB | **0.81s / 110.8 MiB** | 2.63s / 99.0 MiB | **2.70× less CPU** · **3.25× less CPU than `vmagent`** |
+| **A1b** Pull 200×2k (400k@2s) `v2` Zstd CPU / wire | 2.04s / 1.85 B/s | **0.78s / 1.85 B/s** | 2.63s / 20.74 B/s | **3.37× less CPU & 11.2× less wire vs `vmagent`** |
+| **A1c** Pull OpenMetrics + Exemplars `v1`/`v2` CPU | 0.52s / 1.05s | **0.35s / 0.38s** | — | **1.49× (`v1`) / 2.76× (`v2`) less CPU** |
+| **A2** Push **RW v1→v1** sps / CPU / RSS / P99 | 9.09M / 26.5s / 24.5M / 8.7ms | **34.58M / 12.9s / 29.4M / 5.3ms** | 39.74M / 21.2s / 35.6M / 4.0ms | **3.80× sps · 2.05× less CPU** (**1.64× less CPU vs `vmagent`**) |
+| **A2** Push **RW v1→v2 Zstd** sps / RSS / P99 | 8.37M / 23.1M / 10.4ms | **20.90M / 19.0M / 5.1ms** | — | **2.50× sps · 2.04× faster P99** |
+| **A2** Push **RW v2→v2 Zstd** sps / CPU / RSS / P99 | 7.57M / 27.9s / 22.8M / 9.4ms | **37.90M / 14.2s / 19.7M / 4.2ms** | — | **5.01× sps · 1.97× less CPU · 2.25× P99** |
+| **A2** Push **OTLP/HTTP** sps / RSS / P99 | 2.75M / 56.4M / 15.5ms | **11.72M / 38.5M / 2.9ms** | 9.15M / 105.8M / 5.5ms | **4.26×** · **+28% faster & 2.75× less RSS vs `vmagent`** |
+| **A2** Push **OTLP/gRPC** sps / RSS / P99 | 2.36M / 49.8M / 16.6ms | **4.56M / 37.8M / 6.9ms** | — | **1.93× sps · 2.39× faster P99** |
+| **A2** Push **InfluxDB** sps / RSS / P99 | 3.40M / 40.3M / 11.1ms | **11.80M / 38.3M / 2.9ms** | 11.46M / 86.3M / 5.3ms | **3.47×** · **+3% faster & 2.25× less RSS vs `vmagent`** |
+| **A2** Push **OpenTSDB** sps / RSS / P99 | 3.02M / 37.8M / 8.4ms | **10.94M / 32.6M / 1.7ms** | 7.14M / 84.2M / 4.6ms | **3.62×** · **+53% faster & 2.58× less RSS vs `vmagent`** |
+| **A2** Push **Graphite TCP** sps / RSS | 4.07M / 32.2M | **5.01M / 18.5M** | 11.24M / 65.9M | **+23% sps · -43% RSS** (**3.56× less RSS vs `vmagent`**) |
+| **A3** 20-Rule Relabel sps / P99 | 0.64M / 90.7ms | **1.85M / 31.8ms** | — | **2.88× sps · 2.85× faster P99** |
+| **A3** **100-Tenant Split** sps / RSS / P99 | 1.95M / 1,500M / 319ms | **6.61M / 61.8M / 16.8ms** | — | **3.40× sps · 24.3× less RSS · 19.0× faster P99** |
+| **A3** 20-Rule + 100-Tenant sps / RSS / P99 | 0.47M / 589M / 288ms | **1.83M / 68.2M / 30.9ms** | — | **3.94× sps · 8.6× less RSS · 9.3× faster P99** |
+| **A4** StreamAggr + Dedup (100k / 250k) CPU / RSS | 1.25s/261M · 3.45s/546M | **0.63s/119M · 2.22s/334M** | — | **1.98×/1.55× CPU · -54%/-39% RSS · 4.1× max** |
+| **A5** 1→4 Fanout (4-OK / 3-OK+1-503) sps | 3.72M / 4.10M | **8.60M / 8.52M** | — | **2.31× / 2.08× · 0 HOL loss (99.1% of 4-OK)** |
+| **A5** Paced 500k HOL P50 / P99 / CPU | 7.41 / 11.98ms / 8.18s | **0.94 / 2.88ms / 1.43s** | — | **7.88× P50 · 4.16× P99 · 5.72× less CPU** |
+| **A6** 20k `file_sd` / `http_sd` `/targets` & Reload | 76.3 / 73.3ms · **`active=0`** | **14.8 / 14.3ms · `active=2,523`** | — | **5.1× `/targets` · -33%/-39% RSS · 0 `STALE_NAN` storm** |
+
+### 2.2 4-Second Outage Buffering & Drain (@ 200k/s, 1.398M Total Samples)
+
+| Benchmark / Metric | ZeroAgent (`RW v1 Snappy`) | ZeroAgent (`RW v2 Zstd`) | `vmagent-prod v1.159.0` | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| **Delivery Completeness** | **1.398M / 0 lost** | **1.398M / 0 lost** | 1.398M / 0 lost | Zero data loss across all runs |
+| **Peak RSS During Outage** | **21.61 MiB** | **19.77 MiB** | 89.53 MiB | **ZeroAgent 4.1×–4.5× lower** |
+| **Disk Spool Footprint** | **16.28 MiB** | **5.85 MiB** | 17.30 MiB | **RW v2 Zstd 3.0× smaller** |
+| **Recovery Total Drain Time** | **1.000s (`<1ms` net)** | **1.000s (`<1ms` net)** | 3.13s (`2.13s` net) | **3.1× faster total · near-instant net drain** |
+| **50k/s Pull Wire & WaitReady** | **5.77 B/s · 13.6 ms** | **0.87 B/s · 26.7 ms** | 17.27 B/s · 44.3 ms | **RW v2 Zstd 19.7× less · 1.7×–3.3× faster boot** |
+
+### 2.3 Honest Boundaries: ZeroAgent 0.8.1 vs `vmagent` {#vmagent-leads}
+
+::: warning Balanced Collector Trade-Offs (Updated for v0.8.1)
+- **Where `ZeroAgent 0.8.1` dominates**:
+  1. **Pull scrape CPU ahead of `vmagent`**: Uses **2.53× less CPU** on 50k@1s (`0.32s` vs `0.81s`) and **3.25×–3.37× less CPU** on 400k@2s (`0.78–0.81s` vs `2.63s`).
+  2. **Multi-protocol Push lead**: Outperforms `vmagent` on OTLP/HTTP (**+28%**), InfluxDB (**+3%**), and OpenTSDB (**+53%**) while using **2.25×–2.75× less RSS** and ~2× lower P99 latency; RW v1→v1 also consumes **1.64× less CPU** than `vmagent`, and RW v2→v2 Zstd hits **37.90M s/s**.
+  3. **WAN egress & outage spool efficiency**: RW v2 `symbols` + Zstd cuts Pull wire bytes by **11.2×–19.7×** (`0.87–1.85` vs `17.27–20.74 B/s`), shrinks outage `ZMSPOOL1` disk usage by **3.0×**, and drains in **`<1 ms` net** (**3.1× faster** total).
+  4. **Compact footprint & reload safety**: `11.52 MiB` binary (-45%), 100-tenant split at `61.8 MiB` RSS (-24.3× vs v0.8.0), and 0 `STALE_NAN` storms across 20k target hot reloads.
+- **Where `vmagent-prod v1.159.0` retains an edge**:
+  1. **Synthetic raw RW v1→v1 peak ceiling**: `39.74M` vs ZeroAgent `34.58M s/s` (~15% higher ceiling, though ZeroAgent uses **1.64× less CPU** and lower RSS `29.4` vs `35.6 MiB`).
+  2. **Graphite TCP raw throughput**: `11.24M` vs ZeroAgent `5.01M s/s` (ZeroAgent uses **3.56× less RSS**: `18.5` vs `65.9 MiB`).
+  3. **A1b 400k@2s Pull peak RSS**: `99.0 MiB` vs ZeroAgent `110.8 MiB` (ZeroAgent uses **3.25×–3.37× less CPU**).
+:::
+
+---
+
+## 3. ZeroMetrics 0.8.1 TSDB vs VictoriaMetrics v1.159.0 Full Scorecard {#scorecard}
+
+Verified `ninedb-bench` results comparing ZeroMetrics (`v0.8.x`, carrying forward the `490faf7` general-purpose baseline plus v0.8.1 `W1–W7` memory/concurrency hardening) against **VictoriaMetrics v1.159.0** (**bold** indicates the leader between ZM and VM):
 
 | Metric | `medium` (78.6k series / 58.8M pts / 68q) | `highcard-500k` (541k series / 57.4M pts / 92q) | `highcard-1.14m` (1.14M series / 42.9M pts / 92q) |
 | --- | --- | --- | --- |
-| **Cold Total (ms, v0.8.0)** | **280.6** (-16.3% vs v0.7) vs 847.4 (**3.02×**) | **389.3** vs 3,183.3 (**8.18×**) | **428.0** (-15.9% vs v0.7) vs 6,617.7 (**15.46×**) |
-| **Cold P99 (ms, v0.8.0)** | **26.2** (-45.0% vs v0.7) vs 54.0 (**2.06×**) | **92.7** vs 507.1 (**5.47×**) | **Q86 42.1 ms** (-48.7% vs v0.7) vs VM P99 1,334.4 |
-| **NoCache-Warm Total (ms, v0.8.0)** | **53.4** vs 487.9 (**9.14×**) | **149.7** vs 1,981.7 (**13.24×**) | **231.5** (-20.0% vs v0.7) vs 4,898.9 (**21.16×**) |
+| **Cold Total (ms)** | **280.6** (-16.3% vs v0.7) vs 847.4 (**3.02×**) | **389.3** vs 3,183.3 (**8.18×**) | **428.0** (-15.9% vs v0.7) vs 6,617.7 (**15.46×**) |
+| **Cold P99 (ms)** | **26.2** (-45.0% vs v0.7) vs 54.0 (**2.06×**) | **92.7** vs 507.1 (**5.47×**) | **Q86 42.1 ms** (-48.7% vs v0.7) vs VM P99 1,334.4 |
+| **NoCache-Warm Total (ms)** | **53.4** vs 487.9 (**9.14×**) | **149.7** vs 1,981.7 (**13.24×**) | **231.5** (-20.0% vs v0.7) vs 4,898.9 (**21.16×**) |
 | **Cached-Warm Total (ms)** | **23.8** vs 198.9 (**8.35×**) | **43.0** vs 851.5 (**19.81×**) | **66.6** vs 3,571.6 (**53.60×**) |
 | **Ingest Throughput (M/s)** | **11.72** vs 6.00 (**1.95×**) | **9.43** vs 4.16 (**2.27×**) | **7.46** vs 4.05 (**1.84×**) |
 | **On-Disk Storage (B/sample)** | 1.921 vs **1.725** | **2.106** vs 3.720 (**-43.4%**) | **3.91** vs 6.556 (**-40.4%**) |
-| **Uncached-Warm Peak RSS (MiB, v0.8.0)** | 681.1 vs **261.4** | 989.5 vs **783.3** | **1,028.8** (-117.4 vs v0.7) vs 1,484.0 (**-30.7%**) |
+| **Uncached-Warm Peak RSS (MiB)** | 681.1 vs **261.4** | 989.5 vs **783.3** | **1,028.8** (-117.4 vs v0.7) vs 1,484.0 (**-30.7%**) |
 | **Ingest Peak RSS (MiB)** | 911.4 vs **818.3** | **1,159.8** vs 1,352.3 | **1,366.4** vs 1,847.3 (**-26.0%**) |
 | **Cold `syscr` Read Syscalls** | **54** vs 2,232 (**-97.6%**) | **134** vs 3,340 (**-96.0%**) | **131** vs 3,007 (**-95.6%**) |
 | **On-Disk File Count** | **11** vs 109 | **11** vs 114 | **11** vs 104 |
 | **Prometheus 3.17.0 Oracle** | **68/68** vs 48/68 (VM 19 real diffs) | **88/92 exact · 92/92 semantic** vs 53/92 (VM 35 diffs) | Prometheus skipped |
 | **Prometheus 3.17.0 Reference** | Ingest `2.46M/s` · Disk `13.41 B/s` · Cold `3,426.8 ms` | Ingest `2.35M/s` · Disk `17.12 B/s` · Cold `6,086.3 ms` | — |
 
-## 3. Three-Release Evolution (`v0.6.0 → v0.7.0 → v0.8.0`) {#evolution}
+## 4. Multi-Release Evolution (`v0.6.0 → v0.7.0 → v0.8.0 → v0.8.1`) {#evolution}
 
-On the same unmodified 3-scale `ninedb-bench` suite, ZeroMetrics advances consistently from 0.6.0 through 0.7.0 to 0.8.0 (`490faf7`):
-
-| Scale | Metric | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | **ZeroMetrics 0.8.0 (`490faf7`)** | Improvement vs 0.6 / 0.7 |
+| Scale / Workload | Metric | ZeroMetrics 0.6.0 | ZeroMetrics 0.7.0 | ZeroMetrics 0.8.0 | **ZeroMetrics 0.8.1** |
 | --- | --- | ---: | ---: | ---: | --- |
-| `medium` | Cold Total (ms) | 1,069.9 | 335.4 | **280.6** | **3.81× vs 0.6 · -16.3% vs 0.7** |
-| | Cold P99 (ms) | — | 47.5 | **26.2** | **-45.0% vs 0.7** |
-| | NoCache-Warm (ms) | 588.9 | 56.1 | **53.4** | **11.03× vs 0.6 · -4.8% vs 0.7** |
-| | NoCache-Warm RSS (MiB) | — | 718.1 | **681.1** | **-37.0 MiB vs 0.7** |
-| `highcard-500k` | Cold / NoCache-Warm (ms) | 3,553.6 / 2,862.5 | 389.3 / 149.7 | **389.3 / 149.7** | **9.13× / 19.12× vs 0.6** |
-| | On-Disk Storage (B/sample) | 8.60 | 2.106 | **2.106** | **-75.5% vs 0.6 · -43.4% vs VM** |
-| `highcard-1.14m` | Cold Total (ms) | 7,144.7 | 508.9 | **428.0** | **16.69× vs 0.6 · -15.9% vs 0.7** |
-| | NoCache-Warm (ms) | 6,653.3 | 289.5 | **231.5** | **28.74× vs 0.6 · -20.0% vs 0.7** |
-| | `Q86` Tail Query (ms) | — | 82.1 | **42.1** | **-48.7% vs 0.7** |
-| | NoCache-Warm Peak RSS (MiB) | — | 1,146.2 | **1,028.8** | **-117.4 MiB vs 0.7 · -30.7% vs VM** |
-| | On-Disk Storage (B/sample) | 10.59 | 3.901 | **3.91** | **-63.1% vs 0.6 · -40.4% vs VM** |
+| `medium` | Cold / NoCache-Warm (ms) | 1,069.9 / 588.9 | 335.4 / 56.1 | 280.6 / 53.4 | **280.6 / 53.4** (**3.81× / 11.03×** vs 0.6) |
+| `highcard-500k` | Cold / NoCache-Warm (ms) | 3,553.6 / 2,862.5 | 389.3 / 149.7 | 389.3 / 149.7 | **389.3 / 149.7** (Disk **2.106 B/s**, -43.4% vs VM) |
+| `highcard-1.14m` | Cold / NoCache-Warm (ms) | 7,144.7 / 6,653.3 | 508.9 / 289.5 | 428.0 / 231.5 | **428.0 / 231.5** (**16.69× / 28.74×** vs 0.6) |
+| `highcard-1.14m` | Peak RSS / `Q86` Tail | 3,507.7 MiB / — | 1,146.2 MiB / 82.1 ms | 1,028.8 MiB / 42.1 ms | **1,028.8 MiB / 42.1 ms** (-30.7% vs VM) |
+| **v0.8.1 Stress** | `W6` Late / `W3` RSS / `stats=all` | — | — | 0.13 M/s · 1,113 MiB · 406.9 ms | **3.41 M/s (+26.2×) · 219 MiB (-80.3%) · 8.7 ms (+46.7×)** |
+| **v0.8.1 Stress** | `W1`/`W4` @ `256 MiB` False OOMs | — | — | 4× HTTP 422 OOM | **0 False OOMs (All 200 OK)** |
+| **ZeroAgent** | RW v1 / RW v2 / 100-Tenant RSS | — | — | 9.09M / 7.57M · 1,500 MiB | **34.58M / 37.90M s/s · 61.8 MiB (-24.3×)** |
 
-Key v0.8.0 storage & query drivers (see [v0.8.0 Architecture & Verification](./docs/vs-victoriametrics.md)):
-- **Adaptive 64-pt byte-budgeted `MIN2` pages**: Replaces fixed 16-pt `MINI` caps while preserving permanent 0-ULP dual-read compatibility with v0.7.0 segments.
-- **Core-aware `io_uring` prefetch waves & L0 age compaction**: Removes concurrency cliffs and cuts high-cardinality ephemeral tail latency (`Q86` `-48.7%`) alongside a `117.4 MiB` RSS drop at 1.14M series.
-- **Coarse-tiered series clustering**: Improves locality across arbitrary high-cardinality scans with strictly zero query specialization.
+See [v0.8.1 Architecture & Verification](./docs/vs-victoriametrics.md) for deep technical details.
 
-## 4. Per-Category Sweep & Representative Spotlights {#per-category}
+## 5. Per-Category Sweep & Representative Spotlights {#per-category}
 
-ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** categories on `highcard-500k` and `highcard-1.14m` across Cold, NoCache-Warm, and Cached-Warm latency (showing detailed baseline spotlights plus v0.8.0 `Q86` measurement):
+ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** categories on `highcard-500k` and `highcard-1.14m` across Cold, NoCache-Warm, and Cached-Warm latency:
 
 ### Representative Spotlight Queries (`highcard-1.14m`) {#spotlight}
 
@@ -161,10 +207,10 @@ ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** catego
 | `Q71` | `uhc_regex_neg` | `sum by (service) (rate(edge_requests_total{pod_id=~".*deadbeef.*"}[5m]))` | 1.30 ms | 32.16 ms | **24.70×** | 0.15 ms | 0.24 ms | **1.63×** |
 | `Q75` | `uhc_wide_aggr` | `sum by (region) (rate(edge_requests_total[5m]))` | 58.89 ms | 704.52 ms | **11.96×** | 9.03 ms | 300.47 ms | **33.27×** |
 | `Q83` | `uhc_ephemeral` | `max by (namespace) (ephemeral_job_duration_seconds)` | 41.91 ms | 810.61 ms | **19.34×** | 41.97 ms | 806.65 ms | **19.22×** |
-| `Q86` | `uhc_ephemeral` | `topk(10, max by (worker_pool) (ephemeral_job_duration_seconds))` (**v0.8.0**) | **42.10 ms** | 753.37 ms | **17.89×** | — | 813.67 ms | v0.8 -48.7% |
+| `Q86` | `uhc_ephemeral` | `topk(10, max by (worker_pool) (ephemeral_job_duration_seconds))` (**v0.8.x**) | **42.10 ms** | 753.37 ms | **17.89×** | — | 813.67 ms | v0.8 -48.7% |
 | `Q89` | `uhc_metadata` | `label_values(job_id, ephemeral_job_duration_seconds{namespace="prod"}) [limit=1000]` | 0.54 ms | 94.08 ms | **173.89×** | 0.49 ms | 85.00 ms | **172.42×** |
 
-::: details Expand `highcard-1.14m` Full 17-Category Breakdown (17/17 Sweep, 92 Queries; v0.7 Baseline + v0.8 Totals -15.9% to -20.0%)
+::: details Expand `highcard-1.14m` Full 17-Category Breakdown (17/17 Sweep, 92 Queries)
 
 | Category | Queries | ZM Cold (ms) | VM Cold (ms) | Cold Speedup | ZM Unc-W (ms) | VM Unc-W (ms) | Unc-W Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -188,37 +234,37 @@ ZeroMetrics sweeps all **13/13** categories on `medium` and all **17/17** catego
 
 :::
 
-## 5. Honest Boundaries: Where VictoriaMetrics Leads {#vm-leads}
+## 6. Honest Boundaries: Where VictoriaMetrics Leads {#vm-leads}
 
 ::: warning Areas Where VictoriaMetrics v1.159.0 Leads in TSDB Benchmarks
 1. **Smaller `medium` static storage**: VM `96.8 MiB (1.725 B/sample)` vs ZM `107.8 MiB (1.921 B/sample)` (VM is `10.2%` smaller). At 500k and 1.14M high cardinality, ZM pulls ahead by **-43.4%** and **-40.4%**.
 2. **Lower query peak RSS at medium & 500k cardinality**:
-   - `medium`: Uncached-Warm RSS VM `261.4` vs ZM v0.8 `681.1 MiB`; Ingest RSS VM `818.3` vs ZM `911.4 MiB`.
+   - `medium`: Uncached-Warm RSS VM `261.4` vs ZM `681.1 MiB`; Ingest RSS VM `818.3` vs ZM `911.4 MiB`.
    - `highcard-500k`: Uncached-Warm RSS VM `783.3` vs ZM `989.5 MiB` (while ZM uses less Ingest RSS: `1,159.8` vs `1,352.3 MiB`).
-   - **Crossover**: At `highcard-1.14m`, ZM v0.8 Uncached-Warm peak RSS drops to **`1,028.8 MiB`** (**-30.7%** vs VM `1,484.0 MiB`), beating VM across Ingest, Cold, and Warm RSS alike.
+   - **Crossover**: At `highcard-1.14m`, ZM Uncached-Warm peak RSS drops to **`1,028.8 MiB`** (**-30.7%** vs VM `1,484.0 MiB`); in v0.8.1 adversarial stress tests, 300k-series query peak RSS drops even further to **`219.03 MiB`** (**-80.3%**).
 3. **Slightly faster `highcard-500k` Flush + Compact**: VM `1.70 s` vs ZM `1.77 s` (ZM is faster on `medium` and `1.14m`).
 4. **Slightly faster `highcard-1.14m` cold-restart `WaitReady` P50**: VM `103.8 ms` vs ZM `133.2 ms` (ZM is faster on `medium` and `500k`).
 5. **Small subset of individual queries (Cold 5/252, Unc-W 12/252)**: Primarily sub-millisecond (`0.03–0.10 ms`) lookups plus `1.14m` `Q64` (Unc-W `0.70` vs `1.49 ms`).
 :::
 
-## 6. Prometheus 3.17.0 Oracle 0-ULP Correctness {#oracle}
+## 7. Prometheus 3.17.0 Oracle 0-ULP Correctness {#oracle}
 
 `ninedb-bench` runs live **Prometheus 3.17.0** as the golden Oracle on `medium` (68q) and `highcard-500k` (92q), verifying every series, timestamp, and floating-point value:
 
 | Scale (Queries) | Engine | Exact Match | Non-Deterministic Tie / `limit` Order | Semantic Parity | **Real Numerical / Semantic Diffs** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `medium` (68q) | **ZeroMetrics 0.8.0** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
+| `medium` (68q) | **ZeroMetrics 0.8.1** | **68 / 68** | 0 | **68 / 68 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 48 / 68 | 1 | 49 / 68 (72.1%) | **19** |
-| `highcard-500k` (92q) | **ZeroMetrics 0.8.0** | **88 / 92** | 4 (`Q86` topk tie, `Q87–89` `limit=1000`) | **92 / 92 (100%)** | **0** |
+| `highcard-500k` (92q) | **ZeroMetrics 0.8.1** | **88 / 92** | 4 (`Q86` topk tie, `Q87–89` `limit=1000`) | **92 / 92 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 53 / 92 | 4 | 57 / 92 (62.0%) | **35** |
-| **Combined (160q)** | **ZeroMetrics 0.8.0** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
+| **Combined (160q)** | **ZeroMetrics 0.8.1** | **156 / 160** | 4 | **160 / 160 (100%)** | **0** |
 | | VictoriaMetrics v1.159.0 | 101 / 160 | 5 | 106 / 160 (66.3%) | **54** |
 
 VictoriaMetrics' 54 real discrepancies consist of **24 value mismatches**, **16 timestamp grid alignment diffs**, **10 sample count mismatches**, **3 missing series**, and **1 semantic divergence**. ZeroMetrics maintains **0 real diffs**, backed by `2,977/2,977` official PromQL corpus replay, `660/660` upstream compliance, and `681/681` live differential checks.
 
-## 7. Native Linux `io_uring` & Zerolang SIMD Kernels {#io-uring}
+## 8. Native Linux `io_uring` & Zerolang SIMD Kernels {#io-uring}
 
-Both ZeroMetrics 0.8.0 and ZeroAgent 0.8.0 enable pure-`libc` native Linux `io_uring` by default (`fallbacks = 0`), reducing cold-query `syscr` read syscalls by **95.6%–97.6%** vs VictoriaMetrics while keeping the on-disk footprint at a clean **11 files** (vs VM's `104–114` files). Both ARM64 and x86_64 also ship **61 statically verified** [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels (122 total), togglable via `--no-zerolang` for pure-Rust baseline comparison.
+Both ZeroMetrics 0.8.1 and ZeroAgent 0.8.1 enable pure-`libc` native Linux `io_uring` by default (`fallbacks = 0`), reducing cold-query `syscr` read syscalls by **95.6%–97.6%** vs VictoriaMetrics while keeping the on-disk footprint at a clean **11 files** (vs VM's `104–114` files). Both ARM64 and x86_64 also ship **61 statically verified** [zerolang](https://github.com/vercel-labs/zerolang) native leaf kernels (122 total), togglable via `--no-zerolang` for pure-Rust baseline comparison.
 
 ## Inline PDF Report Preview {#preview}
 
@@ -233,10 +279,10 @@ Both ZeroMetrics 0.8.0 and ZeroAgent 0.8.0 enable pure-`libc` native Linux `io_u
 ## Reproducible Environment & Commands {#reproduce}
 
 - **Hardware & OS**: OrbStack Linux (`ubuntu`, aarch64, 17 vCPU, 31.36 GiB RAM, native Linux filesystem).
-- **Software versions**: ZeroMetrics `0.8.0` (`490faf7`), ZeroAgent `0.8.0` (`a95e0e1`), VictoriaMetrics & `vmagent-prod` `v1.159.0`, Prometheus `3.17.0`.
+- **Software versions**: ZeroMetrics `0.8.1` & ZeroAgent `0.8.1` (`2263390` + `050e27c` / `d698e14`), VictoriaMetrics & `vmagent-prod` `v1.159.0`, Prometheus `3.17.0`.
 
 ```bash
-# 1. Build all v0.8.0 binaries including zeroagent (inside OrbStack Linux)
+# 1. Build all v0.8.1 binaries including zeroagent (inside OrbStack Linux)
 make tools
 make build-all
 

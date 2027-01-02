@@ -1,8 +1,8 @@
 import { defineConfig } from 'vitepress'
 
 const repo = 'https://github.com/SamuelSupe/zerometrics'
-const zhDescription = 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0：用 Rust 构建的高性能多租户时序数据库与轻量级指标采集代理。原生 io_uring、0-ULP PromQL、内置 Web UI、Exemplars、多云无密 IAM、OIDC+RBAC 与 K8s Operator。'
-const enDescription = 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0: high-performance multi-tenant Rust TSDB and lightweight metric collector with native io_uring, 0-ULP PromQL, built-in Web UI, Exemplars, multi-cloud Ambient IAM, OIDC/JWKS RBAC, and Kubernetes Operator.'
+const zhDescription = 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1：用 Rust 构建的高性能多租户时序数据库与轻量级指标采集代理。原生 io_uring、0-ULP PromQL、内置 Web UI、Exemplars、多云无密 IAM、OIDC+RBAC 与 K8s Operator。'
+const enDescription = 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1: high-performance multi-tenant Rust TSDB and lightweight metric collector with native io_uring, 0-ULP PromQL, built-in Web UI, Exemplars, multi-cloud Ambient IAM, OIDC/JWKS RBAC, and Kubernetes Operator.'
 
 function editLinkPattern({ filePath }: { filePath: string }) {
   const base = 'https://github.com/SamuelSupe/zerometrics/edit/main/'
@@ -36,11 +36,11 @@ export default defineConfig({
       themeConfig: {
         nav: [
           { text: '文档中心', link: '/guide', activeMatch: '^/(guide|start|connect|docs/(?!zeroagent))' },
-          { text: 'ZeroAgent 0.8', link: '/zeroagent', activeMatch: '^/(zeroagent|docs/zeroagent)' },
+          { text: 'ZeroAgent 0.8.1', link: '/zeroagent', activeMatch: '^/(zeroagent|docs/zeroagent)' },
           { text: '打包与部署', link: '/deploy' },
           { text: 'PromQL', link: '/promql' },
           { text: '与 VM 对比', link: '/benchmarks' },
-          { text: 'v0.8.0', link: repo + '/releases/tag/v0.8.0' },
+          { text: 'v0.8.1', link: repo + '/releases/tag/v0.8.1' },
         ],
         sidebar: [
           {
@@ -52,10 +52,10 @@ export default defineConfig({
             ],
           },
           {
-            text: 'ZeroAgent 0.8 采集代理', collapsed: false,
+            text: 'ZeroAgent 0.8.1 采集代理', collapsed: false,
             items: [
-              { text: 'ZeroAgent 0.8 产品概览', link: '/zeroagent' },
-              { text: 'ZeroAgent 0.8 使用与运维手册', link: '/docs/zeroagent' },
+              { text: 'ZeroAgent 0.8.1 产品概览', link: '/zeroagent' },
+              { text: 'ZeroAgent 0.8.1 使用与运维手册', link: '/docs/zeroagent' },
             ],
           },
           {
@@ -88,7 +88,7 @@ export default defineConfig({
             text: '性能与验证', collapsed: false,
             items: [
               { text: 'ZeroMetrics & ZeroAgent vs VM', link: '/benchmarks' },
-              { text: 'v0.8.0 架构演进与工程验证', link: '/docs/vs-victoriametrics' },
+              { text: 'v0.8.1 架构演进与工程验证', link: '/docs/vs-victoriametrics' },
               { text: '构建与验证', link: '/docs/testing' },
             ],
           },
@@ -99,7 +99,7 @@ export default defineConfig({
         },
         footer: {
           message: '基于 <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a> 开源协议发布。',
-          copyright: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0',
+          copyright: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1',
         },
         outline: { level: [2, 3], label: '本页目录' },
         docFooter: { prev: '上一篇', next: '下一篇' },
@@ -130,11 +130,11 @@ export default defineConfig({
       themeConfig: {
         nav: [
           { text: 'Docs', link: '/en/guide', activeMatch: '^/en/(guide|start|connect|docs/(?!zeroagent))' },
-          { text: 'ZeroAgent 0.8', link: '/en/zeroagent', activeMatch: '^/en/(zeroagent|docs/zeroagent)' },
+          { text: 'ZeroAgent 0.8.1', link: '/en/zeroagent', activeMatch: '^/en/(zeroagent|docs/zeroagent)' },
           { text: 'Deploy', link: '/en/deploy' },
           { text: 'PromQL', link: '/en/promql' },
           { text: 'vs VM', link: '/en/benchmarks' },
-          { text: 'v0.8.0', link: repo + '/releases/tag/v0.8.0' },
+          { text: 'v0.8.1', link: repo + '/releases/tag/v0.8.1' },
         ],
         sidebar: [
           {
@@ -146,10 +146,10 @@ export default defineConfig({
             ],
           },
           {
-            text: 'ZeroAgent 0.8 Collector', collapsed: false,
+            text: 'ZeroAgent 0.8.1 Collector', collapsed: false,
             items: [
-              { text: 'ZeroAgent 0.8 Overview', link: '/en/zeroagent' },
-              { text: 'ZeroAgent 0.8 Operations Guide', link: '/en/docs/zeroagent' },
+              { text: 'ZeroAgent 0.8.1 Overview', link: '/en/zeroagent' },
+              { text: 'ZeroAgent 0.8.1 Operations Guide', link: '/en/docs/zeroagent' },
             ],
           },
           {
@@ -182,7 +182,7 @@ export default defineConfig({
             text: 'Benchmarks & Verification', collapsed: false,
             items: [
               { text: 'ZeroMetrics & ZeroAgent vs VM', link: '/en/benchmarks' },
-              { text: 'v0.8.0 Architecture & Verification', link: '/en/docs/vs-victoriametrics' },
+              { text: 'v0.8.1 Architecture & Verification', link: '/en/docs/vs-victoriametrics' },
               { text: 'Build & Verification', link: '/en/docs/testing' },
             ],
           },
@@ -193,7 +193,7 @@ export default defineConfig({
         },
         footer: {
           message: 'Released under the <a href="https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0 (Apache-2.0)</a>.',
-          copyright: 'ZeroMetrics 0.8.0 + ZeroAgent 0.8.0',
+          copyright: 'ZeroMetrics 0.8.1 + ZeroAgent 0.8.1',
         },
         outline: { level: [2, 3], label: 'On this page' },
         docFooter: { prev: 'Previous page', next: 'Next page' },

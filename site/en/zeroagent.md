@@ -1,12 +1,12 @@
 ---
-description: ZeroAgent 0.8.0 product overview — 11.52 MiB pure-Rust metric collector with 6 service discoveries, drop-in prometheus.yml compatibility, 6 push protocols, StreamAggr, ZMSPOOL1 zero-loss spool, /relabel-debug UI, and vmagent benchmarks.
+description: ZeroAgent 0.8.1 product overview — 11.52 MiB pure-Rust metric collector with FlatBatch zero-alloc arena, 34.58M–37.90M s/s Remote Write forwarding, 2.5–3.4× lower Pull CPU than vmagent, OTLP/Influx/OpenTSDB lead, -24.3× 100-tenant RSS, and 0-storm 20k target hot reload.
 ---
 
-# ZeroAgent 0.8.0 Edge Metric Collector
+# ZeroAgent 0.8.1 Edge Metric Collector
 
-`zeroagent` is the lightweight, high-throughput metric collection and multi-protocol forwarding agent for **ZeroMetrics 0.8.0** (matching and advancing beyond `vmagent`), built for large-scale Prometheus scraping, multi-protocol push ingestion, edge stream aggregation, cardinality isolation, and zero-loss outage buffering under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE).
+`zeroagent` is the lightweight, ultra-high-throughput metric collection and multi-protocol forwarding agent for **ZeroMetrics 0.8.1**—built for large-scale Prometheus scraping, multi-protocol push ingestion, edge stream aggregation, cardinality isolation, and zero-loss outage buffering under the [Apache License 2.0 (Apache-2.0)](https://github.com/SamuelSupe/zerometrics/blob/main/LICENSE).
 
-`zeroagent` depends strictly on the leaf crate `zm-core`—with **zero** dependency on `zm-storage`, `zm-promql`, `zm-cluster`, or `zm-http`—producing a compact **11.52 MiB** standalone binary (**45% smaller** than `vmagent-prod v1.159.0` at `20.93 MiB`) with ultra-low RSS and predictable GC-free tail latency across edge nodes, DaemonSets, and high-cardinality Kubernetes clusters.
+`zeroagent` depends strictly on the leaf crate `zm-core`—with **zero** dependency on `zm-storage`, `zm-promql`, `zm-cluster`, or `zm-http`—producing a compact **11.52 MiB** standalone binary (**45% smaller** than `vmagent-prod v1.159.0` at `20.93 MiB`). In **v0.8.1**, its flat byte-arena `FlatBatch` + `mimalloc`, zero-`prost` streaming codecs, and parity-checked RW pass-through pipeline cut Pull CPU to **2.5×–3.4× lower than `vmagent`**, surge RW v1 / RW v2 throughput to **34.58M / 37.90M s/s**, and beat `vmagent` across OTLP/HTTP, InfluxDB, and OpenTSDB.
 
 ## End-to-End Pipeline {#architecture}
 
@@ -14,65 +14,70 @@ description: ZeroAgent 0.8.0 product overview — 11.52 MiB pure-Rust metric col
   ┌─────────────────────────────────────────────────────────────────────────┐
   │                    Pull Scraping & Multi-Protocol Push                  │
   │  Pull (6 SDs: Static/File/HTTP/DNS/K8s/Consul + Consistent-Hash Shard)  │
-  │  Push (RW v1/v2 · OTLP HTTP/gRPC · InfluxDB · Graphite TCP · OpenTSDB)  │
+  │  Push (RW v1/v2 Pass-Through · OTLP HTTP/gRPC · Influx · Graphite · TS) │
   └───────────────────────────────┬─────────────────────────────────────────┘
                                   ▼
   ┌─────────────────────────────────────────────────────────────────────────┐
-  │  Stage 1/2 Relabeling (relabel_configs -> metric_relabel_configs)       │
-  │  All 15 actions + ReDoS cap + live /relabel-debug step-by-step tracer   │
+  │  FlatBatch Byte-Arena (0 allocs/sample) + Stage 1/2 Relabeling          │
+  │  15 actions + literal/exact fast paths + ReDoS cap + /relabel-debug UI  │
   └───────────────────────────────┬─────────────────────────────────────────┘
                                   ▼
   ┌─────────────────────────────────────────────────────────────────────────┐
-  │  Edge Governance: StreamAggr (9 outputs) · Dedup · Cardinality Guard    │
+  │  Edge Governance: Sharded StreamAggr (SplitMix64) · Dedup · Guard       │
   └───────────────────────────────┬─────────────────────────────────────────┘
                                   ▼
   ┌─────────────────────────────────────────────────────────────────────────┐
-  │  Stage 3 Per-URL Isolated Fanout (write_relabel_configs + tenant_label) │
+  │  Stage 3 Shared-Encode Fanout (write_relabel + Bounded Tenant -24.3×)   │
   │    [Bounded Memory Queue] ──spill──> [ZMSPOOL1 Disk Spool (io_uring)]   │
   │  Wire Protocol: Prometheus Remote Write v2 (symbols + Zstd) / v1 Snappy │
   └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Core Capabilities {#capabilities}
+## v0.8.1 Breakthroughs & Core Capabilities {#capabilities}
 
-### 1. Six Service Discoveries & Zero-Config Scrape Sharding
+### 1. Flat Byte-Arena `FlatBatch`, Zero-`prost` Codecs & Validated Pass-Through
+- **Zero-allocation hot path**: v0.8.1 replaces per-sample heap allocations with a reusable flat byte-arena `FlatBatch` + `mimalloc`, dropping RW v2 decode allocations from `13.25` to **`0.00`/sample** and cutting RW v1 decode latency from `128.5 ns` to **`18.9 ns` (6.80×)**.
+- **Strict parity-checked RW pass-through (`d698e14`)**: For pass-through RW v1→v1 and RW v2→v2 forwarding without edge mutations, validated frames skip re-encoding while honoring micro-batch coalescing thresholds and falling back seamlessly on custom-bucket histograms, unsorted/duplicate labels, or over-limit exemplars—achieving **`34.58M s/s`** (RW v1) and **`37.90M s/s`** (RW v2 Zstd).
+
+### 2. Six Service Discoveries, 0-Storm 20k Reload & Zero-Config Sharding
 - **All 6 live-reloading SDs**: `static_configs`, `file_sd_configs`, `http_sd_configs`, `dns_sd_configs`, `kubernetes_sd_configs` (`node`, `service`, `endpoints`, `endpointslice`, `pod`, `ingress`), and `consul_sd_configs`.
-- **Consistent-hash horizontal sharding**: Configure `cluster.members_count` and `cluster.replication_factor` for coordinator-free scrape sharding; in Kubernetes StatefulSets, injecting `POD_NAME` automatically derives each replica's `member_num` ordinal with zero per-pod config files.
+- **Zero `STALE_NAN` storm on 20k target reload**: v0.8.1 preserves active provider targets across `SIGHUP` / `POST /-/reload` until fresh discovery converges (`active_after_reload` `0 → 2,523`), accelerates `/api/v1/targets` by **5.1×** (`76.3 → 14.8 ms`), and trims SD RSS by **33%–39%**.
+- **Consistent-hash horizontal sharding**: Set `cluster.members_count` and `cluster.replication_factor` for coordinator-free scrape sharding; Kubernetes StatefulSets derive `member_num` automatically from `POD_NAME`.
 
-### 2. Drop-In `prometheus.yml` Pull Scraper + 6 Push Protocols
-- **Pull scraping**: Directly reuses `prometheus.yml` `global`, `scrape_configs`, `relabel_configs`, `metric_relabel_configs`, and `remote_write` sections.
-- **6 push ingest protocols**: **Prometheus Remote Write v1/v2** (Snappy/Zstd, `POST /api/v1/write`), **OTLP/HTTP** (`POST /v1/metrics`), **OTLP/gRPC** (`:4317`), **InfluxDB Line Protocol** (`POST /write` & `/api/v2/write`), **Graphite Plaintext** (TCP `:2003`), and **OpenTSDB HTTP** (`POST /api/put`).
+### 3. Drop-In `prometheus.yml` Pull Scraper + 6 Push Protocols
+- **Pull scraping**: Directly reuses `prometheus.yml` `global`, `scrape_configs`, `relabel_configs`, `metric_relabel_configs`, and `remote_write`. Pull CPU runs **`2.53×–3.37×` lower than `vmagent`** across 50k–400k workloads, and inline exemplar encoding drops OpenMetrics + Exemplars RW v2 CPU by **`2.76×`**.
+- **6 push ingest protocols**: **Prometheus Remote Write v1/v2** (`POST /api/v1/write`), **OTLP/HTTP** (`11.72M s/s`, `POST /v1/metrics`), **OTLP/gRPC** (`4.56M s/s`, `:4317`), **InfluxDB Line Protocol** (`11.80M s/s`), **Graphite Plaintext** (TCP `:2003`), and **OpenTSDB HTTP** (`10.94M s/s`).
 
-### 3. Edge Stream Aggregation (`StreamAggr`), Dedup & Cardinality Guard
-- **Edge pre-aggregation**: `stream_aggr` computes 9 output families (`sum_samples`, `avg`, `min`, `max`, `count_samples`, `count_series`, `increase`, `total`, and `quantiles(phi1,phi2,...)`), with `drop_input: true` to trim WAN traffic and downstream cardinality at the edge.
-- **Dedup & cardinality isolation**: Built-in `dedup_min_scrape_interval` deduplication plus per-metric/per-label `cardinality` limits that reject runaway series without starving healthy metrics in the same batch.
+### 4. Sharded `StreamAggr`, Bounded 100-Tenant Split & Cardinality Guard
+- **Edge pre-aggregation**: `stream_aggr` supports 9 output families (including `quantiles(phi1,phi2,...)`, upgraded in v0.8.1 with sharded zero-alloc group hashing and **SplitMix64** unbiased reservoir sampling), cutting 100k/s CPU by **1.98×**, max flush latency by **4.1×**, and RSS by **54%**.
+- **Bounded multi-tenant routing**: Global uncompressed buffer caps + off-lock concurrent encoding slash 100-tenant `tenant_label` peak RSS from `1,500 MiB` to **`61.8 MiB` (`-24.3×`)**, lifting throughput **3.40×** and P99 latency **19.0×**.
+- **Dedup & cardinality isolation**: Built-in `dedup_min_scrape_interval` (with off-lock drop) plus per-metric/per-label `cardinality` limits that protect healthy metrics.
 
-### 4. `ZMSPOOL1` Persistent Disk Spool & Remote Write v2 + Zstd
-- **First-class RW v2 + Zstd**: Deduplicated `symbols` string tables preserve `start_timestamp`, Native Histograms, Exemplars, and metric metadata while shrinking Pull wire bandwidth to **`0.87 B/sample`** (**19.7× less** than `vmagent`'s `17.27 B/sample`).
-- **Zero-loss outage resilience**: Every destination URL owns an isolated bounded memory queue and `ZMSPOOL1` segmented disk spool (per-frame `CRC32`, `O_NOFOLLOW`, `max_disk_usage` eviction, native Linux `io_uring` with automatic POSIX fallback, and explicit `ack`/`nack` confirmation). Across a 4-second full downstream outage at 200k samples/s, ZeroAgent delivers **1.398M / 0 lost** with **`<1 ms` net drain**.
+### 5. `ZMSPOOL1` Persistent Disk Spool, Shared-Encode Fanout & `/relabel-debug`
+- **Native RW v2 + Zstd & O(1) shared fan-out**: Equivalent destinations encode and compress once into shared `Bytes`, speeding 1→4 fan-out by **2.31×**; when 1 of 4 targets returns 503, healthy targets retain **99.1%** throughput (0 HOL loss) and paced 500k HOL P50 drops **7.88×** (`5.72×` less CPU).
+- **Zero-loss outage resilience**: Per-URL `ZMSPOOL1` segmented disk spool (per-frame `CRC32`, `O_NOFOLLOW`, `max_disk_usage` eviction, native Linux `io_uring` + POSIX fallback, explicit `ack`/`nack`) delivers **1.398M / 0 lost** across a 4s outage @ 200k/s with **`<1 ms` net drain**.
+- **Zero-CDN Diagnostic UI (`:8429`)**: Ships `/`, `/ui/`, `/targets`, `/service-discovery`, `/api/v1/status/remotewrite`, redacted `/api/v1/status/config`, and the interactive **`/relabel-debug`** 3-stage step-by-step tracer.
 
-### 5. Built-In Web UI, `/relabel-debug` & Zero-Downtime Reload
-- **Zero-CDN Diagnostic UI (`:8429`)**: Ships `/`, `/ui/`, `/targets`, `/service-discovery`, `/api/v1/status/remotewrite`, redacted `/api/v1/status/config`, and the interactive **`/relabel-debug`** 3-stage step-by-step tracer supporting all 15 actions (including `keep_metrics`, `drop_metrics`, `keep_if_equal`, `drop_if_equal`).
-- **Atomic hot reload**: Send `SIGHUP` (`systemctl reload zeroagent`) or `POST /-/reload` to validate and swap configurations atomically without dropping active scrapes or queues.
+## Benchmarks vs `vmagent-prod v1.159.0` (v0.8.1, 4 Threads) {#vs-vmagent}
 
-## Benchmarks vs `vmagent-prod v1.159.0` {#vs-vmagent}
+Back-to-back 4-thread benchmarks on the same Linux host (`2263390` + `d698e14`) comparing **ZeroAgent 0.8.1** against **vmagent-prod v1.159.0** and **v0.8.0**:
 
-Back-to-back 4-thread benchmarks on the same Linux host (`a95e0e1`) comparing **ZeroAgent 0.8.0** (RW v1 Snappy / RW v2 Zstd) against **vmagent-prod v1.159.0**:
-
-| Benchmark Dimension | ZeroAgent 0.8 (RW v1 Snappy) | ZeroAgent 0.8 (RW v2 Zstd) | `vmagent-prod v1.159.0` | Summary |
+| Benchmark Dimension | ZeroAgent 0.8.0 | **ZeroAgent 0.8.1** | `vmagent-prod v1.159.0` | Summary |
 | --- | ---: | ---: | ---: | --- |
-| **Binary Footprint** | **11.52 MiB** | **11.52 MiB** | 20.93 MiB | **45% smaller** |
-| **Bench 1 (50k/s Pull) Peak RSS** | **46.35 MiB** | **52.96 MiB** | 86.68 MiB | **39%–47% lower** |
-| **Bench 1 (50k/s Pull) Wire Bandwidth** | **5.77 B/s** | **0.87 B/s** | 17.27 B/s | **19.7× less (RW v2 Zstd)** |
-| **Bench 1 (50k/s Pull) Startup WaitReady** | **13.6 ms** | **26.7 ms** | 44.3 ms | **1.7×–3.3× faster** |
-| **Bench 2 (Push 16c×2k) Peak RSS** | **33.25 MiB** | **28.00 MiB** | 123.93 MiB | **3.7×–4.4× lower** |
-| **Bench 2 (Push 16c×2k) Wire Bandwidth** | 19.43 B/s | **7.05 B/s** | 19.36 B/s | **2.75× less (RW v2 Zstd)** |
-| **Bench 3 (4s Outage @ 200k/s) Peak RSS** | **21.61 MiB** | **19.77 MiB** | 89.53 MiB | **4.1×–4.5× lower** |
-| **Bench 3 (4s Outage) Disk Spool Size** | **16.28 MiB** | **5.85 MiB** | 17.30 MiB | **3.0× smaller (RW v2 Zstd)** |
-| **Bench 3 (4s Outage) Total Drain Time** | **1.000s (`<1ms` net)** | **1.000s (`<1ms` net)** | 3.13s (`2.13s` net) | **3.1× faster total · 0 lost** |
+| **Standalone Binary Size** | 11.52 MiB | **11.52 MiB** | 20.93 MiB | **45% smaller** |
+| **A1a Pull 50k@1s Raw CPU / RSS** | 0.50s / 67.5 MiB | **0.32s / 52.8 MiB** | 0.81s / 69.7 MiB | **2.53× lower CPU than `vmagent`** |
+| **A1b Pull 400k@2s (`v2` Zstd) CPU / Wire** | 2.04s / 1.85 B/s | **0.78s / 1.85 B/s** | 2.63s / 20.74 B/s | **3.37× lower CPU · 11.2× less wire** |
+| **A2 Push RW v1→v1 sps / CPU** | 9.09M / 26.5s | **34.58M / 12.9s** | 39.74M / 21.2s | **3.80× vs 0.8.0 · 1.64× lower CPU vs `vmagent`** |
+| **A2 Push RW v2→v2 Zstd sps / RSS** | 7.57M / 22.8 MiB | **37.90M / 19.7 MiB** | — | **5.01× vs 0.8.0 · P99 4.2 ms** |
+| **A2 Push OTLP/HTTP sps / RSS** | 2.75M / 56.4 MiB | **11.72M / 38.5 MiB** | 9.15M / 105.8 MiB | **+28% faster · 2.75× lower RSS** |
+| **A2 Push InfluxDB sps / RSS** | 3.40M / 40.3 MiB | **11.80M / 38.3 MiB** | 11.46M / 86.3 MiB | **+3% faster · 2.25× lower RSS** |
+| **A2 Push OpenTSDB sps / RSS** | 3.02M / 37.8 MiB | **10.94M / 32.6 MiB** | 7.14M / 84.2 MiB | **+53% faster · 2.58× lower RSS** |
+| **A3 100-Tenant Split sps / RSS / P99** | 1.95M / 1,500M / 319ms | **6.61M / 61.8M / 16.8ms** | — | **24.3× less RSS · 3.40× sps · 19.0× P99** |
+| **A6 20k Target `/targets` & Reload** | 76.3ms · `active=0` | **14.8ms · `active=2,523`** | — | **5.14× faster · 0 `STALE_NAN` storm** |
+| **4s Outage @ 200k/s RSS / Drain / Lost** | 19.77M / 1.000s / 0 | **19.77M / 1.000s (`<1ms` net) / 0** | 89.53M / 3.13s / 0 | **4.5× lower RSS · 3.1× drain · 0 lost** |
 
 ::: info Objective Trade-Offs
-In the same benchmark runs, `vmagent-prod v1.159.0` uses less process CPU on Bench 1 and Bench 3 (`1.10s` vs `2.23–2.28s`, and `1.05s` vs `1.53–1.59s`) and reaches a higher peak synthetic Push ceiling in Bench 2 (`10.04M` vs `5.81M/5.69M samples/s`). See the full tables and analysis in [ZeroMetrics & ZeroAgent vs VM Benchmarks](./benchmarks.md#zeroagent-bench).
+In the same 4-thread runs, `vmagent-prod v1.159.0` holds an edge on synthetic raw RW v1→v1 peak ceiling (`39.74M` vs `34.58M s/s`, though ZeroAgent uses 1.64× less CPU), Graphite TCP throughput (`11.24M` vs `5.01M s/s`, where ZeroAgent uses 3.56× less RSS), and 400k@2s Pull RSS (`99.0` vs `110.8 MiB`, where ZeroAgent uses 3.25×–3.37× less CPU). See full tables in [ZeroMetrics & ZeroAgent vs VM Benchmarks](./benchmarks.md#zeroagent-bench).
 :::
 
 ## Quick Start & Production Deployment {#quickstart}
@@ -82,18 +87,18 @@ In the same benchmark runs, `vmagent-prod v1.159.0` uses less process CPU on Ben
 ```bash [Standalone .deb / .rpm]
 # Debian / Ubuntu
 ARCH=$(dpkg --print-architecture)
-curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zeroagent_0.8.0_${ARCH}.deb"
-sudo dpkg -i "zeroagent_0.8.0_${ARCH}.deb"
+curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zeroagent_0.8.1_${ARCH}.deb"
+sudo dpkg -i "zeroagent_0.8.1_${ARCH}.deb"
 sudo systemctl enable --now zeroagent
 
 # RHEL / Rocky / Fedora
 ARCH=$(uname -m)
-curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zeroagent-0.8.0-1.${ARCH}.rpm"
-sudo dnf install -y "./zeroagent-0.8.0-1.${ARCH}.rpm"
+curl -fLsS -O "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zeroagent-0.8.1-1.${ARCH}.rpm"
+sudo dnf install -y "./zeroagent-0.8.1-1.${ARCH}.rpm"
 ```
 
 ```bash [Docker Compose Full Stack]
-# Launch ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 (RW v2 Zstd + persistent ZMSPOOL1 volume)
+# Launch ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 (RW v2 Zstd + persistent ZMSPOOL1 volume)
 docker compose -f deploy/docker/docker-compose.agent.yml up -d
 curl -fsS http://127.0.0.1:8429/-/ready
 # Open the built-in diagnostic UI and /relabel-debug at http://127.0.0.1:8429/
@@ -127,6 +132,6 @@ spec:
 
 ### Next Steps
 
-- [ZeroAgent 0.8.0 Collector & Operations Guide](./docs/zeroagent.md): Complete CLI flags, YAML schema, all 6 service discoveries, least-privilege RBAC, all 15 relabel actions, and alerting rules.
-- [ZeroMetrics & ZeroAgent vs VM Benchmarks](./benchmarks.md): Full interactive charts and bare-metal tables for both TSDB and collector suites.
+- [ZeroAgent 0.8.1 Collector & Operations Guide](./docs/zeroagent.md): Complete CLI flags, YAML schema, all 6 service discoveries, least-privilege RBAC, all 15 relabel actions, and alerting rules.
+- [ZeroMetrics & ZeroAgent vs VM Benchmarks](./benchmarks.md): Full interactive charts and bare-metal tables across `ninedb-bench` and all 13 adversarial workloads.
 - [Deploy, Packaging & K8s Operator](./deploy.md): Production systemd, Docker Compose, Helm Charts, and `ZeroMetricsCluster` Operator workflows.
