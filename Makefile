@@ -14,7 +14,7 @@ ALL_BINS := --bin zerometrics --bin zm-storage --bin zm-insert --bin zm-select -
 cross-package cross-pkg-all: export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER ?= x86_64-linux-gnu-gcc
 cross-package cross-pkg-all: export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER ?= aarch64-linux-gnu-gcc
 
-.PHONY: env tools setup build build-all bench lint unit leaves linked api faults compat verify package cross-package pkg-tar pkg-deb pkg-rpm pkg-helm pkg-all cross-pkg-all docker-build
+.PHONY: env tools setup build build-all zeroagent test-zeroagent bench lint unit leaves linked api faults compat verify package cross-package pkg-tar pkg-deb pkg-rpm pkg-helm pkg-all cross-pkg-all docker-build
 
 env:
 	@grep -qi orbstack /proc/sys/kernel/osrelease || { echo 'Run make inside OrbStack Linux.' >&2; exit 1; }
@@ -35,8 +35,18 @@ build: env
 
 build-all: env
 	zero version
-	cargo build --release --locked $(ALL_BINS)
+	cargo build --release --locked $(ALL_BINS) --bin zeroagent
 	"$(BIN)/zerometrics" --version
+	"$(BIN)/zeroagent" --version
+
+zeroagent: env
+	zero version
+	cargo build --release --locked --bin zeroagent
+	"$(BIN)/zeroagent" --version
+	"$(BIN)/zeroagent" --check-config --config packaging/systemd/zeroagent.yaml
+
+test-zeroagent: env
+	cargo test --locked -p zm-agent --lib
 
 bench: env
 	cargo build --release --locked --features bench --bins

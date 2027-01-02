@@ -1,0 +1,890 @@
+//! Staggered pull scrape scheduler with keep-alive HTTP client pooling, `honor_labels` /
+//! `honor_timestamps`, `metric_relabel_configs`, automatic scrape meta-metrics,
+//! `STALE_NAN` staleness emission on series/target disappearance, and live `/api/v1/targets` state.
+
+use crate::AgentPipeline;
+use crate::config::{AgentConfig, ScrapeConfig};
+use crate::http_util::{
+    HttpAuth, build_http_client, now_ms, read_bounded_response, sanitize_reqwest_error,
+};
+use crate::model::{
+    AgentBatch, Label, STALE_NAN, SeriesSample, fingerprint, get_label, normalize_labels, set_label,
+};
+use crate::relabel::CompiledRelabelConfig;
+use crate::scrape::parser_proto::parse_proto_exposition;
+use crate::scrape::parser_text::{
+    DEFAULT_MAX_SCRAPE_BYTES, ScrapeParseLimits, parse_text_exposition,
+};
+use crate::sd::{DiscoveredTarget, TargetDiff};
+use crate::stats::AgentStats;
+use anyhow::{Result, ensure};
+use hashbrown::{HashMap, HashSet};
+use parking_lot::{Mutex, RwLock};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use xxhash_rust::xxh3::xxh3_64;
+
+const SCRAPE_ACCEPT_HEADER: &str = "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.8,application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.6,text/plain;version=0.0.4;escaping=allow-utf-8;q=0.5,*/*;q=0.1";
+
+/// Live health state of a scrape target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetHealth {
+    Unknown,
+    Up,
+    Down,
+}
+
+/// Live scrape status exported on `GET /api/v1/targets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetStatus {
+    pub job_name: String,
+    pub scrape_url: String,
+    pub health: TargetHealth,
+    pub discovered_labels: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub last_scrape_ts_ms: Option<i64>,
+    pub last_scrape_duration_ms: f64,
+    pub last_error: Option<String>,
+    pub samples_scraped: u64,
+    pub samples_post_relabel: u64,
+    pub series_added: u64,
+    pub scrape_interval_ms: u64,
+    pub scrape_timeout_ms: u64,
+}
+
+struct CompiledJobRuntime {
+    cfg: ScrapeConfig,
+    client: reqwest::Client,
+    auth: HttpAuth,
+    metric_relabel: CompiledRelabelConfig,
+    limits: ScrapeParseLimits,
+    max_body_bytes: usize,
+}
+
+impl CompiledJobRuntime {
+    fn from_config(cfg: &ScrapeConfig, global_timeout: Duration) -> Result<Self> {
+        let timeout = cfg.scrape_timeout.unwrap_or(global_timeout);
+        let client = build_http_client(timeout, cfg.tls_config.as_ref(), None, None)?;
+        let auth = HttpAuth::new(
+            cfg.basic_auth.clone(),
+            cfg.bearer_token.clone(),
+            cfg.bearer_token_file.clone(),
+        );
+        let metric_relabel = CompiledRelabelConfig::compile(&cfg.metric_relabel_configs)?;
+        let limits = ScrapeParseLimits {
+            sample_limit: cfg.sample_limit,
+            label_limit: cfg.label_limit,
+            label_name_length_limit: cfg.label_name_length_limit,
+            label_value_length_limit: cfg.label_value_length_limit,
+            max_exemplars: 0,
+        };
+        let max_body_bytes = if cfg.body_size_limit == 0 {
+            DEFAULT_MAX_SCRAPE_BYTES
+        } else {
+            (cfg.body_size_limit as usize).min(256 * 1024 * 1024)
+        };
+        Ok(Self {
+            cfg: cfg.clone(),
+            client,
+            auth,
+            metric_relabel,
+            limits,
+            max_body_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetSignal {
+    Running,
+    Removed,
+    Shutdown,
+}
+
+struct RunningTarget {
+    signal_tx: watch::Sender<TargetSignal>,
+    handle: JoinHandle<()>,
+}
+
+/// Manages staggered scrape loops for all active targets and publishes live [`TargetStatus`].
+pub struct ScrapeScheduler {
+    jobs: Arc<RwLock<HashMap<String, Arc<CompiledJobRuntime>>>>,
+    statuses: Arc<RwLock<HashMap<u64, TargetStatus>>>,
+    running: Arc<Mutex<HashMap<u64, RunningTarget>>>,
+    pipeline: Arc<RwLock<Arc<AgentPipeline>>>,
+    stats: Arc<AgentStats>,
+    diff_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ScrapeScheduler {
+    /// Start the scheduler consuming incremental [`TargetDiff`]s from [`crate::sd::DiscoveryManager`].
+    pub fn start(
+        cfg: &AgentConfig,
+        pipeline: Arc<RwLock<Arc<AgentPipeline>>>,
+        stats: Arc<AgentStats>,
+        mut diff_rx: mpsc::UnboundedReceiver<TargetDiff>,
+    ) -> Result<Arc<Self>> {
+        let compiled = compile_jobs(cfg)?;
+        let sched = Arc::new(Self {
+            jobs: Arc::new(RwLock::new(compiled)),
+            statuses: Arc::new(RwLock::new(HashMap::new())),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            pipeline,
+            stats,
+            diff_task: Mutex::new(None),
+        });
+
+        let sched_bg = Arc::clone(&sched);
+        let handle = tokio::spawn(async move {
+            while let Some(diff) = diff_rx.recv().await {
+                sched_bg.apply_diff(diff);
+            }
+        });
+        *sched.diff_task.lock() = Some(handle);
+        Ok(sched)
+    }
+
+    /// Hot-reload compiled per-job scrape clients, auth configs, limits, and `metric_relabel_configs`.
+    pub fn reload_jobs(&self, cfg: &AgentConfig) -> Result<()> {
+        let compiled = compile_jobs(cfg)?;
+        *self.jobs.write() = compiled;
+        Ok(())
+    }
+
+    /// Apply an incremental [`TargetDiff`] adding, updating, or removing targets (emitting
+    /// `STALE_NAN` for removed targets!).
+    pub fn apply_diff(&self, diff: TargetDiff) {
+        for hash in diff.removed {
+            self.stop_target(hash, TargetSignal::Removed);
+            self.statuses.write().remove(&hash);
+        }
+        for target in diff.updated {
+            self.stop_target(target.target_hash, TargetSignal::Shutdown);
+            self.spawn_target(target);
+        }
+        for target in diff.added {
+            self.spawn_target(target);
+        }
+    }
+
+    /// Return a sorted list of live [`TargetStatus`] entries for `GET /api/v1/targets`.
+    pub fn statuses(&self) -> Vec<TargetStatus> {
+        let mut out: Vec<TargetStatus> = self.statuses.read().values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.job_name
+                .cmp(&b.job_name)
+                .then_with(|| a.scrape_url.cmp(&b.scrape_url))
+        });
+        out
+    }
+
+    /// Gracefully stop all active scrape loops without emitting spurious shutdown staleness.
+    pub async fn shutdown(&self) {
+        let diff_handle = self.diff_task.lock().take();
+        if let Some(h) = diff_handle {
+            h.abort();
+            let _ = h.await;
+        }
+        let targets: Vec<RunningTarget> = {
+            let mut guard = self.running.lock();
+            guard.drain().map(|(_, rt)| rt).collect()
+        };
+        for rt in &targets {
+            let _ = rt.signal_tx.send(TargetSignal::Shutdown);
+        }
+        for rt in targets {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rt.handle).await;
+        }
+    }
+
+    fn stop_target(&self, hash: u64, signal: TargetSignal) {
+        if let Some(rt) = self.running.lock().remove(&hash) {
+            let _ = rt.signal_tx.send(signal);
+            // Let the task emit staleness markers on `Removed`, or exit promptly on `Shutdown`.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), rt.handle).await;
+            });
+        }
+    }
+
+    fn spawn_target(&self, target: DiscoveredTarget) {
+        let hash = target.target_hash;
+        let initial_status = TargetStatus {
+            job_name: target.job_name.clone(),
+            scrape_url: target.scrape_url.clone(),
+            health: TargetHealth::Unknown,
+            discovered_labels: target.discovered_labels.clone(),
+            labels: target
+                .labels
+                .iter()
+                .map(|l| (l.name.clone(), l.value.clone()))
+                .collect(),
+            last_scrape_ts_ms: None,
+            last_scrape_duration_ms: 0.0,
+            last_error: None,
+            samples_scraped: 0,
+            samples_post_relabel: 0,
+            series_added: 0,
+            scrape_interval_ms: target.scrape_interval.as_millis() as u64,
+            scrape_timeout_ms: target.scrape_timeout.as_millis() as u64,
+        };
+        self.statuses.write().insert(hash, initial_status);
+
+        let (signal_tx, signal_rx) = watch::channel(TargetSignal::Running);
+        let jobs = Arc::clone(&self.jobs);
+        let statuses = Arc::clone(&self.statuses);
+        let pipeline = Arc::clone(&self.pipeline);
+        let stats = Arc::clone(&self.stats);
+
+        let handle = tokio::spawn(async move {
+            target_scrape_loop(target, jobs, statuses, pipeline, stats, signal_rx).await;
+        });
+
+        let prev = self
+            .running
+            .lock()
+            .insert(hash, RunningTarget { signal_tx, handle });
+        if let Some(old) = prev {
+            let _ = old.signal_tx.send(TargetSignal::Shutdown);
+        }
+    }
+}
+
+fn compile_jobs(cfg: &AgentConfig) -> Result<HashMap<String, Arc<CompiledJobRuntime>>> {
+    let mut map = HashMap::with_capacity(cfg.scrape_configs.len());
+    for sc in &cfg.scrape_configs {
+        let rt = CompiledJobRuntime::from_config(sc, cfg.global.scrape_timeout)?;
+        map.insert(sc.job_name.clone(), Arc::new(rt));
+    }
+    Ok(map)
+}
+
+async fn target_scrape_loop(
+    target: DiscoveredTarget,
+    jobs: Arc<RwLock<HashMap<String, Arc<CompiledJobRuntime>>>>,
+    statuses: Arc<RwLock<HashMap<u64, TargetStatus>>>,
+    pipeline: Arc<RwLock<Arc<AgentPipeline>>>,
+    stats: Arc<AgentStats>,
+    mut signal_rx: watch::Receiver<TargetSignal>,
+) {
+    let interval_ms = (target.scrape_interval.as_millis() as u64).max(10);
+    // Deterministic staggered phase offset spreading targets evenly across the scrape interval.
+    let phase_ms = xxh3_64(target.scrape_url.as_bytes()) % interval_ms;
+    if phase_ms > 0
+        && sleep_until_signal(&mut signal_rx, Duration::from_millis(phase_ms)).await
+            != TargetSignal::Running
+    {
+        return;
+    }
+
+    let mut prev_series: HashMap<u64, Vec<Label>> = HashMap::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let sig = *signal_rx.borrow();
+        if sig != TargetSignal::Running {
+            if sig == TargetSignal::Removed && !prev_series.is_empty() {
+                emit_staleness_for_all(&prev_series, now_ms(), &pipeline);
+            }
+            return;
+        }
+
+        let job_opt = jobs.read().get(&target.job_name).cloned();
+        if let Some(job) = job_opt {
+            execute_single_scrape(
+                &target,
+                &job,
+                &statuses,
+                &pipeline,
+                &stats,
+                &mut prev_series,
+            )
+            .await;
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_signal_change(&mut signal_rx) => {
+                let next = *signal_rx.borrow();
+                if next == TargetSignal::Removed && !prev_series.is_empty() {
+                    emit_staleness_for_all(&prev_series, now_ms(), &pipeline);
+                }
+                if next != TargetSignal::Running {
+                    return;
+                }
+            }
+            _ = ticker.tick() => {}
+        }
+    }
+}
+
+async fn execute_single_scrape(
+    target: &DiscoveredTarget,
+    job: &CompiledJobRuntime,
+    statuses: &Arc<RwLock<HashMap<u64, TargetStatus>>>,
+    pipeline: &Arc<RwLock<Arc<AgentPipeline>>>,
+    stats: &Arc<AgentStats>,
+    prev_series: &mut HashMap<u64, Vec<Label>>,
+) {
+    let start = Instant::now();
+    let scrape_ts_ms = now_ms();
+    stats.scrapes_total.fetch_add(1, Ordering::Relaxed);
+
+    let outcome = scrape_and_parse(target, job, scrape_ts_ms).await;
+    let elapsed_secs = start.elapsed().as_secs_f64();
+
+    match outcome {
+        Ok(mut batch) => {
+            let samples_scraped = (batch.samples.len() + batch.histograms.len()) as u64;
+            let mut relabel_dropped = 0u64;
+
+            // Attach target labels (`honor_labels`) and run `metric_relabel_configs`.
+            let mut kept_samples = Vec::with_capacity(batch.samples.len());
+            for mut s in batch.samples.drain(..) {
+                merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
+                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut s.labels) {
+                    kept_samples.push(s);
+                } else {
+                    relabel_dropped += 1;
+                }
+            }
+            batch.samples = kept_samples;
+
+            let mut kept_hists = Vec::with_capacity(batch.histograms.len());
+            for mut h in batch.histograms.drain(..) {
+                merge_target_labels(&mut h.labels, &target.labels, job.cfg.honor_labels);
+                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut h.labels) {
+                    kept_hists.push(h);
+                } else {
+                    relabel_dropped += 1;
+                }
+            }
+            batch.histograms = kept_hists;
+
+            let mut kept_exemplars = Vec::with_capacity(batch.exemplars.len());
+            for mut e in batch.exemplars.drain(..) {
+                merge_target_labels(&mut e.series_labels, &target.labels, job.cfg.honor_labels);
+                if job.metric_relabel.is_empty() || job.metric_relabel.apply(&mut e.series_labels) {
+                    kept_exemplars.push(e);
+                }
+            }
+            batch.exemplars = kept_exemplars;
+
+            if relabel_dropped > 0 {
+                stats
+                    .relabel_dropped_samples_total
+                    .fetch_add(relabel_dropped, Ordering::Relaxed);
+            }
+
+            let samples_post_relabel = (batch.samples.len() + batch.histograms.len()) as u64;
+
+            // Track current active series for `scrape_series_added` and Staleness (`STALE_NAN`).
+            let mut cur_series: HashMap<u64, Vec<Label>> =
+                HashMap::with_capacity(batch.samples.len() + batch.histograms.len());
+            let mut cur_seen: HashSet<u64> =
+                HashSet::with_capacity(batch.samples.len() + batch.histograms.len());
+            let mut series_added = 0u64;
+
+            for s in &batch.samples {
+                let fp = fingerprint(&s.labels);
+                if cur_seen.insert(fp) {
+                    if !prev_series.contains_key(&fp) {
+                        series_added += 1;
+                    }
+                    cur_series.insert(fp, s.labels.clone());
+                }
+            }
+            for h in &batch.histograms {
+                let fp = fingerprint(&h.labels);
+                if cur_seen.insert(fp) {
+                    if !prev_series.contains_key(&fp) {
+                        series_added += 1;
+                    }
+                    cur_series.insert(fp, h.labels.clone());
+                }
+            }
+
+            // Emit STALE_NAN for any series present in the previous scrape that vanished!
+            if job.cfg.track_timestamps_staleness {
+                for (old_fp, old_labels) in prev_series.drain() {
+                    if !cur_seen.contains(&old_fp) {
+                        batch.samples.push(SeriesSample {
+                            labels: old_labels,
+                            value: STALE_NAN,
+                            ts_ms: scrape_ts_ms,
+                            start_ts_ms: 0,
+                        });
+                    }
+                }
+            }
+            *prev_series = cur_series;
+
+            // Append Prometheus automatic scrape meta-metrics.
+            append_scrape_meta_metrics(
+                &mut batch,
+                &target.labels,
+                scrape_ts_ms,
+                1.0,
+                elapsed_secs,
+                samples_scraped,
+                samples_post_relabel,
+                series_added,
+            );
+
+            stats
+                .scraped_samples_total
+                .fetch_add(samples_post_relabel, Ordering::Relaxed);
+
+            let pipe = Arc::clone(&*pipeline.read());
+            pipe.ingest(batch);
+
+            if let Some(st) = statuses.write().get_mut(&target.target_hash) {
+                st.health = TargetHealth::Up;
+                st.last_scrape_ts_ms = Some(scrape_ts_ms);
+                st.last_scrape_duration_ms = elapsed_secs * 1000.0;
+                st.last_error = None;
+                st.samples_scraped = samples_scraped;
+                st.samples_post_relabel = samples_post_relabel;
+                st.series_added = series_added;
+            }
+        }
+        Err(err) => {
+            stats.scrapes_failed_total.fetch_add(1, Ordering::Relaxed);
+            let mut batch = AgentBatch::new();
+
+            // Failed scrape after a previously healthy scrape -> mark prior series stale!
+            if job.cfg.track_timestamps_staleness && !prev_series.is_empty() {
+                for (_, old_labels) in prev_series.drain() {
+                    batch.samples.push(SeriesSample {
+                        labels: old_labels,
+                        value: STALE_NAN,
+                        ts_ms: scrape_ts_ms,
+                        start_ts_ms: 0,
+                    });
+                }
+            }
+
+            append_scrape_meta_metrics(
+                &mut batch,
+                &target.labels,
+                scrape_ts_ms,
+                0.0,
+                elapsed_secs,
+                0,
+                0,
+                0,
+            );
+            let pipe = Arc::clone(&*pipeline.read());
+            pipe.ingest(batch);
+
+            if let Some(st) = statuses.write().get_mut(&target.target_hash) {
+                st.health = TargetHealth::Down;
+                st.last_scrape_ts_ms = Some(scrape_ts_ms);
+                st.last_scrape_duration_ms = elapsed_secs * 1000.0;
+                st.last_error = Some(err.to_string());
+                st.samples_scraped = 0;
+                st.samples_post_relabel = 0;
+                st.series_added = 0;
+            }
+        }
+    }
+}
+
+fn emit_staleness_for_all(
+    prev_series: &HashMap<u64, Vec<Label>>,
+    ts_ms: i64,
+    pipeline: &Arc<RwLock<Arc<AgentPipeline>>>,
+) {
+    let mut batch = AgentBatch::new();
+    batch.samples.reserve(prev_series.len());
+    for labels in prev_series.values() {
+        batch.samples.push(SeriesSample {
+            labels: labels.clone(),
+            value: STALE_NAN,
+            ts_ms,
+            start_ts_ms: 0,
+        });
+    }
+    if !batch.is_empty() {
+        let pipe = Arc::clone(&*pipeline.read());
+        pipe.ingest(batch);
+    }
+}
+
+async fn scrape_and_parse(
+    target: &DiscoveredTarget,
+    job: &CompiledJobRuntime,
+    scrape_ts_ms: i64,
+) -> Result<AgentBatch> {
+    let mut req = job
+        .client
+        .get(&target.scrape_url)
+        .timeout(target.scrape_timeout)
+        .header(ACCEPT, SCRAPE_ACCEPT_HEADER);
+
+    if job.cfg.enable_compression {
+        req = req.header(ACCEPT_ENCODING, "zstd, gzip");
+    } else {
+        req = req.header(ACCEPT_ENCODING, "identity");
+    }
+    if let Some(auth_val) = job.auth.authorization_header()? {
+        req = req.header(AUTHORIZATION, auth_val);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("scrape request failed: {}", sanitize_reqwest_error(&e)))?;
+
+    ensure!(
+        resp.status().is_success(),
+        "scrape returned HTTP {}",
+        resp.status().as_u16()
+    );
+
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_encoding = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let body = read_bounded_response(resp, job.max_body_bytes).await?;
+
+    if content_type.contains("protobuf")
+        || content_type.contains("io.prometheus.client.metricfamily")
+    {
+        parse_proto_exposition(
+            &body,
+            content_encoding.as_deref(),
+            scrape_ts_ms,
+            job.cfg.honor_timestamps,
+            &job.limits,
+            job.max_body_bytes,
+        )
+    } else {
+        let is_openmetrics = content_type.contains("openmetrics");
+        parse_text_exposition(
+            &body,
+            content_encoding.as_deref(),
+            is_openmetrics,
+            scrape_ts_ms,
+            job.cfg.honor_timestamps,
+            &job.limits,
+            job.max_body_bytes,
+        )
+    }
+}
+
+/// Merge target labels onto a scraped sample's labels honoring Prometheus `honor_labels` semantics.
+pub fn merge_target_labels(sample_labels: &mut Vec<Label>, target_labels: &[Label], honor: bool) {
+    for tl in target_labels {
+        if tl.name.is_empty() || tl.value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = get_label(sample_labels, &tl.name).map(str::to_owned) {
+            if !honor {
+                // Rename colliding scraped label to `exported_<name>` and apply target label!
+                let exported_name = format!("exported_{}", tl.name);
+                if get_label(sample_labels, &exported_name).is_none() {
+                    set_label(sample_labels, exported_name, existing);
+                }
+                set_label(sample_labels, tl.name.as_str(), tl.value.as_str());
+            }
+        } else {
+            set_label(sample_labels, tl.name.as_str(), tl.value.as_str());
+        }
+    }
+    normalize_labels(sample_labels);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_scrape_meta_metrics(
+    batch: &mut AgentBatch,
+    target_labels: &[Label],
+    ts_ms: i64,
+    up: f64,
+    duration_secs: f64,
+    samples_scraped: u64,
+    samples_post_relabel: u64,
+    series_added: u64,
+) {
+    let entries = [
+        ("up", up),
+        ("scrape_duration_seconds", duration_secs),
+        ("scrape_samples_scraped", samples_scraped as f64),
+        (
+            "scrape_samples_post_metric_relabeling",
+            samples_post_relabel as f64,
+        ),
+        ("scrape_series_added", series_added as f64),
+    ];
+    for (name, value) in entries {
+        let mut labels = target_labels.to_vec();
+        set_label(&mut labels, "__name__", name);
+        normalize_labels(&mut labels);
+        batch.samples.push(SeriesSample {
+            labels,
+            value,
+            ts_ms,
+            start_ts_ms: 0,
+        });
+    }
+}
+
+async fn wait_signal_change(rx: &mut watch::Receiver<TargetSignal>) {
+    if *rx.borrow() != TargetSignal::Running {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() != TargetSignal::Running {
+            return;
+        }
+    }
+}
+
+async fn sleep_until_signal(rx: &mut watch::Receiver<TargetSignal>, d: Duration) -> TargetSignal {
+    let cur = *rx.borrow();
+    if cur != TargetSignal::Running {
+        return cur;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_signal_change(rx) => *rx.borrow(),
+        _ = tokio::time::sleep(d) => *rx.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{RemoteWriteConfig, RemoteWriteProtocol, StaticConfig};
+    use crate::model::{is_stale_nan, metric_name};
+    use crate::remotewrite::{RemoteWriteOptions, decompress_payload};
+    use crate::sd::DiscoveryManager;
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use prost::Message as _;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn honor_labels_false_renames_colliding_label_to_exported() {
+        let mut sample = vec![
+            Label::new("__name__", "http_total"),
+            Label::new("job", "app_from_exporter"),
+        ];
+        let target = vec![
+            Label::new("job", "scrape_job"),
+            Label::new("instance", "i1"),
+        ];
+        merge_target_labels(&mut sample, &target, false);
+        assert_eq!(get_label(&sample, "job"), Some("scrape_job"));
+        assert_eq!(
+            get_label(&sample, "exported_job"),
+            Some("app_from_exporter")
+        );
+        assert_eq!(get_label(&sample, "instance"), Some("i1"));
+
+        // honor_labels=true preserves scraped label.
+        let mut sample2 = vec![
+            Label::new("__name__", "http_total"),
+            Label::new("job", "app_from_exporter"),
+        ];
+        merge_target_labels(&mut sample2, &target, true);
+        assert_eq!(get_label(&sample2, "job"), Some("app_from_exporter"));
+        assert_eq!(get_label(&sample2, "exported_job"), None);
+    }
+
+    #[tokio::test]
+    async fn scheduler_scrapes_target_emits_meta_metrics_and_stale_nan_on_vanish() {
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+        let exporter = Router::new().route(
+            "/metrics",
+            get(move || {
+                let p = phase_c.load(Ordering::Acquire);
+                async move {
+                    if p == 0 {
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/openmetrics-text; version=1.0.0")],
+                            "demo_gauge{id=\"a\"} 10\ndemo_gauge{id=\"b\"} 20\n# EOF\n",
+                        )
+                    } else {
+                        // Series id="b" vanished!
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/openmetrics-text; version=1.0.0")],
+                            "demo_gauge{id=\"a\"} 11\n# EOF\n",
+                        )
+                    }
+                }
+            }),
+        );
+        let exp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let exp_addr = exp_listener.local_addr().unwrap();
+        let exp_handle = tokio::spawn(async move {
+            let _ = axum::serve(exp_listener, exporter).await;
+        });
+
+        let received = Arc::new(Mutex::new(Vec::<(String, Option<String>, f64)>::new()));
+        let rx_c = Arc::clone(&received);
+        let rw_srv = Router::new().route(
+            "/api/v1/write",
+            post(move |body: Bytes| {
+                let rx = Arc::clone(&rx_c);
+                async move {
+                    if let Ok(raw) =
+                        decompress_payload(&body, crate::config::Compression::Snappy, 8 << 20)
+                        && let Ok(req) = zm_core::wire::WriteRequest::decode(raw.as_slice())
+                    {
+                        let mut guard = rx.lock();
+                        for ts in req.timeseries {
+                            let name = ts
+                                .labels
+                                .iter()
+                                .find(|l| l.name == "__name__")
+                                .map(|l| l.value.clone())
+                                .unwrap_or_default();
+                            let id = ts
+                                .labels
+                                .iter()
+                                .find(|l| l.name == "id")
+                                .map(|l| l.value.clone());
+                            for s in ts.samples {
+                                guard.push((name.clone(), id.clone(), s.value));
+                            }
+                        }
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let rw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rw_addr = rw_listener.local_addr().unwrap();
+        let rw_handle = tokio::spawn(async move {
+            let _ = axum::serve(rw_listener, rw_srv).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = AgentConfig {
+            spool_dir: dir.path().join("spool"),
+            scrape_configs: vec![ScrapeConfig {
+                job_name: "demo".into(),
+                scrape_interval: Some(Duration::from_millis(80)),
+                scrape_timeout: Some(Duration::from_millis(60)),
+                static_configs: vec![StaticConfig {
+                    targets: vec![exp_addr.to_string()],
+                    labels: BTreeMap::new(),
+                }],
+                ..Default::default()
+            }],
+            remote_write: vec![RemoteWriteConfig {
+                url: format!("http://{rw_addr}/api/v1/write"),
+                protocol: RemoteWriteProtocol::V1,
+                flush_interval: Duration::from_millis(25),
+                queues: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.global.scrape_interval = Duration::from_millis(80);
+        cfg.global.scrape_timeout = Duration::from_millis(60);
+
+        let stats = Arc::new(AgentStats::new());
+        let pipeline = Arc::new(
+            AgentPipeline::from_config_with_options(
+                &cfg,
+                Arc::clone(&stats),
+                RemoteWriteOptions {
+                    retry_min_backoff: Duration::from_millis(20),
+                    retry_max_backoff: Duration::from_millis(50),
+                    shutdown_grace: Duration::from_secs(1),
+                },
+            )
+            .unwrap(),
+        );
+        let pipe_lock = Arc::new(RwLock::new(Arc::clone(&pipeline)));
+        let (diff_tx, diff_rx) = mpsc::unbounded_channel();
+        let sched =
+            ScrapeScheduler::start(&cfg, Arc::clone(&pipe_lock), Arc::clone(&stats), diff_rx)
+                .unwrap();
+        let dm = DiscoveryManager::start(&cfg, Arc::clone(&stats), diff_tx).unwrap();
+
+        // Wait until first scrape delivers `up` and `demo_gauge{id="b"}`.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let has_b = received.lock().iter().any(|(n, id, v)| {
+                    n == "demo_gauge" && id.as_deref() == Some("b") && *v == 20.0
+                });
+                let has_up = received
+                    .lock()
+                    .iter()
+                    .any(|(n, _, v)| n == "up" && *v == 1.0);
+                if has_b && has_up {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial scrape did not arrive");
+
+        // Switch exporter to drop series id="b" -> scheduler must emit STALE_NAN for id="b"!
+        phase.store(1, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let has_stale_b = received.lock().iter().any(|(n, id, v)| {
+                    n == "demo_gauge" && id.as_deref() == Some("b") && is_stale_nan(*v)
+                });
+                if has_stale_b {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected STALE_NAN when series vanished");
+
+        // Now remove the target via SD reload -> scheduler must emit STALE_NAN for id="a"!
+        cfg.scrape_configs[0].static_configs[0].targets.clear();
+        dm.reload(&cfg).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let has_stale_a = received.lock().iter().any(|(n, id, v)| {
+                    n == "demo_gauge" && id.as_deref() == Some("a") && is_stale_nan(*v)
+                });
+                if has_stale_a {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected STALE_NAN when target vanished");
+
+        let _ = metric_name(&[]);
+        dm.shutdown().await;
+        sched.shutdown().await;
+        pipeline.shutdown().await;
+        exp_handle.abort();
+        rw_handle.abort();
+    }
+}

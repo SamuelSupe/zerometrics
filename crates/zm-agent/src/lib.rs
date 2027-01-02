@@ -1,33 +1,49 @@
-//! Core collection, relabeling, stream aggregation, deduplication, persistent `ZMSPOOL1` spool,
-//! and isolated Remote Write v1/v2 fanout engine for `zeroagent`.
+//! Full `zeroagent` lightweight metrics collection agent crate:
+//! - 6 Service Discovery providers (`sd`: Static, File, HTTP, DNS, Kubernetes, Consul)
+//! - Pull Scraper (`scrape`: Rendezvous sharding, Text/OpenMetrics/UTF-8, Protobuf + Native Histograms, staggered scheduler + staleness)
+//! - 6 Push Ingestion protocols (`ingest`: RW v1/v2, OTLP HTTP+gRPC, InfluxDB, Graphite TCP/HTTP, OpenTSDB HTTP/TCP)
+//! - 3-stage Relabeling (`relabel`), Edge Stream Aggregation / Dedup / Cardinality (`stream_aggr`)
+//! - Isolated Remote Write v1/v2 fanout (`remotewrite`) & `ZMSPOOL1` `io_uring` disk spool (`spool`)
+//! - Atomic Hot Reload (`reload`), Embedded Zero-CDN SHA-256 CSP Web UI (`ui`), HTTP/gRPC/TCP server (`server`).
 
 pub mod config;
+pub mod http_util;
+pub mod ingest;
 pub mod model;
 pub mod relabel;
+pub mod reload;
 pub mod remotewrite;
+pub mod scrape;
+pub mod sd;
+pub mod server;
 pub mod spool;
 pub mod stats;
 pub mod stream_aggr;
+pub mod ui;
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, RemoteWriteConfig};
 use crate::model::{AgentBatch, apply_external_labels};
 use crate::remotewrite::{RemoteWriteFanout, RemoteWriteOptions, RemoteWriteStatus};
 use crate::stats::AgentStats;
 use crate::stream_aggr::{CardinalityGuard, Deduplicator, StreamAggregator};
 use anyhow::Result;
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Unified edge pipeline wiring `external_labels` -> [`CardinalityGuard`] -> [`Deduplicator`]
-/// -> [`StreamAggregator`] -> [`RemoteWriteFanout`] with atomic [`AgentStats`].
+/// -> [`StreamAggregator`] -> [`RemoteWriteFanout`] with atomic [`AgentStats`] and live hot-reload.
 pub struct AgentPipeline {
-    external_labels: BTreeMap<String, String>,
-    cardinality: CardinalityGuard,
-    dedup: Option<Deduplicator>,
-    stream_aggr: StreamAggregator,
-    fanout: RemoteWriteFanout,
+    spool_dir: PathBuf,
+    rw_opts: RemoteWriteOptions,
+    external_labels: RwLock<BTreeMap<String, String>>,
+    cardinality: RwLock<CardinalityGuard>,
+    dedup: RwLock<Option<Deduplicator>>,
+    stream_aggr: RwLock<StreamAggregator>,
+    fanout: RwLock<Arc<RemoteWriteFanout>>,
     stats: Arc<AgentStats>,
 }
 
@@ -50,11 +66,13 @@ impl AgentPipeline {
         let stream_aggr = StreamAggregator::new(&cfg.stream_aggr)?;
         let fanout = RemoteWriteFanout::with_options(&cfg.remote_write, &cfg.spool_dir, rw_opts)?;
         Ok(Self {
-            external_labels: cfg.global.external_labels.clone(),
-            cardinality,
-            dedup,
-            stream_aggr,
-            fanout,
+            spool_dir: cfg.spool_dir.clone(),
+            rw_opts,
+            external_labels: RwLock::new(cfg.global.external_labels.clone()),
+            cardinality: RwLock::new(cardinality),
+            dedup: RwLock::new(dedup),
+            stream_aggr: RwLock::new(stream_aggr),
+            fanout: RwLock::new(Arc::new(fanout)),
             stats,
         })
     }
@@ -65,69 +83,89 @@ impl AgentPipeline {
         if batch.is_empty() {
             return;
         }
-        if !self.external_labels.is_empty() {
-            for s in &mut batch.samples {
-                apply_external_labels(&mut s.labels, &self.external_labels, false);
-            }
-            for h in &mut batch.histograms {
-                apply_external_labels(&mut h.labels, &self.external_labels, false);
-            }
-            for e in &mut batch.exemplars {
-                apply_external_labels(&mut e.series_labels, &self.external_labels, false);
-            }
-        }
-
-        if self.cardinality.is_enabled() {
-            let (rej_series, rej_labels) = self.cardinality.filter_batch(&mut batch);
-            if rej_series > 0 {
-                self.stats
-                    .cardinality_rejected_series_total
-                    .fetch_add(rej_series, Ordering::Relaxed);
-            }
-            if rej_labels > 0 {
-                self.stats
-                    .cardinality_rejected_label_values_total
-                    .fetch_add(rej_labels, Ordering::Relaxed);
+        {
+            let ext = self.external_labels.read();
+            if !ext.is_empty() {
+                for s in &mut batch.samples {
+                    apply_external_labels(&mut s.labels, &ext, false);
+                }
+                for h in &mut batch.histograms {
+                    apply_external_labels(&mut h.labels, &ext, false);
+                }
+                for e in &mut batch.exemplars {
+                    apply_external_labels(&mut e.series_labels, &ext, false);
+                }
             }
         }
 
-        if let Some(ref dedup) = self.dedup {
-            let (emitted, dropped) = dedup.ingest(batch);
-            if dropped > 0 {
-                self.stats
-                    .dedup_dropped_samples_total
-                    .fetch_add(dropped, Ordering::Relaxed);
+        {
+            let card = self.cardinality.read();
+            if card.is_enabled() {
+                let (rej_series, rej_labels) = card.filter_batch(&mut batch);
+                if rej_series > 0 {
+                    self.stats
+                        .cardinality_rejected_series_total
+                        .fetch_add(rej_series, Ordering::Relaxed);
+                }
+                if rej_labels > 0 {
+                    self.stats
+                        .cardinality_rejected_label_values_total
+                        .fetch_add(rej_labels, Ordering::Relaxed);
+                }
             }
-            batch = emitted;
         }
 
-        if !self.stream_aggr.is_empty() {
-            let (pass, sa_stats) = self.stream_aggr.ingest(batch);
-            if sa_stats.matched_samples > 0 {
-                self.stats
-                    .stream_aggr_input_samples_total
-                    .fetch_add(sa_stats.matched_samples, Ordering::Relaxed);
+        {
+            let dedup = self.dedup.read();
+            if let Some(ref d) = *dedup {
+                let (emitted, dropped) = d.ingest(batch);
+                if dropped > 0 {
+                    self.stats
+                        .dedup_dropped_samples_total
+                        .fetch_add(dropped, Ordering::Relaxed);
+                }
+                batch = emitted;
             }
-            if sa_stats.dropped_input_samples > 0 {
-                self.stats
-                    .stream_aggr_dropped_input_samples_total
-                    .fetch_add(sa_stats.dropped_input_samples, Ordering::Relaxed);
+        }
+
+        {
+            let sa = self.stream_aggr.read();
+            if !sa.is_empty() {
+                let (pass, sa_stats) = sa.ingest(batch);
+                if sa_stats.matched_samples > 0 {
+                    self.stats
+                        .stream_aggr_input_samples_total
+                        .fetch_add(sa_stats.matched_samples, Ordering::Relaxed);
+                }
+                if sa_stats.dropped_input_samples > 0 {
+                    self.stats
+                        .stream_aggr_dropped_input_samples_total
+                        .fetch_add(sa_stats.dropped_input_samples, Ordering::Relaxed);
+                }
+                batch = pass;
             }
-            batch = pass;
         }
 
         if !batch.is_empty() {
-            self.fanout.push(&batch);
+            let fanout = Arc::clone(&*self.fanout.read());
+            fanout.push(&batch);
         }
     }
 
     /// Periodic tick flushing completed dedup buckets and due stream_aggr windows.
     pub fn tick_flush(&self, now_ms: i64) {
-        if let Some(ref dedup) = self.dedup {
-            let due = dedup.flush_due(now_ms);
-            if !due.is_empty() {
-                if !self.stream_aggr.is_empty() {
-                    let (pass, sa_stats) = self.stream_aggr.ingest(due);
+        let fanout = Arc::clone(&*self.fanout.read());
+        let due_dedup = {
+            let dedup = self.dedup.read();
+            dedup.as_ref().map(|d| d.flush_due(now_ms))
+        };
+        if let Some(due) = due_dedup
+            && !due.is_empty()
+        {
+            let pass = {
+                let sa = self.stream_aggr.read();
+                if !sa.is_empty() {
+                    let (p, sa_stats) = sa.ingest(due);
                     if sa_stats.matched_samples > 0 {
                         self.stats
                             .stream_aggr_input_samples_total
@@ -138,31 +176,105 @@ impl AgentPipeline {
                             .stream_aggr_dropped_input_samples_total
                             .fetch_add(sa_stats.dropped_input_samples, Ordering::Relaxed);
                     }
-                    if !pass.is_empty() {
-                        self.fanout.push(&pass);
-                    }
+                    p
                 } else {
-                    self.fanout.push(&due);
+                    due
+                }
+            };
+            if !pass.is_empty() {
+                fanout.push(&pass);
+            }
+        }
+
+        let aggr_out = {
+            let sa = self.stream_aggr.read();
+            if sa.is_empty() {
+                AgentBatch::new()
+            } else {
+                sa.flush_due(now_ms)
+            }
+        };
+        if !aggr_out.is_empty() {
+            self.stats
+                .stream_aggr_output_samples_total
+                .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
+            fanout.push(&aggr_out);
+        }
+    }
+
+    /// Atomically swap edge processing stages (`external_labels`, `cardinality`, `dedup`,
+    /// `stream_aggr`) and optionally rebuild the [`RemoteWriteFanout`] without losing spooled data.
+    pub async fn reload_from_config(
+        &self,
+        next: &AgentConfig,
+        rebuild_fanout: bool,
+        prev_remote_write: &[RemoteWriteConfig],
+    ) -> Result<()> {
+        // Pre-compile all edge stages before mutating any live field!
+        let next_card = CardinalityGuard::new(&next.cardinality);
+        let next_dedup = match next.dedup_min_scrape_interval {
+            Some(interval) => Some(Deduplicator::new(interval)?),
+            None => None,
+        };
+        let next_sa = StreamAggregator::new(&next.stream_aggr)?;
+
+        // Swap edge stages cleanly.
+        *self.external_labels.write() = next.global.external_labels.clone();
+        *self.cardinality.write() = next_card;
+        *self.dedup.write() = next_dedup;
+        *self.stream_aggr.write() = next_sa;
+
+        if rebuild_fanout {
+            // Shut down the previous fanout first so `ZMSPOOL1` flushes and releases `.spool.lock`.
+            let old_fanout = {
+                let empty = Arc::new(RemoteWriteFanout::with_options(
+                    &[],
+                    &self.spool_dir,
+                    self.rw_opts,
+                )?);
+                std::mem::replace(&mut *self.fanout.write(), empty)
+            };
+            old_fanout.flush();
+            old_fanout.shutdown().await;
+            drop(old_fanout);
+
+            match RemoteWriteFanout::with_options(&next.remote_write, &self.spool_dir, self.rw_opts)
+            {
+                Ok(new_fanout) => {
+                    *self.fanout.write() = Arc::new(new_fanout);
+                }
+                Err(err) => {
+                    // Roll back to previous remote_write config if opening the new fanout failed.
+                    if let Ok(restored) = RemoteWriteFanout::with_options(
+                        prev_remote_write,
+                        &self.spool_dir,
+                        self.rw_opts,
+                    ) {
+                        *self.fanout.write() = Arc::new(restored);
+                    }
+                    return Err(err);
                 }
             }
         }
-        if !self.stream_aggr.is_empty() {
-            let aggr_out = self.stream_aggr.flush_due(now_ms);
-            if !aggr_out.is_empty() {
-                self.stats
-                    .stream_aggr_output_samples_total
-                    .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
-                self.fanout.push(&aggr_out);
-            }
-        }
+        Ok(())
+    }
+
+    pub fn flush_fanout(&self) {
+        let fanout = Arc::clone(&*self.fanout.read());
+        fanout.flush();
+    }
+
+    pub fn spool_dir(&self) -> &Path {
+        &self.spool_dir
     }
 
     pub fn remotewrite_statuses(&self) -> Vec<RemoteWriteStatus> {
-        self.fanout.statuses()
+        let fanout = Arc::clone(&*self.fanout.read());
+        fanout.statuses()
     }
 
     pub fn render_metrics(&self) -> String {
-        let statuses = self.fanout.statuses();
+        let statuses = self.remotewrite_statuses();
         self.stats.render_prometheus(&statuses)
     }
 
@@ -175,30 +287,42 @@ impl AgentPipeline {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
-        if let Some(ref dedup) = self.dedup {
-            let rem = dedup.flush_all();
-            if !rem.is_empty() {
-                if !self.stream_aggr.is_empty() {
-                    let (pass, _) = self.stream_aggr.ingest(rem);
-                    if !pass.is_empty() {
-                        self.fanout.push(&pass);
-                    }
+        let fanout = Arc::clone(&*self.fanout.read());
+        let rem_dedup = {
+            let dedup = self.dedup.read();
+            dedup.as_ref().map(Deduplicator::flush_all)
+        };
+        if let Some(rem) = rem_dedup
+            && !rem.is_empty()
+        {
+            let pass = {
+                let sa = self.stream_aggr.read();
+                if !sa.is_empty() {
+                    sa.ingest(rem).0
                 } else {
-                    self.fanout.push(&rem);
+                    rem
                 }
+            };
+            if !pass.is_empty() {
+                fanout.push(&pass);
             }
         }
-        if !self.stream_aggr.is_empty() {
-            let aggr_out = self.stream_aggr.flush_all(now_ms);
-            if !aggr_out.is_empty() {
-                self.stats
-                    .stream_aggr_output_samples_total
-                    .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
-                self.fanout.push(&aggr_out);
+        let aggr_out = {
+            let sa = self.stream_aggr.read();
+            if sa.is_empty() {
+                AgentBatch::new()
+            } else {
+                sa.flush_all(now_ms)
             }
+        };
+        if !aggr_out.is_empty() {
+            self.stats
+                .stream_aggr_output_samples_total
+                .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
+            fanout.push(&aggr_out);
         }
-        self.fanout.flush();
-        self.fanout.shutdown().await;
+        fanout.flush();
+        fanout.shutdown().await;
     }
 }
 
@@ -261,7 +385,6 @@ mod tests {
         let pipeline = AgentPipeline::from_config(&cfg, stats).unwrap();
 
         let mut b = AgentBatch::new();
-        // Series 1 duplicated in same 10s bucket -> dedup drops 1!
         b.samples.push(SeriesSample {
             labels: vec![
                 Label::new("__name__", "http_requests_total"),
@@ -280,7 +403,6 @@ mod tests {
             ts_ms: 4_000,
             start_ts_ms: 0,
         });
-        // Series 2 allowed
         b.samples.push(SeriesSample {
             labels: vec![
                 Label::new("__name__", "http_requests_total"),
@@ -290,7 +412,6 @@ mod tests {
             ts_ms: 5_000,
             start_ts_ms: 0,
         });
-        // Series 3 exceeds max_series_per_metric=2 -> cardinality rejected!
         b.samples.push(SeriesSample {
             labels: vec![
                 Label::new("__name__", "http_requests_total"),
@@ -303,7 +424,7 @@ mod tests {
 
         pipeline.ingest(b);
         pipeline.tick_flush(10_000);
-        pipeline.fanout.flush();
+        pipeline.flush_fanout();
 
         tokio::time::timeout(Duration::from_secs(3), async {
             while pipeline.remotewrite_statuses()[0].sent_samples < 1 {

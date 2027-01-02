@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroAgent Diagnostic Console</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --bg-elev: #111827;
+  --bg-card: #151e2e;
+  --bg-input: #0e1523;
+  --border: #243047;
+  --border-strong: #334563;
+  --text: #e6edf7;
+  --text-muted: #93a4be;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f3f6fb;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-input: #f8fafc;
+  --border: #d8e1ee;
+  --border-strong: #b8c6db;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #0284c7;
+  --accent-2: #4f46e5;
+  --ok: #16a34a;
+  --warn: #d97706;
+  --err: #dc2626;
+  --shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }
+button, input, select, textarea { font-family: inherit; font-size: 13px; color: var(--text); }
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 10px 18px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+.brand svg { width: 22px; height: 22px; }
+.badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-muted); }
+.badge.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.12); }
+.badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.12); }
+.badge.err { color: var(--err); border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.12); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.dot.ok { background: var(--ok); }
+.dot.err { background: var(--err); }
+.actions-bar { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.input, select, textarea {
+  background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 9px; outline: none; transition: border-color 0.15s;
+}
+.input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border-strong);
+  background: var(--bg-card); color: var(--text); cursor: pointer; font-weight: 600;
+}
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #05131f; }
+.btn.sm { padding: 4px 9px; font-size: 12px; }
+.tabs {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 18px 0;
+  background: var(--bg-elev); border-bottom: 1px solid var(--border);
+}
+.tab {
+  padding: 8px 14px; border: 1px solid transparent; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--text-muted); cursor: pointer; font-weight: 600; border-radius: 6px 6px 0 0;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--bg); }
+.container { max-width: 1440px; margin: 0 auto; padding: 16px 18px 36px; }
+.panel { display: none; }
+.panel.active { display: block; }
+.card {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+}
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.card-title { font-weight: 700; font-size: 14px; }
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+.grid-kpi { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-bottom: 14px; }
+.kpi { background: var(--bg-card); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+.kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); }
+.kpi-val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+.kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.banner { padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; display: none; }
+.banner.show { display: block; }
+.banner.err { background: rgba(239, 68, 68, 0.13); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+[data-theme="light"] .banner.err { color: #b91c1c; }
+.banner.ok { background: rgba(34, 197, 94, 0.13); border: 1px solid rgba(34, 197, 94, 0.45); color: #86efac; }
+[data-theme="light"] .banner.ok { color: #15803d; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-muted); font-weight: 600; }
+.mono { font-family: var(--mono); }
+.pill { display: inline-block; padding: 1px 6px; margin: 1px 3px 1px 0; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-input); font-family: var(--mono); font-size: 11px; }
+pre.code {
+  margin: 0; padding: 12px; border-radius: 8px; background: var(--bg-input); border: 1px solid var(--border);
+  font-family: var(--mono); font-size: 12px; overflow: auto; max-height: 500px; white-space: pre-wrap; word-break: break-word;
+}
+textarea.code-input { width: 100%; min-height: 130px; font-family: var(--mono); font-size: 12px; resize: vertical; }
+.empty { color: var(--text-muted); padding: 18px 8px; text-align: center; font-size: 13px; }
+.step-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--bg-input); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent)">
+      <path d="M3 12h4l3-8 4 16 3-8h4"/>
+    </svg>
+    <span>ZeroAgent</span>
+    <span class="badge">v0.7.0</span>
+    <span class="badge" id="readyBadge"><span class="dot" id="readyDot"></span><span id="readyText">checking</span></span>
+  </div>
+  <div class="actions-bar">
+    <input class="input mono" id="tokenInput" type="password" placeholder="Reload Bearer Token (optional)" style="width:220px" autocomplete="off">
+    <button class="btn sm" id="refreshBtn">Refresh</button>
+    <button class="btn sm" id="themeBtn">Light</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="targets">Targets</button>
+  <button class="tab" data-tab="sd">Service Discovery</button>
+  <button class="tab" data-tab="relabel">Relabel Debugger</button>
+  <button class="tab" data-tab="remotewrite">Remote Write &amp; Spool</button>
+  <button class="tab" data-tab="config">Config &amp; Reload</button>
+</nav>
+
+<main class="container">
+  <div class="banner err" id="globalErr"></div>
+  <div class="banner ok" id="globalOk"></div>
+
+  <!-- TAB 1: TARGETS -->
+  <section class="panel active" id="tab-targets">
+    <div class="grid grid-kpi" id="targetKpis"></div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Active Scrape Targets</span>
+        <div class="row">
+          <input class="input" id="targetFilter" placeholder="Filter by job, URL, or label..." style="width:260px">
+          <select id="targetHealthFilter">
+            <option value="all">All States</option>
+            <option value="up">Up</option>
+            <option value="down">Down</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>State</th><th>Job</th><th>Endpoint</th><th>Labels</th><th>Last Scrape</th><th>Duration</th><th>Samples</th><th>Error</th></tr>
+          </thead>
+          <tbody id="targetsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SERVICE DISCOVERY -->
+  <section class="panel" id="tab-sd">
+    <div class="grid grid-kpi" id="sdKpis"></div>
+    <div id="sdJobsContainer"></div>
+  </section>
+
+  <!-- TAB 3: RELABEL DEBUGGER -->
+  <section class="panel" id="tab-relabel">
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">Input Labels &amp; Relabel Rules</span>
+          <button class="btn primary sm" id="runRelabelBtn">Run Trace</button>
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="kpi-label" for="relabelLabelsInput">Input Labels (JSON object or key=value lines)</label>
+          <textarea class="input code-input" id="relabelLabelsInput">__address__=10.244.0.5:9090
+__meta_kubernetes_pod_annotation_prometheus_io_scrape=true
+__meta_kubernetes_namespace=prod
+__meta_kubernetes_pod_name=checkout-0
+__name__=http_requests_total</textarea>
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="kpi-label" for="relabelRulesInput">Relabel Configs (YAML or JSON array)</label>
+          <textarea class="input code-input" id="relabelRulesInput">- source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+  action: keep
+  regex: "true"
+- source_labels: [__meta_kubernetes_namespace]
+  target_label: namespace
+  action: replace
+- source_labels: [__meta_kubernetes_pod_name]
+  target_label: pod
+  action: replace</textarea>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">Step-by-Step Relabel Trace</span>
+          <span class="badge" id="relabelOutcomeBadge">Idle</span>
+        </div>
+        <div id="relabelTraceOut" class="empty">Click "Run Trace" to evaluate relabel rules step by step.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: REMOTE WRITE & SPOOL -->
+  <section class="panel" id="tab-remotewrite">
+    <div class="grid grid-kpi" id="rwKpis"></div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Isolated Remote Write Destinations &amp; ZMSPOOL1 Disk Spool</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th><th>URL</th><th>Wire</th><th>Queues</th>
+              <th>Mem Blocks</th><th>Spool Bytes / Segs / Frames</th>
+              <th>Sent (S/H/E)</th><th>Retries / 4xx</th><th>Dropped</th><th>Last Error</th>
+            </tr>
+          </thead>
+          <tbody id="rwBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: CONFIG & RELOAD -->
+  <section class="panel" id="tab-config">
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Live Hot Reload &amp; Runtime Controls</span>
+        <div class="row">
+          <select id="logLevelSelect">
+            <option value="">Keep Log Level</option>
+            <option value="trace">trace</option>
+            <option value="debug">debug</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+          <button class="btn sm" id="applyLogBtn">Apply Log Level</button>
+          <button class="btn primary sm" id="reloadConfigBtn">Reload Config from Disk</button>
+        </div>
+      </div>
+      <div class="grid grid-kpi" id="reloadKpis"></div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Active Configuration (Sanitized / Secrets Redacted)</span>
+      </div>
+      <pre class="code" id="configPre">Loading...</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  let activeTab = "targets";
+  let cachedTargets = [];
+
+  function byId(id) { return document.getElementById(id); }
+
+  function clearEl(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function makeEl(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function showBanner(kind, msg) {
+    const errEl = byId("globalErr");
+    const okEl = byId("globalOk");
+    errEl.classList.remove("show");
+    okEl.classList.remove("show");
+    if (!msg) return;
+    const target = kind === "err" ? errEl : okEl;
+    target.textContent = String(msg);
+    target.classList.add("show");
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (v < 1024) return v + " B";
+    if (v < 1048576) return (v / 1024).toFixed(1) + " KiB";
+    if (v < 1073741824) return (v / 1048576).toFixed(2) + " MiB";
+    return (v / 1073741824).toFixed(2) + " GiB";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "-";
+    try { return new Date(ms).toISOString(); } catch (_) { return String(ms); }
+  }
+
+  function renderLabelPills(container, mapObj) {
+    if (!mapObj) return;
+    const keys = Object.keys(mapObj).sort();
+    for (const k of keys) {
+      container.appendChild(makeEl("span", "pill", k + '="' + mapObj[k] + '"'));
+    }
+  }
+
+  function renderKpis(container, items) {
+    clearEl(container);
+    for (const item of items) {
+      const box = makeEl("div", "kpi");
+      box.appendChild(makeEl("div", "kpi-label", item.label));
+      box.appendChild(makeEl("div", "kpi-val", item.val));
+      if (item.sub) box.appendChild(makeEl("div", "kpi-sub", item.sub));
+      container.appendChild(box);
+    }
+  }
+
+  async function apiFetch(url, opts) {
+    const headers = Object.assign({}, (opts && opts.headers) || {});
+    const tok = (byId("tokenInput").value || "").trim();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    const resp = await fetch(url, Object.assign({}, opts || {}, { headers }));
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) {}
+    if (!resp.ok) {
+      throw new Error((json && json.error) || text || ("HTTP " + resp.status));
+    }
+    return json !== null ? json : text;
+  }
+
+  async function checkReady() {
+    const dot = byId("readyDot");
+    const txt = byId("readyText");
+    const badge = byId("readyBadge");
+    try {
+      const resp = await fetch("/-/ready");
+      if (resp.ok) {
+        dot.className = "dot ok";
+        txt.textContent = "ready";
+        badge.className = "badge ok";
+      } else {
+        dot.className = "dot err";
+        txt.textContent = "not ready";
+        badge.className = "badge err";
+      }
+    } catch (_) {
+      dot.className = "dot err";
+      txt.textContent = "offline";
+      badge.className = "badge err";
+    }
+  }
+
+  function renderTargetsTable() {
+    const q = (byId("targetFilter").value || "").trim().toLowerCase();
+    const healthFilter = byId("targetHealthFilter").value;
+    const tbody = byId("targetsBody");
+    clearEl(tbody);
+
+    const filtered = cachedTargets.filter(function (t) {
+      if (healthFilter !== "all" && t.health !== healthFilter) return false;
+      if (!q) return true;
+      if ((t.job_name || "").toLowerCase().includes(q)) return true;
+      if ((t.scrape_url || "").toLowerCase().includes(q)) return true;
+      const lbls = t.labels || {};
+      for (const k of Object.keys(lbls)) {
+        if (k.toLowerCase().includes(q) || String(lbls[k]).toLowerCase().includes(q)) return true;
+      }
+      return false;
+    });
+
+    if (filtered.length === 0) {
+      const tr = makeEl("tr");
+      const td = makeEl("td", "empty", "No matching targets.");
+      td.colSpan = 8;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const t of filtered) {
+      const tr = makeEl("tr");
+      const stTd = makeEl("td");
+      const stCls = t.health === "up" ? "badge ok" : (t.health === "down" ? "badge err" : "badge warn");
+      stTd.appendChild(makeEl("span", stCls, (t.health || "unknown").toUpperCase()));
+      tr.appendChild(stTd);
+
+      tr.appendChild(makeEl("td", "mono", t.job_name));
+      tr.appendChild(makeEl("td", "mono", t.scrape_url));
+
+      const lblTd = makeEl("td");
+      renderLabelPills(lblTd, t.labels);
+      tr.appendChild(lblTd);
+
+      tr.appendChild(makeEl("td", "mono", fmtTime(t.last_scrape_ts_ms)));
+      tr.appendChild(makeEl("td", "mono", (Number(t.last_scrape_duration_ms || 0)).toFixed(2) + " ms"));
+      tr.appendChild(makeEl("td", "mono", String(t.samples_post_relabel || 0) + " / " + String(t.samples_scraped || 0)));
+      tr.appendChild(makeEl("td", "mono", t.last_error || ""));
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadTargets() {
+    const data = await apiFetch("/api/v1/targets");
+    cachedTargets = (data && data.activeTargets) || [];
+    const droppedCount = (data && data.droppedTargetsCount) || 0;
+    let up = 0, down = 0, unk = 0;
+    for (const t of cachedTargets) {
+      if (t.health === "up") up++;
+      else if (t.health === "down") down++;
+      else unk++;
+    }
+    renderKpis(byId("targetKpis"), [
+      { label: "Active Targets", val: cachedTargets.length },
+      { label: "Up", val: up },
+      { label: "Down", val: down },
+      { label: "Unknown", val: unk },
+      { label: "Dropped Targets", val: droppedCount }
+    ]);
+    renderTargetsTable();
+  }
+
+  async function loadSd() {
+    const data = await apiFetch("/api/v1/service-discovery");
+    renderKpis(byId("sdKpis"), [
+      { label: "Configured Jobs", val: (data.jobs || []).length },
+      { label: "Active Targets", val: data.total_active || 0 },
+      { label: "Dropped Targets", val: data.total_dropped || 0 }
+    ]);
+    const container = byId("sdJobsContainer");
+    clearEl(container);
+    const jobs = data.jobs || [];
+    if (jobs.length === 0) {
+      container.appendChild(makeEl("div", "card empty", "No scrape_configs configured."));
+      return;
+    }
+    for (const j of jobs) {
+      const card = makeEl("div", "card");
+      const head = makeEl("div", "card-head");
+      head.appendChild(makeEl("span", "card-title mono", j.job_name));
+      head.appendChild(makeEl("span", "badge", "Active: " + j.active_count + " | Dropped: " + j.dropped_count));
+      card.appendChild(head);
+
+      const wrap = makeEl("div", "table-wrap");
+      const tbl = makeEl("table");
+      const thead = makeEl("thead");
+      const htr = makeEl("tr");
+      ["Status", "Discovered Labels", "Target Labels / Reason"].forEach(function (h) {
+        htr.appendChild(makeEl("th", null, h));
+      });
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+      const tb = makeEl("tbody");
+
+      for (const a of (j.active_targets || [])) {
+        const tr = makeEl("tr");
+        const sTd = makeEl("td");
+        sTd.appendChild(makeEl("span", "badge ok", "ACTIVE"));
+        tr.appendChild(sTd);
+        const dTd = makeEl("td");
+        renderLabelPills(dTd, a.discovered_labels);
+        tr.appendChild(dTd);
+        const lTd = makeEl("td");
+        renderLabelPills(lTd, a.labels);
+        tr.appendChild(lTd);
+        tb.appendChild(tr);
+      }
+      for (const d of (j.dropped_targets || [])) {
+        const tr = makeEl("tr");
+        const sTd = makeEl("td");
+        sTd.appendChild(makeEl("span", "badge warn", "DROPPED"));
+        tr.appendChild(sTd);
+        const dTd = makeEl("td");
+        renderLabelPills(dTd, d.discovered_labels);
+        tr.appendChild(dTd);
+        tr.appendChild(makeEl("td", "mono", "reason=" + (d.reason || "relabel")));
+        tb.appendChild(tr);
+      }
+      if ((j.active_targets || []).length === 0 && (j.dropped_targets || []).length === 0) {
+        const tr = makeEl("tr");
+        const td = makeEl("td", "empty", "No targets discovered for this job.");
+        td.colSpan = 3;
+        tr.appendChild(td);
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      card.appendChild(wrap);
+      container.appendChild(card);
+    }
+  }
+
+  function parseLabelsText(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return {};
+    if (trimmed.startsWith("{")) {
+      return JSON.parse(trimmed);
+    }
+    const out = {};
+    for (const line of trimmed.split("\n")) {
+      const l = line.trim();
+      if (!l || l.startsWith("#")) continue;
+      const idx = l.indexOf("=");
+      if (idx > 0) {
+        out[l.slice(0, idx).trim()] = l.slice(idx + 1).trim();
+      }
+    }
+    return out;
+  }
+
+  async function runRelabelTrace() {
+    showBanner("", "");
+    try {
+      const labels = parseLabelsText(byId("relabelLabelsInput").value);
+      const rulesYaml = byId("relabelRulesInput").value;
+      const trace = await apiFetch("/api/v1/relabel/debug", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ labels: labels, relabel_configs_yaml: rulesYaml })
+      });
+      const badge = byId("relabelOutcomeBadge");
+      if (trace.dropped) {
+        badge.className = "badge warn";
+        badge.textContent = "DROPPED at step " + (trace.dropped_at_step !== null && trace.dropped_at_step !== undefined ? trace.dropped_at_step : "final");
+      } else {
+        badge.className = "badge ok";
+        badge.textContent = "KEPT (" + (trace.output ? trace.output.length : 0) + " labels)";
+      }
+      const out = byId("relabelTraceOut");
+      clearEl(out);
+      out.className = "";
+      for (const st of (trace.steps || [])) {
+        const box = makeEl("div", "step-card");
+        const head = makeEl("div", "row");
+        head.style.marginBottom = "6px";
+        head.appendChild(makeEl("strong", "mono", "Step #" + st.rule_index + " [" + st.action + "]"));
+        head.appendChild(makeEl("span", st.matched ? "badge ok" : "badge", st.matched ? "matched" : "no-match"));
+        if (st.changed) head.appendChild(makeEl("span", "badge ok", "changed"));
+        if (st.dropped) head.appendChild(makeEl("span", "badge err", "DROPPED"));
+        box.appendChild(head);
+
+        const afterRow = makeEl("div");
+        const afterMap = {};
+        for (const l of (st.after || [])) afterMap[l.name] = l.value;
+        renderLabelPills(afterRow, afterMap);
+        if ((st.after || []).length === 0) afterRow.appendChild(makeEl("span", "kpi-sub", "(empty / dropped)"));
+        box.appendChild(afterRow);
+        out.appendChild(box);
+      }
+    } catch (err) {
+      showBanner("err", "Relabel trace failed: " + err.message);
+    }
+  }
+
+  async function loadRemoteWrite() {
+    const data = await apiFetch("/api/v1/status/remotewrite");
+    const list = (data && data.targets) || [];
+    let sentS = 0, spoolBytes = 0, retries = 0, dropped = 0;
+    for (const r of list) {
+      sentS += Number(r.sent_samples || 0);
+      spoolBytes += Number(r.spool_bytes || 0);
+      retries += Number(r.retries || 0);
+      dropped += Number(r.dropped_samples || 0);
+    }
+    renderKpis(byId("rwKpis"), [
+      { label: "Destinations", val: list.length },
+      { label: "Sent Samples", val: sentS },
+      { label: "Total Spool Disk", val: fmtBytes(spoolBytes) },
+      { label: "Retries", val: retries },
+      { label: "Dropped Samples", val: dropped }
+    ]);
+    const tbody = byId("rwBody");
+    clearEl(tbody);
+    if (list.length === 0) {
+      const tr = makeEl("tr");
+      const td = makeEl("td", "empty", "No remote_write targets configured.");
+      td.colSpan = 10;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const r of list) {
+      const tr = makeEl("tr");
+      tr.appendChild(makeEl("td", "mono", r.name));
+      tr.appendChild(makeEl("td", "mono", r.url));
+      tr.appendChild(makeEl("td", "mono", r.protocol + " / " + r.compression));
+      tr.appendChild(makeEl("td", "mono", r.queues));
+      tr.appendChild(makeEl("td", "mono", r.pending_inmemory_blocks));
+      tr.appendChild(makeEl("td", "mono", fmtBytes(r.spool_bytes) + " / " + r.spool_segments + " / " + r.spool_pending_frames));
+      tr.appendChild(makeEl("td", "mono", r.sent_samples + " / " + r.sent_histograms + " / " + r.sent_exemplars));
+      tr.appendChild(makeEl("td", "mono", r.retries + " / " + r.non_retryable_errors));
+      tr.appendChild(makeEl("td", "mono", r.dropped_samples + " (" + fmtBytes(r.dropped_bytes) + ")"));
+      tr.appendChild(makeEl("td", "mono", r.last_error || ""));
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadConfig() {
+    const data = await apiFetch("/api/v1/status/config");
+    const rl = data.reload || {};
+    renderKpis(byId("reloadKpis"), [
+      { label: "Last Reload", val: rl.last_reload_successful ? "OK" : "FAILED" },
+      { label: "Reloads Total", val: rl.reloads_total || 0 },
+      { label: "Reload Errors", val: rl.reload_errors_total || 0 },
+      { label: "Log Level", val: rl.active_log_level || "info" }
+    ]);
+    byId("configPre").textContent = JSON.stringify(data.config || {}, null, 2);
+  }
+
+  async function refreshCurrentTab() {
+    showBanner("", "");
+    await checkReady();
+    try {
+      if (activeTab === "targets") await loadTargets();
+      else if (activeTab === "sd") await loadSd();
+      else if (activeTab === "remotewrite") await loadRemoteWrite();
+      else if (activeTab === "config") await loadConfig();
+    } catch (err) {
+      showBanner("err", err.message);
+    }
+  }
+
+  function switchTab(tabName) {
+    activeTab = tabName;
+    document.querySelectorAll(".tab").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
+    });
+    document.querySelectorAll(".panel").forEach(function (p) {
+      p.classList.toggle("active", p.id === "tab-" + tabName);
+    });
+    refreshCurrentTab();
+  }
+
+  document.querySelectorAll(".tab").forEach(function (btn) {
+    btn.addEventListener("click", function () { switchTab(btn.getAttribute("data-tab")); });
+  });
+
+  byId("refreshBtn").addEventListener("click", refreshCurrentTab);
+  byId("targetFilter").addEventListener("input", renderTargetsTable);
+  byId("targetHealthFilter").addEventListener("change", renderTargetsTable);
+  byId("runRelabelBtn").addEventListener("click", runRelabelTrace);
+
+  byId("reloadConfigBtn").addEventListener("click", async function () {
+    showBanner("", "");
+    try {
+      await apiFetch("/-/reload", { method: "POST" });
+      showBanner("ok", "Configuration reloaded successfully.");
+      await loadConfig();
+    } catch (err) {
+      showBanner("err", "Reload failed: " + err.message);
+    }
+  });
+
+  byId("applyLogBtn").addEventListener("click", async function () {
+    const lvl = byId("logLevelSelect").value;
+    if (!lvl) return;
+    showBanner("", "");
+    try {
+      await apiFetch("/-/reload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ log_level: lvl })
+      });
+      showBanner("ok", "Applied live log level: " + lvl);
+      await loadConfig();
+    } catch (err) {
+      showBanner("err", "Log level update failed: " + err.message);
+    }
+  });
+
+  byId("themeBtn").addEventListener("click", function () {
+    const root = document.documentElement;
+    const cur = root.getAttribute("data-theme") || "dark";
+    const next = cur === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    byId("themeBtn").textContent = next === "dark" ? "Light" : "Dark";
+  });
+
+  // Auto-select tab based on direct route URL.
+  const path = window.location.pathname || "/";
+  if (path.startsWith("/service-discovery")) activeTab = "sd";
+  else if (path.startsWith("/relabel-debug")) activeTab = "relabel";
+  else activeTab = "targets";
+
+  switchTab(activeTab);
+})();
+</script>
+</body>
+</html>

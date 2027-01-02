@@ -39,6 +39,10 @@ name = "zm-ops"
 path = "src/bin/zm_ops.rs"
 
 [[bin]]
+name = "zeroagent"
+path = "src/bin/zeroagent.rs"
+
+[[bin]]
 name = "zmfixture"
 path = "bench/fixture.rs"
 required-features = ["bench"]
