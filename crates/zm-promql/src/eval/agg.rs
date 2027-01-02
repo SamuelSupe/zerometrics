@@ -26,7 +26,7 @@ use crate::{
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use zm_core::kernel::steps::Slot;
+use zm_core::kernel::{promql::WelfordSlot, steps::Slot};
 
 const WAVE_MEM_CAP_BYTES: usize = 64 << 20;
 const WAVE_BYTES_PER_POINT: usize = 12;
@@ -374,6 +374,11 @@ impl FastFloatGroup {
             self.uniform += 1;
             if prev > 0 && matches!(op, AggOp::Sum | AggOp::Avg) && row.len() >= 8 {
                 zm_core::kernel::steps::accumulate(&mut self.slots, row);
+            } else if prev > 0 && matches!(op, AggOp::Min | AggOp::Max) && row.len() >= 8 {
+                // Every slot already holds a value (`prev > 0`), so this is exactly the
+                // `count > 1` arm of `fold_slot` (`v < cur` / `v > cur`). `FastFloatGroup` only
+                // ever sees `all_safe_finite` slices (NaN-free), matching `StepAcc` as well.
+                zm_core::kernel::steps::accumulate_extrema(&mut self.slots, row, op == AggOp::Max);
             } else if !matches!(op, AggOp::Count | AggOp::Group) {
                 for (sl, &v) in self.slots.iter_mut().zip(row) {
                     let mut c = prev;
@@ -391,6 +396,21 @@ impl FastFloatGroup {
             && self.counts[start..start + row.len()].iter().all(|&c| c > 0)
         {
             zm_core::kernel::steps::accumulate(&mut self.slots[start..start + row.len()], row);
+            self.counts[start..start + row.len()]
+                .iter_mut()
+                .for_each(|c| *c += 1);
+            return;
+        }
+        if let Some((start, row)) = values.contiguous_row(si)
+            && matches!(op, AggOp::Min | AggOp::Max)
+            && row.len() >= 8
+            && self.counts[start..start + row.len()].iter().all(|&c| c > 0)
+        {
+            zm_core::kernel::steps::accumulate_extrema(
+                &mut self.slots[start..start + row.len()],
+                row,
+                op == AggOp::Max,
+            );
             self.counts[start..start + row.len()]
                 .iter_mut()
                 .for_each(|c| *c += 1);
@@ -425,8 +445,120 @@ impl FastFloatGroup {
     }
 }
 
+/// Pure-float `stddev` / `stdvar` per-group state: one [`WelfordSlot`] per step, bit-for-bit
+/// equivalent to [`WelfordAcc`] (only fed `all_safe_finite` slices, so `non_finite` stays false).
+struct FastWelfordGroup {
+    slots: Vec<WelfordSlot>,
+    counts: Vec<u32>,
+    uniform: u32,
+}
+impl FastWelfordGroup {
+    fn new(steps: usize) -> Self {
+        Self {
+            slots: vec![WelfordSlot::default(); steps],
+            counts: Vec::new(),
+            uniform: 0,
+        }
+    }
+    #[inline]
+    fn step_count(&self, s: usize) -> u32 {
+        if self.counts.is_empty() {
+            self.uniform
+        } else {
+            self.counts[s]
+        }
+    }
+    /// Exactly `WelfordAcc::push` (`count == 1` resets the state to `(v, 0, 0, 0)`).
+    #[inline]
+    fn push_slot(sl: &mut WelfordSlot, c: &mut u32, v: f64) {
+        *c += 1;
+        if *c == 1 {
+            *sl = WelfordSlot {
+                mean: v,
+                c_mean: 0.0,
+                m2: 0.0,
+                c_m2: 0.0,
+            };
+        } else {
+            sl.push(v, *c as f64);
+        }
+    }
+    #[inline]
+    fn acc(&self, s: usize) -> WelfordAcc {
+        let sl = self.slots[s];
+        WelfordAcc {
+            count: self.step_count(s),
+            mean: sl.mean,
+            c_mean: sl.c_mean,
+            aux: sl.m2,
+            c_aux: sl.c_m2,
+            non_finite: false,
+        }
+    }
+    fn into_step_accs(self) -> Vec<StepAcc> {
+        (0..self.slots.len())
+            .map(|s| {
+                let welford = self.acc(s);
+                let mut acc = StepAcc::default();
+                if welford.count > 0 {
+                    (acc.count, acc.has_float, acc.welford) = (welford.count, true, welford);
+                }
+                acc
+            })
+            .collect()
+    }
+    #[inline]
+    fn fold_values(&mut self, values: &BatchValues, si: usize) {
+        if let Some(row) = values.dense_full_row(si)
+            && self.counts.is_empty()
+        {
+            let prev = self.uniform;
+            self.uniform += 1;
+            if prev == 0 {
+                for (sl, &v) in self.slots.iter_mut().zip(row) {
+                    let mut c = 0;
+                    Self::push_slot(sl, &mut c, v);
+                }
+            } else {
+                zm_core::kernel::promql::dense_welford(&mut self.slots, row, (prev + 1) as f64);
+            }
+            return;
+        }
+        if self.counts.is_empty() {
+            self.counts.resize(self.slots.len(), self.uniform);
+        }
+        if let Some((start, row)) = values.contiguous_row(si)
+            && row.len() >= 8
+        {
+            let end = start + row.len();
+            let c0 = self.counts[start];
+            if c0 > 0 && self.counts[start..end].iter().all(|&c| c == c0) {
+                zm_core::kernel::promql::dense_welford(
+                    &mut self.slots[start..end],
+                    row,
+                    (c0 + 1) as f64,
+                );
+                self.counts[start..end].iter_mut().for_each(|c| *c += 1);
+                return;
+            }
+        }
+        values.for_each_present(si, |s, v| {
+            Self::push_slot(&mut self.slots[s as usize], &mut self.counts[s as usize], v)
+        });
+    }
+    fn finish_row(&self, op: AggOp) -> Vec<(u32, f64)> {
+        (0..self.slots.len())
+            .filter_map(|s| {
+                let acc = self.acc(s);
+                (acc.count > 0).then(|| (s as u32, acc.finish(op == AggOp::Stddev)))
+            })
+            .collect()
+    }
+}
+
 enum AggState {
     Fast(Vec<FastFloatGroup>),
+    FastWelford(Vec<FastWelfordGroup>),
     Gen(Vec<Vec<StepAcc>>),
 }
 impl AggState {
@@ -438,21 +570,36 @@ impl AggState {
             );
         if fast {
             Self::Fast(Vec::new())
+        } else if pure_float && matches!(op, AggOp::Stdvar | AggOp::Stddev) {
+            Self::FastWelford(Vec::new())
         } else {
             Self::Gen(Vec::new())
         }
     }
+    #[inline]
+    fn is_fast(&self) -> bool {
+        matches!(self, Self::Fast(_) | Self::FastWelford(_))
+    }
     fn ensure_len(&mut self, target: usize, steps: usize) {
         match self {
             Self::Fast(fg) => fg.resize_with(target.max(fg.len()), || FastFloatGroup::new(steps)),
+            Self::FastWelford(fg) => {
+                fg.resize_with(target.max(fg.len()), || FastWelfordGroup::new(steps))
+            }
             Self::Gen(gg) => gg.resize_with(target.max(gg.len()), || {
                 (0..steps).map(|_| StepAcc::default()).collect()
             }),
         }
     }
     fn promote_to_gen(&mut self, op: AggOp) {
-        if let Self::Fast(fg) = self {
-            *self = Self::Gen(fg.drain(..).map(|g| g.into_step_accs(op)).collect());
+        match self {
+            Self::Fast(fg) => {
+                *self = Self::Gen(fg.drain(..).map(|g| g.into_step_accs(op)).collect());
+            }
+            Self::FastWelford(fg) => {
+                *self = Self::Gen(fg.drain(..).map(FastWelfordGroup::into_step_accs).collect());
+            }
+            Self::Gen(_) => {}
         }
     }
     fn retained_bytes(&self) -> usize {
@@ -462,6 +609,14 @@ impl AggState {
                 .map(|g| {
                     size_of::<FastFloatGroup>()
                         + g.slots.len() * size_of::<Slot>()
+                        + g.counts.len() * size_of::<u32>()
+                })
+                .sum(),
+            Self::FastWelford(fg) => fg
+                .iter()
+                .map(|g| {
+                    size_of::<FastWelfordGroup>()
+                        + g.slots.len() * size_of::<WelfordSlot>()
                         + g.counts.len() * size_of::<u32>()
                 })
                 .sum(),
@@ -487,12 +642,13 @@ impl AggState {
         parallel: bool,
         slices: &[(&BatchValues, &[usize], bool)],
     ) {
-        if matches!(self, Self::Fast(_)) && slices.iter().any(|&(_, _, safe)| !safe) {
+        if self.is_fast() && slices.iter().any(|&(_, _, safe)| !safe) {
             self.promote_to_gen(op);
         }
         let total_rows: usize = slices.iter().map(|(_, gm, _)| gm.len()).sum();
         let ng = match self {
             Self::Fast(v) => v.len(),
+            Self::FastWelford(v) => v.len(),
             Self::Gen(v) => v.len(),
         };
         if parallel && ng >= 2 && total_rows.saturating_mul(steps) >= 4_096 {
@@ -507,6 +663,10 @@ impl AggState {
                     es.iter().for_each(|&(mi, si)| {
                         g.fold_values(op, slices[mi as usize].0, si as usize)
                     });
+                }),
+                Self::FastWelford(fg) => fg.par_iter_mut().zip(&by_g).for_each(|(g, es)| {
+                    es.iter()
+                        .for_each(|&(mi, si)| g.fold_values(slices[mi as usize].0, si as usize));
                 }),
                 Self::Gen(gg) => gg.par_iter_mut().zip(&by_g).for_each(|(gs, es)| {
                     es.iter().for_each(|&(mi, si)| {
@@ -590,6 +750,42 @@ impl AggState {
                             return;
                         }
                     }
+                    Self::FastWelford(fg) => {
+                        let all_full = fg[0].counts.is_empty()
+                            && slices.iter().all(|&(v, _, _)| {
+                                matches!(v, BatchValues::Dense { present, .. } if present.is_empty())
+                            });
+                        if all_full && total_rows.saturating_mul(steps) >= 16_384 {
+                            let prev = fg[0].uniform;
+                            fg[0].uniform += total_rows as u32;
+                            fg[0]
+                                .slots
+                                .par_chunks_mut(8)
+                                .enumerate()
+                                .for_each(|(ci, chunk)| {
+                                    let s0 = ci * 8;
+                                    for (off, sl) in chunk.iter_mut().enumerate() {
+                                        let s = s0 + off;
+                                        let mut c = prev;
+                                        for &(vals, gm, _) in slices {
+                                            if let BatchValues::Dense {
+                                                vals: v, steps: st, ..
+                                            } = vals
+                                            {
+                                                for si in 0..gm.len() {
+                                                    FastWelfordGroup::push_slot(
+                                                        sl,
+                                                        &mut c,
+                                                        v[si * st + s],
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -597,6 +793,7 @@ impl AggState {
             for (si, &gi) in gm.iter().enumerate() {
                 match self {
                     Self::Fast(fg) => fg[gi].fold_values(op, vals, si),
+                    Self::FastWelford(fg) => fg[gi].fold_values(vals, si),
                     Self::Gen(gg) => {
                         vals.for_each_present(si, |s, v| gg[gi][s as usize].push_float(op, v))
                     }
@@ -731,6 +928,13 @@ impl AggState {
         let (op, steps) = (agg.op, grid.count);
         match self {
             Self::Fast(fg) => {
+                let mut acc = RowAcc::with_cap(fg.len());
+                fg.into_iter().enumerate().for_each(|(gi, g)| {
+                    acc.push_f(SeriesKey::Derived(gi as u32), g.finish_row(op))
+                });
+                acc.finish(grid, arena, true)
+            }
+            Self::FastWelford(fg) => {
                 let mut acc = RowAcc::with_cap(fg.len());
                 fg.into_iter().enumerate().for_each(|(gi, g)| {
                     acc.push_f(SeriesKey::Derived(gi as u32), g.finish_row(op))
@@ -1879,6 +2083,224 @@ impl<'a> Evaluator<'a> {
 mod tests {
     use super::*;
     use crate::{eval::scan::morsel_schedule_for_threads, value::WindowOp};
+
+    const PALETTE: [f64; 16] = [
+        -0.0, 0.0, 1.0, -1.0, 1e16, -1e16, 3.5, 1e-300, -1e-300, 1e289, -1e289, 0.1, 7.0, -2.25,
+        1e8, 4.0,
+    ];
+
+    fn val(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let r = *seed >> 33;
+        if r.is_multiple_of(3) {
+            PALETTE[(r >> 4) as usize % PALETTE.len()]
+        } else {
+            ((r % 10_007) as f64 * 0.37).sin() * 1e3 + (r % 5) as f64
+        }
+    }
+
+    /// Dense full, dense bitmap, and sparse (contiguous / gapped / empty) batches.
+    fn shapes(rows: usize, steps: usize, seed: &mut u64, poison: &[f64]) -> Vec<BatchValues> {
+        let mut out = Vec::new();
+        let mut full: Vec<f64> = (0..rows * steps).map(|_| val(seed)).collect();
+        for (i, &p) in poison.iter().enumerate() {
+            let idx = (i * 7919) % full.len();
+            full[idx] = p;
+        }
+        out.push(BatchValues::Dense {
+            vals: full.clone(),
+            present: Vec::new(),
+            steps,
+        });
+        let mut present = vec![0u64; (rows * steps).div_ceil(64)];
+        for i in 0..rows * steps {
+            if !(i * 31 + i / steps).is_multiple_of(5) {
+                present[i >> 6] |= 1 << (i & 63);
+            }
+        }
+        out.push(BatchValues::Dense {
+            vals: full.iter().map(|v| v * 0.5).collect(),
+            present,
+            steps,
+        });
+        let (mut offsets, mut step_idx, mut vals) = (vec![0u32], Vec::new(), Vec::new());
+        for si in 0..rows {
+            let idx: Vec<u32> = match si % 4 {
+                0 => (3..steps as u32 - 2).collect(),
+                1 => (0..steps as u32).filter(|s| s % 3 != 1).collect(),
+                2 => Vec::new(),
+                _ => (0..steps as u32).collect(),
+            };
+            for s in idx {
+                step_idx.push(s);
+                vals.push(full[si * steps + s as usize] - 1.0);
+            }
+            offsets.push(step_idx.len() as u32);
+        }
+        out.push(BatchValues::Sparse {
+            offsets,
+            step_idx,
+            vals,
+        });
+        out
+    }
+
+    fn results(state: &mut AggState, op: AggOp) -> Vec<Vec<(u32, u64)>> {
+        let bits = |r: Vec<(u32, f64)>| r.into_iter().map(|(s, v)| (s, v.to_bits())).collect();
+        match state {
+            AggState::Fast(fg) => fg.iter().map(|g| bits(g.finish_row(op))).collect(),
+            AggState::FastWelford(fg) => fg.iter().map(|g| bits(g.finish_row(op))).collect(),
+            AggState::Gen(gg) => gg
+                .iter_mut()
+                .map(|gs| {
+                    let mut a = Annotations::default();
+                    gs.iter_mut()
+                        .enumerate()
+                        .filter_map(|(s, acc)| match acc.finish(op, 0.5, 0, &mut a) {
+                            Some(FinishedVal::Float(v)) => Some((s as u32, v.to_bits())),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fast_extrema_and_welford_match_step_acc_bit_for_bit() {
+        let mut seed = 0x5eed_u64;
+        for op in [AggOp::Min, AggOp::Max, AggOp::Stddev, AggOp::Stdvar] {
+            for (rows, steps, ng) in [(3, 5, 1), (40, 9, 3), (450, 40, 1), (450, 40, 7)] {
+                let batches: Vec<_> = (0..3)
+                    .flat_map(|_| shapes(rows, steps, &mut seed, &[]))
+                    .collect();
+                let gms: Vec<Vec<usize>> = (0..batches.len())
+                    .map(|b| (0..rows).map(|si| (si * 13 + b) % ng).collect())
+                    .collect();
+                // Ordering 1: dense-first (exercises uniform SIMD paths); ordering 2: sparse-first.
+                for order in [false, true] {
+                    let idx: Vec<usize> = if order {
+                        (0..batches.len()).rev().collect()
+                    } else {
+                        (0..batches.len()).collect()
+                    };
+                    let mut want = AggState::Gen(Vec::new());
+                    want.ensure_len(ng, steps);
+                    for &b in &idx {
+                        want.fold_pure_float(op, steps, false, &[(&batches[b], &gms[b], true)]);
+                    }
+                    let want = results(&mut want, op);
+                    for parallel in [false, true] {
+                        let mut got = AggState::new(op, true);
+                        assert!(got.is_fast());
+                        got.ensure_len(ng, steps);
+                        for &b in &idx {
+                            got.fold_pure_float(
+                                op,
+                                steps,
+                                parallel,
+                                &[(&batches[b], &gms[b], true)],
+                            );
+                        }
+                        // Whole-wave folding (single call, many slices) hits the parallel paths.
+                        let mut wave = AggState::new(op, true);
+                        wave.ensure_len(ng, steps);
+                        let sl: Vec<_> = idx
+                            .iter()
+                            .map(|&b| (&batches[b], gms[b].as_slice(), true))
+                            .collect();
+                        wave.fold_pure_float(op, steps, parallel, &sl);
+                        let ctx = format!(
+                            "{op:?} rows={rows} steps={steps} ng={ng} order={order} par={parallel}"
+                        );
+                        assert_eq!(results(&mut got, op), want, "{ctx}");
+                        assert_eq!(results(&mut wave, op), want, "wave {ctx}");
+                        assert!(got.retained_bytes() > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_extrema_and_welford_promote_to_gen_on_non_finite_slices() {
+        let mut seed = 0xfeed_u64;
+        let poison = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 1e300];
+        for op in [AggOp::Min, AggOp::Max, AggOp::Stddev, AggOp::Stdvar] {
+            let (rows, steps, ng) = (30, 24, 2);
+            let safe = shapes(rows, steps, &mut seed, &[]);
+            let unsafe_b = shapes(rows, steps, &mut seed, &poison);
+            let gm: Vec<usize> = (0..rows).map(|si| si % ng).collect();
+            let mut want = AggState::Gen(Vec::new());
+            let mut got = AggState::new(op, true);
+            want.ensure_len(ng, steps);
+            got.ensure_len(ng, steps);
+            for b in safe.iter().chain(&safe) {
+                want.fold_pure_float(op, steps, false, &[(b, &gm, true)]);
+                got.fold_pure_float(op, steps, false, &[(b, &gm, true)]);
+            }
+            assert!(got.is_fast());
+            for b in &unsafe_b {
+                want.fold_pure_float(op, steps, false, &[(b, &gm, false)]);
+                got.fold_pure_float(op, steps, false, &[(b, &gm, false)]);
+            }
+            assert!(matches!(got, AggState::Gen(_)));
+            assert_eq!(results(&mut got, op), results(&mut want, op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn fast_welford_cancellation_signed_zero_and_overflow_edges() {
+        let steps = 16;
+        let rows: Vec<Vec<f64>> = vec![
+            vec![1e16; steps],
+            vec![1.0; steps],
+            vec![-1e16; steps],
+            (0..steps)
+                .map(|s| if s % 2 == 0 { -0.0 } else { 0.0 })
+                .collect(),
+            (0..steps)
+                .map(|s| if s < 8 { 1e289 } else { -1e289 })
+                .collect(),
+            (0..steps).map(|s| -(s as f64) * 1e-300).collect(),
+        ];
+        for op in [AggOp::Min, AggOp::Max, AggOp::Stddev, AggOp::Stdvar] {
+            let gm = vec![0usize];
+            let mut want = AggState::Gen(Vec::new());
+            let mut got = AggState::new(op, true);
+            want.ensure_len(1, steps);
+            got.ensure_len(1, steps);
+            for r in &rows {
+                let b = BatchValues::Dense {
+                    vals: r.clone(),
+                    present: Vec::new(),
+                    steps,
+                };
+                want.fold_pure_float(op, steps, false, &[(&b, &gm, true)]);
+                got.fold_pure_float(op, steps, false, &[(&b, &gm, true)]);
+                assert_eq!(results(&mut got, op), results(&mut want, op), "{op:?}");
+            }
+            if matches!(op, AggOp::Min | AggOp::Max) {
+                // Signed-zero ties keep the first-seen zero, exactly like `StepAcc`.
+                for (first, second) in [(-0.0f64, 0.0f64), (0.0, -0.0)] {
+                    let mut z = AggState::new(op, true);
+                    z.ensure_len(1, steps);
+                    for v in [first, second, first, second] {
+                        let b = BatchValues::Dense {
+                            vals: vec![v; steps],
+                            present: Vec::new(),
+                            steps,
+                        };
+                        z.fold_pure_float(op, steps, false, &[(&b, &gm, true)]);
+                    }
+                    let r = results(&mut z, op);
+                    assert!(r[0].iter().all(|&(_, b)| b == first.to_bits()), "{op:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn fused_wave_plan_saturates_all_cores_with_bounded_memory_on_800k_x_61() {

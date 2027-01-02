@@ -4,6 +4,7 @@ use super::{
     batch::{
         EvalBatchOut, KeyInterner, RowAcc, SeriesBatch, hist_map_of, resolve_storage_keys_batched,
     },
+    pointwise::{dense_arith_op, dense_scalar_arith_in_place},
 };
 use crate::{
     ast::{BinOp, Expr, MatchCardinality, VectorMatching},
@@ -17,6 +18,7 @@ use crate::{
 use hashbrown::{HashMap, HashTable};
 use rayon::prelude::*;
 use std::hash::BuildHasher;
+use zm_core::kernel::promql::dense_binop_vec;
 
 struct BinOpElem {
     value: Option<SampleValue>,
@@ -355,6 +357,25 @@ fn eval_unique_pairs(
     let (steps, filter_cmp) = (lhs.grid.count, op.is_comparison() && !return_bool);
     let eval_p = |p: &Pair| -> (u32, Vec<(u32, f64)>) {
         let (l_si, r_si) = if swap { (p.oi, p.mi) } else { (p.mi, p.oi) };
+        // Dense SIMD `lhs op rhs` for fully-present pure-float rows (`+ - * /`).
+        if !filter_cmp
+            && let Some(kop) = dense_arith_op(op, false)
+            && let (Some(lr), Some(rr)) = (
+                lhs.values.dense_full_row(l_si),
+                rhs.values.dense_full_row(r_si),
+            )
+            && lr.len() >= 16
+            && lr.len() == rr.len()
+        {
+            let mut out = lr.to_vec();
+            dense_binop_vec(&mut out, rr, kop);
+            let row = out
+                .into_iter()
+                .enumerate()
+                .map(|(s, v)| (s as u32, v))
+                .collect();
+            return (p.kid, row);
+        }
         let mut row = Vec::with_capacity(steps.min(256));
         let mut emit = |s: u32, lv: f64, rv: f64| {
             if !filter_cmp {
@@ -463,14 +484,16 @@ impl<'a> Evaluator<'a> {
             self.db.catalog_view(),
         );
         if batch.is_pure_float() && !op.is_trim() && (!op.is_comparison() || return_bool) {
-            batch.values.map_in_place(|s, v| {
-                let c = scalar.at(s);
-                if on_left {
-                    scalar_binop(op, c, v)
-                } else {
-                    scalar_binop(op, v, c)
-                }
-            });
+            if !dense_scalar_arith_in_place(&mut batch.values, op, scalar, on_left) {
+                batch.values.map_in_place(|s, v| {
+                    let c = scalar.at(s);
+                    if on_left {
+                        scalar_binop(op, c, v)
+                    } else {
+                        scalar_binop(op, v, c)
+                    }
+                });
+            }
             batch.all_safe_finite = false;
             if drop {
                 batch.drop_names_in_place();
@@ -947,5 +970,135 @@ impl<'a> Evaluator<'a> {
         let mut batch = out.finish(grid, out_arena, false);
         batch.merge_same_key(catalog)?;
         Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::BatchValues;
+
+    fn batch(values: BatchValues, n: usize, steps: usize) -> SeriesBatch {
+        let mut arena = KeyArena::with_capacity(n, 0);
+        let keys = (0..n)
+            .map(|_| SeriesKey::Derived(arena.push(&[])))
+            .collect();
+        SeriesBatch {
+            grid: StepGrid::range(0, (steps as i64 - 1) * 1000, 1000),
+            keys,
+            arena,
+            values,
+            histograms: None,
+            keys_guaranteed_unique: true,
+            all_safe_finite: false,
+        }
+    }
+
+    #[test]
+    fn dense_vector_vector_arith_matches_scalar_binop_bit_for_bit() {
+        let edge = [
+            0.0,
+            -0.0,
+            1.5,
+            -3.25,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_beef),
+            1e308,
+            -1e-310,
+            7.0,
+        ];
+        for steps in [5usize, 16, 61] {
+            let n = 4;
+            let lv: Vec<f64> = (0..n * steps).map(|i| edge[i % edge.len()]).collect();
+            let rv: Vec<f64> = (0..n * steps)
+                .map(|i| edge[(i * 5 + 3) % edge.len()] * 0.75)
+                .collect();
+            let mut present = vec![0u64; (n * steps).div_ceil(64)];
+            (0..n * steps)
+                .filter(|i| i % 4 != 1)
+                .for_each(|i| present[i >> 6] |= 1 << (i & 63));
+            let lhs = batch(
+                BatchValues::Dense {
+                    vals: lv.clone(),
+                    present: Vec::new(),
+                    steps,
+                },
+                n,
+                steps,
+            );
+            for rhs_present in [Vec::new(), present] {
+                let rhs = batch(
+                    BatchValues::Dense {
+                        vals: rv.clone(),
+                        present: rhs_present.clone(),
+                        steps,
+                    },
+                    n,
+                    steps,
+                );
+                for op in [
+                    BinOp::Add,
+                    BinOp::Sub,
+                    BinOp::Mul,
+                    BinOp::Div,
+                    BinOp::Mod,
+                    BinOp::Lt,
+                ] {
+                    for swap in [false, true] {
+                        for return_bool in [false, true] {
+                            let pairs: Vec<Pair> = (0..n)
+                                .map(|i| Pair {
+                                    mi: i,
+                                    oi: (i + 1) % n,
+                                    kid: i as u32,
+                                    ei: i,
+                                })
+                                .collect();
+                            let mut acc = RowAcc::with_cap(n);
+                            eval_unique_pairs(&pairs, &lhs, &rhs, op, swap, return_bool, &mut acc);
+                            let filter_cmp = op.is_comparison() && !return_bool;
+                            let got_rows: HashMap<u32, &Vec<(u32, f64)>> = acc
+                                .keys
+                                .iter()
+                                .zip(&acc.rows)
+                                .map(|(k, r)| match k {
+                                    SeriesKey::Derived(id) => (*id, r),
+                                    SeriesKey::Storage { .. } => unreachable!(),
+                                })
+                                .collect();
+                            for p in &pairs {
+                                let (l_si, r_si) = if swap { (p.oi, p.mi) } else { (p.mi, p.oi) };
+                                let mut want = Vec::new();
+                                for s in 0..steps {
+                                    let r_ok = rhs_present.is_empty() || {
+                                        let idx = r_si * steps + s;
+                                        (rhs_present[idx >> 6] >> (idx & 63)) & 1 != 0
+                                    };
+                                    if !r_ok {
+                                        continue;
+                                    }
+                                    let (l, r) = (lv[l_si * steps + s], rv[r_si * steps + s]);
+                                    if !filter_cmp {
+                                        want.push((s as u32, scalar_binop(op, l, r).to_bits()));
+                                    } else if float_cmp(op, l, r) {
+                                        want.push((s as u32, l.to_bits()));
+                                    }
+                                }
+                                let got: Vec<(u32, u64)> = got_rows
+                                    .get(&p.kid)
+                                    .map(|r| r.iter().map(|&(s, v)| (s, v.to_bits())).collect())
+                                    .unwrap_or_default();
+                                assert_eq!(
+                                    got, want,
+                                    "{op:?} steps={steps} swap={swap} bool={return_bool}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

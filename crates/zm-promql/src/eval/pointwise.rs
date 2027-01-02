@@ -5,7 +5,7 @@ use super::{
     unwrap_parens,
 };
 use crate::{
-    ast::{Expr, UnaryOp},
+    ast::{BinOp, Expr, UnaryOp},
     format::compare_canonical_keys,
     functions::{
         absent_labels, calendar_field_from_unix_secs, expand_go_replacement, go_min_max,
@@ -21,6 +21,95 @@ use crate::{
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use regex::Regex;
+use zm_core::kernel::promql::{DenseBinOp, dense_binop_scalar, dense_binop_vec};
+
+/// Minimum contiguous slice length routed to the dense SIMD arithmetic leaves.
+const DENSE_ARITH_MIN: usize = 16;
+/// Element count above which dense arithmetic is split across rayon workers.
+const DENSE_ARITH_PAR: usize = 65_536;
+
+/// Dense SoA leaf operator for `l op r` (`swap` = `r op l`, i.e. `scalar op vector`), limited to
+/// `+ - * /`, whose per-element IEEE-754 result is identical to `scalar_binop`.
+#[inline]
+pub(super) fn dense_arith_op(op: BinOp, swap: bool) -> Option<DenseBinOp> {
+    Some(match (op, swap) {
+        (BinOp::Add, _) => DenseBinOp::Add,
+        (BinOp::Mul, _) => DenseBinOp::Mul,
+        (BinOp::Sub, false) => DenseBinOp::Sub,
+        (BinOp::Sub, true) => DenseBinOp::RSub,
+        (BinOp::Div, false) => DenseBinOp::Div,
+        (BinOp::Div, true) => DenseBinOp::RDiv,
+        _ => return None,
+    })
+}
+
+/// SIMD fast path for pure-float `vector op scalar` (`on_left == false`) and `scalar op vector`
+/// (`on_left == true`) arithmetic. Only slices where every element is present are touched, so
+/// `present` bitmaps, sparse step indices and absent slots are preserved exactly. Returns `false`
+/// (leaving `values` untouched) when the shape is not eligible; callers then fall back to the
+/// scalar `map_in_place` path.
+///
+/// NaN scalars are excluded so that at most one operand of every element operation is NaN:
+/// the propagated payload is then independent of operand order (commutative `+`/`*`).
+pub(super) fn dense_scalar_arith_in_place(
+    values: &mut BatchValues,
+    op: BinOp,
+    scalar: ScalarSource<'_>,
+    on_left: bool,
+) -> bool {
+    let Some(kop) = dense_arith_op(op, on_left) else {
+        return false;
+    };
+    let scalar_all = |vals: &mut [f64], c: f64| {
+        if vals.len() < DENSE_ARITH_MIN {
+            return false;
+        }
+        if vals.len() >= DENSE_ARITH_PAR {
+            vals.par_chunks_mut(DENSE_ARITH_PAR / 4)
+                .for_each(|ch| dense_binop_scalar(ch, c, kop));
+        } else {
+            dense_binop_scalar(vals, c, kop);
+        }
+        true
+    };
+    match (values, scalar) {
+        (BatchValues::Dense { vals, present, .. }, ScalarSource::Const(c))
+            if present.is_empty() && !c.is_nan() =>
+        {
+            scalar_all(vals, c)
+        }
+        (BatchValues::Sparse { vals, .. }, ScalarSource::Const(c)) if !c.is_nan() => {
+            scalar_all(vals, c)
+        }
+        (
+            BatchValues::Dense {
+                vals,
+                present,
+                steps,
+            },
+            ScalarSource::Steps(sv),
+        ) if present.is_empty()
+            && *steps >= DENSE_ARITH_MIN
+            && sv.len() == *steps
+            && vals.len() % *steps == 0
+            && !sv.iter().any(|v| v.is_nan()) =>
+        {
+            let st = *steps;
+            if vals.len() >= DENSE_ARITH_PAR {
+                let rows_per = (DENSE_ARITH_PAR / 4 / st).max(1);
+                vals.par_chunks_mut(rows_per * st).for_each(|ch| {
+                    ch.chunks_exact_mut(st)
+                        .for_each(|row| dense_binop_vec(row, sv, kop))
+                });
+            } else {
+                vals.chunks_exact_mut(st)
+                    .for_each(|row| dense_binop_vec(row, sv, kop));
+            }
+            true
+        }
+        _ => false,
+    }
+}
 
 fn lookup_unary_math(func: &str) -> Option<fn(f64) -> f64> {
     Some(match func {
@@ -600,6 +689,185 @@ impl<'a> Evaluator<'a> {
                 }
                 let batch = self.eval_vector_arg(&args[0], grid, func)?;
                 finish_float_transform(batch, catalog, |_, x| f(x))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EDGE: [f64; 12] = [
+        0.0,
+        -0.0,
+        1.5,
+        -3.25,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e308,
+        -1e-310,
+        7.0,
+        f64::MIN_POSITIVE,
+        -2.0,
+    ];
+
+    fn reference(op: BinOp, l: f64, r: f64) -> f64 {
+        match op {
+            BinOp::Add => l + r,
+            BinOp::Sub => l - r,
+            BinOp::Mul => l * r,
+            BinOp::Div => l / r,
+            _ => unreachable!(),
+        }
+    }
+    fn same(a: f64, b: f64) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    #[test]
+    fn dense_scalar_arith_matches_scalar_binop_bit_for_bit() {
+        let steps = 37;
+        let rows = 5;
+        let base: Vec<f64> = (0..rows * steps)
+            .map(|i| EDGE[i % EDGE.len()] * if i % 5 == 0 { 1.0 } else { 0.5 + i as f64 })
+            .collect();
+        let step_sc: Vec<f64> = (0..steps).map(|s| EDGE[(s * 7 + 3) % EDGE.len()]).collect();
+        let step_sc_finite: Vec<f64> = step_sc
+            .iter()
+            .map(|&v| if v.is_nan() { 0.0 } else { v })
+            .collect();
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div] {
+            for on_left in [false, true] {
+                let scalars = [
+                    ScalarSource::Const(0.0),
+                    ScalarSource::Const(-0.0),
+                    ScalarSource::Const(2.5),
+                    ScalarSource::Const(f64::INFINITY),
+                    ScalarSource::Const(f64::NAN),
+                    ScalarSource::Steps(&step_sc),
+                    ScalarSource::Steps(&step_sc_finite),
+                ];
+                for sc in scalars {
+                    let mut full_present = vec![0u64; (rows * steps).div_ceil(64)];
+                    (0..rows * steps)
+                        .filter(|i| i % 3 != 0)
+                        .for_each(|i| full_present[i >> 6] |= 1 << (i & 63));
+                    let cases = [
+                        BatchValues::Dense {
+                            vals: base.clone(),
+                            present: Vec::new(),
+                            steps,
+                        },
+                        BatchValues::Dense {
+                            vals: base.clone(),
+                            present: full_present,
+                            steps,
+                        },
+                        BatchValues::Sparse {
+                            offsets: vec![0, 20, 20, 40],
+                            step_idx: (0..20).chain(5..25).collect(),
+                            vals: base[..40].to_vec(),
+                        },
+                        BatchValues::Dense {
+                            vals: base[..8].to_vec(),
+                            present: Vec::new(),
+                            steps: 8,
+                        },
+                    ];
+                    for (ci, case) in cases.into_iter().enumerate() {
+                        let mut want = case.clone();
+                        want.map_in_place(|s, v| {
+                            let c = sc.at(s);
+                            if on_left {
+                                reference(op, c, v)
+                            } else {
+                                reference(op, v, c)
+                            }
+                        });
+                        let mut got = case.clone();
+                        let used = dense_scalar_arith_in_place(&mut got, op, sc, on_left);
+                        let nan_sc = match sc {
+                            ScalarSource::Const(c) => c.is_nan(),
+                            ScalarSource::Steps(v) => v.iter().any(|x| x.is_nan()),
+                        };
+                        let eligible =
+                            !nan_sc && matches!((ci, sc), (0, _) | (2, ScalarSource::Const(_)));
+                        assert_eq!(used, eligible, "{op:?} on_left={on_left} case={ci}");
+                        if !used {
+                            continue;
+                        }
+                        let ok = match (&got, &want) {
+                            (
+                                BatchValues::Dense {
+                                    vals: g,
+                                    present: gp,
+                                    ..
+                                },
+                                BatchValues::Dense {
+                                    vals: w,
+                                    present: wp,
+                                    ..
+                                },
+                            ) => gp == wp && g.iter().zip(w).all(|(&a, &b)| same(a, b)),
+                            (
+                                BatchValues::Sparse {
+                                    offsets: go,
+                                    step_idx: gi,
+                                    vals: g,
+                                },
+                                BatchValues::Sparse {
+                                    offsets: wo,
+                                    step_idx: wi,
+                                    vals: w,
+                                },
+                            ) => go == wo && gi == wi && g.iter().zip(w).all(|(&a, &b)| same(a, b)),
+                            _ => false,
+                        };
+                        assert!(ok, "{op:?} on_left={on_left} case={ci}");
+                    }
+                }
+            }
+        }
+        assert!(dense_arith_op(BinOp::Mod, false).is_none());
+        assert!(dense_arith_op(BinOp::Pow, true).is_none());
+        assert_eq!(dense_arith_op(BinOp::Sub, true), Some(DenseBinOp::RSub));
+        assert_eq!(dense_arith_op(BinOp::Div, true), Some(DenseBinOp::RDiv));
+    }
+
+    #[test]
+    fn dense_scalar_arith_parallel_chunks_and_divide_by_zero() {
+        let n = DENSE_ARITH_PAR * 2 + 17;
+        let vals: Vec<f64> = (0..n).map(|i| EDGE[i % EDGE.len()]).collect();
+        for (op, on_left, c) in [
+            (BinOp::Div, false, 0.0),
+            (BinOp::Div, false, -0.0),
+            (BinOp::Div, true, 1.0),
+            (BinOp::Sub, true, 3.0),
+            (BinOp::Mul, false, f64::NEG_INFINITY),
+        ] {
+            let mut got = BatchValues::Dense {
+                vals: vals.clone(),
+                present: Vec::new(),
+                steps: 1,
+            };
+            assert!(dense_scalar_arith_in_place(
+                &mut got,
+                op,
+                ScalarSource::Const(c),
+                on_left
+            ));
+            let BatchValues::Dense { vals: g, .. } = got else {
+                unreachable!()
+            };
+            for (i, (&gv, &v)) in g.iter().zip(&vals).enumerate() {
+                let w = if on_left {
+                    reference(op, c, v)
+                } else {
+                    reference(op, v, c)
+                };
+                assert!(same(gv, w), "{op:?} i={i} v={v} c={c}: {gv} vs {w}");
             }
         }
     }

@@ -360,31 +360,11 @@ fn combine_side(
     }
     let same = as_.as_slice() == bs && ab.len() == bb.len();
     if same && c.as_ref().is_none_or(|v| v.len() == ab.len()) {
-        if !compact_zeros {
-            if let Some(comp) = c.as_deref_mut() {
-                for ((dst, cv), &r) in ab.iter_mut().zip(comp.iter_mut()).zip(bb) {
-                    kahan_add(dst, cv, sc(r));
-                }
-            } else {
-                for (dst, &r) in ab.iter_mut().zip(bb) {
-                    *dst += sc(r);
-                }
-            }
-            return;
-        }
-        let mut hz = false;
-        if let Some(comp) = c.as_deref_mut() {
-            for ((dst, cv), &r) in ab.iter_mut().zip(comp.iter_mut()).zip(bb) {
-                kahan_add(dst, cv, sc(r));
-                hz |= *dst == 0.0 && *cv == 0.0;
-            }
-        } else {
-            for (dst, &r) in ab.iter_mut().zip(bb) {
-                *dst += sc(r);
-                hz |= *dst == 0.0;
-            }
-        }
-        if !hz && spans_are_canonical(as_, ab.len()) {
+        // `hist_combine_kahan` is exactly `kahan_add(dst, comp, scale_val(src))` (or `+=` without
+        // compensation) per bucket, reporting whether any bucket ended at (compensated) zero.
+        let cs = c.as_deref_mut().map(Vec::as_mut_slice);
+        let hz = zm_core::kernel::promql::hist_combine_kahan(ab, cs, bb, f, div);
+        if !compact_zeros || (!hz && spans_are_canonical(as_, ab.len())) {
             return;
         }
         let exp = expand_with_comp(as_, ab, c.as_deref().map(Vec::as_slice));
@@ -418,28 +398,27 @@ fn combine_side(
             for s in bs {
                 idx += i64::from(s.offset);
                 let len = s.length as usize;
-                let dst_start = (idx - a_lo) as usize;
-                if let Some(comp) = c.as_deref_mut() {
-                    for k in 0..len {
-                        let di = dst_start + k;
-                        kahan_add(&mut ab[di], &mut comp[di], sc(bb[bpos + k]));
-                        if compact_zeros {
-                            hz |= ab[di] == 0.0 && comp[di] == 0.0;
-                        }
-                    }
-                } else {
-                    for k in 0..len {
-                        let di = dst_start + k;
-                        ab[di] += sc(bb[bpos + k]);
-                        if compact_zeros {
-                            hz |= ab[di] == 0.0;
-                        }
-                    }
+                if len == 0 {
+                    // Zero-length spans may sit outside `a`'s range (`fits` skips them).
+                    continue;
                 }
+                let (lo, hi) = ((idx - a_lo) as usize, (idx - a_lo) as usize + len);
+                hz |= zm_core::kernel::promql::hist_combine_kahan(
+                    &mut ab[lo..hi],
+                    c.as_deref_mut().map(|cv| &mut cv[lo..hi]),
+                    &bb[bpos..bpos + len],
+                    f,
+                    div,
+                );
                 bpos += len;
                 idx += len as i64;
             }
-            if !compact_zeros || (!hz && ab.iter().all(|&v| v != 0.0)) {
+            let no_zeros = !hz
+                && match c.as_deref() {
+                    Some(comp) => ab.iter().zip(comp).all(|(&v, &cv)| v != 0.0 || cv != 0.0),
+                    None => ab.iter().all(|&v| v != 0.0),
+                };
+            if !compact_zeros || (no_zeros && spans_are_canonical(as_, ab.len())) {
                 return;
             }
             let exp = expand_with_comp(as_, ab, c.as_deref().map(Vec::as_slice));
@@ -1642,5 +1621,172 @@ mod p1_5_tests {
         assert_eq!(got.count, 38.0);
         assert_eq!(got.sum, 76.0);
         assert_eq!(got.zero_count, 3.5);
+    }
+}
+
+#[cfg(test)]
+mod kahan_combine_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sp(v: &[(i32, u32)]) -> Vec<BucketSpan> {
+        v.iter()
+            .map(|&(offset, length)| BucketSpan { offset, length })
+            .collect()
+    }
+    fn hist(pos: (&[(i32, u32)], Vec<f64>), neg: (&[(i32, u32)], Vec<f64>)) -> FH {
+        FH {
+            count: 10.0,
+            sum: 3.0,
+            positive_spans: sp(pos.0),
+            positive_buckets: pos.1,
+            negative_spans: sp(neg.0),
+            negative_buckets: neg.1,
+            ..Default::default()
+        }
+    }
+    fn vals(n: usize, f: impl Fn(usize) -> f64) -> Vec<f64> {
+        (0..n).map(f).collect()
+    }
+    type Model = BTreeMap<i32, (f64, f64)>;
+    fn model_of(h: &FH, pos: bool) -> Model {
+        let (s, b) = h.side(pos);
+        expand_spans(s, b)
+            .into_iter()
+            .map(|(i, v)| (i, (v, 0.0)))
+            .collect()
+    }
+    fn bits(v: impl IntoIterator<Item = (i32, f64)>) -> Vec<(i32, u64)> {
+        v.into_iter().map(|(i, x)| (i, x.to_bits())).collect()
+    }
+
+    type SpanSpec = Vec<(i32, u32)>;
+
+    /// `(a spans, b spans)` exercising the same-spans, single-span superset (with an
+    /// out-of-range zero-length span), and general merge paths.
+    fn layouts() -> Vec<(SpanSpec, SpanSpec)> {
+        vec![
+            (vec![(-3, 40)], vec![(-3, 40)]),
+            (vec![(-3, 3)], vec![(-3, 3)]),
+            (vec![(-3, 40)], vec![(-50, 0), (52, 10), (0, 0), (5, 12)]),
+            (vec![(-3, 40)], vec![(0, 1), (30, 2)]),
+            (vec![(0, 5), (3, 20)], vec![(-10, 5), (50, 3)]),
+            (vec![(0, 5), (3, 20)], vec![(0, 5), (3, 20)]),
+        ]
+    }
+    fn blen(s: &[(i32, u32)]) -> usize {
+        s.iter().map(|&(_, l)| l as usize).sum()
+    }
+
+    #[test]
+    fn hist_add_sub_match_scalar_model_and_compact_zeros() {
+        for (la, lb) in layouts() {
+            let (na, nb) = (blen(&la), blen(&lb));
+            let a = hist(
+                (&la, vals(na, |i| [1e16, 3.0, 0.5, -2.0, 7.25][i % 5])),
+                (&la, vals(na, |i| i as f64 + 0.25)),
+            );
+            // Chosen so some buckets cancel to exactly zero (compaction) under both add and sub.
+            let b = hist(
+                (&lb, vals(nb, |i| [-1e16, -3.0, 0.5, 2.0, 1.0][i % 5])),
+                (
+                    &lb,
+                    vals(nb, |i| if i % 3 == 0 { 0.25 } else { -(i as f64) }),
+                ),
+            );
+            for sign in [1.0, -1.0] {
+                let mut got = a.clone();
+                if sign > 0.0 {
+                    got.add(&b).unwrap();
+                } else {
+                    got.sub(&b).unwrap();
+                }
+                for pos in [true, false] {
+                    let mut m = model_of(&a, pos);
+                    let (bs, bb) = b.side(pos);
+                    for (i, x) in expand_spans(bs, bb) {
+                        m.entry(i).or_insert((0.0, 0.0));
+                        let e = m.get_mut(&i).unwrap();
+                        if model_of(&a, pos).contains_key(&i) {
+                            e.0 += sign * x;
+                        } else {
+                            e.0 = sign * x;
+                        }
+                    }
+                    let want = bits(
+                        m.into_iter()
+                            .filter(|(_, (v, _))| *v != 0.0)
+                            .map(|(i, (v, _))| (i, v)),
+                    );
+                    let (gs, gb) = got.side(pos);
+                    let got_b = expand_spans(gs, gb);
+                    assert!(
+                        got_b.iter().all(|&(_, v)| v != 0.0),
+                        "{la:?} {lb:?} zero kept"
+                    );
+                    assert_eq!(bits(got_b), want, "{la:?} {lb:?} sign={sign} pos={pos}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hist_accumulator_sum_avg_kahan_match_scalar_model() {
+        for (la, lb) in layouts() {
+            let (na, nb) = (blen(&la), blen(&lb));
+            let hs = [
+                hist((&la, vals(na, |_| 1e16)), (&la, vals(na, |i| i as f64))),
+                hist((&lb, vals(nb, |_| 1.0)), (&lb, vals(nb, |i| -(i as f64)))),
+                hist(
+                    (&la, vals(na, |_| -1e16)),
+                    (&la, vals(na, |i| 0.1 * i as f64)),
+                ),
+                hist(
+                    (&lb, vals(nb, |i| if i % 2 == 0 { -1.0 } else { 3.0 })),
+                    (&lb, vals(nb, |_| -0.0)),
+                ),
+            ];
+            for is_avg in [false, true] {
+                let mut acc = HistAccumulator::new(hs[0].clone(), is_avg);
+                for h in &hs[1..] {
+                    acc.add(h).unwrap();
+                }
+                let got = acc.finish();
+                for pos in [true, false] {
+                    let mut m = model_of(&hs[0], pos);
+                    for h in &hs[1..] {
+                        let (s, b) = h.side(pos);
+                        for (i, x) in expand_spans(s, b) {
+                            match m.get_mut(&i) {
+                                Some((v, c)) => kahan_add(v, c, x),
+                                None => {
+                                    m.insert(i, (x, 0.0));
+                                }
+                            }
+                        }
+                    }
+                    let n = if is_avg { hs.len() as f64 } else { 1.0 };
+                    let want = bits(
+                        m.into_iter()
+                            .map(|(i, (v, c))| (i, if n == 1.0 { v + c } else { v / n + c / n }))
+                            .filter(|&(_, v)| v != 0.0),
+                    );
+                    let (gs, gb) = got.side(pos);
+                    assert_eq!(
+                        bits(expand_spans(gs, gb)),
+                        want,
+                        "{la:?} {lb:?} avg={is_avg} pos={pos}"
+                    );
+                }
+            }
+        }
+        // Neumaier compensation recovers the `1.0` lost by naive summation.
+        let l = [(0, 24u32)];
+        let mut acc = HistAccumulator::new(hist((&l, vec![1e16; 24]), (&[], vec![])), false);
+        acc.add(&hist((&l, vec![1.0; 24]), (&[], vec![]))).unwrap();
+        acc.add(&hist((&l, vec![-1e16; 24]), (&[], vec![])))
+            .unwrap();
+        let got = acc.finish();
+        assert_eq!(got.positive_buckets, vec![1.0; 24]);
     }
 }
