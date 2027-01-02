@@ -13,6 +13,7 @@ pub mod remote_write;
 
 use crate::AgentPipeline;
 use crate::model::AgentBatch;
+use crate::remotewrite::{PassthroughBlock, WireComp, WireProto};
 use crate::stats::AgentStats;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -43,7 +44,7 @@ pub struct IngestCounts {
 impl IngestCounts {
     pub fn from_batch(batch: &AgentBatch) -> Self {
         Self {
-            samples: batch.samples.len(),
+            samples: batch.sample_count(),
             histograms: batch.histograms.len(),
             exemplars: batch.exemplars.len(),
         }
@@ -84,6 +85,36 @@ impl PushIngestHandle {
             pipe.ingest(batch);
         }
         counts
+    }
+
+    /// Returns `true` if the live pipeline supports zero-reencode pass-through for `(proto, comp)`.
+    #[inline]
+    pub(crate) fn can_passthrough_rw(&self, proto: WireProto, comp: WireComp) -> bool {
+        self.pipeline.read().can_passthrough_rw(proto, comp)
+    }
+
+    /// Attempt zero-reencode pass-through submission; updates stats identically to [`Self::submit`]
+    /// if accepted, or returns `None` if caller must fall back to full decoding.
+    pub(crate) fn try_submit_passthrough(&self, block: &PassthroughBlock) -> Option<IngestCounts> {
+        let pipe = Arc::clone(&*self.pipeline.read());
+        if !pipe.try_ingest_passthrough(block) {
+            return None;
+        }
+        let counts = IngestCounts {
+            samples: block.samples as usize,
+            histograms: block.histograms as usize,
+            exemplars: block.exemplars as usize,
+        };
+        self.stats
+            .push_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        let obs = counts.total_observations() as u64;
+        if obs > 0 {
+            self.stats
+                .push_samples_total
+                .fetch_add(obs, Ordering::Relaxed);
+        }
+        Some(counts)
     }
 
     /// Record a rejected/failed push request.

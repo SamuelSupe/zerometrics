@@ -2,17 +2,19 @@
 //!
 //! Supports `precision=ns|us|u|ms|s`, Influx escaping (`\,`, `\ `, `\=`, `\"`, `\\`),
 //! `i` (signed int), `u` (unsigned int), boolean, and float fields mapped to
-//! `<measurement>_<field>`, gzip/zstd decompression, and strict DoS bounds.
+//! `<measurement>_<field>`, zero-alloc slice iterators, flat SoA batching, and strict DoS bounds.
 
 use crate::http_util::{decompress_bounded, now_ms};
 use crate::ingest::{MAX_PUSH_BODY_BYTES, MAX_PUSH_SAMPLES, PushIngestHandle};
-use crate::model::{AgentBatch, Label, SeriesSample, normalize_labels};
+use crate::model::{AgentBatch, FlatBatch, FlatLabel, Label};
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
 use axum::extract::Query;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 /// Supported InfluxDB timestamp precision units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,7 +84,7 @@ pub async fn handle_influx_http(
         return (StatusCode::BAD_REQUEST, "InfluxDB body is not valid UTF-8").into_response();
     };
 
-    let mut extra_tags = Vec::new();
+    let mut extra_tags: SmallVec<[Label; 3]> = SmallVec::new();
     if let Some(db) = params.db.filter(|s| !s.is_empty()) {
         extra_tags.push(Label::new("db", db));
     }
@@ -109,56 +111,122 @@ pub async fn handle_influx_http(
     }
 }
 
-/// Zero-panic parser for InfluxDB Line Protocol payloads.
+/// Zero-panic, zero-per-sample-allocation parser for InfluxDB Line Protocol payloads
+/// writing directly into [`AgentBatch::flat`].
 pub fn parse_influx_lines(
     text: &str,
     precision: InfluxPrecision,
     default_ts_ms: i64,
     extra_tags: &[Label],
 ) -> Result<AgentBatch> {
-    let mut batch = AgentBatch::new();
+    let est_samples = (text.len() / 64).clamp(16, MAX_PUSH_SAMPLES);
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(
+            text.len().min(16 * 1024 * 1024),
+            est_samples.saturating_mul(6),
+            est_samples,
+        ),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
+
+    // Intern query-param extra tags ONCE into `batch.flat.bytes`.
+    let mut extra_spans: SmallVec<[FlatLabel; 4]> = SmallVec::with_capacity(extra_tags.len());
+    for t in extra_tags {
+        if !t.name.is_empty() && !t.value.is_empty() && t.name != "__name__" {
+            let (no, nl) = batch
+                .flat
+                .push_bytes(t.name.as_bytes())
+                .context("flat batch arena overflow")?;
+            let (vo, vl) = batch
+                .flat
+                .push_bytes(t.value.as_bytes())
+                .context("flat batch arena overflow")?;
+            extra_spans.push(FlatLabel {
+                name_off: no,
+                name_len: nl,
+                val_off: vo,
+                val_len: vl,
+            });
+        }
+    }
+
+    let mut base_tags: SmallVec<[FlatLabel; 12]> = SmallVec::new();
+    let mut metric_buf = String::with_capacity(64);
 
     for (line_idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        parse_single_influx_line(line, precision, default_ts_ms, extra_tags, &mut batch)
-            .with_context(|| format!("invalid InfluxDB line {}", line_idx + 1))?;
+        parse_single_influx_line_flat(
+            line,
+            precision,
+            default_ts_ms,
+            name_key_span,
+            &extra_spans,
+            &mut base_tags,
+            &mut metric_buf,
+            &mut batch.flat,
+        )
+        .with_context(|| format!("invalid InfluxDB line {}", line_idx + 1))?;
     }
 
     Ok(batch)
 }
 
-fn parse_single_influx_line(
+#[allow(clippy::too_many_arguments)]
+fn parse_single_influx_line_flat(
     line: &str,
     precision: InfluxPrecision,
     default_ts_ms: i64,
-    extra_tags: &[Label],
-    batch: &mut AgentBatch,
+    name_key_span: (u32, u32),
+    extra_spans: &[FlatLabel],
+    base_tags: &mut SmallVec<[FlatLabel; 12]>,
+    metric_buf: &mut String,
+    flat: &mut FlatBatch,
 ) -> Result<()> {
     // 1. Split `<measurement>[,tags]` from `<fields> [timestamp]` at first unescaped space/tab.
     let (meas_and_tags, rest) = split_unescaped_ws(line)
         .context("InfluxDB line missing whitespace separating tags and fields")?;
     ensure!(!meas_and_tags.is_empty(), "empty InfluxDB measurement");
 
-    let mut tag_parts = split_unescaped(meas_and_tags, ',');
+    let mut tag_parts = SplitUnescaped::new(meas_and_tags, b',');
     let raw_meas = tag_parts.next().context("missing measurement")?;
-    let measurement = unescape_influx(raw_meas);
+    let measurement = unescape_influx_cow(raw_meas);
     ensure!(!measurement.is_empty(), "empty InfluxDB measurement");
 
-    let mut base_labels: Vec<Label> = Vec::with_capacity(extra_tags.len() + 8);
-    base_labels.extend(extra_tags.iter().cloned());
+    // Copy tag bytes into `flat.bytes` ONCE for this line; every field reuses the exact spans!
+    base_tags.clear();
+    base_tags.extend_from_slice(extra_spans);
     for pair in tag_parts {
         if pair.is_empty() {
             continue;
         }
-        let (rk, rv) = split_once_unescaped(pair, '=')
+        let (rk, rv) = split_once_unescaped(pair, b'=')
             .with_context(|| format!("invalid InfluxDB tag {pair:?}"))?;
-        let k = unescape_influx(rk);
-        let v = unescape_influx(rv);
-        if !k.is_empty() && !v.is_empty() && k != "__name__" {
-            base_labels.push(Label::new(k, v));
+        let k = unescape_influx_cow(rk);
+        let v = unescape_influx_cow(rv);
+        if !k.is_empty() && !v.is_empty() && k.as_ref() != "__name__" {
+            let (no, nl) = flat
+                .push_bytes(k.as_bytes())
+                .context("flat batch arena overflow")?;
+            let (vo, vl) = flat
+                .push_bytes(v.as_bytes())
+                .context("flat batch arena overflow")?;
+            base_tags.push(FlatLabel {
+                name_off: no,
+                name_len: nl,
+                val_off: vo,
+                val_len: vl,
+            });
         }
     }
 
@@ -177,53 +245,59 @@ fn parse_single_influx_line(
         None => default_ts_ms,
     };
 
-    // 3. Parse comma-separated fields (`k=v`), respecting double-quoted string field values.
+    // 3. Parse comma-separated fields using zero-alloc slice iterator `SplitFieldsEntries`.
     let mut parsed_any_field = false;
-    for field_entry in split_fields_entries(fields_str) {
+    for field_entry in SplitFieldsEntries::new(fields_str) {
         if field_entry.is_empty() {
             continue;
         }
-        let (rk, rv) = split_once_unescaped(field_entry, '=')
+        let (rk, rv) = split_once_unescaped(field_entry, b'=')
             .with_context(|| format!("invalid InfluxDB field {field_entry:?}"))?;
-        let field_name = unescape_influx(rk);
+        let field_name = unescape_influx_cow(rk);
         ensure!(!field_name.is_empty(), "empty InfluxDB field key");
         parsed_any_field = true;
 
         let Some(value) = parse_influx_field_value(rv)? else {
-            // Quoted string field -> skip cleanly without failing numeric fields on same line.
             continue;
         };
 
         ensure!(
-            batch.samples.len() < MAX_PUSH_SAMPLES,
+            flat.len() < MAX_PUSH_SAMPLES,
             "InfluxDB batch exceeds maximum {MAX_PUSH_SAMPLES} samples"
         );
-        let mut labels = Vec::with_capacity(base_labels.len() + 1);
-        labels.push(Label::new(
-            "__name__",
-            format!("{measurement}_{field_name}"),
-        ));
-        labels.extend(base_labels.iter().cloned());
-        normalize_labels(&mut labels);
 
-        batch.samples.push(SeriesSample {
-            labels,
-            value,
-            ts_ms,
-            start_ts_ms: 0,
+        metric_buf.clear();
+        metric_buf.push_str(&measurement);
+        metric_buf.push('_');
+        metric_buf.push_str(&field_name);
+        let (mvo, mvl) = flat
+            .push_bytes(metric_buf.as_bytes())
+            .context("flat batch arena overflow")?;
+
+        let label_start = flat.labels.len();
+        flat.labels.reserve(base_tags.len() + 1);
+        flat.labels.push(FlatLabel {
+            name_off: name_key_span.0,
+            name_len: name_key_span.1,
+            val_off: mvo,
+            val_len: mvl,
         });
+        flat.labels.extend_from_slice(base_tags);
+        flat.finish_sample(label_start, value, ts_ms, 0);
     }
 
     ensure!(parsed_any_field, "InfluxDB line had no fields");
     Ok(())
 }
 
+#[inline]
 fn parse_influx_field_value(raw: &str) -> Result<Option<f64>> {
     let s = raw.trim();
     ensure!(!s.is_empty(), "empty InfluxDB field value");
-    if s.starts_with('"') {
+    let bytes = s.as_bytes();
+    if bytes[0] == b'"' {
         ensure!(
-            s.len() >= 2 && s.ends_with('"'),
+            bytes.len() >= 2 && bytes[bytes.len() - 1] == b'"',
             "unterminated InfluxDB string field"
         );
         return Ok(None);
@@ -251,117 +325,189 @@ fn parse_influx_field_value(raw: &str) -> Result<Option<f64>> {
     Ok(Some(v))
 }
 
+#[inline]
 fn split_unescaped_ws(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
-        if ch == '\\' {
+        if b == b'\\' {
             escaped = true;
+            i += 1;
             continue;
         }
-        if ch == ' ' || ch == '\t' {
-            return Some((&s[..idx], &s[idx + 1..]));
+        if b == b' ' || b == b'\t' {
+            return Some((&s[..i], &s[i + 1..]));
         }
+        i += 1;
     }
     None
 }
 
+#[inline]
 fn split_fields_and_timestamp(s: &str) -> (&str, Option<&str>) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut escaped = false;
     let mut in_quotes = false;
-    for (idx, ch) in s.char_indices() {
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
-        if ch == '\\' {
+        if b == b'\\' {
             escaped = true;
+            i += 1;
             continue;
         }
-        if ch == '"' {
+        if b == b'"' {
             in_quotes = !in_quotes;
+            i += 1;
             continue;
         }
-        if !in_quotes && (ch == ' ' || ch == '\t') {
-            return (&s[..idx], Some(&s[idx + 1..]));
+        if !in_quotes && (b == b' ' || b == b'\t') {
+            return (&s[..i], Some(&s[i + 1..]));
         }
+        i += 1;
     }
     (s, None)
 }
 
-fn split_fields_entries(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut escaped = false;
-    let mut in_quotes = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if !in_quotes && ch == ',' {
-            out.push(&s[start..idx]);
-            start = idx + 1;
-        }
-    }
-    out.push(&s[start..]);
-    out
+/// Zero-allocation iterator over unescaped ASCII-delimited segments.
+struct SplitUnescaped<'a> {
+    rest: Option<&'a str>,
+    delim: u8,
 }
 
-fn split_unescaped(s: &str, delim: char) -> impl Iterator<Item = &str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == delim {
-            parts.push(&s[start..idx]);
-            start = idx + ch.len_utf8();
+impl<'a> SplitUnescaped<'a> {
+    #[inline]
+    fn new(s: &'a str, delim: u8) -> Self {
+        Self {
+            rest: Some(s),
+            delim,
         }
     }
-    parts.push(&s[start..]);
-    parts.into_iter()
 }
 
-fn split_once_unescaped(s: &str, delim: char) -> Option<(&str, &str)> {
+impl<'a> Iterator for SplitUnescaped<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest?;
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == self.delim {
+                self.rest = Some(&s[i + 1..]);
+                return Some(&s[..i]);
+            }
+            i += 1;
+        }
+        self.rest = None;
+        Some(s)
+    }
+}
+
+/// Zero-allocation iterator over comma-separated InfluxDB fields respecting quoted strings.
+struct SplitFieldsEntries<'a> {
+    rest: Option<&'a str>,
+}
+
+impl<'a> SplitFieldsEntries<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self { rest: Some(s) }
+    }
+}
+
+impl<'a> Iterator for SplitFieldsEntries<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest?;
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut escaped = false;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes && b == b',' {
+                self.rest = Some(&s[i + 1..]);
+                return Some(&s[..i]);
+            }
+            i += 1;
+        }
+        self.rest = None;
+        Some(s)
+    }
+}
+
+#[inline]
+fn split_once_unescaped(s: &str, delim: u8) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
-        if ch == '\\' {
+        if b == b'\\' {
             escaped = true;
+            i += 1;
             continue;
         }
-        if ch == delim {
-            return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+        if b == delim {
+            return Some((&s[..i], &s[i + 1..]));
         }
+        i += 1;
     }
     None
 }
 
-fn unescape_influx(s: &str) -> String {
-    if !s.contains('\\') {
-        return s.to_owned();
+#[inline]
+fn unescape_influx_cow(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -376,7 +522,7 @@ fn unescape_influx(s: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -391,10 +537,10 @@ cpu,host=srv\ 1,region=us\,east usage_idle=98.5,cores=8i,procs=12u,healthy=true,
 mem,host=srv2 free=512i 1700000001000000000
 "#;
         let batch = parse_influx_lines(lines, InfluxPrecision::Ns, 0, &[]).unwrap();
-        assert_eq!(batch.samples.len(), 5);
+        let samples = batch.all_samples_cloned();
+        assert_eq!(samples.len(), 5);
 
-        let idle = batch
-            .samples
+        let idle = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("cpu_usage_idle"))
             .unwrap();
@@ -403,33 +549,29 @@ mem,host=srv2 free=512i 1700000001000000000
         assert_eq!(idle.value, 98.5);
         assert_eq!(idle.ts_ms, 1_700_000_000_000);
 
-        let cores = batch
-            .samples
+        let cores = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("cpu_cores"))
             .unwrap();
         assert_eq!(cores.value, 8.0);
 
-        let procs = batch
-            .samples
+        let procs = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("cpu_procs"))
             .unwrap();
         assert_eq!(procs.value, 12.0);
 
-        let healthy = batch
-            .samples
+        let healthy = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("cpu_healthy"))
             .unwrap();
         assert_eq!(healthy.value, 1.0);
 
-        // Second precision conversion check
         let b_s = parse_influx_lines("m v=1 1700000000", InfluxPrecision::S, 0, &[]).unwrap();
-        assert_eq!(b_s.samples[0].ts_ms, 1_700_000_000_000);
+        assert_eq!(b_s.flat.samples[0].ts_ms, 1_700_000_000_000);
         let b_us =
             parse_influx_lines("m v=1 1700000000000000", InfluxPrecision::Us, 0, &[]).unwrap();
-        assert_eq!(b_us.samples[0].ts_ms, 1_700_000_000_000);
+        assert_eq!(b_us.flat.samples[0].ts_ms, 1_700_000_000_000);
     }
 
     #[test]

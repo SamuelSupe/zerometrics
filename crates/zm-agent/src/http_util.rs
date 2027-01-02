@@ -283,6 +283,80 @@ pub async fn read_bounded_response(
     Ok(buf)
 }
 
+/// Bounded decompression into a caller-supplied reusable buffer (`gzip`, `zstd`, `snappy`,
+/// and `identity`/uncompressed bodies), strictly enforcing `max_bytes`.
+pub fn decompress_bounded_into(
+    data: &[u8],
+    encoding: Option<&str>,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
+    let enc = encoding
+        .map(|s| s.split(',').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+
+    match enc {
+        None => {
+            ensure!(
+                data.len() <= max_bytes,
+                "payload size {} exceeds limit {max_bytes}",
+                data.len()
+            );
+            out.extend_from_slice(data);
+            Ok(())
+        }
+        Some(e) if e.eq_ignore_ascii_case("identity") || e.eq_ignore_ascii_case("none") => {
+            ensure!(
+                data.len() <= max_bytes,
+                "payload size {} exceeds limit {max_bytes}",
+                data.len()
+            );
+            out.extend_from_slice(data);
+            Ok(())
+        }
+        Some(e) if e.eq_ignore_ascii_case("gzip") || e.eq_ignore_ascii_case("x-gzip") => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(data).take((max_bytes + 1) as u64);
+            decoder
+                .read_to_end(out)
+                .context("gzip decompression failed")?;
+            ensure!(
+                out.len() <= max_bytes,
+                "gzip decompressed payload exceeds limit of {max_bytes} bytes"
+            );
+            Ok(())
+        }
+        Some(e) if e.eq_ignore_ascii_case("zstd") => {
+            let mut decoder = zstd::stream::read::Decoder::new(data)
+                .context("zstd decoder init failed")?
+                .take((max_bytes + 1) as u64);
+            decoder
+                .read_to_end(out)
+                .context("zstd decompression failed")?;
+            ensure!(
+                out.len() <= max_bytes,
+                "zstd decompressed payload exceeds limit of {max_bytes} bytes"
+            );
+            Ok(())
+        }
+        Some(e) if e.eq_ignore_ascii_case("snappy") => {
+            let decoded_len =
+                snap::raw::decompress_len(data).context("invalid snappy frame header")?;
+            ensure!(
+                decoded_len <= max_bytes,
+                "snappy decompressed size {decoded_len} exceeds limit {max_bytes}"
+            );
+            out.resize(decoded_len, 0);
+            let written = snap::raw::Decoder::new()
+                .decompress(data, out)
+                .context("snappy decompression failed")?;
+            out.truncate(written);
+            Ok(())
+        }
+        Some(other) => bail!("unsupported Content-Encoding {other:?}"),
+    }
+}
+
 /// Bounded decompression supporting `gzip`, `zstd`, `snappy`, and `identity`/uncompressed bodies.
 ///
 /// Strictly bounds output to `max_bytes` to prevent zip/zstd/snappy decompression bombs.
@@ -291,63 +365,42 @@ pub fn decompress_bounded(
     encoding: Option<&str>,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let enc = encoding
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let mut out = Vec::new();
+    decompress_bounded_into(data, encoding, max_bytes, &mut out)?;
+    Ok(out)
+}
 
-    match enc.as_str() {
-        "" | "identity" | "none" => {
-            ensure!(
-                data.len() <= max_bytes,
-                "payload size {} exceeds limit {max_bytes}",
-                data.len()
-            );
-            Ok(data.to_vec())
-        }
-        "gzip" | "x-gzip" => {
-            let mut decoder = flate2::read::MultiGzDecoder::new(data).take((max_bytes + 1) as u64);
-            let mut out = Vec::new();
-            decoder
-                .read_to_end(&mut out)
-                .context("gzip decompression failed")?;
-            ensure!(
-                out.len() <= max_bytes,
-                "gzip decompressed payload exceeds limit of {max_bytes} bytes"
-            );
-            Ok(out)
-        }
-        "zstd" => {
-            let mut decoder = zstd::stream::read::Decoder::new(data)
-                .context("zstd decoder init failed")?
-                .take((max_bytes + 1) as u64);
-            let mut out = Vec::new();
-            decoder
-                .read_to_end(&mut out)
-                .context("zstd decompression failed")?;
-            ensure!(
-                out.len() <= max_bytes,
-                "zstd decompressed payload exceeds limit of {max_bytes} bytes"
-            );
-            Ok(out)
-        }
-        "snappy" => {
-            let decoded_len =
-                snap::raw::decompress_len(data).context("invalid snappy frame header")?;
-            ensure!(
-                decoded_len <= max_bytes,
-                "snappy decompressed size {decoded_len} exceeds limit {max_bytes}"
-            );
-            snap::raw::Decoder::new()
-                .decompress_vec(data)
-                .context("snappy decompression failed")
-        }
-        other => bail!("unsupported Content-Encoding {other:?}"),
+/// Returns `true` if `raw` is already a valid ASCII Prometheus label name (`[a-zA-Z_][a-zA-Z0-9_]*`).
+#[inline]
+pub fn is_valid_prom_label_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Zero-allocation fast-path label sanitizer returning `Cow::Borrowed` when `raw` is already valid.
+#[inline]
+pub fn sanitize_label_name_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    if is_valid_prom_label_name(raw) {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(sanitize_label_name(raw))
     }
 }
 
 /// Sanitize a label/annotation key into a Prometheus-compatible identifier (`[^a-zA-Z0-9_]` -> `_`).
 pub fn sanitize_label_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    if is_valid_prom_label_name(raw) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 1);
     for (idx, ch) in raw.chars().enumerate() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             if idx == 0 && ch.is_ascii_digit() {

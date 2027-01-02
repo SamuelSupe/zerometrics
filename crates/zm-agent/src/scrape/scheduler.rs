@@ -8,15 +8,15 @@ use crate::http_util::{
     HttpAuth, build_http_client, now_ms, read_bounded_response, sanitize_reqwest_error,
 };
 use crate::model::{
-    AgentBatch, FingerprintBuildHasher, Label, STALE_NAN, SeriesSample, fingerprint_canonical,
-    get_label, is_canonical, normalize_labels, set_label,
+    AgentBatch, FingerprintBuildHasher, FlatBatch, FlatLabel, Label, STALE_NAN, SeriesSample,
+    fingerprint_canonical, get_label, is_canonical, normalize_labels, set_label, slice_in,
 };
 use crate::relabel::CompiledRelabelConfig;
 use crate::scrape::parser_proto::parse_proto_exposition;
 use crate::scrape::parser_text::{
     DEFAULT_MAX_SCRAPE_BYTES, ScrapeParseLimits, parse_text_exposition,
 };
-use crate::sd::{DiscoveredTarget, TargetDiff};
+use crate::sd::{DiscoveredTarget, SharedDiscoveredLabels, TargetDiff};
 use crate::stats::AgentStats;
 use anyhow::{Result, ensure};
 use hashbrown::HashMap;
@@ -48,7 +48,7 @@ pub struct TargetStatus {
     pub job_name: String,
     pub scrape_url: String,
     pub health: TargetHealth,
-    pub discovered_labels: BTreeMap<String, String>,
+    pub discovered_labels: SharedDiscoveredLabels,
     pub labels: BTreeMap<String, String>,
     pub last_scrape_ts_ms: Option<i64>,
     pub last_scrape_duration_ms: f64,
@@ -267,17 +267,172 @@ fn compile_jobs(cfg: &AgentConfig) -> Result<HashMap<String, Arc<CompiledJobRunt
     Ok(map)
 }
 
+#[derive(Clone, Copy)]
 struct TrackedSeries {
-    labels: Vec<Label>,
+    slab_off: u32,
+    slab_len: u32,
     last_seen_gen: u64,
 }
 
-/// Generation-stamped staleness tracker indexing series by 64-bit fingerprint so steady-state
-/// scrapes perform zero `Vec<Label>` / `String` clones and skip vanished-series scans when
-/// all previous series remain active.
+#[inline]
+fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+fn read_varint_u32(slice: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while *pos < slice.len() && shift < 35 {
+        let b = slice[*pos];
+        *pos += 1;
+        val |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn encode_legacy_labels_to_slab(labels: &[Label], slab: &mut Vec<u8>) -> Option<(u32, u32)> {
+    let start = u32::try_from(slab.len()).ok()?;
+    write_varint_u32(labels.len() as u32, slab);
+    for l in labels {
+        write_varint_u32(l.name.len() as u32, slab);
+        slab.extend_from_slice(l.name.as_bytes());
+        write_varint_u32(l.value.len() as u32, slab);
+        slab.extend_from_slice(l.value.as_bytes());
+    }
+    let len = u32::try_from(slab.len()).ok()?.checked_sub(start)?;
+    Some((start, len))
+}
+
+fn encode_flat_labels_to_slab(
+    bytes: &[u8],
+    labels: &[FlatLabel],
+    slab: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    let start = u32::try_from(slab.len()).ok()?;
+    write_varint_u32(labels.len() as u32, slab);
+    for l in labels {
+        let n = slice_in(bytes, l.name_off, l.name_len);
+        let v = slice_in(bytes, l.val_off, l.val_len);
+        write_varint_u32(n.len() as u32, slab);
+        slab.extend_from_slice(n);
+        write_varint_u32(v.len() as u32, slab);
+        slab.extend_from_slice(v);
+    }
+    let len = u32::try_from(slab.len()).ok()?.checked_sub(start)?;
+    Some((start, len))
+}
+
+fn decode_slab_to_legacy_labels(slab: &[u8], off: u32, len: u32) -> Vec<Label> {
+    let start = off as usize;
+    let end = start.saturating_add(len as usize);
+    let Some(data) = slab.get(start..end) else {
+        return Vec::new();
+    };
+    let mut pos = 0usize;
+    let Some(count) = read_varint_u32(data, &mut pos) else {
+        return Vec::new();
+    };
+    let mut labels = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let Some(nlen) = read_varint_u32(data, &mut pos) else {
+            break;
+        };
+        let nend = pos.saturating_add(nlen as usize);
+        let Some(nb) = data.get(pos..nend) else {
+            break;
+        };
+        pos = nend;
+        let Some(vlen) = read_varint_u32(data, &mut pos) else {
+            break;
+        };
+        let vend = pos.saturating_add(vlen as usize);
+        let Some(vb) = data.get(pos..vend) else {
+            break;
+        };
+        pos = vend;
+        if let (Ok(ns), Ok(vs)) = (std::str::from_utf8(nb), std::str::from_utf8(vb)) {
+            labels.push(Label::new(ns, vs));
+        }
+    }
+    labels
+}
+
+fn decode_slab_into_flat(
+    slab: &[u8],
+    off: u32,
+    len: u32,
+    fp: u64,
+    ts_ms: i64,
+    flat: &mut FlatBatch,
+) {
+    let start = off as usize;
+    let end = start.saturating_add(len as usize);
+    let Some(data) = slab.get(start..end) else {
+        return;
+    };
+    let mut pos = 0usize;
+    let Some(count) = read_varint_u32(data, &mut pos) else {
+        return;
+    };
+    let label_start = flat.labels.len();
+    flat.labels.reserve(count as usize);
+    for _ in 0..count {
+        let Some(nlen) = read_varint_u32(data, &mut pos) else {
+            break;
+        };
+        let nend = pos.saturating_add(nlen as usize);
+        let Some(nb) = data.get(pos..nend) else {
+            break;
+        };
+        pos = nend;
+        let Some(vlen) = read_varint_u32(data, &mut pos) else {
+            break;
+        };
+        let vend = pos.saturating_add(vlen as usize);
+        let Some(vb) = data.get(pos..vend) else {
+            break;
+        };
+        pos = vend;
+        let Some((no, nl)) = flat.push_bytes(nb) else {
+            flat.labels.truncate(label_start);
+            return;
+        };
+        let Some((vo, vl)) = flat.push_bytes(vb) else {
+            flat.labels.truncate(label_start);
+            return;
+        };
+        flat.labels.push(FlatLabel {
+            name_off: no,
+            name_len: nl,
+            val_off: vo,
+            val_len: vl,
+        });
+    }
+    let kept = flat.labels.len() - label_start;
+    if kept > 0
+        && let (Ok(ls), Ok(ll)) = (u32::try_from(label_start), u32::try_from(kept))
+    {
+        flat.push_canonical_sample(ls, ll, fp, STALE_NAN, ts_ms, 0);
+    }
+}
+
+/// Generation-stamped staleness tracker storing all per-target series labels inside a single
+/// compact contiguous byte slab (eliminating hundreds of thousands of `Vec<Label>` + `String`
+/// heap allocations) while caching computed fingerprints directly onto [`FlatBatch`] samples.
 #[derive(Default)]
 struct StalenessTracker {
     generation: u64,
+    slab: Vec<u8>,
+    dead_bytes: usize,
     series: HashMap<u64, TrackedSeries, FingerprintBuildHasher>,
 }
 
@@ -287,8 +442,29 @@ impl StalenessTracker {
         self.series.is_empty()
     }
 
-    /// Record all series in `batch`, emitting `STALE_NAN` for vanished series if `track_staleness`
-    /// is enabled, and return the count of newly discovered series (`scrape_series_added`).
+    fn maybe_compact_slab(&mut self) {
+        if self.dead_bytes <= 64 * 1024 || self.dead_bytes * 2 < self.slab.len() {
+            return;
+        }
+        let live_est = self.slab.len().saturating_sub(self.dead_bytes);
+        let mut new_slab = Vec::with_capacity(live_est);
+        for entry in self.series.values_mut() {
+            let start = entry.slab_off as usize;
+            let end = start.saturating_add(entry.slab_len as usize);
+            if let Some(slice) = self.slab.get(start..end)
+                && let Ok(new_off) = u32::try_from(new_slab.len())
+            {
+                new_slab.extend_from_slice(slice);
+                entry.slab_off = new_off;
+            }
+        }
+        self.slab = new_slab;
+        self.dead_bytes = 0;
+    }
+
+    /// Record all series in `batch`, propagating `cached_fp` onto `batch.flat` samples,
+    /// emitting `STALE_NAN` for vanished series if `track_staleness` is enabled, and
+    /// returning `scrape_series_added`.
     fn observe_scrape(
         &mut self,
         batch: &mut AgentBatch,
@@ -303,12 +479,41 @@ impl StalenessTracker {
         let prev_len = self.series.len();
         if prev_len == 0 {
             self.series
-                .reserve(batch.samples.len().saturating_add(batch.histograms.len()));
+                .reserve(batch.sample_count().saturating_add(batch.histograms.len()));
         }
 
+        let use_flat_output = !batch.flat.is_empty() || batch.samples.is_empty();
         let mut seen_from_prev = 0usize;
         let mut series_added = 0u64;
 
+        // 1. Flat hot path: compute fingerprint ONCE and cache it on `batch.flat.samples[i].cached_fp`!
+        let flat_len = batch.flat.len();
+        for i in 0..flat_len {
+            let fp = batch.flat.sample_fingerprint_and_cache(i);
+            if let Some(entry) = self.series.get_mut(&fp) {
+                if entry.last_seen_gen != cur_gen {
+                    entry.last_seen_gen = cur_gen;
+                    seen_from_prev += 1;
+                }
+            } else {
+                series_added += 1;
+                let ls = batch.flat.sample_labels(i);
+                if let Some((slab_off, slab_len)) =
+                    encode_flat_labels_to_slab(&batch.flat.bytes, ls, &mut self.slab)
+                {
+                    self.series.insert(
+                        fp,
+                        TrackedSeries {
+                            slab_off,
+                            slab_len,
+                            last_seen_gen: cur_gen,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2. Legacy `batch.samples` compatibility path.
         for s in &batch.samples {
             let fp = fingerprint_canonical(&s.labels);
             if let Some(entry) = self.series.get_mut(&fp) {
@@ -318,15 +523,22 @@ impl StalenessTracker {
                 }
             } else {
                 series_added += 1;
-                self.series.insert(
-                    fp,
-                    TrackedSeries {
-                        labels: s.labels.clone(),
-                        last_seen_gen: cur_gen,
-                    },
-                );
+                if let Some((slab_off, slab_len)) =
+                    encode_legacy_labels_to_slab(&s.labels, &mut self.slab)
+                {
+                    self.series.insert(
+                        fp,
+                        TrackedSeries {
+                            slab_off,
+                            slab_len,
+                            last_seen_gen: cur_gen,
+                        },
+                    );
+                }
             }
         }
+
+        // 3. Histograms.
         for h in &batch.histograms {
             let fp = fingerprint_canonical(&h.labels);
             if let Some(entry) = self.series.get_mut(&fp) {
@@ -336,33 +548,57 @@ impl StalenessTracker {
                 }
             } else {
                 series_added += 1;
-                self.series.insert(
-                    fp,
-                    TrackedSeries {
-                        labels: h.labels.clone(),
-                        last_seen_gen: cur_gen,
-                    },
-                );
+                if let Some((slab_off, slab_len)) =
+                    encode_legacy_labels_to_slab(&h.labels, &mut self.slab)
+                {
+                    self.series.insert(
+                        fp,
+                        TrackedSeries {
+                            slab_off,
+                            slab_len,
+                            last_seen_gen: cur_gen,
+                        },
+                    );
+                }
             }
         }
 
         // Only scan the tracker when at least one previously active series did not reappear!
         if seen_from_prev < prev_len {
-            self.series.retain(|_, entry| {
+            let slab = &self.slab;
+            let dead = &mut self.dead_bytes;
+            self.series.retain(|&fp, entry| {
                 if entry.last_seen_gen != cur_gen {
+                    *dead = dead.saturating_add(entry.slab_len as usize);
                     if track_staleness {
-                        batch.samples.push(SeriesSample {
-                            labels: std::mem::take(&mut entry.labels),
-                            value: STALE_NAN,
-                            ts_ms: scrape_ts_ms,
-                            start_ts_ms: 0,
-                        });
+                        if use_flat_output {
+                            decode_slab_into_flat(
+                                slab,
+                                entry.slab_off,
+                                entry.slab_len,
+                                fp,
+                                scrape_ts_ms,
+                                &mut batch.flat,
+                            );
+                        } else {
+                            let labels =
+                                decode_slab_to_legacy_labels(slab, entry.slab_off, entry.slab_len);
+                            if !labels.is_empty() {
+                                batch.samples.push(SeriesSample {
+                                    labels,
+                                    value: STALE_NAN,
+                                    ts_ms: scrape_ts_ms,
+                                    start_ts_ms: 0,
+                                });
+                            }
+                        }
                     }
                     false
                 } else {
                     true
                 }
             });
+            self.maybe_compact_slab();
         }
 
         series_added
@@ -372,15 +608,19 @@ impl StalenessTracker {
         if self.series.is_empty() {
             return;
         }
-        batch.samples.reserve(self.series.len());
-        for (_, entry) in self.series.drain() {
-            batch.samples.push(SeriesSample {
-                labels: entry.labels,
-                value: STALE_NAN,
+        let slab = std::mem::take(&mut self.slab);
+        batch.flat.samples.reserve(self.series.len());
+        for (fp, entry) in self.series.drain() {
+            decode_slab_into_flat(
+                &slab,
+                entry.slab_off,
+                entry.slab_len,
+                fp,
                 ts_ms,
-                start_ts_ms: 0,
-            });
+                &mut batch.flat,
+            );
         }
+        self.dead_bytes = 0;
     }
 }
 
@@ -453,10 +693,14 @@ async fn execute_single_scrape(
 
     match outcome {
         Ok(mut batch) => {
-            let samples_scraped = (batch.samples.len() + batch.histograms.len()) as u64;
+            let samples_scraped = (batch.sample_count() + batch.histograms.len()) as u64;
             let mut relabel_dropped = 0u64;
 
-            // Attach target labels (`honor_labels`) and run `metric_relabel_configs` in-place.
+            // Single-pass batch target-label merge on `batch.flat` (0 per-sample allocs!).
+            batch
+                .flat
+                .merge_target_labels_batch(&target.labels, job.cfg.honor_labels);
+
             if job.metric_relabel.is_empty() {
                 for s in &mut batch.samples {
                     merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
@@ -468,6 +712,7 @@ async fn execute_single_scrape(
                     merge_target_labels(&mut e.series_labels, &target.labels, job.cfg.honor_labels);
                 }
             } else {
+                relabel_dropped += job.metric_relabel.apply_flat(&mut batch.flat) as u64;
                 batch.samples.retain_mut(|s| {
                     merge_target_labels(&mut s.labels, &target.labels, job.cfg.honor_labels);
                     if job.metric_relabel.apply(&mut s.labels) {
@@ -498,9 +743,9 @@ async fn execute_single_scrape(
                     .fetch_add(relabel_dropped, Ordering::Relaxed);
             }
 
-            let samples_post_relabel = (batch.samples.len() + batch.histograms.len()) as u64;
+            let samples_post_relabel = (batch.sample_count() + batch.histograms.len()) as u64;
 
-            // Track active series in-place by fingerprint (zero cloning on steady state!).
+            // Track active series in compact byte slab & propagate cached fingerprints into `batch.flat`!
             let series_added = tracker.observe_scrape(
                 &mut batch,
                 scrape_ts_ms,
@@ -743,16 +988,40 @@ fn append_scrape_meta_metrics(
         ),
         ("scrape_series_added", series_added as f64),
     ];
+    let Some((nk_off, nk_len)) = batch.flat.push_bytes(b"__name__") else {
+        return;
+    };
+    let mut base_tgt: smallvec::SmallVec<[FlatLabel; 8]> =
+        smallvec::SmallVec::with_capacity(target_labels.len());
+    for tl in target_labels {
+        if tl.name.is_empty() || tl.value.is_empty() || tl.name == "__name__" {
+            continue;
+        }
+        if let (Some((no, nl)), Some((vo, vl))) = (
+            batch.flat.push_bytes(tl.name.as_bytes()),
+            batch.flat.push_bytes(tl.value.as_bytes()),
+        ) {
+            base_tgt.push(FlatLabel {
+                name_off: no,
+                name_len: nl,
+                val_off: vo,
+                val_len: vl,
+            });
+        }
+    }
     for (name, value) in entries {
-        let mut labels = target_labels.to_vec();
-        set_label(&mut labels, "__name__", name);
-        normalize_labels(&mut labels);
-        batch.samples.push(SeriesSample {
-            labels,
-            value,
-            ts_ms,
-            start_ts_ms: 0,
+        let Some((vo, vl)) = batch.flat.push_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let label_start = batch.flat.labels.len();
+        batch.flat.labels.push(FlatLabel {
+            name_off: nk_off,
+            name_len: nk_len,
+            val_off: vo,
+            val_len: vl,
         });
+        batch.flat.labels.extend_from_slice(&base_tgt);
+        batch.flat.finish_sample(label_start, value, ts_ms, 0);
     }
 }
 
@@ -782,7 +1051,7 @@ async fn sleep_until_signal(rx: &mut watch::Receiver<TargetSignal>, d: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RemoteWriteConfig, RemoteWriteProtocol, StaticConfig};
+    use crate::config::{FileSdConfig, RemoteWriteConfig, RemoteWriteProtocol, StaticConfig};
     use crate::model::{is_stale_nan, metric_name};
     use crate::remotewrite::{RemoteWriteOptions, decompress_payload};
     use crate::sd::DiscoveryManager;
@@ -1039,5 +1308,147 @@ mod tests {
             .find(|s| is_stale_nan(s.value))
             .expect("expected STALE_NAN for vanished series b");
         assert_eq!(get_label(&stale.labels, "id"), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_file_sd_hot_reload_preserves_target_with_zero_stale_nan() {
+        let exporter = Router::new().route(
+            "/metrics",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/openmetrics-text; version=1.0.0")],
+                    "reload_gauge{id=\"x\"} 42\n# EOF\n",
+                )
+            }),
+        );
+        let exp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let exp_addr = exp_listener.local_addr().unwrap();
+        let exp_handle = tokio::spawn(async move {
+            let _ = axum::serve(exp_listener, exporter).await;
+        });
+
+        let received = Arc::new(Mutex::new(Vec::<(String, f64)>::new()));
+        let rx_c = Arc::clone(&received);
+        let rw_srv = Router::new().route(
+            "/api/v1/write",
+            post(move |body: Bytes| {
+                let rx = Arc::clone(&rx_c);
+                async move {
+                    if let Ok(raw) =
+                        decompress_payload(&body, crate::config::Compression::Snappy, 8 << 20)
+                        && let Ok(req) = zm_core::wire::WriteRequest::decode(raw.as_slice())
+                    {
+                        let mut guard = rx.lock();
+                        for ts in req.timeseries {
+                            let name = ts
+                                .labels
+                                .iter()
+                                .find(|l| l.name == "__name__")
+                                .map(|l| l.value.clone())
+                                .unwrap_or_default();
+                            for s in ts.samples {
+                                guard.push((name.clone(), s.value));
+                            }
+                        }
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let rw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rw_addr = rw_listener.local_addr().unwrap();
+        let rw_handle = tokio::spawn(async move {
+            let _ = axum::serve(rw_listener, rw_srv).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let sd_path = dir.path().join("targets.json");
+        std::fs::write(
+            &sd_path,
+            format!(r#"[{{"targets":["{exp_addr}"],"labels":{{"env":"prod"}}}}]"#),
+        )
+        .unwrap();
+
+        let cfg = AgentConfig {
+            spool_dir: dir.path().join("spool"),
+            scrape_configs: vec![ScrapeConfig {
+                job_name: "file-reload-job".into(),
+                scrape_interval: Some(Duration::from_millis(100)),
+                scrape_timeout: Some(Duration::from_millis(100)),
+                file_sd_configs: vec![FileSdConfig {
+                    files: vec![sd_path.to_string_lossy().into_owned()],
+                    refresh_interval: Duration::from_secs(5),
+                }],
+                ..Default::default()
+            }],
+            remote_write: vec![RemoteWriteConfig {
+                url: format!("http://{rw_addr}/api/v1/write"),
+                protocol: RemoteWriteProtocol::V1,
+                compression: Some(crate::config::Compression::Snappy),
+                flush_interval: Duration::from_millis(30),
+                max_block_samples: 50,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let stats = Arc::new(AgentStats::new());
+        let pipeline = Arc::new(
+            AgentPipeline::from_config_with_options(
+                &cfg,
+                Arc::clone(&stats),
+                RemoteWriteOptions::default(),
+            )
+            .unwrap(),
+        );
+        let pipe_lock = Arc::new(RwLock::new(Arc::clone(&pipeline)));
+        let (diff_tx, diff_rx) = mpsc::unbounded_channel();
+        let sched =
+            ScrapeScheduler::start(&cfg, Arc::clone(&pipe_lock), Arc::clone(&stats), diff_rx)
+                .unwrap();
+        let dm = DiscoveryManager::start(&cfg, Arc::clone(&stats), diff_tx).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let ok = received
+                    .lock()
+                    .iter()
+                    .any(|(n, v)| n == "reload_gauge" && *v == 42.0);
+                if ok {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial file_sd scrape did not arrive");
+
+        // Trigger 3 consecutive hot reloads -> target MUST stay active (never 0) and emit 0 STALE_NAN!
+        for _ in 0..3 {
+            sched.reload_jobs(&cfg).unwrap();
+            dm.reload(&cfg).unwrap();
+            assert_eq!(dm.snapshot_arc().total_active, 1);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        pipeline.flush_fanout();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stale_samples: Vec<(String, f64)> = received
+            .lock()
+            .iter()
+            .filter(|(_, v)| is_stale_nan(*v))
+            .cloned()
+            .collect();
+        assert!(
+            stale_samples.is_empty(),
+            "hot reload of live file_sd target emitted spurious STALE_NAN samples: {stale_samples:?}"
+        );
+
+        dm.shutdown().await;
+        sched.shutdown().await;
+        pipeline.shutdown().await;
+        exp_handle.abort();
+        rw_handle.abort();
     }
 }

@@ -92,6 +92,33 @@ struct RetryEntry {
     payload: Vec<u8>,
 }
 
+const READ_AHEAD_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct ReadAheadBuf {
+    seg_id: u64,
+    start_offset: u64,
+    valid_len: usize,
+    buf: Vec<u8>,
+}
+
+impl ReadAheadBuf {
+    #[inline]
+    fn invalidate_segment(&mut self, seg_id: u64) {
+        if self.seg_id == seg_id {
+            self.valid_len = 0;
+        }
+    }
+
+    #[inline]
+    fn release_when_idle(&mut self) {
+        self.valid_len = 0;
+        if self.buf.capacity() > 0 {
+            self.buf = Vec::new();
+        }
+    }
+}
+
 struct SpoolInner {
     dir: PathBuf,
     _lock_file: File,
@@ -105,6 +132,7 @@ struct SpoolInner {
     next_seq: u64,
     in_flight: BTreeMap<u64, InFlightEntry>,
     retry_queue: VecDeque<RetryEntry>,
+    read_ahead: ReadAheadBuf,
     disk_bytes: u64,
     pending_frames: u64,
     dropped_bytes: u64,
@@ -341,6 +369,7 @@ impl DiskSpool {
             next_seq: 1,
             in_flight: BTreeMap::new(),
             retry_queue: VecDeque::new(),
+            read_ahead: ReadAheadBuf::default(),
             disk_bytes: total_disk_bytes,
             pending_frames,
             dropped_bytes: 0,
@@ -490,7 +519,7 @@ impl DiskSpool {
             }
 
             let mut header = [0u8; FRAME_HEADER_LEN];
-            read_exact_at_uring(&seg.file, offset, &mut header)?;
+            st.read_exact_cached(seg_id, offset, seg_size, &mut header)?;
 
             if header[0..4] != FRAME_MAGIC {
                 st.corrupt_frames_skipped = st.corrupt_frames_skipped.saturating_add(1);
@@ -510,7 +539,12 @@ impl DiskSpool {
 
             let mut payload = vec![0u8; payload_len];
             if payload_len > 0 {
-                read_exact_at_uring(&seg.file, offset + FRAME_HEADER_LEN as u64, &mut payload)?;
+                st.read_exact_cached(
+                    seg_id,
+                    offset + FRAME_HEADER_LEN as u64,
+                    seg_size,
+                    &mut payload,
+                )?;
             }
             let actual_crc = crc32fast::hash(&payload);
             if actual_crc != expected_crc {
@@ -564,6 +598,7 @@ impl DiskSpool {
         {
             let mut st = self.inner.lock();
             st.closed = true;
+            st.read_ahead.release_when_idle();
             let _ = write_cursor_meta_atomic(&st.dir, st.acked_seg_id, st.acked_offset);
         }
         self.notify.notify_waiters();
@@ -642,6 +677,7 @@ impl DiskSpool {
 
         for id in reclaim {
             if let Some(seg) = st.segments.remove(&id) {
+                st.read_ahead.invalidate_segment(id);
                 st.disk_bytes = st.disk_bytes.saturating_sub(seg.size);
                 drop(seg.file);
                 let _ = fs::remove_file(&seg.path);
@@ -659,6 +695,7 @@ impl DiskSpool {
             });
         if can_reclaim_active && st.rotate_active_segment().is_ok() {
             if let Some(old) = st.segments.remove(&active_id) {
+                st.read_ahead.invalidate_segment(active_id);
                 st.disk_bytes = st.disk_bytes.saturating_sub(old.size);
                 drop(old.file);
                 let _ = fs::remove_file(&old.path);
@@ -668,6 +705,10 @@ impl DiskSpool {
             st.acked_seg_id = st.active_seg_id;
             st.acked_offset = 0;
             advanced_segment = true;
+        }
+
+        if st.pending_frames == 0 {
+            st.read_ahead.release_when_idle();
         }
 
         st.acks_since_cursor_sync = st.acks_since_cursor_sync.saturating_add(1);
@@ -696,6 +737,59 @@ impl DiskSpool {
 }
 
 impl SpoolInner {
+    fn read_exact_cached(
+        &mut self,
+        seg_id: u64,
+        offset: u64,
+        seg_size: u64,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let need = dst.len();
+        if need >= READ_AHEAD_BYTES {
+            let seg = self
+                .segments
+                .get(&seg_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "spool segment missing"))?;
+            return read_exact_at_uring(&seg.file, offset, dst);
+        }
+
+        if self.read_ahead.valid_len > 0 && self.read_ahead.seg_id == seg_id {
+            let end = self
+                .read_ahead
+                .start_offset
+                .saturating_add(self.read_ahead.valid_len as u64);
+            if offset >= self.read_ahead.start_offset && offset.saturating_add(need as u64) <= end {
+                let rel = (offset - self.read_ahead.start_offset) as usize;
+                dst.copy_from_slice(&self.read_ahead.buf[rel..rel + need]);
+                return Ok(());
+            }
+        }
+
+        let avail = (seg_size.saturating_sub(offset) as usize).min(READ_AHEAD_BYTES);
+        if avail < need {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated spool read",
+            ));
+        }
+        if self.read_ahead.buf.len() < READ_AHEAD_BYTES {
+            self.read_ahead.buf.resize(READ_AHEAD_BYTES, 0);
+        }
+        let seg = self
+            .segments
+            .get(&seg_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "spool segment missing"))?;
+        read_exact_at_uring(&seg.file, offset, &mut self.read_ahead.buf[..avail])?;
+        self.read_ahead.seg_id = seg_id;
+        self.read_ahead.start_offset = offset;
+        self.read_ahead.valid_len = avail;
+        dst.copy_from_slice(&self.read_ahead.buf[..need]);
+        Ok(())
+    }
+
     fn rotate_active_segment(&mut self) -> Result<()> {
         let old_id = self.active_seg_id;
         if let Some(old) = self.segments.get_mut(&old_id) {
@@ -737,6 +831,7 @@ impl SpoolInner {
             let old_id = self.active_seg_id;
             self.rotate_active_segment()?;
             if let Some(old) = self.segments.remove(&old_id) {
+                self.read_ahead.invalidate_segment(old_id);
                 self.disk_bytes = self.disk_bytes.saturating_sub(old.size);
                 drop(old.file);
                 let _ = fs::remove_file(&old.path);
@@ -781,6 +876,7 @@ impl SpoolInner {
         let Some(seg) = self.segments.remove(&seg_id) else {
             return Ok(());
         };
+        self.read_ahead.invalidate_segment(seg_id);
         let unacked_frames = seg.total_frames.saturating_sub(seg.acked_frames);
         self.disk_bytes = self.disk_bytes.saturating_sub(seg.size);
         self.pending_frames = self.pending_frames.saturating_sub(unacked_frames);
@@ -1051,7 +1147,6 @@ fn write_cursor_meta_atomic(dir: &Path, seg_id: u64, offset: u64) -> Result<()> 
     {
         let f = open_nofollow(&tmp_path, true, true, true, false)?;
         zm_core::io_uring::write_all_and_sync(&f, &buf, true)?;
-        f.sync_all()?;
     }
     fs::rename(&tmp_path, &final_path)?;
     fsync_dir(dir)?;

@@ -1,15 +1,18 @@
 //! High-speed, zero-panic Prometheus Text `0.0.4`, OpenMetrics `1.0`, and Prometheus `3.x`
 //! UTF-8 quoted exposition parser with `# TYPE`/`# HELP`/`# UNIT`, `_created` timestamps,
-//! `# {trace_id="..."}` Exemplars, scrape limits, and bounded gzip/zstd decompression.
+//! `# {trace_id="..."}` Exemplars, scrape limits, reusable inflate scratch, and flat SoA output.
 
-use crate::http_util::decompress_bounded;
+use crate::http_util::decompress_bounded_into;
 use crate::model::{
-    AgentBatch, Label, SeriesExemplar, SeriesMetadata, SeriesSample, fingerprint,
-    metric_name_canonical, normalize_labels,
+    AgentBatch, FlatBatch, FlatLabel, Label, SeriesExemplar, SeriesMetadata,
+    canonicalize_flat_slice, normalize_labels, slice_in,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Default maximum decompressed exposition body (32 MiB) when `body_size_limit == 0`.
 pub const DEFAULT_MAX_SCRAPE_BYTES: usize = 32 * 1024 * 1024;
@@ -17,6 +20,13 @@ pub const DEFAULT_MAX_SCRAPE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_EXEMPLARS_PER_SCRAPE: usize = 10_000;
 /// Maximum number of exemplar labels per single exemplar.
 const MAX_EXEMPLAR_LABELS: usize = 32;
+/// Maximum retained thread-local inflate scratch buffer capacity (4 MiB).
+const MAX_RETAINED_INFLATE_BUF: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static SCRAPE_INFLATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ESCAPE_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 /// Per-scrape parsing guardrails mirrored from [`crate::config::ScrapeConfig`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,6 +46,13 @@ impl ScrapeParseLimits {
         } else {
             self.max_exemplars
         }
+    }
+
+    #[inline]
+    fn has_label_limits(&self) -> bool {
+        self.label_limit > 0
+            || self.label_name_length_limit > 0
+            || self.label_value_length_limit > 0
     }
 
     pub fn validate_labels(&self, labels: &[Label]) -> Result<()> {
@@ -64,9 +81,42 @@ impl ScrapeParseLimits {
         }
         Ok(())
     }
+
+    #[inline]
+    fn validate_flat_labels(&self, labels: &[FlatLabel]) -> Result<()> {
+        if self.label_limit > 0 && labels.len() > self.label_limit {
+            bail!(
+                "series label count {} exceeds label_limit {}",
+                labels.len(),
+                self.label_limit
+            );
+        }
+        for l in labels {
+            if self.label_name_length_limit > 0
+                && (l.name_len as usize) > self.label_name_length_limit
+            {
+                bail!(
+                    "label name length {} exceeds label_name_length_limit {}",
+                    l.name_len,
+                    self.label_name_length_limit
+                );
+            }
+            if self.label_value_length_limit > 0
+                && (l.val_len as usize) > self.label_value_length_limit
+            {
+                bail!(
+                    "label value length {} exceeds label_value_length_limit {}",
+                    l.val_len,
+                    self.label_value_length_limit
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Parse a (possibly gzip/zstd compressed) Prometheus Text 0.0.4 or OpenMetrics 1.0 payload.
+/// Parse a (possibly gzip/zstd compressed) Prometheus Text 0.0.4 or OpenMetrics 1.0 payload
+/// directly into an [`AgentBatch`] using [`FlatBatch`] storage and a reusable inflate buffer.
 pub fn parse_text_exposition(
     body: &[u8],
     content_encoding: Option<&str>,
@@ -115,21 +165,30 @@ pub fn parse_text_exposition(
                 limits,
             )
         }
-        Some(_) => {
-            let raw = decompress_bounded(body, content_encoding, cap)?;
-            let text = std::str::from_utf8(&raw).context("scrape payload is not valid UTF-8")?;
-            parse_text_str(
-                text,
-                is_openmetrics,
-                default_ts_ms,
-                honor_timestamps,
-                limits,
-            )
-        }
+        Some(_) => SCRAPE_INFLATE_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            decompress_bounded_into(body, content_encoding, cap, &mut raw)?;
+            let res = match std::str::from_utf8(&raw) {
+                Ok(text) => parse_text_str(
+                    text,
+                    is_openmetrics,
+                    default_ts_ms,
+                    honor_timestamps,
+                    limits,
+                ),
+                Err(e) => Err(e).context("scrape payload is not valid UTF-8"),
+            };
+            if raw.capacity() > MAX_RETAINED_INFLATE_BUF {
+                raw.clear();
+                raw.shrink_to(MAX_RETAINED_INFLATE_BUF);
+            }
+            res
+        }),
     }
 }
 
-/// Parse an already-decompressed UTF-8 Prometheus Text / OpenMetrics exposition string.
+/// Parse an already-decompressed UTF-8 Prometheus Text / OpenMetrics exposition string
+/// directly into [`AgentBatch::flat`] with ~0 per-sample heap allocations.
 pub fn parse_text_str(
     text: &str,
     is_openmetrics: bool,
@@ -137,17 +196,32 @@ pub fn parse_text_str(
     honor_timestamps: bool,
     limits: &ScrapeParseLimits,
 ) -> Result<AgentBatch> {
-    let mut batch = AgentBatch::new();
     let est_samples = (text.len() / 72).clamp(16, 131_072);
     let est_samples = if limits.sample_limit > 0 {
         est_samples.min(limits.sample_limit)
     } else {
         est_samples
     };
-    batch.samples.reserve(est_samples);
+    let est_bytes = text.len().min(16 * 1024 * 1024);
+    let est_labels = est_samples.saturating_mul(6);
+
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(est_bytes, est_labels, est_samples),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+
+    // Intern `"__name__"` ONCE at offset 0 of `batch.flat.bytes` so every sample shares it.
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
 
     let mut meta_map: BTreeMap<String, SeriesMetadata> = BTreeMap::new();
-    let mut created_map: HashMap<(String, u64), i64> = HashMap::new();
+    // 128-bit collision-free key `(xxh3_64(base_metric_name), non_name_fp)` -> zero String allocs!
+    let mut created_map: HashMap<(u64, u64), i64> = HashMap::new();
     let max_exemplars = limits.effective_max_exemplars();
     let mut saw_eof = false;
 
@@ -157,11 +231,8 @@ pub fn parse_text_str(
             continue;
         }
         let first_byte = line.as_bytes()[0];
-        if saw_eof {
-            // OpenMetrics forbids trailing metrics after `# EOF`, tolerate extra blank/comment lines safely.
-            if first_byte == b'#' {
-                continue;
-            }
+        if saw_eof && first_byte == b'#' {
+            continue;
         }
         if first_byte == b'#' {
             let rest = trim_ascii_start(&line[1..]);
@@ -173,65 +244,64 @@ pub fn parse_text_str(
             continue;
         }
 
-        let parsed = parse_sample_line(
-            line,
-            is_openmetrics,
-            default_ts_ms,
-            honor_timestamps,
-            limits,
-        )
-        .with_context(|| format!("invalid metric line {}", line_idx + 1))?;
-
-        if limits.sample_limit > 0 && batch.samples.len() >= limits.sample_limit {
+        if limits.sample_limit > 0 && batch.flat.len() >= limits.sample_limit {
             bail!(
                 "scrape sample count exceeds sample_limit {}",
                 limits.sample_limit
             );
         }
 
-        // Track OpenMetrics `_created` timestamps to attach as `start_ts_ms` on companion series.
-        if let Some(mn) = metric_name_canonical(&parsed.labels)
+        let sample_idx = parse_sample_line_flat(
+            line,
+            name_key_span,
+            is_openmetrics,
+            default_ts_ms,
+            honor_timestamps,
+            limits,
+            max_exemplars,
+            &mut batch,
+        )
+        .with_context(|| format!("invalid metric line {}", line_idx + 1))?;
+
+        // Track OpenMetrics `_created` timestamps via zero-alloc streaming `non_name_fingerprint`.
+        if let Some(mn) = batch.flat.metric_name(sample_idx)
             && mn.len() > 8
             && let Some(base) = mn.strip_suffix("_created")
             && !base.is_empty()
-            && parsed.value.is_finite()
-            && parsed.value > 0.0
         {
-            let created_ms = (parsed.value * 1000.0).round() as i64;
-            let non_name_fp = non_name_fingerprint(&parsed.labels);
-            created_map.insert((base.to_owned(), non_name_fp), created_ms);
+            let val = batch.flat.samples[sample_idx].value;
+            if val.is_finite() && val > 0.0 {
+                let created_ms = (val * 1000.0).round() as i64;
+                let base_hash = xxh3_64(base.as_bytes());
+                let non_name_fp = batch.flat.non_name_fingerprint(sample_idx);
+                created_map.insert((base_hash, non_name_fp), created_ms);
+            }
         }
-
-        if let Some(ex) = parsed.exemplar
-            && batch.exemplars.len() < max_exemplars
-        {
-            batch.exemplars.push(ex);
-        }
-
-        batch.samples.push(SeriesSample {
-            labels: parsed.labels,
-            value: parsed.value,
-            ts_ms: parsed.ts_ms,
-            start_ts_ms: 0,
-        });
     }
 
     // Attach OpenMetrics `_created` start timestamps onto matching samples in this scrape.
     if !created_map.is_empty() {
-        for s in &mut batch.samples {
-            if let Some(mn) = metric_name_canonical(&s.labels) {
+        for idx in 0..batch.flat.len() {
+            let created_opt = if let Some(mn) = batch.flat.metric_name(idx) {
                 if mn.ends_with("_created") {
-                    continue;
+                    None
+                } else {
+                    let base = strip_openmetrics_suffix(mn);
+                    let fp = batch.flat.non_name_fingerprint(idx);
+                    created_map
+                        .get(&(xxh3_64(base.as_bytes()), fp))
+                        .copied()
+                        .or_else(|| {
+                            (base != mn)
+                                .then(|| created_map.get(&(xxh3_64(mn.as_bytes()), fp)).copied())
+                                .flatten()
+                        })
                 }
-                let base = strip_openmetrics_suffix(mn);
-                let fp = non_name_fingerprint(&s.labels);
-                if let Some(&created_ms) = created_map.get(&(base.to_owned(), fp)) {
-                    s.start_ts_ms = created_ms;
-                } else if base != mn
-                    && let Some(&created_ms) = created_map.get(&(mn.to_owned(), fp))
-                {
-                    s.start_ts_ms = created_ms;
-                }
+            } else {
+                None
+            };
+            if let Some(created_ms) = created_opt {
+                batch.flat.samples[idx].start_ts_ms = created_ms;
             }
         }
     }
@@ -264,6 +334,7 @@ fn trim_ascii_whitespace(s: &str) -> &str {
     &s[start..end]
 }
 
+#[inline]
 fn strip_openmetrics_suffix(name: &str) -> &str {
     for suffix in ["_total", "_bucket", "_count", "_sum"] {
         if let Some(base) = name.strip_suffix(suffix)
@@ -273,16 +344,6 @@ fn strip_openmetrics_suffix(name: &str) -> &str {
         }
     }
     name
-}
-
-fn non_name_fingerprint(labels: &[Label]) -> u64 {
-    let mut non_name: Vec<Label> = labels
-        .iter()
-        .filter(|l| l.name != "__name__" && l.name != "le" && l.name != "quantile")
-        .cloned()
-        .collect();
-    normalize_labels(&mut non_name);
-    fingerprint(&non_name)
 }
 
 fn parse_metadata_comment(rest: &str, meta_map: &mut BTreeMap<String, SeriesMetadata>) {
@@ -366,7 +427,8 @@ fn parse_metric_name_token(s: &str) -> Result<(String, &str)> {
     let s = s.trim_start();
     ensure!(!s.is_empty(), "empty metric name");
     if s.starts_with('"') {
-        parse_quoted_string(s)
+        let (cow, rem) = parse_quoted_str_cow(s)?;
+        Ok((cow.into_owned(), rem))
     } else {
         let end = s
             .find(|c: char| c.is_ascii_whitespace() || c == '{')
@@ -377,6 +439,9 @@ fn parse_metric_name_token(s: &str) -> Result<(String, &str)> {
 }
 
 fn unescape_help(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -397,13 +462,6 @@ fn unescape_help(s: &str) -> String {
     out
 }
 
-struct ParsedLine {
-    labels: Vec<Label>,
-    value: f64,
-    ts_ms: i64,
-    exemplar: Option<SeriesExemplar>,
-}
-
 #[inline]
 fn next_ascii_token(s: &str) -> Option<(&str, &str)> {
     let s = trim_ascii_start(s);
@@ -418,19 +476,23 @@ fn next_ascii_token(s: &str) -> Option<(&str, &str)> {
     Some((&s[..i], &s[i..]))
 }
 
-fn parse_sample_line(
+#[allow(clippy::too_many_arguments)]
+fn parse_sample_line_flat(
     line: &str,
+    name_key_span: (u32, u32),
     is_openmetrics: bool,
     default_ts_ms: i64,
     honor_timestamps: bool,
     limits: &ScrapeParseLimits,
-) -> Result<ParsedLine> {
-    let mut labels = Vec::with_capacity(8);
+    max_exemplars: usize,
+    batch: &mut AgentBatch,
+) -> Result<usize> {
+    let label_start = batch.flat.labels.len();
     let mut rest = trim_ascii_start(line);
 
     if rest.as_bytes().first() == Some(&b'{') {
         // Prometheus 3.x UTF-8 quoted metric syntax: `{"my.metric", "my.label"="v"} 1.0`
-        rest = parse_label_block_into(rest, true, &mut labels)?;
+        rest = parse_label_block_flat(rest, true, name_key_span, &mut batch.flat)?;
     } else {
         let bytes = rest.as_bytes();
         let mut end = 0;
@@ -439,27 +501,39 @@ fn parse_sample_line(
         }
         ensure!(end > 0, "missing metric name");
         let name = &rest[..end];
-        labels.push(Label {
-            name: "__name__".to_owned(),
-            value: name.to_owned(),
+        let (vo, vl) = batch
+            .flat
+            .push_bytes(name.as_bytes())
+            .context("flat batch arena overflow")?;
+        batch.flat.labels.push(FlatLabel {
+            name_off: name_key_span.0,
+            name_len: name_key_span.1,
+            val_off: vo,
+            val_len: vl,
         });
         rest = &rest[end..];
         let trimmed = trim_ascii_start(rest);
         if trimmed.as_bytes().first() == Some(&b'{') {
-            rest = parse_label_block_into(trimmed, false, &mut labels)?;
+            rest = parse_label_block_flat(trimmed, false, name_key_span, &mut batch.flat)?;
         }
     }
 
-    normalize_labels(&mut labels);
-    ensure!(
-        metric_name_canonical(&labels).is_some(),
-        "metric line missing __name__"
-    );
-    if limits.label_limit > 0
-        || limits.label_name_length_limit > 0
-        || limits.label_value_length_limit > 0
-    {
-        limits.validate_labels(&labels)?;
+    let kept = canonicalize_flat_slice(&batch.flat.bytes, &mut batch.flat.labels[label_start..]);
+    batch.flat.labels.truncate(label_start + kept);
+    let label_slice = &batch.flat.labels[label_start..label_start + kept];
+
+    let has_name = label_slice
+        .first()
+        .is_some_and(|l| slice_in(&batch.flat.bytes, l.name_off, l.name_len) == b"__name__")
+        || label_slice
+            .binary_search_by(|l| {
+                slice_in(&batch.flat.bytes, l.name_off, l.name_len).cmp(b"__name__")
+            })
+            .is_ok();
+    ensure!(has_name, "metric line missing __name__");
+
+    if limits.has_label_limits() {
+        limits.validate_flat_labels(label_slice)?;
     }
 
     // Split optional trailing exemplar (`# {trace_id="..."} val [ts]`).
@@ -491,28 +565,32 @@ fn parse_sample_line(
         None => default_ts_ms,
     };
 
-    let exemplar = match exemplar_part {
-        Some(ex_str) if !ex_str.is_empty() => {
-            parse_exemplar_tail(ex_str, &labels, ts_ms, honor_timestamps)?
-        }
-        _ => None,
-    };
+    let sample_idx = batch.flat.samples.len();
+    let ls_u32 = u32::try_from(label_start).context("flat batch label index overflow")?;
+    let ll_u32 = u32::try_from(kept).context("flat batch label count overflow")?;
+    batch
+        .flat
+        .push_canonical_sample(ls_u32, ll_u32, 0, value, ts_ms, 0);
 
-    Ok(ParsedLine {
-        labels,
-        value,
-        ts_ms,
-        exemplar,
-    })
+    if let Some(ex_str) = exemplar_part
+        && !ex_str.is_empty()
+        && batch.exemplars.len() < max_exemplars
+        && let Some(ex) =
+            parse_exemplar_tail_flat(ex_str, &batch.flat, sample_idx, ts_ms, honor_timestamps)?
+    {
+        batch.exemplars.push(ex);
+    }
+
+    Ok(sample_idx)
 }
 
-/// Parse `{...}` label block directly into `labels` without allocating an intermediate `Vec`.
-/// When `allow_quoted_metric_name` is true, supports Prometheus 3.x leading quoted metric name
-/// `{"my.metric", "my.label"="v"}` or `{"my.metric"}`.
-fn parse_label_block_into<'a>(
+/// Parse `{...}` label block directly into [`FlatBatch`] with zero `String` allocations on
+/// unescaped label names/values (the 99.9% hot path).
+fn parse_label_block_flat<'a>(
     input: &'a str,
     allow_quoted_metric_name: bool,
-    labels: &mut Vec<Label>,
+    name_key_span: (u32, u32),
+    flat: &mut FlatBatch,
 ) -> Result<&'a str> {
     let mut s = input
         .strip_prefix('{')
@@ -529,9 +607,9 @@ fn parse_label_block_into<'a>(
             return Ok(&s[1..]);
         }
 
-        let (key, after_key, was_quoted) = if b0 == b'"' {
-            let (k, r) = parse_quoted_string(s)?;
-            (k, r, true)
+        let (key_span, after_key, was_quoted) = if b0 == b'"' {
+            let (span, r) = parse_quoted_into_flat(s, flat)?;
+            (span, r, true)
         } else {
             let mut end = 0;
             while end < bytes.len()
@@ -541,16 +619,23 @@ fn parse_label_block_into<'a>(
                 end += 1;
             }
             ensure!(end > 0, "empty label name");
-            (s[..end].to_owned(), &s[end..], false)
+            let span = if &s[..end] == "__name__" {
+                name_key_span
+            } else {
+                flat.push_bytes(&s.as_bytes()[..end])
+                    .context("flat batch arena overflow")?
+            };
+            (span, &s[end..], false)
         };
 
         let after_key = trim_ascii_start(after_key);
         let ak_first = after_key.as_bytes().first().copied();
         if first && allow_quoted_metric_name && was_quoted && ak_first != Some(b'=') {
-            // Prometheus 3.x syntax: `{"my.metric"}` or `{"my.metric", k="v"}`.
-            labels.push(Label {
-                name: "__name__".to_owned(),
-                value: key,
+            flat.labels.push(FlatLabel {
+                name_off: name_key_span.0,
+                name_len: name_key_span.1,
+                val_off: key_span.0,
+                val_len: key_span.1,
             });
             first = false;
             if ak_first == Some(b',') {
@@ -565,12 +650,14 @@ fn parse_label_block_into<'a>(
         first = false;
 
         ensure!(ak_first == Some(b'='), "expected '=' after label name");
+        ensure!(key_span.1 > 0, "empty label name");
         let after_eq = trim_ascii_start(&after_key[1..]);
-        let (val, after_val) = parse_quoted_string(after_eq)?;
-        ensure!(!key.is_empty(), "empty label name");
-        labels.push(Label {
-            name: key,
-            value: val,
+        let (val_span, after_val) = parse_quoted_into_flat(after_eq, flat)?;
+        flat.labels.push(FlatLabel {
+            name_off: key_span.0,
+            name_len: key_span.1,
+            val_off: val_span.0,
+            val_len: val_span.1,
         });
 
         let after_val = trim_ascii_start(after_val);
@@ -586,10 +673,12 @@ fn parse_label_block_into<'a>(
     }
 }
 
-/// Parse a double-quoted string with `\"`, `\\`, and `\n` escapes.
-/// Uses a zero-escape byte-scan fast path allocating the exact output size in one copy.
+/// Parse a double-quoted string directly into `flat.bytes` with zero heap allocations.
 #[inline]
-fn parse_quoted_string(input: &str) -> Result<(String, &str)> {
+fn parse_quoted_into_flat<'a>(
+    input: &'a str,
+    flat: &mut FlatBatch,
+) -> Result<((u32, u32), &'a str)> {
     let rest = input
         .strip_prefix('"')
         .context("expected opening '\"' for quoted string")?;
@@ -598,7 +687,10 @@ fn parse_quoted_string(input: &str) -> Result<(String, &str)> {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                return Ok((rest[..i].to_owned(), &rest[i + 1..]));
+                let span = flat
+                    .push_bytes(&bytes[..i])
+                    .context("flat batch arena overflow")?;
+                return Ok((span, &rest[i + 1..]));
             }
             b'\\' => break,
             b'\n' => bail!("unescaped newline inside quoted string"),
@@ -609,14 +701,124 @@ fn parse_quoted_string(input: &str) -> Result<(String, &str)> {
         bail!("unterminated quoted string");
     }
 
-    // Escape slow path: copy verified prefix and process escapes char-by-char.
+    ESCAPE_SCRATCH.with(|cell| {
+        let mut out = cell.borrow_mut();
+        out.clear();
+        out.push_str(&rest[..i]);
+        let mut iter = rest[i..].char_indices();
+        while let Some((idx, ch)) = iter.next() {
+            match ch {
+                '"' => {
+                    let span = flat
+                        .push_bytes(out.as_bytes())
+                        .context("flat batch arena overflow")?;
+                    return Ok((span, &rest[i + idx + 1..]));
+                }
+                '\\' => match iter.next() {
+                    Some((_, 'n')) => out.push('\n'),
+                    Some((_, 't')) => out.push('\t'),
+                    Some((_, 'r')) => out.push('\r'),
+                    Some((_, '"')) => out.push('"'),
+                    Some((_, '\\')) => out.push('\\'),
+                    Some((_, other)) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => bail!("unterminated escape sequence in quoted string"),
+                },
+                '\n' => bail!("unescaped newline inside quoted string"),
+                other => out.push(other),
+            }
+        }
+        bail!("unterminated quoted string")
+    })
+}
+
+/// Parse `{...}` label block into a `Vec<Label>` (used only for rare exemplars).
+fn parse_label_block_into<'a>(input: &'a str, labels: &mut Vec<Label>) -> Result<&'a str> {
+    let mut s = input
+        .strip_prefix('{')
+        .context("expected '{' starting label block")?;
+
+    loop {
+        s = trim_ascii_start(s);
+        let bytes = s.as_bytes();
+        let Some(&b0) = bytes.first() else {
+            bail!("unterminated label block (missing '}}')");
+        };
+        if b0 == b'}' {
+            return Ok(&s[1..]);
+        }
+
+        let (key, after_key) = if b0 == b'"' {
+            let (k, r) = parse_quoted_str_cow(s)?;
+            (k.into_owned(), r)
+        } else {
+            let mut end = 0;
+            while end < bytes.len()
+                && !matches!(bytes[end], b'=' | b',' | b'}')
+                && !bytes[end].is_ascii_whitespace()
+            {
+                end += 1;
+            }
+            ensure!(end > 0, "empty label name");
+            (s[..end].to_owned(), &s[end..])
+        };
+
+        let after_key = trim_ascii_start(after_key);
+        ensure!(
+            after_key.as_bytes().first() == Some(&b'='),
+            "expected '=' after label name"
+        );
+        let after_eq = trim_ascii_start(&after_key[1..]);
+        let (val, after_val) = parse_quoted_str_cow(after_eq)?;
+        ensure!(!key.is_empty(), "empty label name");
+        labels.push(Label {
+            name: key,
+            value: val.into_owned(),
+        });
+
+        let after_val = trim_ascii_start(after_val);
+        match after_val.as_bytes().first().copied() {
+            Some(b',') => {
+                s = &after_val[1..];
+            }
+            Some(b'}') => {
+                return Ok(&after_val[1..]);
+            }
+            _ => bail!("expected ',' or '}}' after label value"),
+        }
+    }
+}
+
+#[inline]
+fn parse_quoted_str_cow(input: &str) -> Result<(Cow<'_, str>, &str)> {
+    let rest = input
+        .strip_prefix('"')
+        .context("expected opening '\"' for quoted string")?;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return Ok((Cow::Borrowed(&rest[..i]), &rest[i + 1..]));
+            }
+            b'\\' => break,
+            b'\n' => bail!("unescaped newline inside quoted string"),
+            _ => i += 1,
+        }
+    }
+    if i >= bytes.len() {
+        bail!("unterminated quoted string");
+    }
+
     let mut out = String::with_capacity(i.saturating_add(16));
     out.push_str(&rest[..i]);
     let mut iter = rest[i..].char_indices();
     while let Some((idx, ch)) = iter.next() {
         match ch {
             '"' => {
-                return Ok((out, &rest[i + idx + 1..]));
+                return Ok((Cow::Owned(out), &rest[i + idx + 1..]));
             }
             '\\' => match iter.next() {
                 Some((_, 'n')) => out.push('\n'),
@@ -676,19 +878,19 @@ fn parse_prom_timestamp(tok: &str, is_openmetrics: bool) -> Result<i64> {
     }
 }
 
-fn parse_exemplar_tail(
+fn parse_exemplar_tail_flat(
     ex_str: &str,
-    series_labels: &[Label],
+    flat: &FlatBatch,
+    sample_idx: usize,
     fallback_ts_ms: i64,
     honor_timestamps: bool,
 ) -> Result<Option<SeriesExemplar>> {
     let s = trim_ascii_start(ex_str);
     if !s.starts_with('{') {
-        // Plain inline comment rather than an exemplar.
         return Ok(None);
     }
     let mut ex_labels = Vec::with_capacity(4);
-    let rem = parse_label_block_into(s, false, &mut ex_labels)?;
+    let rem = parse_label_block_into(s, &mut ex_labels)?;
     normalize_labels(&mut ex_labels);
     if ex_labels.is_empty() || ex_labels.len() > MAX_EXEMPLAR_LABELS {
         return Ok(None);
@@ -707,8 +909,16 @@ fn parse_exemplar_tail(
         }
         None => fallback_ts_ms,
     };
+    let sls = flat.sample_labels(sample_idx);
+    let mut series_labels = Vec::with_capacity(sls.len());
+    for l in sls {
+        series_labels.push(Label {
+            name: flat.str_at(l.name_off, l.name_len).to_owned(),
+            value: flat.str_at(l.val_off, l.val_len).to_owned(),
+        });
+    }
     Ok(Some(SeriesExemplar {
-        series_labels: series_labels.to_vec(),
+        series_labels,
         exemplar_labels: ex_labels,
         value,
         ts_ms,
@@ -752,7 +962,8 @@ temp_celsius{loc="d"} NaN
         )
         .unwrap();
 
-        assert_eq!(batch.samples.len(), 8);
+        let samples = batch.all_samples_cloned();
+        assert_eq!(samples.len(), 8);
         assert_eq!(batch.metadata.len(), 2);
         let http_meta = batch
             .metadata
@@ -763,8 +974,7 @@ temp_celsius{loc="d"} NaN
         assert_eq!(http_meta.unit, "requests");
         assert!(http_meta.help.contains('\n'));
 
-        let req = batch
-            .samples
+        let req = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("http_requests_total"))
             .unwrap();
@@ -782,42 +992,36 @@ temp_celsius{loc="d"} NaN
         assert_eq!(batch.exemplars[0].ts_ms, 1_700_000_000_250);
 
         // Special IEEE-754 floats preserved bit-exact.
-        let neg_zero = batch
-            .samples
+        let neg_zero = samples
             .iter()
             .find(|s| get_label(&s.labels, "loc") == Some("a"))
             .unwrap();
         assert_eq!(neg_zero.value.to_bits(), (-0.0f64).to_bits());
-        let pos_inf = batch
-            .samples
+        let pos_inf = samples
             .iter()
             .find(|s| get_label(&s.labels, "loc") == Some("b"))
             .unwrap();
         assert!(pos_inf.value.is_infinite() && pos_inf.value.is_sign_positive());
-        let neg_inf = batch
-            .samples
+        let neg_inf = samples
             .iter()
             .find(|s| get_label(&s.labels, "loc") == Some("c"))
             .unwrap();
         assert!(neg_inf.value.is_infinite() && neg_inf.value.is_sign_negative());
-        let nan_s = batch
-            .samples
+        let nan_s = samples
             .iter()
             .find(|s| get_label(&s.labels, "loc") == Some("d"))
             .unwrap();
         assert!(nan_s.value.is_nan());
 
         // UTF-8 quoted metric & label names.
-        let utf8_s = batch
-            .samples
+        let utf8_s = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("my.service.latency.seconds"))
             .unwrap();
         assert_eq!(get_label(&utf8_s.labels, "http.route"), Some("/v1/pay"));
         assert_eq!(utf8_s.value, 0.042);
 
-        let bare = batch
-            .samples
+        let bare = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("bare.utf8.metric"))
             .unwrap();
@@ -842,9 +1046,9 @@ temp_celsius{loc="d"} NaN
             1024 * 1024,
         )
         .unwrap();
-        assert_eq!(b_gz.samples.len(), 2);
-        assert_eq!(b_gz.samples[0].ts_ms, 1_700_000_000_123);
-        assert_eq!(b_gz.samples[1].ts_ms, 5000);
+        assert_eq!(b_gz.sample_count(), 2);
+        assert_eq!(b_gz.flat.samples[0].ts_ms, 1_700_000_000_123);
+        assert_eq!(b_gz.flat.samples[1].ts_ms, 5000);
 
         // Zstd roundtrip
         let zstd_bytes = zstd::bulk::compress(raw, 3).unwrap();
@@ -858,7 +1062,7 @@ temp_celsius{loc="d"} NaN
             1024 * 1024,
         )
         .unwrap();
-        assert_eq!(b_zstd.samples[0].ts_ms, 5000);
+        assert_eq!(b_zstd.flat.samples[0].ts_ms, 5000);
 
         // Enforce sample_limit
         let err = parse_text_str(

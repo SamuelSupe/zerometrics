@@ -23,7 +23,9 @@ pub mod ui;
 
 use crate::config::{AgentConfig, RemoteWriteConfig};
 use crate::model::{AgentBatch, apply_external_labels};
-use crate::remotewrite::{RemoteWriteFanout, RemoteWriteOptions, RemoteWriteStatus};
+use crate::remotewrite::{
+    PassthroughBlock, RemoteWriteFanout, RemoteWriteOptions, RemoteWriteStatus, WireComp, WireProto,
+};
 use crate::stats::AgentStats;
 use crate::stream_aggr::{CardinalityGuard, Deduplicator, StreamAggregator};
 use anyhow::Result;
@@ -96,6 +98,35 @@ impl AgentPipeline {
         self.ingest_owned(batch);
     }
 
+    /// Returns `true` when all edge transforms are disabled AND all Remote Write targets match
+    /// `(proto, comp)` with empty `write_relabel` and no `tenant_label`.
+    #[inline]
+    pub(crate) fn can_passthrough_rw(&self, proto: WireProto, comp: WireComp) -> bool {
+        if self.has_external_labels.load(Ordering::Acquire)
+            || self.has_cardinality.load(Ordering::Acquire)
+            || self.has_dedup.load(Ordering::Acquire)
+            || self.has_stream_aggr.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.fanout.read().can_passthrough_all(proto, comp)
+    }
+
+    /// Attempt to forward a validated compressed Remote Write block directly to all targets
+    /// with zero decoding and zero re-encoding. Returns `false` if any transform or target
+    /// constraint requires normal decode+encode fallback.
+    pub(crate) fn try_ingest_passthrough(&self, block: &PassthroughBlock) -> bool {
+        if self.has_external_labels.load(Ordering::Acquire)
+            || self.has_cardinality.load(Ordering::Acquire)
+            || self.has_dedup.load(Ordering::Acquire)
+            || self.has_stream_aggr.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let fanout = Arc::clone(&*self.fanout.read());
+        fanout.try_push_passthrough(block)
+    }
+
     /// Owned zero-clone pipeline ingestion path moving `batch` directly into [`RemoteWriteFanout::push_owned`].
     pub fn ingest_owned(&self, mut batch: AgentBatch) {
         if batch.is_empty() {
@@ -104,6 +135,7 @@ impl AgentPipeline {
         if self.has_external_labels.load(Ordering::Acquire) {
             let ext = self.external_labels.read();
             if !ext.is_empty() {
+                batch.flat.apply_external_labels_batch(&ext, false);
                 for s in &mut batch.samples {
                     apply_external_labels(&mut s.labels, &ext, false);
                 }
@@ -221,7 +253,7 @@ impl AgentPipeline {
         if !aggr_out.is_empty() {
             self.stats
                 .stream_aggr_output_samples_total
-                .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
+                .fetch_add(aggr_out.sample_count() as u64, Ordering::Relaxed);
             fanout.push_owned(aggr_out);
         }
     }
@@ -351,7 +383,7 @@ impl AgentPipeline {
         if !aggr_out.is_empty() {
             self.stats
                 .stream_aggr_output_samples_total
-                .fetch_add(aggr_out.samples.len() as u64, Ordering::Relaxed);
+                .fetch_add(aggr_out.sample_count() as u64, Ordering::Relaxed);
             fanout.push_owned(aggr_out);
         }
         fanout.flush();

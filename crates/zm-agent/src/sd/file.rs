@@ -8,7 +8,7 @@ use hashbrown::HashMap;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
 
 const MAX_GLOB_FILES: usize = 4096;
@@ -18,7 +18,22 @@ const MAX_GLOB_DEPTH: usize = 16;
 struct FileFingerprint {
     mtime_nanos: u128,
     len: u64,
+    ino: u64,
     content_hash: u64,
+}
+
+#[inline]
+fn file_inode(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 /// Stateful change-detecting tracker for a single [`FileSdConfig`].
@@ -71,18 +86,19 @@ impl FileSdWatcher {
             }
         }
 
-        // Check each matched file by mtime + length + content hash.
+        // Check each matched file by (mtime, len, ino) fast-skip when >1s old, else verify content hash.
+        let now = SystemTime::now();
         for path in &matched_paths {
             let meta = match fs::metadata(path) {
                 Ok(m) if m.is_file() => m,
                 _ => continue,
             };
-            let mtime_nanos = meta
-                .modified()
-                .ok()
+            let modified = meta.modified().ok();
+            let mtime_nanos = modified
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
             let len = meta.len();
+            let ino = file_inode(&meta);
             ensure!(
                 len <= MAX_SD_BODY_BYTES as u64,
                 "file_sd file {} exceeds {} bytes",
@@ -90,15 +106,25 @@ impl FileSdWatcher {
                 MAX_SD_BODY_BYTES
             );
 
-            // Fast check: if mtime & len are unchanged, check content hash only if needed,
-            // otherwise skip reparsing? Wait: on coarse-grained filesystems mtime can stay equal
-            // within the same millisecond during rapid edits, so reading bounded small files or
-            // comparing hash guarantees rapid hot-reload reliability!
+            // Skip disk read & hash when (mtime, len, ino) are unchanged and file mtime is > 1s old.
+            // Within the 1s granularity window, fall through to hash check so rapid edits never miss!
+            if let Some(prev) = self.fingerprints.get(path)
+                && prev.mtime_nanos == mtime_nanos
+                && prev.len == len
+                && prev.ino == ino
+                && modified
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age > Duration::from_secs(1))
+            {
+                continue;
+            }
+
             let raw = read_bounded_file(path)?;
             let content_hash = xxh3_64(&raw);
             let fp = FileFingerprint {
                 mtime_nanos,
                 len,
+                ino,
                 content_hash,
             };
             if self.fingerprints.get(path) == Some(&fp) {

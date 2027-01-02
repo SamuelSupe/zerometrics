@@ -9,6 +9,8 @@ use crate::ingest::{
 use crate::model::Label;
 use crate::relabel::CompiledRelabelConfig;
 use crate::reload::{AgentRuntime, handle_http_reload};
+use crate::scrape::scheduler::TargetStatus;
+use crate::sd::DiscoverySnapshot;
 use crate::ui;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -17,7 +19,7 @@ use axum::extract::{DefaultBodyLimit, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -97,27 +99,46 @@ async fn metrics_handler(State(st): State<AppState>) -> Response {
     resp
 }
 
+struct DroppedTargetsSeq<'a>(&'a DiscoverySnapshot);
+
+impl Serialize for DroppedTargetsSeq<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.jobs.iter().flat_map(|j| j.dropped_targets.iter()))
+    }
+}
+
+#[derive(Serialize)]
+struct TargetsApiResponse<'a> {
+    status: &'static str,
+    #[serde(rename = "activeTargetsCount")]
+    active_targets_count: usize,
+    #[serde(rename = "droppedTargetsCount")]
+    dropped_targets_count: usize,
+    #[serde(rename = "activeTargets")]
+    active_targets: &'a [TargetStatus],
+    #[serde(rename = "droppedTargets")]
+    dropped_targets: DroppedTargetsSeq<'a>,
+}
+
 async fn api_targets(State(st): State<AppState>) -> Response {
     let active = st.runtime.scheduler().statuses();
-    let sd = st.runtime.discovery().snapshot();
-    let dropped: Vec<_> = sd
-        .jobs
-        .into_iter()
-        .flat_map(|j| j.dropped_targets.into_iter())
-        .collect();
-    let payload = serde_json::json!({
-        "status": "success",
-        "activeTargetsCount": active.len(),
-        "droppedTargetsCount": dropped.len(),
-        "activeTargets": active,
-        "droppedTargets": dropped,
-    });
+    let sd = st.runtime.discovery().snapshot_arc();
+    let payload = TargetsApiResponse {
+        status: "success",
+        active_targets_count: active.len(),
+        dropped_targets_count: sd.total_dropped,
+        active_targets: &active,
+        dropped_targets: DroppedTargetsSeq(&sd),
+    };
     json_response(StatusCode::OK, &payload)
 }
 
 async fn api_service_discovery(State(st): State<AppState>) -> Response {
-    let snap = st.runtime.discovery().snapshot();
-    json_response(StatusCode::OK, &snap)
+    let snap = st.runtime.discovery().snapshot_arc();
+    json_response(StatusCode::OK, &*snap)
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,7 +291,7 @@ async fn push_graphite(State(st): State<AppState>, headers: HeaderMap, body: Byt
 }
 
 fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
-    let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = (status, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

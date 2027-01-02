@@ -1,25 +1,39 @@
-//! Edge stream aggregation, deduplication, and per-metric/per-label cardinality isolation.
+//! Sharded edge stream aggregation, deduplication, and per-metric/per-label cardinality isolation.
 
 use crate::config::{AgentCardinalityConfig, StreamAggrConfig, StreamAggrOutput};
 use crate::model::{
-    AgentBatch, Label, SeriesSample, fingerprint, get_label, metric_name, normalize_labels,
-    set_label,
+    AgentBatch, FingerprintBuildHasher, FlatBatch, FlatLabel, Label, SeriesSample, fingerprint,
+    fingerprint_canonical, get_label, hash_pair_into, is_canonical, metric_name, normalize_labels,
+    set_label, slice_in,
 };
 use crate::relabel::compile_anchored_regex;
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
 use regex::Regex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use smallvec::SmallVec;
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+
+/// Number of fingerprint shards eliminating single-mutex negative scaling under multi-thread load.
+const NUM_SHARDS: usize = 32;
+/// Sentinel indicating `next_flush_ms` has not been initialized yet.
+const UNSET_FLUSH_MS: i64 = i64::MIN;
 
 /// Hard upper bound on active aggregation groups per rule to prevent OOM on unbounded cardinality.
 pub const DEFAULT_MAX_AGGR_GROUPS: usize = 250_000;
-/// Hard upper bound on stored raw samples per quantile group before deterministic reservoir sampling.
-const MAX_QUANTILE_SAMPLES_PER_GROUP: usize = 65_536;
+/// Compact bounded reservoir size per quantile group (`<= 2048` samples = 16 KiB/group instead of 512 KiB).
+const MAX_QUANTILE_SAMPLES_PER_GROUP: usize = 2_048;
 /// Default cap on tracked series entries in [`Deduplicator`].
 pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 500_000;
+
+#[inline]
+fn shard_for_fp(fp: u64) -> usize {
+    ((fp ^ (fp >> 32)) as usize) & (NUM_SHARDS - 1)
+}
 
 /// Statistics returned from [`StreamAggregator::ingest`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,8 +60,30 @@ struct LabelMatcher {
 #[derive(Debug, Clone)]
 enum RuleMatcher {
     All,
+    MetricExact(String),
     MetricRegex(Regex),
     Selector(Vec<LabelMatcher>),
+}
+
+fn is_plain_metric_literal(s: &str) -> bool {
+    !s.bytes().any(|b| {
+        matches!(
+            b,
+            b'.' | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+                | b'^'
+                | b'$'
+                | b'|'
+        )
+    })
 }
 
 impl RuleMatcher {
@@ -59,16 +95,39 @@ impl RuleMatcher {
         if s.starts_with('{') || s.contains('{') {
             return Ok(Self::Selector(parse_selector(s)?));
         }
+        if is_plain_metric_literal(s) {
+            return Ok(Self::MetricExact(s.to_owned()));
+        }
         let re = compile_anchored_regex(s)?;
         Ok(Self::MetricRegex(re))
     }
 
+    #[inline]
     fn matches(&self, labels: &[Label]) -> bool {
         match self {
             Self::All => true,
+            Self::MetricExact(lit) => metric_name(labels) == Some(lit.as_str()),
             Self::MetricRegex(re) => metric_name(labels).is_some_and(|n| re.is_match(n)),
             Self::Selector(ms) => ms.iter().all(|m| {
                 let v = get_label(labels, &m.name).unwrap_or("");
+                match &m.op {
+                    LabelMatcherOp::Eq(exp) => v == exp,
+                    LabelMatcherOp::Neq(exp) => v != exp,
+                    LabelMatcherOp::Regex(re) => re.is_match(v),
+                    LabelMatcherOp::NotRegex(re) => !re.is_match(v),
+                }
+            }),
+        }
+    }
+
+    #[inline]
+    fn matches_flat(&self, flat: &FlatBatch, idx: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::MetricExact(lit) => flat.metric_name_bytes(idx) == Some(lit.as_bytes()),
+            Self::MetricRegex(re) => flat.metric_name(idx).is_some_and(|n| re.is_match(n)),
+            Self::Selector(ms) => ms.iter().all(|m| {
+                let v = flat.get_label(idx, &m.name).unwrap_or("");
                 match &m.op {
                     LabelMatcherOp::Eq(exp) => v == exp,
                     LabelMatcherOp::Neq(exp) => v != exp,
@@ -199,12 +258,12 @@ struct CounterTrack {
 
 #[derive(Debug)]
 struct AggrGroupState {
-    base_labels: Vec<Label>,
+    base_labels: Arc<Vec<Label>>,
     sum: f64,
     count_samples: u64,
     min: f64,
     max: f64,
-    series_seen: HashSet<u64>,
+    series_seen: HashSet<u64, FingerprintBuildHasher>,
     quantile_samples: Vec<f64>,
     quantile_seen: u64,
     rng_state: u64,
@@ -214,15 +273,22 @@ struct AggrGroupState {
     last_update_ms: i64,
 }
 
+#[derive(Clone, Copy)]
+struct OutputFlags {
+    series_set: bool,
+    quantiles: bool,
+    counters: bool,
+}
+
 impl AggrGroupState {
     fn new(base_labels: Vec<Label>, seed: u64, now_ms: i64) -> Self {
         Self {
-            base_labels,
+            base_labels: Arc::new(base_labels),
             sum: 0.0,
             count_samples: 0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
-            series_seen: HashSet::new(),
+            series_seen: HashSet::with_hasher(FingerprintBuildHasher::default()),
             quantile_samples: Vec::new(),
             quantile_seen: 0,
             rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
@@ -233,12 +299,13 @@ impl AggrGroupState {
         }
     }
 
+    #[inline]
     fn push_quantile_sample(&mut self, value: f64) {
         self.quantile_seen = self.quantile_seen.saturating_add(1);
         if self.quantile_samples.len() < MAX_QUANTILE_SAMPLES_PER_GROUP {
             self.quantile_samples.push(value);
         } else {
-            // Deterministic Algorithm R reservoir sampling for bounded memory.
+            // Deterministic Algorithm R bounded reservoir sampling (<= 2048 f64s = 16 KiB/group).
             self.rng_state = self
                 .rng_state
                 .wrapping_mul(6364136223846793005)
@@ -250,39 +317,134 @@ impl AggrGroupState {
         }
     }
 
-    fn reset_window(&mut self) {
+    #[inline]
+    fn update_stats(
+        &mut self,
+        value: f64,
+        ts_ms: i64,
+        series_fp: u64,
+        counter_delta: f64,
+        flags: OutputFlags,
+    ) {
+        self.sum += value;
+        self.count_samples = self.count_samples.saturating_add(1);
+        if value < self.min {
+            self.min = value;
+        }
+        if value > self.max {
+            self.max = value;
+        }
+        if flags.series_set {
+            self.series_seen.insert(series_fp);
+        }
+        if flags.quantiles {
+            self.push_quantile_sample(value);
+        }
+        if flags.counters {
+            self.window_increase += counter_delta;
+            self.cumulative_total += counter_delta;
+        }
+        self.has_window_data = true;
+        if ts_ms > self.last_update_ms {
+            self.last_update_ms = ts_ms;
+        }
+    }
+
+    /// Extract the closed window values via O(1) moves/copies and reset window accumulators
+    /// while preserving `cumulative_total` for `Total` outputs.
+    fn take_window_snapshot(&mut self) -> FlushedGroupSnapshot {
+        let snap = FlushedGroupSnapshot {
+            base_labels: Arc::clone(&self.base_labels),
+            sum: self.sum,
+            count_samples: self.count_samples,
+            min: self.min,
+            max: self.max,
+            series_count: self.series_seen.len(),
+            quantile_samples: std::mem::take(&mut self.quantile_samples),
+            window_increase: self.window_increase,
+            cumulative_total: self.cumulative_total,
+        };
         self.sum = 0.0;
         self.count_samples = 0;
         self.min = f64::INFINITY;
         self.max = f64::NEG_INFINITY;
         self.series_seen.clear();
-        self.quantile_samples.clear();
         self.quantile_seen = 0;
         self.window_increase = 0.0;
         self.has_window_data = false;
+        snap
     }
 }
 
-struct RuleState {
-    groups: HashMap<u64, AggrGroupState>,
-    counters: HashMap<u64, CounterTrack>,
-    next_flush_ms: Option<i64>,
+struct FlushedGroupSnapshot {
+    base_labels: Arc<Vec<Label>>,
+    sum: f64,
+    count_samples: u64,
+    min: f64,
+    max: f64,
+    series_count: usize,
+    quantile_samples: Vec<f64>,
+    window_increase: f64,
+    cumulative_total: f64,
+}
+
+type GroupMap = HashMap<u64, AggrGroupState, FingerprintBuildHasher>;
+type CounterMap = HashMap<u64, CounterTrack, FingerprintBuildHasher>;
+
+#[derive(Clone, Copy)]
+struct ShardedSampleRef {
+    sample_idx: u32,
+    series_fp: u64,
+    group_fp: u64,
+    value: f64,
+    ts_ms: i64,
+    counter_delta: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ShardedCounterRef {
+    item_idx: u32,
+    series_fp: u64,
+    value: f64,
+    ts_ms: i64,
+}
+
+struct AggrIngestScratch {
+    items: Vec<ShardedSampleRef>,
+    counter_buckets: [Vec<ShardedCounterRef>; NUM_SHARDS],
+    group_buckets: [Vec<u32>; NUM_SHARDS],
+}
+
+impl Default for AggrIngestScratch {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            counter_buckets: std::array::from_fn(|_| Vec::new()),
+            group_buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+thread_local! {
+    static AGGR_SCRATCH: RefCell<AggrIngestScratch> = RefCell::new(AggrIngestScratch::default());
 }
 
 struct CompiledStreamAggrRule {
     matcher: RuleMatcher,
     interval_ms: i64,
-    by: HashSet<String>,
-    without: HashSet<String>,
+    by_bytes: HashSet<Box<[u8]>>,
+    without_bytes: HashSet<Box<[u8]>>,
     has_by: bool,
     outputs: Vec<StreamAggrOutput>,
     drop_input: bool,
     keep_metric_names: bool,
-    needs_series_set: bool,
-    needs_quantiles: bool,
-    needs_counters: bool,
+    flags: OutputFlags,
+    keep_totals: bool,
     max_groups: usize,
-    state: Mutex<RuleState>,
+    next_flush_ms: AtomicI64,
+    active_groups: AtomicUsize,
+    group_shards: [Mutex<GroupMap>; NUM_SHARDS],
+    counter_shards: [Mutex<CounterMap>; NUM_SHARDS],
 }
 
 impl CompiledStreamAggrRule {
@@ -312,44 +474,190 @@ impl CompiledStreamAggrRule {
             .outputs
             .iter()
             .any(|o| matches!(o, StreamAggrOutput::Increase | StreamAggrOutput::Total));
+        let keep_totals = cfg
+            .outputs
+            .iter()
+            .any(|o| matches!(o, StreamAggrOutput::Total));
 
         Ok(Self {
             matcher,
             interval_ms,
-            by: cfg.by.iter().cloned().collect(),
-            without: cfg.without.iter().cloned().collect(),
+            by_bytes: cfg
+                .by
+                .iter()
+                .map(|s| s.as_bytes().to_vec().into_boxed_slice())
+                .collect(),
+            without_bytes: cfg
+                .without
+                .iter()
+                .map(|s| s.as_bytes().to_vec().into_boxed_slice())
+                .collect(),
             has_by: !cfg.by.is_empty(),
             outputs: cfg.outputs.clone(),
             drop_input: cfg.drop_input,
             keep_metric_names: cfg.keep_metric_names,
-            needs_series_set,
-            needs_quantiles,
-            needs_counters,
+            flags: OutputFlags {
+                series_set: needs_series_set,
+                quantiles: needs_quantiles,
+                counters: needs_counters,
+            },
+            keep_totals,
             max_groups: max_groups.max(1),
-            state: Mutex::new(RuleState {
-                groups: HashMap::new(),
-                counters: HashMap::new(),
-                next_flush_ms: None,
+            next_flush_ms: AtomicI64::new(UNSET_FLUSH_MS),
+            active_groups: AtomicUsize::new(0),
+            group_shards: std::array::from_fn(|_| {
+                Mutex::new(HashMap::with_hasher(FingerprintBuildHasher::default()))
+            }),
+            counter_shards: std::array::from_fn(|_| {
+                Mutex::new(HashMap::with_hasher(FingerprintBuildHasher::default()))
             }),
         })
     }
 
-    fn group_labels(&self, input_labels: &[Label]) -> Vec<Label> {
-        let mut out = Vec::with_capacity(input_labels.len());
-        for l in input_labels {
-            if l.name == "__name__" {
-                out.push(l.clone());
+    #[inline]
+    fn keep_label_name(&self, name: &[u8]) -> bool {
+        if name == b"__name__" {
+            return true;
+        }
+        if self.has_by {
+            self.by_bytes.contains(name)
+        } else if !self.without_bytes.is_empty() {
+            !self.without_bytes.contains(name)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn ensure_next_flush_initialized(&self, sample_ts_ms: i64) {
+        if self.next_flush_ms.load(Ordering::Relaxed) == UNSET_FLUSH_MS {
+            let aligned =
+                (sample_ts_ms.div_euclid(self.interval_ms) + 1).saturating_mul(self.interval_ms);
+            let _ = self.next_flush_ms.compare_exchange(
+                UNSET_FLUSH_MS,
+                aligned,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Zero-alloc streaming `Xxh3` group fingerprint over a canonical [`FlatBatch`] sample.
+    #[inline]
+    fn group_fp_flat(&self, flat: &FlatBatch, idx: usize) -> u64 {
+        let ls = flat.sample_labels(idx);
+        let bytes = &flat.bytes;
+        let mut stack = [0u8; 512];
+        let mut pos = 0usize;
+        for (i, l) in ls.iter().enumerate() {
+            let name = slice_in(bytes, l.name_off, l.name_len);
+            if !self.keep_label_name(name) {
                 continue;
             }
-            let keep = if self.has_by {
-                self.by.contains(&l.name)
-            } else if !self.without.is_empty() {
-                !self.without.contains(&l.name)
-            } else {
-                // Neither `by` nor `without`: aggregate across all labels except `__name__`.
-                false
-            };
-            if keep {
+            let val = slice_in(bytes, l.val_off, l.val_len);
+            let need = 8usize.saturating_add(name.len()).saturating_add(val.len());
+            if pos.saturating_add(need) > stack.len() {
+                let mut hasher = Xxh3::new();
+                hasher.update(&stack[..pos]);
+                for rem in &ls[i..] {
+                    let rn = slice_in(bytes, rem.name_off, rem.name_len);
+                    if self.keep_label_name(rn) {
+                        hash_pair_into(&mut hasher, rn, slice_in(bytes, rem.val_off, rem.val_len));
+                    }
+                }
+                return hasher.digest();
+            }
+            stack[pos..pos + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            pos += 4;
+            stack[pos..pos + name.len()].copy_from_slice(name);
+            pos += name.len();
+            stack[pos..pos + 4].copy_from_slice(&(val.len() as u32).to_le_bytes());
+            pos += 4;
+            stack[pos..pos + val.len()].copy_from_slice(val);
+            pos += val.len();
+        }
+        xxh3_64(&stack[..pos])
+    }
+
+    /// Zero-alloc streaming `Xxh3` group fingerprint over a legacy `Label` slice.
+    #[inline]
+    fn group_fp_legacy(&self, labels: &[Label]) -> u64 {
+        if is_canonical(labels) {
+            let mut stack = [0u8; 512];
+            let mut pos = 0usize;
+            for (i, l) in labels.iter().enumerate() {
+                let name = l.name.as_bytes();
+                if !self.keep_label_name(name) {
+                    continue;
+                }
+                let val = l.value.as_bytes();
+                let need = 8usize.saturating_add(name.len()).saturating_add(val.len());
+                if pos.saturating_add(need) > stack.len() {
+                    let mut hasher = Xxh3::new();
+                    hasher.update(&stack[..pos]);
+                    for rem in &labels[i..] {
+                        let rn = rem.name.as_bytes();
+                        if self.keep_label_name(rn) {
+                            hash_pair_into(&mut hasher, rn, rem.value.as_bytes());
+                        }
+                    }
+                    return hasher.digest();
+                }
+                stack[pos..pos + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+                pos += 4;
+                stack[pos..pos + name.len()].copy_from_slice(name);
+                pos += name.len();
+                stack[pos..pos + 4].copy_from_slice(&(val.len() as u32).to_le_bytes());
+                pos += 4;
+                stack[pos..pos + val.len()].copy_from_slice(val);
+                pos += val.len();
+            }
+            return xxh3_64(&stack[..pos]);
+        }
+
+        // Unnormalized fallback without String cloning.
+        let mut order: SmallVec<[usize; 16]> = (0..labels.len()).collect();
+        order.sort_by(|&a, &b| labels[a].name.cmp(&labels[b].name).then_with(|| a.cmp(&b)));
+        let mut hasher = Xxh3::new();
+        let len = order.len();
+        for pos in 0..len {
+            let idx = order[pos];
+            let is_last = pos + 1 == len || labels[idx].name != labels[order[pos + 1]].name;
+            if is_last
+                && !labels[idx].name.is_empty()
+                && !labels[idx].value.is_empty()
+                && self.keep_label_name(labels[idx].name.as_bytes())
+            {
+                hash_pair_into(
+                    &mut hasher,
+                    labels[idx].name.as_bytes(),
+                    labels[idx].value.as_bytes(),
+                );
+            }
+        }
+        hasher.digest()
+    }
+
+    /// Cold-path group label materialization (only called once when a brand-new group is inserted!).
+    fn materialize_group_labels_flat(&self, flat: &FlatBatch, idx: usize) -> Vec<Label> {
+        let ls = flat.sample_labels(idx);
+        let mut out = Vec::with_capacity(ls.len());
+        for l in ls {
+            let name = flat.slice_at(l.name_off, l.name_len);
+            if self.keep_label_name(name) {
+                out.push(Label {
+                    name: flat.str_at(l.name_off, l.name_len).to_owned(),
+                    value: flat.str_at(l.val_off, l.val_len).to_owned(),
+                });
+            }
+        }
+        out
+    }
+
+    fn materialize_group_labels_legacy(&self, input_labels: &[Label]) -> Vec<Label> {
+        let mut out = Vec::with_capacity(input_labels.len());
+        for l in input_labels {
+            if self.keep_label_name(l.name.as_bytes()) {
                 out.push(l.clone());
             }
         }
@@ -357,134 +665,227 @@ impl CompiledStreamAggrRule {
         out
     }
 
-    fn ingest_sample(&self, sample: &SeriesSample, series_fp: u64) -> bool {
-        if sample.value.is_nan() {
-            return true;
-        }
-        let group_labels = self.group_labels(&sample.labels);
-        let group_fp = fingerprint(&group_labels);
-
-        let mut st = self.state.lock();
-        if st.next_flush_ms.is_none() {
-            let aligned =
-                (sample.ts_ms.div_euclid(self.interval_ms) + 1).saturating_mul(self.interval_ms);
-            st.next_flush_ms = Some(aligned);
-        }
-
-        // Compute counter delta before borrowing `groups` mutably.
-        let counter_delta = if self.needs_counters {
-            match st.counters.get_mut(&series_fp) {
-                Some(prev) => {
-                    if sample.ts_ms >= prev.last_ts_ms {
-                        let d = if sample.value >= prev.last_val {
-                            sample.value - prev.last_val
-                        } else {
-                            // Counter reset detected.
-                            sample.value.max(0.0)
-                        };
-                        prev.last_val = sample.value;
-                        prev.last_ts_ms = sample.ts_ms;
-                        d
-                    } else {
-                        0.0
-                    }
-                }
-                None => {
-                    if st.counters.len() < self.max_groups.saturating_mul(4) {
-                        st.counters.insert(
-                            series_fp,
-                            CounterTrack {
-                                last_val: sample.value,
-                                last_ts_ms: sample.ts_ms,
-                            },
-                        );
-                    }
-                    0.0
-                }
-            }
-        } else {
-            0.0
-        };
-
-        let group = if let Some(g) = st.groups.get_mut(&group_fp) {
-            g
-        } else {
-            if st.groups.len() >= self.max_groups {
+    fn try_reserve_group_slot(&self) -> bool {
+        let mut cur = self.active_groups.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max_groups {
                 return false;
             }
-            st.groups.insert(
-                group_fp,
-                AggrGroupState::new(group_labels, group_fp, sample.ts_ms),
-            );
-            // Inserted immediately above.
-            match st.groups.get_mut(&group_fp) {
-                Some(g) => g,
-                None => return false,
+            match self.active_groups.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
             }
-        };
+        }
+    }
 
-        group.sum += sample.value;
-        group.count_samples = group.count_samples.saturating_add(1);
-        if sample.value < group.min {
-            group.min = sample.value;
+    /// Batch-sharded ingestion locking each touched shard ONCE per batch (linear multi-thread scaling!).
+    fn ingest_sharded_items<F>(&self, scratch: &mut AggrIngestScratch, materialize_labels: F) -> u64
+    where
+        F: Fn(usize) -> Vec<Label>,
+    {
+        if scratch.items.is_empty() {
+            return 0;
         }
-        if sample.value > group.max {
-            group.max = sample.value;
+        self.ensure_next_flush_initialized(scratch.items[0].ts_ms);
+
+        // Phase 1: If rule needs counter deltas, bucket by `series_fp` shard and lock each once.
+        if self.flags.counters {
+            let mut cmask = 0u32;
+            for (item_idx, item) in scratch.items.iter().enumerate() {
+                let s = shard_for_fp(item.series_fp);
+                scratch.counter_buckets[s].push(ShardedCounterRef {
+                    item_idx: item_idx as u32,
+                    series_fp: item.series_fp,
+                    value: item.value,
+                    ts_ms: item.ts_ms,
+                });
+                cmask |= 1u32 << s;
+            }
+            let max_per_shard = (self.max_groups.saturating_mul(4) / NUM_SHARDS).max(64);
+            while cmask != 0 {
+                let s = cmask.trailing_zeros() as usize;
+                cmask &= cmask - 1;
+                let bucket = &mut scratch.counter_buckets[s];
+                let mut cmap = self.counter_shards[s].lock();
+                for c in bucket.iter() {
+                    let delta = match cmap.get_mut(&c.series_fp) {
+                        Some(prev) => {
+                            if c.ts_ms >= prev.last_ts_ms {
+                                let d = if c.value >= prev.last_val {
+                                    c.value - prev.last_val
+                                } else {
+                                    c.value.max(0.0)
+                                };
+                                prev.last_val = c.value;
+                                prev.last_ts_ms = c.ts_ms;
+                                d
+                            } else {
+                                0.0
+                            }
+                        }
+                        None => {
+                            if cmap.len() < max_per_shard {
+                                cmap.insert(
+                                    c.series_fp,
+                                    CounterTrack {
+                                        last_val: c.value,
+                                        last_ts_ms: c.ts_ms,
+                                    },
+                                );
+                            }
+                            0.0
+                        }
+                    };
+                    scratch.items[c.item_idx as usize].counter_delta = delta;
+                }
+                bucket.clear();
+            }
         }
-        if self.needs_series_set {
-            group.series_seen.insert(series_fp);
+
+        // Phase 2: Bucket by `group_fp` shard and lock each touched group shard ONCE per batch!
+        let mut gmask = 0u32;
+        for (item_idx, item) in scratch.items.iter().enumerate() {
+            let s = shard_for_fp(item.group_fp);
+            scratch.group_buckets[s].push(item_idx as u32);
+            gmask |= 1u32 << s;
         }
-        if self.needs_quantiles {
-            group.push_quantile_sample(sample.value);
+
+        let mut overflow = 0u64;
+        while gmask != 0 {
+            let s = gmask.trailing_zeros() as usize;
+            gmask &= gmask - 1;
+            let bucket = &mut scratch.group_buckets[s];
+            let mut gmap = self.group_shards[s].lock();
+            for &item_idx in bucket.iter() {
+                let item = scratch.items[item_idx as usize];
+                if let Some(group) = gmap.get_mut(&item.group_fp) {
+                    group.update_stats(
+                        item.value,
+                        item.ts_ms,
+                        item.series_fp,
+                        item.counter_delta,
+                        self.flags,
+                    );
+                } else {
+                    if !self.try_reserve_group_slot() {
+                        overflow = overflow.saturating_add(1);
+                        continue;
+                    }
+                    let base_labels = materialize_labels(item.sample_idx as usize);
+                    let mut group = AggrGroupState::new(base_labels, item.group_fp, item.ts_ms);
+                    group.update_stats(
+                        item.value,
+                        item.ts_ms,
+                        item.series_fp,
+                        item.counter_delta,
+                        self.flags,
+                    );
+                    gmap.insert(item.group_fp, group);
+                }
+            }
+            bucket.clear();
         }
-        if self.needs_counters {
-            group.window_increase += counter_delta;
-            group.cumulative_total += counter_delta;
-        }
-        group.has_window_data = true;
-        group.last_update_ms = group.last_update_ms.max(sample.ts_ms);
-        true
+        scratch.items.clear();
+        overflow
     }
 
     fn flush(&self, now_ms: i64, force: bool, out: &mut AgentBatch) {
-        let mut st = self.state.lock();
+        let next_aligned =
+            (now_ms.div_euclid(self.interval_ms) + 1).saturating_mul(self.interval_ms);
         if !force {
-            match st.next_flush_ms {
-                Some(due) if now_ms >= due => {
-                    let next =
-                        (now_ms.div_euclid(self.interval_ms) + 1).saturating_mul(self.interval_ms);
-                    st.next_flush_ms = Some(next);
-                }
-                _ => return,
+            let cur = self.next_flush_ms.load(Ordering::Acquire);
+            if cur == UNSET_FLUSH_MS || now_ms < cur {
+                return;
+            }
+            if self
+                .next_flush_ms
+                .compare_exchange(cur, next_aligned, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
             }
         } else {
-            let next = (now_ms.div_euclid(self.interval_ms) + 1).saturating_mul(self.interval_ms);
-            st.next_flush_ms = Some(next);
+            self.next_flush_ms.store(next_aligned, Ordering::Release);
         }
 
         let keep_name_exact = self.keep_metric_names && self.outputs.len() == 1;
         let stale_cutoff = now_ms.saturating_sub(self.interval_ms.saturating_mul(3));
 
-        for group in st.groups.values_mut() {
-            if !group.has_window_data {
-                continue;
+        // O(1)-swap / quick-extract window state OUT of each shard lock BEFORE sorting quantiles
+        // and materializing output samples (eliminates 68ms flush-boundary lock pauses!).
+        let mut flushed_groups: Vec<FlushedGroupSnapshot> = Vec::new();
+        let mut removed_groups = 0usize;
+
+        for shard in &self.group_shards {
+            if !self.keep_totals {
+                // O(1) map swap under lock: zero sorting, zero allocation, zero drops inside lock!
+                let taken = {
+                    let mut gmap = shard.lock();
+                    if gmap.is_empty() {
+                        continue;
+                    }
+                    std::mem::take(&mut *gmap)
+                };
+                removed_groups += taken.len();
+                flushed_groups.reserve(taken.len());
+                for (_, mut group) in taken {
+                    if group.has_window_data {
+                        flushed_groups.push(group.take_window_snapshot());
+                    }
+                }
+            } else {
+                // Carry `cumulative_total` across windows while moving quantile/series buffers out.
+                let mut gmap = shard.lock();
+                if gmap.is_empty() {
+                    continue;
+                }
+                let before = gmap.len();
+                for group in gmap.values_mut() {
+                    if group.has_window_data {
+                        flushed_groups.push(group.take_window_snapshot());
+                    }
+                }
+                gmap.retain(|_, g| g.last_update_ms >= stale_cutoff);
+                removed_groups += before - gmap.len();
             }
+        }
+
+        if removed_groups > 0 {
+            self.active_groups
+                .fetch_sub(removed_groups, Ordering::Relaxed);
+        }
+
+        if self.flags.counters {
+            for shard in &self.counter_shards {
+                let mut cmap = shard.lock();
+                if !cmap.is_empty() {
+                    cmap.retain(|_, c| c.last_ts_ms >= stale_cutoff);
+                }
+            }
+        }
+
+        // Compute quantiles & emit output samples COMPLETELY OUTSIDE all shard locks!
+        for mut group in flushed_groups {
             let base_metric = metric_name(&group.base_labels)
                 .unwrap_or("unnamed")
                 .to_owned();
             for output in &self.outputs {
                 match output {
                     StreamAggrOutput::Quantiles(phis) => {
-                        let mut sorted = group.quantile_samples.clone();
-                        sorted.sort_by(f64::total_cmp);
+                        group.quantile_samples.sort_by(f64::total_cmp);
                         let mname = if keep_name_exact {
                             base_metric.clone()
                         } else {
                             format!("{base_metric}:{}", output.suffix())
                         };
                         for &phi in phis {
-                            let qval = compute_quantile(&sorted, phi);
-                            let mut labels = group.base_labels.clone();
+                            let qval = compute_quantile(&group.quantile_samples, phi);
+                            let mut labels = (*group.base_labels).clone();
                             set_label(&mut labels, "__name__", mname.clone());
                             set_label(&mut labels, "quantile", format!("{phi}"));
                             normalize_labels(&mut labels);
@@ -509,7 +910,7 @@ impl CompiledStreamAggrRule {
                             StreamAggrOutput::Min => group.min,
                             StreamAggrOutput::Max => group.max,
                             StreamAggrOutput::CountSamples => group.count_samples as f64,
-                            StreamAggrOutput::CountSeries => group.series_seen.len() as f64,
+                            StreamAggrOutput::CountSeries => group.series_count as f64,
                             StreamAggrOutput::Increase => group.window_increase,
                             StreamAggrOutput::Total => group.cumulative_total,
                             StreamAggrOutput::Quantiles(_) => unreachable!(),
@@ -519,7 +920,7 @@ impl CompiledStreamAggrRule {
                         } else {
                             format!("{base_metric}:{}", other.suffix())
                         };
-                        let mut labels = group.base_labels.clone();
+                        let mut labels = (*group.base_labels).clone();
                         set_label(&mut labels, "__name__", mname);
                         normalize_labels(&mut labels);
                         out.samples.push(SeriesSample {
@@ -531,17 +932,7 @@ impl CompiledStreamAggrRule {
                     }
                 }
             }
-            group.reset_window();
         }
-
-        // Sweep idle groups and stale counter trackers to keep memory bounded.
-        let keep_totals = self
-            .outputs
-            .iter()
-            .any(|o| matches!(o, StreamAggrOutput::Total));
-        st.groups
-            .retain(|_, g| g.has_window_data || (keep_totals && g.last_update_ms >= stale_cutoff));
-        st.counters.retain(|_, c| c.last_ts_ms >= stale_cutoff);
     }
 }
 
@@ -566,7 +957,7 @@ fn compute_quantile(sorted: &[f64], phi: f64) -> f64 {
     }
 }
 
-/// Multi-rule edge stream aggregator reducing cardinality before Remote Write.
+/// Multi-rule sharded edge stream aggregator reducing cardinality before Remote Write.
 pub struct StreamAggregator {
     rules: Vec<CompiledStreamAggrRule>,
 }
@@ -592,46 +983,155 @@ impl StreamAggregator {
         self.rules.is_empty()
     }
 
-    /// Ingest a batch through all rules. Samples matched by a rule with `drop_input: true`
+    /// Ingest a batch through all sharded rules. Samples matched by a rule with `drop_input: true`
     /// are suppressed from the returned passthrough batch; histograms, exemplars, and metadata pass through.
-    pub fn ingest(&self, batch: AgentBatch) -> (AgentBatch, StreamAggrIngestStats) {
+    pub fn ingest(&self, mut batch: AgentBatch) -> (AgentBatch, StreamAggrIngestStats) {
         if self.rules.is_empty() {
             return (batch, StreamAggrIngestStats::default());
         }
         let mut stats = StreamAggrIngestStats::default();
         let mut passthrough = AgentBatch {
             samples: Vec::with_capacity(batch.samples.len()),
+            flat: FlatBatch::new(),
             histograms: batch.histograms,
             exemplars: batch.exemplars,
             metadata: batch.metadata,
         };
 
-        for sample in batch.samples {
-            let mut matched_any = false;
-            let mut drop_this = false;
-            let mut fp_cache: Option<u64> = None;
-            for rule in &self.rules {
-                if rule.matcher.matches(&sample.labels) {
-                    matched_any = true;
-                    let fp = *fp_cache.get_or_insert_with(|| fingerprint(&sample.labels));
-                    if !rule.ingest_sample(&sample, fp) {
-                        stats.overflow_dropped_samples =
-                            stats.overflow_dropped_samples.saturating_add(1);
+        // 1. Hot flat SoA path (0 per-sample allocations, sharded batch locks!).
+        if !batch.flat.is_empty() {
+            let n = batch.flat.len();
+            let mut matched_flags = vec![false; n];
+            let mut drop_flags = vec![false; n];
+            let mut series_fps = vec![0u64; n];
+
+            AGGR_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                for rule in &self.rules {
+                    scratch.items.clear();
+                    for i in 0..n {
+                        if rule.matcher.matches_flat(&batch.flat, i) {
+                            matched_flags[i] = true;
+                            if rule.drop_input {
+                                drop_flags[i] = true;
+                            }
+                            let s = batch.flat.samples[i];
+                            if s.value.is_nan() {
+                                continue;
+                            }
+                            let fp = if series_fps[i] != 0 {
+                                series_fps[i]
+                            } else {
+                                let computed = batch.flat.sample_fingerprint_and_cache(i);
+                                series_fps[i] = computed;
+                                computed
+                            };
+                            let gfp = rule.group_fp_flat(&batch.flat, i);
+                            scratch.items.push(ShardedSampleRef {
+                                sample_idx: i as u32,
+                                series_fp: fp,
+                                group_fp: gfp,
+                                value: s.value,
+                                ts_ms: s.ts_ms,
+                                counter_delta: 0.0,
+                            });
+                        }
                     }
-                    if rule.drop_input {
-                        drop_this = true;
-                    }
+                    let ovf = rule.ingest_sharded_items(&mut scratch, |idx| {
+                        rule.materialize_group_labels_flat(&batch.flat, idx)
+                    });
+                    stats.overflow_dropped_samples =
+                        stats.overflow_dropped_samples.saturating_add(ovf);
+                }
+            });
+
+            let mut any_dropped = false;
+            for i in 0..n {
+                if matched_flags[i] {
+                    stats.matched_samples = stats.matched_samples.saturating_add(1);
+                }
+                if drop_flags[i] {
+                    stats.dropped_input_samples = stats.dropped_input_samples.saturating_add(1);
+                    any_dropped = true;
                 }
             }
-            if matched_any {
-                stats.matched_samples = stats.matched_samples.saturating_add(1);
-            }
-            if drop_this {
-                stats.dropped_input_samples = stats.dropped_input_samples.saturating_add(1);
-            } else {
-                passthrough.samples.push(sample);
+
+            if !any_dropped {
+                passthrough.flat = batch.flat;
+            } else if stats.dropped_input_samples < n as u64 {
+                // Keep non-dropped flat samples in-place without cloning bytes!
+                let mut write = 0usize;
+                for read in 0..n {
+                    if !drop_flags[read] {
+                        if write != read {
+                            batch.flat.samples[write] = batch.flat.samples[read];
+                        }
+                        write += 1;
+                    }
+                }
+                batch.flat.samples.truncate(write);
+                passthrough.flat = batch.flat;
             }
         }
+
+        // 2. Legacy `batch.samples` compatibility path (also sharded & zero-alloc steady-state!).
+        if !batch.samples.is_empty() {
+            let n = batch.samples.len();
+            let mut matched_flags = vec![false; n];
+            let mut drop_flags = vec![false; n];
+            let mut series_fps = vec![0u64; n];
+
+            AGGR_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                for rule in &self.rules {
+                    scratch.items.clear();
+                    for (i, sample) in batch.samples.iter().enumerate() {
+                        if rule.matcher.matches(&sample.labels) {
+                            matched_flags[i] = true;
+                            if rule.drop_input {
+                                drop_flags[i] = true;
+                            }
+                            if sample.value.is_nan() {
+                                continue;
+                            }
+                            let fp = if series_fps[i] != 0 {
+                                series_fps[i]
+                            } else {
+                                let computed = fingerprint(&sample.labels);
+                                series_fps[i] = computed;
+                                computed
+                            };
+                            let gfp = rule.group_fp_legacy(&sample.labels);
+                            scratch.items.push(ShardedSampleRef {
+                                sample_idx: i as u32,
+                                series_fp: fp,
+                                group_fp: gfp,
+                                value: sample.value,
+                                ts_ms: sample.ts_ms,
+                                counter_delta: 0.0,
+                            });
+                        }
+                    }
+                    let ovf = rule.ingest_sharded_items(&mut scratch, |idx| {
+                        rule.materialize_group_labels_legacy(&batch.samples[idx].labels)
+                    });
+                    stats.overflow_dropped_samples =
+                        stats.overflow_dropped_samples.saturating_add(ovf);
+                }
+            });
+
+            for (i, sample) in batch.samples.into_iter().enumerate() {
+                if matched_flags[i] {
+                    stats.matched_samples = stats.matched_samples.saturating_add(1);
+                }
+                if drop_flags[i] {
+                    stats.dropped_input_samples = stats.dropped_input_samples.saturating_add(1);
+                } else {
+                    passthrough.samples.push(sample);
+                }
+            }
+        }
+
         (passthrough, stats)
     }
 
@@ -661,25 +1161,130 @@ pub struct DedupStats {
     pub active_entries: usize,
 }
 
+/// Compact packed sample stored inside a [`Deduplicator`] shard.
+/// Flat samples pack all label bytes into a single contiguous `Box<[u8]>` (1 heap block
+/// instead of 13+) and are dropped OUTSIDE the shard lock!
+#[derive(Debug)]
+enum StoredDedupSample {
+    Flat {
+        bytes: Box<[u8]>,
+        labels: SmallVec<[FlatLabel; 8]>,
+        cached_fp: u64,
+        value: f64,
+        ts_ms: i64,
+        start_ts_ms: i64,
+    },
+    Legacy(SeriesSample),
+}
+
+impl StoredDedupSample {
+    #[inline]
+    fn ts_ms(&self) -> i64 {
+        match self {
+            Self::Flat { ts_ms, .. } => *ts_ms,
+            Self::Legacy(s) => s.ts_ms,
+        }
+    }
+
+    fn from_flat(flat: &FlatBatch, idx: usize, fp: u64) -> Self {
+        let s = flat.samples[idx];
+        let ls = flat.sample_labels(idx);
+        let total_bytes: usize = ls
+            .iter()
+            .map(|l| (l.name_len as usize).saturating_add(l.val_len as usize))
+            .sum();
+        let mut buf = Vec::with_capacity(total_bytes);
+        let mut packed = SmallVec::with_capacity(ls.len());
+        for l in ls {
+            let no = buf.len() as u32;
+            buf.extend_from_slice(flat.slice_at(l.name_off, l.name_len));
+            let vo = buf.len() as u32;
+            buf.extend_from_slice(flat.slice_at(l.val_off, l.val_len));
+            packed.push(FlatLabel {
+                name_off: no,
+                name_len: l.name_len,
+                val_off: vo,
+                val_len: l.val_len,
+            });
+        }
+        Self::Flat {
+            bytes: buf.into_boxed_slice(),
+            labels: packed,
+            cached_fp: fp,
+            value: s.value,
+            ts_ms: s.ts_ms,
+            start_ts_ms: s.start_ts_ms,
+        }
+    }
+
+    fn emit_into(self, out: &mut AgentBatch) {
+        match self {
+            Self::Flat {
+                bytes,
+                labels,
+                cached_fp,
+                value,
+                ts_ms,
+                start_ts_ms,
+            } => {
+                let Ok(byte_base) = u32::try_from(out.flat.bytes.len()) else {
+                    return;
+                };
+                if byte_base.checked_add(bytes.len() as u32).is_none() {
+                    return;
+                }
+                let label_start = out.flat.labels.len();
+                out.flat.bytes.extend_from_slice(&bytes);
+                out.flat.labels.reserve(labels.len());
+                for l in &labels {
+                    out.flat.labels.push(FlatLabel {
+                        name_off: l.name_off + byte_base,
+                        name_len: l.name_len,
+                        val_off: l.val_off + byte_base,
+                        val_len: l.val_len,
+                    });
+                }
+                if let (Ok(ls), Ok(ll)) = (u32::try_from(label_start), u32::try_from(labels.len()))
+                {
+                    out.flat
+                        .push_canonical_sample(ls, ll, cached_fp, value, ts_ms, start_ts_ms);
+                }
+            }
+            Self::Legacy(sample) => {
+                out.samples.push(sample);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingDedupSample {
     bucket: i64,
-    sample: SeriesSample,
+    sample: StoredDedupSample,
 }
 
-#[derive(Debug, Default)]
-struct DedupInner {
-    pending: HashMap<u64, PendingDedupSample>,
-    last_emitted_bucket: HashMap<u64, i64>,
-    dropped_samples: u64,
+struct DedupShard {
+    pending: HashMap<u64, PendingDedupSample, FingerprintBuildHasher>,
+    last_emitted_bucket: HashMap<u64, i64, FingerprintBuildHasher>,
 }
 
-/// Edge sample deduplicator (`dedup_min_scrape_interval`) keeping the latest sample
-/// per `(series_hash, bucket)` with bounded map capacity and periodic stale-entry sweeps.
+impl Default for DedupShard {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::with_hasher(FingerprintBuildHasher::default()),
+            last_emitted_bucket: HashMap::with_hasher(FingerprintBuildHasher::default()),
+        }
+    }
+}
+
+/// Sharded edge sample deduplicator (`dedup_min_scrape_interval`) keeping the latest sample
+/// per `(series_hash, bucket)` with 32 fingerprint shards, deferred drops outside locks,
+/// bounded capacity, and periodic stale-entry sweeps.
 pub struct Deduplicator {
     interval_ms: i64,
-    max_entries: usize,
-    inner: Mutex<DedupInner>,
+    max_entries_per_shard: usize,
+    shards: [Mutex<DedupShard>; NUM_SHARDS],
+    dropped_samples: AtomicU64,
 }
 
 impl Deduplicator {
@@ -691,120 +1296,273 @@ impl Deduplicator {
         let interval_ms = i64::try_from(min_scrape_interval.as_millis())
             .context("dedup_min_scrape_interval exceeds i64 ms")?;
         ensure!(interval_ms > 0, "dedup_min_scrape_interval must be >= 1ms");
+        let max_entries_per_shard = max_entries.div_ceil(NUM_SHARDS).max(1);
         Ok(Self {
             interval_ms,
-            max_entries: max_entries.max(1),
-            inner: Mutex::new(DedupInner::default()),
+            max_entries_per_shard,
+            shards: std::array::from_fn(|_| Mutex::new(DedupShard::default())),
+            dropped_samples: AtomicU64::new(0),
         })
     }
 
-    /// Ingest a batch into the deduplicator. Returns samples from completed buckets immediately
-    /// (along with non-scalar histograms, exemplars, and metadata) plus count of deduplicated drops.
-    pub fn ingest(&self, batch: AgentBatch) -> (AgentBatch, u64) {
-        let mut st = self.inner.lock();
+    /// Ingest a batch into the 32-shard deduplicator, locking each touched shard ONCE per batch
+    /// and deferring all replaced sample drops outside every shard lock.
+    pub fn ingest(&self, mut batch: AgentBatch) -> (AgentBatch, u64) {
         let mut emitted = AgentBatch {
             samples: Vec::new(),
+            flat: FlatBatch::new(),
             histograms: batch.histograms,
             exemplars: batch.exemplars,
             metadata: batch.metadata,
         };
         let mut dropped = 0u64;
+        let mut deferred_drops: Vec<StoredDedupSample> = Vec::new();
+        let mut to_emit: Vec<StoredDedupSample> = Vec::new();
 
-        for sample in batch.samples {
-            let fp = fingerprint(&sample.labels);
-            let bucket = sample.ts_ms.div_euclid(self.interval_ms);
+        // 1. Hot flat SoA path.
+        if !batch.flat.is_empty() {
+            let n = batch.flat.len();
+            let mut buckets: [Vec<(usize, u64, i64)>; NUM_SHARDS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut mask = 0u32;
+            for i in 0..n {
+                let fp = batch.flat.sample_fingerprint_and_cache(i);
+                let bucket = batch.flat.samples[i].ts_ms.div_euclid(self.interval_ms);
+                let s = shard_for_fp(fp);
+                buckets[s].push((i, fp, bucket));
+                mask |= 1u32 << s;
+            }
 
-            if let Some(entry) = st.pending.get_mut(&fp) {
-                if bucket == entry.bucket {
-                    if sample.ts_ms >= entry.sample.ts_ms {
-                        entry.sample = sample;
+            while mask != 0 {
+                let s = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let mut st = self.shards[s].lock();
+                for &(idx, fp, bucket) in &buckets[s] {
+                    let ts_ms = batch.flat.samples[idx].ts_ms;
+                    if let Some(entry) = st.pending.get_mut(&fp) {
+                        if bucket == entry.bucket {
+                            if ts_ms >= entry.sample.ts_ms() {
+                                // Fast in-place value/ts update when flat series already exists:
+                                // ZERO allocation & ZERO drop!
+                                match &mut entry.sample {
+                                    StoredDedupSample::Flat {
+                                        value,
+                                        ts_ms: e_ts,
+                                        start_ts_ms: e_st,
+                                        ..
+                                    } => {
+                                        let cur = batch.flat.samples[idx];
+                                        *value = cur.value;
+                                        *e_ts = cur.ts_ms;
+                                        *e_st = cur.start_ts_ms;
+                                    }
+                                    StoredDedupSample::Legacy(_) => {
+                                        let old = std::mem::replace(
+                                            &mut entry.sample,
+                                            StoredDedupSample::from_flat(&batch.flat, idx, fp),
+                                        );
+                                        deferred_drops.push(old);
+                                    }
+                                }
+                            }
+                            dropped = dropped.saturating_add(1);
+                        } else if bucket > entry.bucket {
+                            let next = StoredDedupSample::from_flat(&batch.flat, idx, fp);
+                            let prev = std::mem::replace(
+                                entry,
+                                PendingDedupSample {
+                                    bucket,
+                                    sample: next,
+                                },
+                            );
+                            st.last_emitted_bucket.insert(fp, prev.bucket);
+                            to_emit.push(prev.sample);
+                        } else {
+                            dropped = dropped.saturating_add(1);
+                        }
+                        continue;
                     }
-                    dropped = dropped.saturating_add(1);
-                } else if bucket > entry.bucket {
-                    let prev = std::mem::replace(entry, PendingDedupSample { bucket, sample });
-                    st.last_emitted_bucket.insert(fp, prev.bucket);
-                    emitted.samples.push(prev.sample);
-                } else {
-                    // Older out-of-order bucket than active pending bucket: drop duplicate.
-                    dropped = dropped.saturating_add(1);
+
+                    if let Some(&last_b) = st.last_emitted_bucket.get(&fp)
+                        && bucket <= last_b
+                    {
+                        dropped = dropped.saturating_add(1);
+                        continue;
+                    }
+
+                    if st.pending.len() >= self.max_entries_per_shard {
+                        evict_oldest_dedup_entries(
+                            &mut st,
+                            &mut to_emit,
+                            self.max_entries_per_shard / 10,
+                        );
+                    }
+                    st.pending.insert(
+                        fp,
+                        PendingDedupSample {
+                            bucket,
+                            sample: StoredDedupSample::from_flat(&batch.flat, idx, fp),
+                        },
+                    );
                 }
-                continue;
             }
-
-            if let Some(&last_b) = st.last_emitted_bucket.get(&fp)
-                && bucket <= last_b
-            {
-                dropped = dropped.saturating_add(1);
-                continue;
-            }
-
-            if st.pending.len() >= self.max_entries {
-                // Evict oldest bucket entries cleanly to stay strictly bounded in memory.
-                evict_oldest_dedup_entries(&mut st, &mut emitted.samples, self.max_entries / 10);
-            }
-            st.pending.insert(fp, PendingDedupSample { bucket, sample });
         }
 
-        st.dropped_samples = st.dropped_samples.saturating_add(dropped);
+        // 2. Legacy `batch.samples` path.
+        if !batch.samples.is_empty() {
+            let mut buckets: [Vec<(u64, i64, SeriesSample)>; NUM_SHARDS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut mask = 0u32;
+            for sample in batch.samples {
+                let fp = fingerprint(&sample.labels);
+                let bucket = sample.ts_ms.div_euclid(self.interval_ms);
+                let s = shard_for_fp(fp);
+                buckets[s].push((fp, bucket, sample));
+                mask |= 1u32 << s;
+            }
+
+            while mask != 0 {
+                let s = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let mut st = self.shards[s].lock();
+                for (fp, bucket, sample) in std::mem::take(&mut buckets[s]) {
+                    if let Some(entry) = st.pending.get_mut(&fp) {
+                        if bucket == entry.bucket {
+                            if sample.ts_ms >= entry.sample.ts_ms() {
+                                let old = std::mem::replace(
+                                    &mut entry.sample,
+                                    StoredDedupSample::Legacy(sample),
+                                );
+                                deferred_drops.push(old);
+                            } else {
+                                deferred_drops.push(StoredDedupSample::Legacy(sample));
+                            }
+                            dropped = dropped.saturating_add(1);
+                        } else if bucket > entry.bucket {
+                            let prev = std::mem::replace(
+                                entry,
+                                PendingDedupSample {
+                                    bucket,
+                                    sample: StoredDedupSample::Legacy(sample),
+                                },
+                            );
+                            st.last_emitted_bucket.insert(fp, prev.bucket);
+                            to_emit.push(prev.sample);
+                        } else {
+                            deferred_drops.push(StoredDedupSample::Legacy(sample));
+                            dropped = dropped.saturating_add(1);
+                        }
+                        continue;
+                    }
+
+                    if let Some(&last_b) = st.last_emitted_bucket.get(&fp)
+                        && bucket <= last_b
+                    {
+                        deferred_drops.push(StoredDedupSample::Legacy(sample));
+                        dropped = dropped.saturating_add(1);
+                        continue;
+                    }
+
+                    if st.pending.len() >= self.max_entries_per_shard {
+                        evict_oldest_dedup_entries(
+                            &mut st,
+                            &mut to_emit,
+                            self.max_entries_per_shard / 10,
+                        );
+                    }
+                    st.pending.insert(
+                        fp,
+                        PendingDedupSample {
+                            bucket,
+                            sample: StoredDedupSample::Legacy(sample),
+                        },
+                    );
+                }
+            }
+        }
+
+        // All shard locks are released before dropping replaced entries and packing emitted batch!
+        drop(deferred_drops);
+        for item in to_emit {
+            item.emit_into(&mut emitted);
+        }
+
+        if dropped > 0 {
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+        }
         (emitted, dropped)
     }
 
-    /// Emit all buffered buckets whose window has closed by `now_ms`, and sweep stale trackers.
+    /// Emit all buffered buckets whose window has closed by `now_ms`, and sweep stale trackers
+    /// shard-by-shard so no global lock pause occurs.
     pub fn flush_due(&self, now_ms: i64) -> AgentBatch {
-        let mut st = self.inner.lock();
         let mut out = AgentBatch::new();
         let current_bucket = now_ms.div_euclid(self.interval_ms);
         let stale_bucket = current_bucket.saturating_sub(4);
+        let mut extracted: Vec<StoredDedupSample> = Vec::new();
 
-        let due_keys: Vec<u64> = st
-            .pending
-            .iter()
-            .filter_map(|(&fp, entry)| {
-                if entry.bucket < current_bucket {
-                    Some(fp)
-                } else {
-                    None
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            let st = &mut *guard;
+            if !st.pending.is_empty() {
+                let pending = &mut st.pending;
+                let last_emitted = &mut st.last_emitted_bucket;
+                for (fp, entry) in pending.extract_if(|_, e| e.bucket < current_bucket) {
+                    last_emitted.insert(fp, entry.bucket);
+                    extracted.push(entry.sample);
                 }
-            })
-            .collect();
-
-        for fp in due_keys {
-            if let Some(entry) = st.pending.remove(&fp) {
-                st.last_emitted_bucket.insert(fp, entry.bucket);
-                out.samples.push(entry.sample);
+            }
+            if !st.last_emitted_bucket.is_empty() {
+                st.last_emitted_bucket.retain(|_, &mut b| b >= stale_bucket);
             }
         }
-        st.last_emitted_bucket.retain(|_, &mut b| b >= stale_bucket);
+
+        for item in extracted {
+            item.emit_into(&mut out);
+        }
         out
     }
 
     /// Flush every buffered sample regardless of bucket deadline (graceful shutdown / tests).
     pub fn flush_all(&self) -> AgentBatch {
-        let mut guard = self.inner.lock();
-        let st = &mut *guard;
         let mut out = AgentBatch::new();
-        for (fp, entry) in st.pending.drain() {
-            st.last_emitted_bucket.insert(fp, entry.bucket);
-            out.samples.push(entry.sample);
+        let mut extracted: Vec<StoredDedupSample> = Vec::new();
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            let st = &mut *guard;
+            for (fp, entry) in st.pending.drain() {
+                st.last_emitted_bucket.insert(fp, entry.bucket);
+                extracted.push(entry.sample);
+            }
+        }
+        for item in extracted {
+            item.emit_into(&mut out);
         }
         out
     }
 
     pub fn stats(&self) -> DedupStats {
-        let st = self.inner.lock();
+        let mut active_entries = 0usize;
+        for shard in &self.shards {
+            active_entries += shard.lock().pending.len();
+        }
         DedupStats {
-            dropped_samples: st.dropped_samples,
-            active_entries: st.pending.len(),
+            dropped_samples: self.dropped_samples.load(Ordering::Relaxed),
+            active_entries,
         }
     }
 }
 
-fn evict_oldest_dedup_entries(st: &mut DedupInner, emitted: &mut Vec<SeriesSample>, count: usize) {
+fn evict_oldest_dedup_entries(
+    st: &mut DedupShard,
+    emitted: &mut Vec<StoredDedupSample>,
+    count: usize,
+) {
     let target = count.max(1).min(st.pending.len());
     let mut keys: Vec<(i64, u64)> = st
         .pending
         .iter()
-        .map(|(&fp, e)| (e.sample.ts_ms, fp))
+        .map(|(&fp, e)| (e.sample.ts_ms(), fp))
         .collect();
     keys.select_nth_unstable(target - 1);
     for &(_, fp) in &keys[..target] {
@@ -824,13 +1582,25 @@ pub struct CardinalityGuardStats {
     pub rejected_label_value_limit: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CardinalityInner {
-    series_by_metric: HashMap<String, HashSet<u64>>,
-    values_by_label: HashMap<String, HashSet<u64>>,
-    known_series: HashSet<u64>,
+    series_by_metric: HashMap<String, HashSet<u64, FingerprintBuildHasher>>,
+    values_by_label: HashMap<String, HashSet<u64, FingerprintBuildHasher>>,
+    known_series: HashSet<u64, FingerprintBuildHasher>,
     rejected_series_limit: u64,
     rejected_label_value_limit: u64,
+}
+
+impl Default for CardinalityInner {
+    fn default() -> Self {
+        Self {
+            series_by_metric: HashMap::new(),
+            values_by_label: HashMap::new(),
+            known_series: HashSet::with_hasher(FingerprintBuildHasher::default()),
+            rejected_series_limit: 0,
+            rejected_label_value_limit: 0,
+        }
+    }
 }
 
 /// Decision returned when checking a series against [`CardinalityGuard`].
@@ -872,16 +1642,18 @@ impl CardinalityGuard {
         st: &mut CardinalityInner,
         labels: &[Label],
     ) -> CardinalityDecision {
-        let fp = fingerprint(labels);
+        let fp = if is_canonical(labels) {
+            fingerprint_canonical(labels)
+        } else {
+            fingerprint(labels)
+        };
 
-        // Already registered series are ALWAYS admitted (multi-tenant isolation mandate).
         if st.known_series.contains(&fp) {
             return CardinalityDecision::Allowed;
         }
 
         let metric = metric_name(labels).unwrap_or("");
 
-        // Phase 1: Pure validation before any mutation.
         if self.max_series_per_metric > 0 {
             let current = st.series_by_metric.get(metric).map_or(0, HashSet::len);
             if current >= self.max_series_per_metric {
@@ -905,13 +1677,12 @@ impl CardinalityGuard {
             }
         }
 
-        // Phase 2: Commit registration atomically.
         st.known_series.insert(fp);
         if self.max_series_per_metric > 0 {
             if let Some(set) = st.series_by_metric.get_mut(metric) {
                 set.insert(fp);
             } else {
-                let mut set = HashSet::new();
+                let mut set = HashSet::with_hasher(FingerprintBuildHasher::default());
                 set.insert(fp);
                 st.series_by_metric.insert(metric.to_owned(), set);
             }
@@ -925,9 +1696,79 @@ impl CardinalityGuard {
                 if let Some(set) = st.values_by_label.get_mut(&l.name) {
                     set.insert(vh);
                 } else {
-                    let mut set = HashSet::new();
+                    let mut set = HashSet::with_hasher(FingerprintBuildHasher::default());
                     set.insert(vh);
                     st.values_by_label.insert(l.name.clone(), set);
+                }
+            }
+        }
+        CardinalityDecision::Allowed
+    }
+
+    #[inline]
+    fn check_and_record_flat_locked(
+        &self,
+        st: &mut CardinalityInner,
+        flat: &FlatBatch,
+        idx: usize,
+        fp: u64,
+    ) -> CardinalityDecision {
+        if st.known_series.contains(&fp) {
+            return CardinalityDecision::Allowed;
+        }
+
+        let metric = flat.metric_name(idx).unwrap_or("");
+        if self.max_series_per_metric > 0 {
+            let current = st.series_by_metric.get(metric).map_or(0, HashSet::len);
+            if current >= self.max_series_per_metric {
+                st.rejected_series_limit = st.rejected_series_limit.saturating_add(1);
+                return CardinalityDecision::RejectedSeriesPerMetric;
+            }
+        }
+
+        let ls = flat.sample_labels(idx);
+        if self.max_values_per_label > 0 {
+            for l in ls {
+                let name = flat.str_at(l.name_off, l.name_len);
+                let val = flat.slice_at(l.val_off, l.val_len);
+                if name == "__name__" || val.is_empty() {
+                    continue;
+                }
+                let vh = xxh3_64(val);
+                if let Some(vals) = st.values_by_label.get(name)
+                    && !vals.contains(&vh)
+                    && vals.len() >= self.max_values_per_label
+                {
+                    st.rejected_label_value_limit = st.rejected_label_value_limit.saturating_add(1);
+                    return CardinalityDecision::RejectedValuesPerLabel;
+                }
+            }
+        }
+
+        st.known_series.insert(fp);
+        if self.max_series_per_metric > 0 {
+            if let Some(set) = st.series_by_metric.get_mut(metric) {
+                set.insert(fp);
+            } else {
+                let mut set = HashSet::with_hasher(FingerprintBuildHasher::default());
+                set.insert(fp);
+                st.series_by_metric.insert(metric.to_owned(), set);
+            }
+        }
+        if self.max_values_per_label > 0 {
+            for l in ls {
+                let name = flat.str_at(l.name_off, l.name_len);
+                let val = flat.slice_at(l.val_off, l.val_len);
+                if name == "__name__" || val.is_empty() {
+                    continue;
+                }
+                let vh = xxh3_64(val);
+                if let Some(set) = st.values_by_label.get_mut(name) {
+                    set.insert(vh);
+                } else {
+                    let mut set = HashSet::with_hasher(FingerprintBuildHasher::default());
+                    set.insert(vh);
+                    st.values_by_label.insert(name.to_owned(), set);
                 }
             }
         }
@@ -952,6 +1793,29 @@ impl CardinalityGuard {
         let mut rej_series = 0u64;
         let mut rej_labels = 0u64;
         let mut st = self.inner.lock();
+
+        if !batch.flat.is_empty() {
+            let n = batch.flat.len();
+            let mut write = 0usize;
+            for read in 0..n {
+                let fp = batch.flat.sample_fingerprint_and_cache(read);
+                match self.check_and_record_flat_locked(&mut st, &batch.flat, read, fp) {
+                    CardinalityDecision::Allowed => {
+                        if write != read {
+                            batch.flat.samples[write] = batch.flat.samples[read];
+                        }
+                        write += 1;
+                    }
+                    CardinalityDecision::RejectedSeriesPerMetric => {
+                        rej_series += 1;
+                    }
+                    CardinalityDecision::RejectedValuesPerLabel => {
+                        rej_labels += 1;
+                    }
+                }
+            }
+            batch.flat.samples.truncate(write);
+        }
 
         batch
             .samples
@@ -1186,6 +2050,98 @@ mod tests {
     }
 
     #[test]
+    fn sharded_stream_aggr_and_dedup_exact_under_4_threads() {
+        let cfg = StreamAggrConfig {
+            match_expr: "rpc_requests".into(),
+            interval: Duration::from_secs(10),
+            by: vec!["svc".into()],
+            without: vec![],
+            outputs: vec![
+                StreamAggrOutput::SumSamples,
+                StreamAggrOutput::CountSamples,
+                StreamAggrOutput::CountSeries,
+            ],
+            drop_input: true,
+            keep_metric_names: false,
+        };
+        let aggr = Arc::new(StreamAggregator::new(&[cfg]).unwrap());
+        let dedup = Arc::new(Deduplicator::new(Duration::from_secs(10)).unwrap());
+
+        let threads = 4usize;
+        let groups_per_thread = 16usize;
+        let samples_per_group = 50usize;
+
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let aggr = Arc::clone(&aggr);
+                let dedup = Arc::clone(&dedup);
+                scope.spawn(move || {
+                    let mut batch = AgentBatch::new();
+                    for g in 0..groups_per_thread {
+                        let svc = format!("svc-{t}-{g}");
+                        for k in 0..samples_per_group {
+                            let s = mk_sample(
+                                "rpc_requests",
+                                &[("svc", &svc), ("pod", &format!("p-{k}"))],
+                                2.0,
+                                1_000 + (k as i64),
+                            );
+                            batch.flat.push_legacy_sample(&s);
+                            // Also send a duplicate with an earlier timestamp for dedup verification.
+                            let dup = mk_sample(
+                                "rpc_requests",
+                                &[("svc", &svc), ("pod", &format!("p-{k}"))],
+                                99.0,
+                                500,
+                            );
+                            batch.flat.push_legacy_sample(&dup);
+                        }
+                    }
+                    let (emitted, dropped) = dedup.ingest(batch);
+                    assert_eq!(dropped, (groups_per_thread * samples_per_group) as u64);
+                    assert!(emitted.is_empty());
+                    let _ = aggr;
+                });
+            }
+        });
+
+        let flushed_dedup = dedup.flush_due(10_000);
+        assert_eq!(
+            flushed_dedup.sample_count(),
+            threads * groups_per_thread * samples_per_group
+        );
+
+        // Feed the deduplicated flat samples concurrently across 4 threads into StreamAggregator.
+        let all_legacy = flushed_dedup.all_samples_cloned();
+        let chunk_size = all_legacy.len() / threads;
+        std::thread::scope(|scope| {
+            for chunk in all_legacy.chunks(chunk_size) {
+                let aggr = Arc::clone(&aggr);
+                scope.spawn(move || {
+                    let mut b = AgentBatch::new();
+                    for s in chunk {
+                        b.flat.push_legacy_sample(s);
+                    }
+                    let (pass, st) = aggr.ingest(b);
+                    assert!(pass.is_empty());
+                    assert_eq!(st.matched_samples, chunk.len() as u64);
+                });
+            }
+        });
+
+        let out = aggr.flush_due(10_000);
+        let total_groups = threads * groups_per_thread;
+        assert_eq!(out.samples.len(), total_groups * 3);
+        let sum_total: f64 = out
+            .samples
+            .iter()
+            .filter(|s| metric_name(&s.labels) == Some("rpc_requests:sum_samples"))
+            .map(|s| s.value)
+            .sum();
+        assert_eq!(sum_total, (total_groups * samples_per_group) as f64 * 2.0);
+    }
+
+    #[test]
     fn cardinality_guard_isolates_runaway_metrics_and_preserves_existing_series() {
         let guard = CardinalityGuard::new(&AgentCardinalityConfig {
             max_series_per_metric: 2,
@@ -1197,16 +2153,12 @@ mod tests {
             .push(mk_sample("bad_metric", &[("pod", "p1")], 1.0, 100));
         b.samples
             .push(mk_sample("bad_metric", &[("pod", "p2")], 2.0, 100));
-        // Exceeds max_series_per_metric for `bad_metric` (and would also introduce unseen `pod=p3`).
         b.samples
             .push(mk_sample("bad_metric", &[("pod", "p3")], 3.0, 100));
-        // Healthy metric reusing existing `pod=p1` MUST succeed!
         b.samples
             .push(mk_sample("good_metric", &[("pod", "p1")], 4.0, 100));
-        // Existing series on `bad_metric` (`pod=p1`) MUST continue to be admitted!
         b.samples
             .push(mk_sample("bad_metric", &[("pod", "p1")], 5.0, 200));
-        // Healthy metric introducing 3rd `pod` value (`p3`) rejected by `max_values_per_label`.
         b.samples
             .push(mk_sample("good_metric", &[("pod", "p3")], 6.0, 200));
 

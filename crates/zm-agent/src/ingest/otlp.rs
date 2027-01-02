@@ -1,15 +1,16 @@
-//! OpenTelemetry OTLP/HTTP (`POST /v1/metrics`, protobuf + JSON, gzip/zstd) and
+//! OpenTelemetry OTLP/HTTP (`POST /v1/metrics`, streaming protobuf + JSON, gzip/zstd) and
 //! OTLP/gRPC (`MetricsService::export`) push ingestion.
 //!
 //! Decodes Gauge, Sum, Histogram, ExponentialHistogram, and Summary metrics, Exemplars
 //! (`trace_id`/`span_id` hex-encoded), and Resource attributes (`service.name` -> `job`,
-//! `service.instance.id` -> `instance`) with strict DoS bounds and zero panics.
+//! `service.instance.id` -> `instance`) directly into [`FlatBatch`] with strict DoS bounds
+//! and zero panics.
 
-use crate::http_util::{decompress_bounded, now_ms, sanitize_label_name};
+use crate::http_util::{decompress_bounded_into, now_ms, sanitize_label_name_cow};
 use crate::ingest::{MAX_PUSH_BODY_BYTES, MAX_PUSH_EXEMPLARS, MAX_PUSH_SAMPLES, PushIngestHandle};
 use crate::model::{
-    AgentBatch, Label, STALE_NAN, SeriesExemplar, SeriesHistogram, SeriesMetadata, SeriesSample,
-    normalize_labels,
+    AgentBatch, FlatBatch, FlatLabel, Label, STALE_NAN, SeriesExemplar, SeriesHistogram,
+    SeriesMetadata, normalize_labels,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
@@ -22,11 +23,16 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
 };
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value as AnyVal};
 use opentelemetry_proto::tonic::metrics::v1::{
-    Exemplar as OtlpExemplar, ExponentialHistogramDataPoint, HistogramDataPoint, NumberDataPoint,
-    SummaryDataPoint, exemplar::Value as ExVal, exponential_histogram_data_point::Buckets,
-    metric::Data as MetricData, number_data_point::Value as NumVal,
+    Exemplar as OtlpExemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram,
+    HistogramDataPoint, NumberDataPoint, Summary, SummaryDataPoint, exemplar::Value as ExVal,
+    exponential_histogram_data_point::Buckets, metric::Data as MetricData,
+    number_data_point::Value as NumVal,
 };
 use prost::Message as _;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+use smallvec::SmallVec;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use tonic::codec::CompressionEncoding;
 
@@ -34,6 +40,11 @@ const MAX_ATTR_DEPTH: usize = 32;
 const MAX_EXEMPLAR_LABELS: usize = 32;
 const MAX_ID_BYTES: usize = 64;
 const MAX_HISTOGRAM_BUCKETS: usize = 65_536;
+const MAX_RETAINED_OTLP_BUF: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static OTLP_DECOMP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Tonic OTLP/gRPC `MetricsService` backed by the live [`PushIngestHandle`].
 #[derive(Clone)]
@@ -82,7 +93,8 @@ impl MetricsService for OtlpGrpcCollector {
     }
 }
 
-/// Axum HTTP handler for `POST /v1/metrics` (supports both `application/x-protobuf` and `application/json`).
+/// Axum HTTP handler for `POST /v1/metrics` (supports both `application/x-protobuf` via streaming
+/// wire decoder and `application/json`).
 pub async fn handle_otlp_http(sink: PushIngestHandle, headers: HeaderMap, body: Bytes) -> Response {
     let ct = headers
         .get(header::CONTENT_TYPE)
@@ -91,22 +103,72 @@ pub async fn handle_otlp_http(sink: PushIngestHandle, headers: HeaderMap, body: 
         .split(';')
         .next()
         .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        .trim();
     let ce = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok());
 
-    let raw = match decompress_bounded(&body, ce, MAX_PUSH_BODY_BYTES) {
-        Ok(b) => b,
-        Err(err) => {
-            sink.record_error();
-            return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    let is_json = ct.eq_ignore_ascii_case("application/json");
+    let is_proto = ct.is_empty() || ct.eq_ignore_ascii_case("application/x-protobuf");
+    if !is_json && !is_proto {
+        sink.record_error();
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/x-protobuf or application/json",
+        )
+            .into_response();
+    }
+
+    let ts_now = now_ms();
+    let enc_raw = ce
+        .map(|s| s.split(',').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+
+    let decode_res = match enc_raw {
+        None => {
+            if body.len() > MAX_PUSH_BODY_BYTES {
+                Err(anyhow::anyhow!(
+                    "payload size {} exceeds limit {MAX_PUSH_BODY_BYTES}",
+                    body.len()
+                ))
+            } else if is_json {
+                decode_otlp_json(&body, ts_now)
+            } else {
+                decode_otlp_proto(&body, ts_now)
+            }
         }
+        Some(e) if e.eq_ignore_ascii_case("identity") || e.eq_ignore_ascii_case("none") => {
+            if body.len() > MAX_PUSH_BODY_BYTES {
+                Err(anyhow::anyhow!(
+                    "payload size {} exceeds limit {MAX_PUSH_BODY_BYTES}",
+                    body.len()
+                ))
+            } else if is_json {
+                decode_otlp_json(&body, ts_now)
+            } else {
+                decode_otlp_proto(&body, ts_now)
+            }
+        }
+        Some(_) => OTLP_DECOMP_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            let res =
+                decompress_bounded_into(&body, ce, MAX_PUSH_BODY_BYTES, &mut raw).and_then(|()| {
+                    if is_json {
+                        decode_otlp_json(&raw, ts_now)
+                    } else {
+                        decode_otlp_proto(&raw, ts_now)
+                    }
+                });
+            if raw.capacity() > MAX_RETAINED_OTLP_BUF {
+                raw.clear();
+                raw.shrink_to(MAX_RETAINED_OTLP_BUF);
+            }
+            res
+        }),
     };
 
-    if ct == "application/json" {
-        match decode_otlp_json(&raw, now_ms()) {
+    if is_json {
+        match decode_res {
             Ok((batch, rejected, first_err)) => {
                 sink.submit(batch);
                 let body_json = if rejected > 0 {
@@ -116,10 +178,11 @@ pub async fn handle_otlp_http(sink: PushIngestHandle, headers: HeaderMap, body: 
                             "errorMessage": first_err.unwrap_or_default()
                         }
                     })
+                    .to_string()
                 } else {
-                    serde_json::json!({})
+                    "{}".to_owned()
                 };
-                let mut resp = (StatusCode::OK, body_json.to_string()).into_response();
+                let mut resp = (StatusCode::OK, body_json).into_response();
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -131,20 +194,22 @@ pub async fn handle_otlp_http(sink: PushIngestHandle, headers: HeaderMap, body: 
                 (StatusCode::BAD_REQUEST, format!("invalid OTLP JSON: {err}")).into_response()
             }
         }
-    } else if ct.is_empty() || ct == "application/x-protobuf" {
-        match ExportMetricsServiceRequest::decode(raw.as_slice())
-            .context("invalid OTLP protobuf")
-            .and_then(|req| convert_otlp_request(req, now_ms()))
-        {
+    } else {
+        match decode_res {
             Ok((batch, rejected, first_err)) => {
                 sink.submit(batch);
-                let out = ExportMetricsServiceResponse {
-                    partial_success: (rejected > 0).then(|| ExportMetricsPartialSuccess {
-                        rejected_data_points: rejected,
-                        error_message: first_err.unwrap_or_default(),
-                    }),
+                let bytes = if rejected > 0 {
+                    ExportMetricsServiceResponse {
+                        partial_success: Some(ExportMetricsPartialSuccess {
+                            rejected_data_points: rejected,
+                            error_message: first_err.unwrap_or_default(),
+                        }),
+                    }
+                    .encode_to_vec()
+                } else {
+                    Vec::new()
                 };
-                let mut resp = (StatusCode::OK, out.encode_to_vec()).into_response();
+                let mut resp = (StatusCode::OK, bytes).into_response();
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/x-protobuf"),
@@ -160,22 +225,645 @@ pub async fn handle_otlp_http(sink: PushIngestHandle, headers: HeaderMap, body: 
                     .into_response()
             }
         }
-    } else {
-        sink.record_error();
-        (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected application/x-protobuf or application/json",
-        )
-            .into_response()
     }
 }
 
-/// Convert a protobuf [`ExportMetricsServiceRequest`] into an [`AgentBatch`].
+#[inline]
+fn read_ld<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = decode_varint(cursor).context("truncated length-delimited OTLP field")? as usize;
+    ensure!(cursor.len() >= len, "truncated OTLP submessage");
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+#[inline]
+fn read_fixed64(cursor: &mut &[u8]) -> Result<u64> {
+    ensure!(cursor.len() >= 8, "truncated OTLP fixed64 field");
+    let v = u64::from_le_bytes([
+        cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6], cursor[7],
+    ]);
+    *cursor = &cursor[8..];
+    Ok(v)
+}
+
+#[inline]
+fn decode_otlp_any_value_cow<'a>(mut data: &'a [u8]) -> Result<Cow<'a, str>> {
+    let ctx = DecodeContext::default();
+    let mut out: Cow<'a, str> = Cow::Borrowed("");
+    while !data.is_empty() {
+        let (tag, wt) = decode_key(&mut data).context("invalid OTLP AnyValue key")?;
+        match (tag, wt) {
+            (1, WireType::LengthDelimited) => {
+                let s = std::str::from_utf8(read_ld(&mut data)?)
+                    .context("non-UTF-8 OTLP string_value")?;
+                out = Cow::Borrowed(s);
+            }
+            (2, WireType::Varint) => {
+                let b = decode_varint(&mut data).context("invalid OTLP bool_value")? != 0;
+                out = Cow::Borrowed(if b { "true" } else { "false" });
+            }
+            (3, WireType::Varint) => {
+                let n = decode_varint(&mut data).context("invalid OTLP int_value")? as i64;
+                out = Cow::Owned(n.to_string());
+            }
+            (4, WireType::SixtyFourBit) => {
+                let d = f64::from_bits(read_fixed64(&mut data)?);
+                out = Cow::Owned(d.to_string());
+            }
+            (5 | 6, WireType::LengthDelimited) => {
+                // Rare nested ArrayValue / KeyValueList -> delegate to prost decoder.
+                let sub = read_ld(&mut data)?;
+                if tag == 5 {
+                    let arr = opentelemetry_proto::tonic::common::v1::ArrayValue::decode(sub)
+                        .context("invalid OTLP ArrayValue")?;
+                    let mut parts = Vec::with_capacity(arr.values.len());
+                    for item in &arr.values {
+                        parts.push(any_to_string(item, 1)?);
+                    }
+                    out = Cow::Owned(serde_json::to_string(&parts).unwrap_or_default());
+                } else {
+                    let kvl = opentelemetry_proto::tonic::common::v1::KeyValueList::decode(sub)
+                        .context("invalid OTLP KeyValueList")?;
+                    let mut map = BTreeMap::new();
+                    for kv in &kvl.values {
+                        if let Some(ref av) = kv.value {
+                            map.insert(kv.key.clone(), any_to_string(av, 1)?);
+                        }
+                    }
+                    out = Cow::Owned(serde_json::to_string(&map).unwrap_or_default());
+                }
+            }
+            (7, WireType::LengthDelimited) => {
+                let b = read_ld(&mut data)?;
+                out = Cow::Owned(base64::engine::general_purpose::STANDARD.encode(b));
+            }
+            (8, WireType::Varint) => {
+                bail!("unsupported OTLP string index attribute");
+            }
+            _ => {
+                skip_field(wt, tag, &mut data, ctx.clone())
+                    .context("failed skipping unknown OTLP AnyValue field")?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn decode_otlp_kv_cow<'a>(mut data: &'a [u8]) -> Result<(&'a str, Option<Cow<'a, str>>)> {
+    let ctx = DecodeContext::default();
+    let mut key: &'a str = "";
+    let mut val: Option<Cow<'a, str>> = None;
+    while !data.is_empty() {
+        let (tag, wt) = decode_key(&mut data).context("invalid OTLP KeyValue key")?;
+        match (tag, wt) {
+            (1, WireType::LengthDelimited) => {
+                key = std::str::from_utf8(read_ld(&mut data)?)
+                    .context("non-UTF-8 OTLP attribute key")?;
+            }
+            (2, WireType::LengthDelimited) => {
+                let av_slice = read_ld(&mut data)?;
+                val = Some(decode_otlp_any_value_cow(av_slice)?);
+            }
+            _ => {
+                skip_field(wt, tag, &mut data, ctx.clone())
+                    .context("failed skipping unknown OTLP KeyValue field")?;
+            }
+        }
+    }
+    Ok((key, val))
+}
+
+fn push_common_labels_to_flat(
+    common: &[Label],
+    flat: &mut FlatBatch,
+    out: &mut SmallVec<[FlatLabel; 8]>,
+) -> Result<()> {
+    out.clear();
+    out.reserve(common.len());
+    for l in common {
+        if l.name.is_empty() || l.value.is_empty() {
+            continue;
+        }
+        let (no, nl) = flat
+            .push_bytes(l.name.as_bytes())
+            .context("flat batch arena overflow")?;
+        let (vo, vl) = flat
+            .push_bytes(l.value.as_bytes())
+            .context("flat batch arena overflow")?;
+        out.push(FlatLabel {
+            name_off: no,
+            name_len: nl,
+            val_off: vo,
+            val_len: vl,
+        });
+    }
+    Ok(())
+}
+
+/// Streaming zero-`prost` OTLP protobuf decoder for `ExportMetricsServiceRequest`, decoding
+/// `Gauge` and `Sum` `NumberDataPoint`s directly into [`AgentBatch::flat`] with ~0 per-point
+/// heap allocations while preserving 100% parity for Histograms, ExponentialHistograms,
+/// Summaries, Exemplars, and Resource/Scope labels!
+pub fn decode_otlp_proto(
+    raw: &[u8],
+    default_ts_ms: i64,
+) -> Result<(AgentBatch, i64, Option<String>)> {
+    let est = (raw.len() / 80).clamp(16, MAX_PUSH_SAMPLES);
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(raw.len().min(16 * 1024 * 1024), est * 6, est),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
+
+    let mut rejected = 0i64;
+    let mut first_err: Option<String> = None;
+    let mut cursor = raw;
+    let ctx = DecodeContext::default();
+    let mut common_spans: SmallVec<[FlatLabel; 8]> = SmallVec::new();
+
+    while !cursor.is_empty() {
+        let (tag, wt) = decode_key(&mut cursor).context("invalid OTLP request field key")?;
+        match (tag, wt) {
+            (1, WireType::LengthDelimited) => {
+                let mut rm_data = read_ld(&mut cursor)?;
+                let mut resource_labels: Vec<Label> = Vec::new();
+                let mut scope_slices: SmallVec<[&[u8]; 4]> = SmallVec::new();
+
+                while !rm_data.is_empty() {
+                    let (rm_tag, rm_wt) =
+                        decode_key(&mut rm_data).context("invalid OTLP ResourceMetrics key")?;
+                    match (rm_tag, rm_wt) {
+                        (1, WireType::LengthDelimited) => {
+                            let mut res_data = read_ld(&mut rm_data)?;
+                            let mut service_name: Option<String> = None;
+                            let mut service_namespace: Option<String> = None;
+                            while !res_data.is_empty() {
+                                let (r_tag, r_wt) = decode_key(&mut res_data)
+                                    .context("invalid OTLP Resource key")?;
+                                match (r_tag, r_wt) {
+                                    (1, WireType::LengthDelimited) => {
+                                        let kv_slice = read_ld(&mut res_data)?;
+                                        let (k, v_opt) = decode_otlp_kv_cow(kv_slice)?;
+                                        if let Some(v) = v_opt
+                                            && !v.is_empty()
+                                        {
+                                            match k {
+                                                "service.name" => {
+                                                    service_name = Some(v.into_owned())
+                                                }
+                                                "service.namespace" => {
+                                                    service_namespace = Some(v.into_owned())
+                                                }
+                                                "service.instance.id" => resource_labels
+                                                    .push(Label::new("instance", v.into_owned())),
+                                                other
+                                                    if !other.is_empty() && other != "__name__" =>
+                                                {
+                                                    let san = sanitize_label_name_cow(other);
+                                                    resource_labels.push(Label::new(
+                                                        format!("resource_{san}"),
+                                                        v.into_owned(),
+                                                    ));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        skip_field(r_wt, r_tag, &mut res_data, ctx.clone())
+                                            .context("failed skipping OTLP Resource field")?;
+                                    }
+                                }
+                            }
+                            if let Some(svc) = service_name {
+                                let job = match service_namespace {
+                                    Some(ns) => format!("{ns}/{svc}"),
+                                    None => svc,
+                                };
+                                resource_labels.push(Label::new("job", job));
+                            }
+                        }
+                        (2, WireType::LengthDelimited) => {
+                            scope_slices.push(read_ld(&mut rm_data)?);
+                        }
+                        _ => {
+                            skip_field(rm_wt, rm_tag, &mut rm_data, ctx.clone())
+                                .context("failed skipping OTLP ResourceMetrics field")?;
+                        }
+                    }
+                }
+
+                for mut sm_data in scope_slices {
+                    let mut common = resource_labels.clone();
+                    let mut metric_slices: SmallVec<[&[u8]; 8]> = SmallVec::new();
+                    while !sm_data.is_empty() {
+                        let (sm_tag, sm_wt) =
+                            decode_key(&mut sm_data).context("invalid OTLP ScopeMetrics key")?;
+                        match (sm_tag, sm_wt) {
+                            (1, WireType::LengthDelimited) => {
+                                let mut sc_data = read_ld(&mut sm_data)?;
+                                while !sc_data.is_empty() {
+                                    let (sc_tag, sc_wt) = decode_key(&mut sc_data)
+                                        .context("invalid OTLP InstrumentationScope key")?;
+                                    match (sc_tag, sc_wt) {
+                                        (1, WireType::LengthDelimited) => {
+                                            let s = std::str::from_utf8(read_ld(&mut sc_data)?)
+                                                .context("non-UTF-8 OTLP scope name")?;
+                                            if !s.is_empty() {
+                                                common.push(Label::new("otel_scope_name", s));
+                                            }
+                                        }
+                                        (2, WireType::LengthDelimited) => {
+                                            let s = std::str::from_utf8(read_ld(&mut sc_data)?)
+                                                .context("non-UTF-8 OTLP scope version")?;
+                                            if !s.is_empty() {
+                                                common.push(Label::new("otel_scope_version", s));
+                                            }
+                                        }
+                                        _ => {
+                                            skip_field(sc_wt, sc_tag, &mut sc_data, ctx.clone())
+                                                .context("failed skipping OTLP scope field")?;
+                                        }
+                                    }
+                                }
+                            }
+                            (2, WireType::LengthDelimited) => {
+                                metric_slices.push(read_ld(&mut sm_data)?);
+                            }
+                            _ => {
+                                skip_field(sm_wt, sm_tag, &mut sm_data, ctx.clone())
+                                    .context("failed skipping OTLP ScopeMetrics field")?;
+                            }
+                        }
+                    }
+
+                    // Intern `common` (resource + scope) labels ONCE per ScopeMetrics into `batch.flat.bytes`!
+                    push_common_labels_to_flat(&common, &mut batch.flat, &mut common_spans)?;
+
+                    for mut m_data in metric_slices {
+                        let mut m_name: &str = "";
+                        let mut m_desc: &str = "";
+                        let mut m_unit: &str = "";
+                        let mut data_tag: u32 = 0;
+                        let mut data_slice: &[u8] = &[];
+
+                        while !m_data.is_empty() {
+                            let (m_tag, m_wt) =
+                                decode_key(&mut m_data).context("invalid OTLP Metric key")?;
+                            match (m_tag, m_wt) {
+                                (1, WireType::LengthDelimited) => {
+                                    m_name = std::str::from_utf8(read_ld(&mut m_data)?)
+                                        .context("non-UTF-8 OTLP metric name")?;
+                                }
+                                (2, WireType::LengthDelimited) => {
+                                    m_desc = std::str::from_utf8(read_ld(&mut m_data)?)
+                                        .context("non-UTF-8 OTLP metric description")?;
+                                }
+                                (3, WireType::LengthDelimited) => {
+                                    m_unit = std::str::from_utf8(read_ld(&mut m_data)?)
+                                        .context("non-UTF-8 OTLP metric unit")?;
+                                }
+                                (5 | 7 | 9 | 10 | 11, WireType::LengthDelimited) => {
+                                    data_tag = m_tag;
+                                    data_slice = read_ld(&mut m_data)?;
+                                }
+                                _ => {
+                                    skip_field(m_wt, m_tag, &mut m_data, ctx.clone())
+                                        .context("failed skipping OTLP Metric field")?;
+                                }
+                            }
+                        }
+
+                        if m_name.is_empty() || data_tag == 0 {
+                            continue;
+                        }
+
+                        match data_tag {
+                            5 => {
+                                // Gauge
+                                batch.metadata.push(SeriesMetadata {
+                                    metric_family: m_name.to_owned(),
+                                    kind: 2,
+                                    help: m_desc.to_owned(),
+                                    unit: m_unit.to_owned(),
+                                });
+                                let m_val_span = batch
+                                    .flat
+                                    .push_bytes(m_name.as_bytes())
+                                    .context("flat batch arena overflow")?;
+                                let mut g_data = data_slice;
+                                while !g_data.is_empty() {
+                                    let (gt, gw) = decode_key(&mut g_data)
+                                        .context("invalid OTLP Gauge key")?;
+                                    match (gt, gw) {
+                                        (1, WireType::LengthDelimited) => {
+                                            let dp_slice = read_ld(&mut g_data)?;
+                                            if let Err(e) = decode_number_dp_wire_flat(
+                                                dp_slice,
+                                                name_key_span,
+                                                m_val_span,
+                                                &common_spans,
+                                                default_ts_ms,
+                                                &mut batch,
+                                            ) {
+                                                rejected += 1;
+                                                first_err.get_or_insert_with(|| e.to_string());
+                                            }
+                                        }
+                                        _ => {
+                                            skip_field(gw, gt, &mut g_data, ctx.clone())
+                                                .context("failed skipping OTLP Gauge field")?;
+                                        }
+                                    }
+                                }
+                            }
+                            7 => {
+                                // Sum
+                                let mut is_monotonic = false;
+                                let mut dp_slices: SmallVec<[&[u8]; 8]> = SmallVec::new();
+                                let mut s_data = data_slice;
+                                while !s_data.is_empty() {
+                                    let (st, sw) =
+                                        decode_key(&mut s_data).context("invalid OTLP Sum key")?;
+                                    match (st, sw) {
+                                        (1, WireType::LengthDelimited) => {
+                                            dp_slices.push(read_ld(&mut s_data)?);
+                                        }
+                                        (3, WireType::Varint) => {
+                                            is_monotonic = decode_varint(&mut s_data)
+                                                .context("invalid OTLP Sum is_monotonic")?
+                                                != 0;
+                                        }
+                                        _ => {
+                                            skip_field(sw, st, &mut s_data, ctx.clone())
+                                                .context("failed skipping OTLP Sum field")?;
+                                        }
+                                    }
+                                }
+                                batch.metadata.push(SeriesMetadata {
+                                    metric_family: m_name.to_owned(),
+                                    kind: if is_monotonic { 1 } else { 2 },
+                                    help: m_desc.to_owned(),
+                                    unit: m_unit.to_owned(),
+                                });
+                                let m_val_span = batch
+                                    .flat
+                                    .push_bytes(m_name.as_bytes())
+                                    .context("flat batch arena overflow")?;
+                                for dp_slice in dp_slices {
+                                    if let Err(e) = decode_number_dp_wire_flat(
+                                        dp_slice,
+                                        name_key_span,
+                                        m_val_span,
+                                        &common_spans,
+                                        default_ts_ms,
+                                        &mut batch,
+                                    ) {
+                                        rejected += 1;
+                                        first_err.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                            9 => {
+                                batch.metadata.push(SeriesMetadata {
+                                    metric_family: m_name.to_owned(),
+                                    kind: 3,
+                                    help: m_desc.to_owned(),
+                                    unit: m_unit.to_owned(),
+                                });
+                                let h = Histogram::decode(data_slice)
+                                    .context("invalid OTLP Histogram")?;
+                                for dp in h.data_points {
+                                    if let Err(e) = convert_histogram_dp_flat(
+                                        m_name,
+                                        name_key_span,
+                                        &common_spans,
+                                        dp,
+                                        default_ts_ms,
+                                        &mut batch,
+                                    ) {
+                                        rejected += 1;
+                                        first_err.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                            10 => {
+                                batch.metadata.push(SeriesMetadata {
+                                    metric_family: m_name.to_owned(),
+                                    kind: 3,
+                                    help: m_desc.to_owned(),
+                                    unit: m_unit.to_owned(),
+                                });
+                                let eh = ExponentialHistogram::decode(data_slice)
+                                    .context("invalid OTLP ExponentialHistogram")?;
+                                for dp in eh.data_points {
+                                    if let Err(e) = convert_exp_histogram_dp(
+                                        m_name,
+                                        &common,
+                                        dp,
+                                        default_ts_ms,
+                                        &mut batch,
+                                    ) {
+                                        rejected += 1;
+                                        first_err.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                            11 => {
+                                batch.metadata.push(SeriesMetadata {
+                                    metric_family: m_name.to_owned(),
+                                    kind: 5,
+                                    help: m_desc.to_owned(),
+                                    unit: m_unit.to_owned(),
+                                });
+                                let sum =
+                                    Summary::decode(data_slice).context("invalid OTLP Summary")?;
+                                for dp in sum.data_points {
+                                    if let Err(e) = convert_summary_dp_flat(
+                                        m_name,
+                                        name_key_span,
+                                        &common_spans,
+                                        dp,
+                                        default_ts_ms,
+                                        &mut batch,
+                                    ) {
+                                        rejected += 1;
+                                        first_err.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                skip_field(wt, tag, &mut cursor, ctx.clone())
+                    .context("failed skipping unknown OTLP ExportMetricsServiceRequest field")?;
+            }
+        }
+    }
+
+    Ok((batch, rejected, first_err))
+}
+
+fn decode_number_dp_wire_flat(
+    mut data: &[u8],
+    name_key_span: (u32, u32),
+    metric_val_span: (u32, u32),
+    common_spans: &[FlatLabel],
+    default_ts_ms: i64,
+    batch: &mut AgentBatch,
+) -> Result<()> {
+    check_obs_cap(batch)?;
+    let ctx = DecodeContext::default();
+    let label_start = batch.flat.labels.len();
+    batch.flat.labels.reserve(common_spans.len() + 4);
+    batch.flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: metric_val_span.0,
+        val_len: metric_val_span.1,
+    });
+    batch.flat.labels.extend_from_slice(common_spans);
+
+    let mut time_unix_nano = 0u64;
+    let mut start_time_unix_nano = 0u64;
+    let mut flags = 0u32;
+    let mut val_opt: Option<f64> = None;
+    let mut ex_slices: SmallVec<[&[u8]; 1]> = SmallVec::new();
+
+    while !data.is_empty() {
+        let (tag, wt) = decode_key(&mut data).context("invalid OTLP NumberDataPoint key")?;
+        match (tag, wt) {
+            (7, WireType::LengthDelimited) => {
+                let kv_slice = read_ld(&mut data)?;
+                let (k, v_opt) = match decode_otlp_kv_cow(kv_slice) {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        batch.flat.labels.truncate(label_start);
+                        return Err(e);
+                    }
+                };
+                if !k.is_empty()
+                    && k != "__name__"
+                    && let Some(v) = v_opt
+                    && !v.is_empty()
+                {
+                    let san = sanitize_label_name_cow(k);
+                    let Some((no, nl)) = batch.flat.push_bytes(san.as_bytes()) else {
+                        batch.flat.labels.truncate(label_start);
+                        bail!("flat batch arena overflow");
+                    };
+                    let Some((vo, vl)) = batch.flat.push_bytes(v.as_bytes()) else {
+                        batch.flat.labels.truncate(label_start);
+                        bail!("flat batch arena overflow");
+                    };
+                    batch.flat.labels.push(FlatLabel {
+                        name_off: no,
+                        name_len: nl,
+                        val_off: vo,
+                        val_len: vl,
+                    });
+                }
+            }
+            (2, WireType::SixtyFourBit) => {
+                start_time_unix_nano = read_fixed64(&mut data)?;
+            }
+            (3, WireType::SixtyFourBit) => {
+                time_unix_nano = read_fixed64(&mut data)?;
+            }
+            (4, WireType::SixtyFourBit) => {
+                val_opt = Some(f64::from_bits(read_fixed64(&mut data)?));
+            }
+            (6, WireType::SixtyFourBit) => {
+                val_opt = Some((read_fixed64(&mut data)? as i64) as f64);
+            }
+            (8, WireType::Varint) => {
+                flags =
+                    decode_varint(&mut data).context("invalid OTLP NumberDataPoint flags")? as u32;
+            }
+            (5, WireType::LengthDelimited) => {
+                ex_slices.push(read_ld(&mut data)?);
+            }
+            _ => {
+                skip_field(wt, tag, &mut data, ctx.clone())
+                    .context("failed skipping OTLP NumberDataPoint field")?;
+            }
+        }
+    }
+
+    let value = if flags & 1 != 0 {
+        STALE_NAN
+    } else {
+        match val_opt {
+            Some(v) => v,
+            None => {
+                batch.flat.labels.truncate(label_start);
+                bail!("OTLP number data point missing value");
+            }
+        }
+    };
+    let ts_ms = nano_to_ms(time_unix_nano, default_ts_ms);
+    let start_ts_ms = if start_time_unix_nano > 0 {
+        nano_to_ms(start_time_unix_nano, 0)
+    } else {
+        0
+    };
+
+    let sample_idx = batch.flat.samples.len();
+    batch
+        .flat
+        .finish_sample(label_start, value, ts_ms, start_ts_ms);
+
+    if !ex_slices.is_empty() && batch.exemplars.len() < MAX_PUSH_EXEMPLARS {
+        let mut parsed_exs = Vec::with_capacity(ex_slices.len());
+        for s in ex_slices {
+            if let Ok(ex) = OtlpExemplar::decode(s) {
+                parsed_exs.push(ex);
+            }
+        }
+        if !parsed_exs.is_empty() {
+            let sls = batch.flat.sample_labels(sample_idx);
+            let mut series_labels = Vec::with_capacity(sls.len());
+            for l in sls {
+                series_labels.push(Label {
+                    name: batch.flat.str_at(l.name_off, l.name_len).to_owned(),
+                    value: batch.flat.str_at(l.val_off, l.val_len).to_owned(),
+                });
+            }
+            collect_exemplars(&series_labels, parsed_exs, ts_ms, batch);
+        }
+    }
+    Ok(())
+}
+
+/// Convert a protobuf [`ExportMetricsServiceRequest`] (e.g. from OTLP/gRPC) into [`AgentBatch`]
+/// writing scalar data points directly into [`AgentBatch::flat`] with shared resource/scope spans.
 pub fn convert_otlp_request(
     req: ExportMetricsServiceRequest,
     default_ts_ms: i64,
 ) -> Result<(AgentBatch, i64, Option<String>)> {
-    let mut batch = AgentBatch::new();
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(4096, 256, 64),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
+    let mut common_spans: SmallVec<[FlatLabel; 8]> = SmallVec::new();
     let mut rejected = 0i64;
     let mut first_err: Option<String> = None;
 
@@ -195,6 +883,7 @@ pub fn convert_otlp_request(
                     common.push(Label::new("otel_scope_version", scope.version));
                 }
             }
+            push_common_labels_to_flat(&common, &mut batch.flat, &mut common_spans)?;
 
             for metric in sm.metrics {
                 if metric.name.is_empty() {
@@ -219,10 +908,15 @@ pub fn convert_otlp_request(
 
                 match data {
                     MetricData::Gauge(g) => {
+                        let m_span = batch
+                            .flat
+                            .push_bytes(metric.name.as_bytes())
+                            .context("flat batch arena overflow")?;
                         for dp in g.data_points {
-                            if let Err(e) = convert_number_dp(
-                                &metric.name,
-                                &common,
+                            if let Err(e) = convert_number_dp_flat(
+                                name_key_span,
+                                m_span,
+                                &common_spans,
                                 dp,
                                 default_ts_ms,
                                 &mut batch,
@@ -233,10 +927,15 @@ pub fn convert_otlp_request(
                         }
                     }
                     MetricData::Sum(s) => {
+                        let m_span = batch
+                            .flat
+                            .push_bytes(metric.name.as_bytes())
+                            .context("flat batch arena overflow")?;
                         for dp in s.data_points {
-                            if let Err(e) = convert_number_dp(
-                                &metric.name,
-                                &common,
+                            if let Err(e) = convert_number_dp_flat(
+                                name_key_span,
+                                m_span,
+                                &common_spans,
                                 dp,
                                 default_ts_ms,
                                 &mut batch,
@@ -248,9 +947,10 @@ pub fn convert_otlp_request(
                     }
                     MetricData::Histogram(h) => {
                         for dp in h.data_points {
-                            if let Err(e) = convert_histogram_dp(
+                            if let Err(e) = convert_histogram_dp_flat(
                                 &metric.name,
-                                &common,
+                                name_key_span,
+                                &common_spans,
                                 dp,
                                 default_ts_ms,
                                 &mut batch,
@@ -276,9 +976,10 @@ pub fn convert_otlp_request(
                     }
                     MetricData::Summary(sum) => {
                         for dp in sum.data_points {
-                            if let Err(e) = convert_summary_dp(
+                            if let Err(e) = convert_summary_dp_flat(
                                 &metric.name,
-                                &common,
+                                name_key_span,
+                                &common_spans,
                                 dp,
                                 default_ts_ms,
                                 &mut batch,
@@ -296,14 +997,16 @@ pub fn convert_otlp_request(
     Ok((batch, rejected, first_err))
 }
 
+#[inline]
 fn check_obs_cap(batch: &AgentBatch) -> Result<()> {
     ensure!(
-        batch.samples.len() + batch.histograms.len() < MAX_PUSH_SAMPLES,
+        batch.sample_count() + batch.histograms.len() < MAX_PUSH_SAMPLES,
         "OTLP request exceeds maximum {MAX_PUSH_SAMPLES} observations"
     );
     Ok(())
 }
 
+#[inline]
 fn nano_to_ms(ns: u64, fallback_ms: i64) -> i64 {
     if ns == 0 {
         fallback_ms
@@ -312,23 +1015,24 @@ fn nano_to_ms(ns: u64, fallback_ms: i64) -> i64 {
     }
 }
 
-fn any_to_string(v: &AnyValue, depth: usize) -> Result<String> {
+#[inline]
+fn any_to_cow(v: &AnyValue, depth: usize) -> Result<Cow<'_, str>> {
     ensure!(depth <= MAX_ATTR_DEPTH, "OTLP attribute nesting too deep");
     let Some(ref val) = v.value else {
-        return Ok(String::new());
+        return Ok(Cow::Borrowed(""));
     };
     Ok(match val {
-        AnyVal::StringValue(s) => s.clone(),
-        AnyVal::BoolValue(b) => if *b { "true" } else { "false" }.to_owned(),
-        AnyVal::IntValue(n) => n.to_string(),
-        AnyVal::DoubleValue(d) => d.to_string(),
-        AnyVal::BytesValue(b) => base64::engine::general_purpose::STANDARD.encode(b),
+        AnyVal::StringValue(s) => Cow::Borrowed(s.as_str()),
+        AnyVal::BoolValue(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+        AnyVal::IntValue(n) => Cow::Owned(n.to_string()),
+        AnyVal::DoubleValue(d) => Cow::Owned(d.to_string()),
+        AnyVal::BytesValue(b) => Cow::Owned(base64::engine::general_purpose::STANDARD.encode(b)),
         AnyVal::ArrayValue(arr) => {
             let mut parts = Vec::with_capacity(arr.values.len());
             for item in &arr.values {
                 parts.push(any_to_string(item, depth + 1)?);
             }
-            serde_json::to_string(&parts).unwrap_or_default()
+            Cow::Owned(serde_json::to_string(&parts).unwrap_or_default())
         }
         AnyVal::KvlistValue(kvl) => {
             let mut map = BTreeMap::new();
@@ -337,10 +1041,14 @@ fn any_to_string(v: &AnyValue, depth: usize) -> Result<String> {
                     map.insert(kv.key.clone(), any_to_string(av, depth + 1)?);
                 }
             }
-            serde_json::to_string(&map).unwrap_or_default()
+            Cow::Owned(serde_json::to_string(&map).unwrap_or_default())
         }
         AnyVal::StringValueStrindex(_) => bail!("unsupported OTLP string index attribute"),
     })
+}
+
+fn any_to_string(v: &AnyValue, depth: usize) -> Result<String> {
+    Ok(any_to_cow(v, depth)?.into_owned())
 }
 
 fn extract_resource_labels(attrs: &[KeyValue], out: &mut Vec<Label>) -> Result<()> {
@@ -351,19 +1059,17 @@ fn extract_resource_labels(attrs: &[KeyValue], out: &mut Vec<Label>) -> Result<(
         let Some(ref av) = kv.value else {
             continue;
         };
-        let v = any_to_string(av, 0)?;
+        let v = any_to_cow(av, 0)?;
         if v.is_empty() {
             continue;
         }
         match kv.key.as_str() {
-            "service.name" => service_name = Some(v),
-            "service.namespace" => service_namespace = Some(v),
-            "service.instance.id" => out.push(Label::new("instance", v)),
+            "service.name" => service_name = Some(v.into_owned()),
+            "service.namespace" => service_namespace = Some(v.into_owned()),
+            "service.instance.id" => out.push(Label::new("instance", v.into_owned())),
             other if !other.is_empty() && other != "__name__" => {
-                out.push(Label::new(
-                    format!("resource_{}", sanitize_label_name(other)),
-                    v,
-                ));
+                let san = sanitize_label_name_cow(other);
+                out.push(Label::new(format!("resource_{san}"), v.into_owned()));
             }
             _ => {}
         }
@@ -374,6 +1080,33 @@ fn extract_resource_labels(attrs: &[KeyValue], out: &mut Vec<Label>) -> Result<(
             None => svc,
         };
         out.push(Label::new("job", job));
+    }
+    Ok(())
+}
+
+fn push_kv_attrs_to_flat(attrs: &[KeyValue], flat: &mut FlatBatch) -> Result<()> {
+    for kv in attrs {
+        if kv.key.is_empty() || kv.key == "__name__" {
+            continue;
+        }
+        if let Some(ref av) = kv.value {
+            let v = any_to_cow(av, 0)?;
+            if !v.is_empty() {
+                let san = sanitize_label_name_cow(&kv.key);
+                let (no, nl) = flat
+                    .push_bytes(san.as_bytes())
+                    .context("flat batch arena overflow")?;
+                let (vo, vl) = flat
+                    .push_bytes(v.as_bytes())
+                    .context("flat batch arena overflow")?;
+                flat.labels.push(FlatLabel {
+                    name_off: no,
+                    name_len: nl,
+                    val_off: vo,
+                    val_len: vl,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -392,9 +1125,10 @@ fn build_dp_labels(
             continue;
         }
         if let Some(ref av) = kv.value {
-            let v = any_to_string(av, 0)?;
+            let v = any_to_cow(av, 0)?;
             if !v.is_empty() {
-                labels.push(Label::new(sanitize_label_name(&kv.key), v));
+                let san = sanitize_label_name_cow(&kv.key);
+                labels.push(Label::new(san.into_owned(), v.into_owned()));
             }
         }
     }
@@ -405,9 +1139,10 @@ fn build_dp_labels(
     Ok(labels)
 }
 
-fn convert_number_dp(
-    metric_name: &str,
-    common: &[Label],
+fn convert_number_dp_flat(
+    name_key_span: (u32, u32),
+    metric_val_span: (u32, u32),
+    common_spans: &[FlatLabel],
     dp: NumberDataPoint,
     default_ts_ms: i64,
     batch: &mut AgentBatch,
@@ -427,20 +1162,47 @@ fn convert_number_dp(
             NumVal::AsInt(n) => n as f64,
         }
     };
-    let labels = build_dp_labels(metric_name, common, &dp.attributes, None)?;
-    collect_exemplars(&labels, dp.exemplars, ts_ms, batch);
-    batch.samples.push(SeriesSample {
-        labels,
-        value,
-        ts_ms,
-        start_ts_ms,
+
+    let label_start = batch.flat.labels.len();
+    batch
+        .flat
+        .labels
+        .reserve(common_spans.len() + dp.attributes.len() + 1);
+    batch.flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: metric_val_span.0,
+        val_len: metric_val_span.1,
     });
+    batch.flat.labels.extend_from_slice(common_spans);
+    if let Err(e) = push_kv_attrs_to_flat(&dp.attributes, &mut batch.flat) {
+        batch.flat.labels.truncate(label_start);
+        return Err(e);
+    }
+
+    let sample_idx = batch.flat.samples.len();
+    batch
+        .flat
+        .finish_sample(label_start, value, ts_ms, start_ts_ms);
+
+    if !dp.exemplars.is_empty() && batch.exemplars.len() < MAX_PUSH_EXEMPLARS {
+        let sls = batch.flat.sample_labels(sample_idx);
+        let mut series_labels = Vec::with_capacity(sls.len());
+        for l in sls {
+            series_labels.push(Label {
+                name: batch.flat.str_at(l.name_off, l.name_len).to_owned(),
+                value: batch.flat.str_at(l.val_off, l.val_len).to_owned(),
+            });
+        }
+        collect_exemplars(&series_labels, dp.exemplars, ts_ms, batch);
+    }
     Ok(())
 }
 
-fn convert_histogram_dp(
+fn convert_histogram_dp_flat(
     metric_name: &str,
-    common: &[Label],
+    name_key_span: (u32, u32),
+    common_spans: &[FlatLabel],
     dp: HistogramDataPoint,
     default_ts_ms: i64,
     batch: &mut AgentBatch,
@@ -457,53 +1219,118 @@ fn convert_histogram_dp(
         "OTLP histogram exceeds max bucket count"
     );
 
-    // Emit standard cumulative Prometheus classic histogram buckets + _count + _sum.
-    let mut cumulative = 0u64;
+    // Intern DP attributes ONCE into `batch.flat.bytes` so every bucket + _count + _sum reuses them!
+    let attr_base_start = batch.flat.labels.len();
+    batch
+        .flat
+        .labels
+        .reserve(common_spans.len() + dp.attributes.len());
+    batch.flat.labels.extend_from_slice(common_spans);
+    if let Err(e) = push_kv_attrs_to_flat(&dp.attributes, &mut batch.flat) {
+        batch.flat.labels.truncate(attr_base_start);
+        return Err(e);
+    }
+    let shared_attrs: SmallVec<[FlatLabel; 12]> = batch.flat.labels[attr_base_start..].into();
+    batch.flat.labels.truncate(attr_base_start);
+
     let bucket_name = format!("{metric_name}_bucket");
+    let bname_span = batch
+        .flat
+        .push_bytes(bucket_name.as_bytes())
+        .context("flat batch arena overflow")?;
+    let le_key_span = batch
+        .flat
+        .push_bytes(b"le")
+        .context("flat batch arena overflow")?;
+
+    let mut cumulative = 0u64;
     for (idx, &cnt) in dp.bucket_counts.iter().enumerate() {
         check_obs_cap(batch)?;
         cumulative = cumulative.saturating_add(cnt);
-        let le = match dp.explicit_bounds.get(idx) {
-            Some(&bound) => bound.to_string(),
-            None => "+Inf".to_owned(),
+        let le_cow: Cow<'static, str> = match dp.explicit_bounds.get(idx) {
+            Some(&bound) => Cow::Owned(bound.to_string()),
+            None => Cow::Borrowed("+Inf"),
         };
-        let labels = build_dp_labels(&bucket_name, common, &dp.attributes, Some(("le", le)))?;
-        batch.samples.push(SeriesSample {
-            labels,
-            value: if stale { STALE_NAN } else { cumulative as f64 },
+        let (lvo, lvl) = batch
+            .flat
+            .push_bytes(le_cow.as_bytes())
+            .context("flat batch arena overflow")?;
+        let ls = batch.flat.labels.len();
+        batch.flat.labels.push(FlatLabel {
+            name_off: name_key_span.0,
+            name_len: name_key_span.1,
+            val_off: bname_span.0,
+            val_len: bname_span.1,
+        });
+        batch.flat.labels.extend_from_slice(&shared_attrs);
+        batch.flat.labels.push(FlatLabel {
+            name_off: le_key_span.0,
+            name_len: le_key_span.1,
+            val_off: lvo,
+            val_len: lvl,
+        });
+        batch.flat.finish_sample(
+            ls,
+            if stale { STALE_NAN } else { cumulative as f64 },
             ts_ms,
             start_ts_ms,
-        });
+        );
     }
 
     check_obs_cap(batch)?;
-    let count_labels = build_dp_labels(
-        &format!("{metric_name}_count"),
-        common,
-        &dp.attributes,
-        None,
-    )?;
-    batch.samples.push(SeriesSample {
-        labels: count_labels.clone(),
-        value: if stale { STALE_NAN } else { dp.count as f64 },
+    let count_span = batch
+        .flat
+        .push_bytes(format!("{metric_name}_count").as_bytes())
+        .context("flat batch arena overflow")?;
+    let ls = batch.flat.labels.len();
+    batch.flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: count_span.0,
+        val_len: count_span.1,
+    });
+    batch.flat.labels.extend_from_slice(&shared_attrs);
+    batch.flat.finish_sample(
+        ls,
+        if stale { STALE_NAN } else { dp.count as f64 },
         ts_ms,
         start_ts_ms,
-    });
+    );
 
     if let Some(sum_val) = dp.sum {
         check_obs_cap(batch)?;
-        let sum_labels =
-            build_dp_labels(&format!("{metric_name}_sum"), common, &dp.attributes, None)?;
-        batch.samples.push(SeriesSample {
-            labels: sum_labels,
-            value: if stale { STALE_NAN } else { sum_val },
+        let sum_span = batch
+            .flat
+            .push_bytes(format!("{metric_name}_sum").as_bytes())
+            .context("flat batch arena overflow")?;
+        let ls = batch.flat.labels.len();
+        batch.flat.labels.push(FlatLabel {
+            name_off: name_key_span.0,
+            name_len: name_key_span.1,
+            val_off: sum_span.0,
+            val_len: sum_span.1,
+        });
+        batch.flat.labels.extend_from_slice(&shared_attrs);
+        batch.flat.finish_sample(
+            ls,
+            if stale { STALE_NAN } else { sum_val },
             ts_ms,
             start_ts_ms,
-        });
+        );
     }
 
-    let base_labels = build_dp_labels(metric_name, common, &dp.attributes, None)?;
-    collect_exemplars(&base_labels, dp.exemplars, ts_ms, batch);
+    if !dp.exemplars.is_empty() && batch.exemplars.len() < MAX_PUSH_EXEMPLARS {
+        let mut base_labels = Vec::with_capacity(shared_attrs.len() + 1);
+        base_labels.push(Label::new("__name__", metric_name));
+        for l in &shared_attrs {
+            base_labels.push(Label {
+                name: batch.flat.str_at(l.name_off, l.name_len).to_owned(),
+                value: batch.flat.str_at(l.val_off, l.val_len).to_owned(),
+            });
+        }
+        normalize_labels(&mut base_labels);
+        collect_exemplars(&base_labels, dp.exemplars, ts_ms, batch);
+    }
     Ok(())
 }
 
@@ -589,7 +1416,6 @@ fn convert_exp_side(
         ));
     }
 
-    // Downscale buckets from scale > 8 into scale = 8 cleanly.
     let shift = scale - 8;
     let mut merged: BTreeMap<i32, i64> = BTreeMap::new();
     for (i, &c) in side.bucket_counts.iter().enumerate() {
@@ -657,9 +1483,10 @@ fn pack_sparse_buckets(
     Ok((spans, deltas))
 }
 
-fn convert_summary_dp(
+fn convert_summary_dp_flat(
     metric_name: &str,
-    common: &[Label],
+    name_key_span: (u32, u32),
+    common_spans: &[FlatLabel],
     dp: SummaryDataPoint,
     default_ts_ms: i64,
     batch: &mut AgentBatch,
@@ -672,44 +1499,96 @@ fn convert_summary_dp(
     };
     let stale = dp.flags & 1 != 0;
 
+    let attr_base_start = batch.flat.labels.len();
+    batch
+        .flat
+        .labels
+        .reserve(common_spans.len() + dp.attributes.len());
+    batch.flat.labels.extend_from_slice(common_spans);
+    if let Err(e) = push_kv_attrs_to_flat(&dp.attributes, &mut batch.flat) {
+        batch.flat.labels.truncate(attr_base_start);
+        return Err(e);
+    }
+    let shared_attrs: SmallVec<[FlatLabel; 12]> = batch.flat.labels[attr_base_start..].into();
+    batch.flat.labels.truncate(attr_base_start);
+
+    let m_span = batch
+        .flat
+        .push_bytes(metric_name.as_bytes())
+        .context("flat batch arena overflow")?;
+    let q_key_span = batch
+        .flat
+        .push_bytes(b"quantile")
+        .context("flat batch arena overflow")?;
+
     for qv in dp.quantile_values {
         check_obs_cap(batch)?;
-        let labels = build_dp_labels(
-            metric_name,
-            common,
-            &dp.attributes,
-            Some(("quantile", qv.quantile.to_string())),
-        )?;
-        batch.samples.push(SeriesSample {
-            labels,
-            value: if stale { STALE_NAN } else { qv.value },
+        let qv_str = qv.quantile.to_string();
+        let (qvo, qvl) = batch
+            .flat
+            .push_bytes(qv_str.as_bytes())
+            .context("flat batch arena overflow")?;
+        let ls = batch.flat.labels.len();
+        batch.flat.labels.push(FlatLabel {
+            name_off: name_key_span.0,
+            name_len: name_key_span.1,
+            val_off: m_span.0,
+            val_len: m_span.1,
+        });
+        batch.flat.labels.extend_from_slice(&shared_attrs);
+        batch.flat.labels.push(FlatLabel {
+            name_off: q_key_span.0,
+            name_len: q_key_span.1,
+            val_off: qvo,
+            val_len: qvl,
+        });
+        batch.flat.finish_sample(
+            ls,
+            if stale { STALE_NAN } else { qv.value },
             ts_ms,
             start_ts_ms,
-        });
+        );
     }
 
     check_obs_cap(batch)?;
-    let count_labels = build_dp_labels(
-        &format!("{metric_name}_count"),
-        common,
-        &dp.attributes,
-        None,
-    )?;
-    batch.samples.push(SeriesSample {
-        labels: count_labels,
-        value: if stale { STALE_NAN } else { dp.count as f64 },
+    let count_span = batch
+        .flat
+        .push_bytes(format!("{metric_name}_count").as_bytes())
+        .context("flat batch arena overflow")?;
+    let ls = batch.flat.labels.len();
+    batch.flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: count_span.0,
+        val_len: count_span.1,
+    });
+    batch.flat.labels.extend_from_slice(&shared_attrs);
+    batch.flat.finish_sample(
+        ls,
+        if stale { STALE_NAN } else { dp.count as f64 },
         ts_ms,
         start_ts_ms,
-    });
+    );
 
     check_obs_cap(batch)?;
-    let sum_labels = build_dp_labels(&format!("{metric_name}_sum"), common, &dp.attributes, None)?;
-    batch.samples.push(SeriesSample {
-        labels: sum_labels,
-        value: if stale { STALE_NAN } else { dp.sum },
+    let sum_span = batch
+        .flat
+        .push_bytes(format!("{metric_name}_sum").as_bytes())
+        .context("flat batch arena overflow")?;
+    let ls = batch.flat.labels.len();
+    batch.flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: sum_span.0,
+        val_len: sum_span.1,
+    });
+    batch.flat.labels.extend_from_slice(&shared_attrs);
+    batch.flat.finish_sample(
+        ls,
+        if stale { STALE_NAN } else { dp.sum },
         ts_ms,
         start_ts_ms,
-    });
+    );
     Ok(())
 }
 
@@ -738,10 +1617,11 @@ fn collect_exemplars(
                 continue;
             }
             if let Some(ref av) = kv.value
-                && let Ok(v) = any_to_string(av, 0)
+                && let Ok(v) = any_to_cow(av, 0)
                 && !v.is_empty()
             {
-                ex_labels.push(Label::new(sanitize_label_name(&kv.key), v));
+                let san = sanitize_label_name_cow(&kv.key);
+                ex_labels.push(Label::new(san.into_owned(), v.into_owned()));
             }
         }
         if !ex.trace_id.is_empty() && ex.trace_id.iter().any(|&b| b != 0) {
@@ -781,7 +1661,18 @@ pub fn decode_otlp_json(
 ) -> Result<(AgentBatch, i64, Option<String>)> {
     let root: serde_json::Value =
         serde_json::from_slice(raw).context("invalid OTLP JSON document")?;
-    let mut batch = AgentBatch::new();
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(4096, 256, 64),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
+    let mut common_spans: SmallVec<[FlatLabel; 8]> = SmallVec::new();
     let mut rejected = 0i64;
     let mut first_err: Option<String> = None;
 
@@ -826,6 +1717,7 @@ pub fn decode_otlp_json(
                     common.push(Label::new("otel_scope_version", sv));
                 }
             }
+            push_common_labels_to_flat(&common, &mut batch.flat, &mut common_spans)?;
 
             let Some(metrics) = sm.get("metrics").and_then(|v| v.as_array()) else {
                 continue;
@@ -853,10 +1745,19 @@ pub fn decode_otlp_json(
                         help,
                         unit,
                     });
+                    let m_span = batch
+                        .flat
+                        .push_bytes(name.as_bytes())
+                        .context("flat batch arena overflow")?;
                     for dp in json_dp_array(g) {
-                        if let Err(e) =
-                            ingest_json_number_dp(name, &common, dp, default_ts_ms, &mut batch)
-                        {
+                        if let Err(e) = ingest_json_number_dp(
+                            name_key_span,
+                            m_span,
+                            &common_spans,
+                            dp,
+                            default_ts_ms,
+                            &mut batch,
+                        ) {
                             rejected += 1;
                             first_err.get_or_insert_with(|| e.to_string());
                         }
@@ -873,10 +1774,19 @@ pub fn decode_otlp_json(
                         help,
                         unit,
                     });
+                    let m_span = batch
+                        .flat
+                        .push_bytes(name.as_bytes())
+                        .context("flat batch arena overflow")?;
                     for dp in json_dp_array(s) {
-                        if let Err(e) =
-                            ingest_json_number_dp(name, &common, dp, default_ts_ms, &mut batch)
-                        {
+                        if let Err(e) = ingest_json_number_dp(
+                            name_key_span,
+                            m_span,
+                            &common_spans,
+                            dp,
+                            default_ts_ms,
+                            &mut batch,
+                        ) {
                             rejected += 1;
                             first_err.get_or_insert_with(|| e.to_string());
                         }
@@ -890,9 +1800,14 @@ pub fn decode_otlp_json(
                     });
                     for dp in json_dp_array(h) {
                         let parsed = parse_json_histogram_dp(dp);
-                        if let Err(e) =
-                            convert_histogram_dp(name, &common, parsed, default_ts_ms, &mut batch)
-                        {
+                        if let Err(e) = convert_histogram_dp_flat(
+                            name,
+                            name_key_span,
+                            &common_spans,
+                            parsed,
+                            default_ts_ms,
+                            &mut batch,
+                        ) {
                             rejected += 1;
                             first_err.get_or_insert_with(|| e.to_string());
                         }
@@ -929,9 +1844,14 @@ pub fn decode_otlp_json(
                     });
                     for dp in json_dp_array(sum) {
                         let parsed = parse_json_summary_dp(dp);
-                        if let Err(e) =
-                            convert_summary_dp(name, &common, parsed, default_ts_ms, &mut batch)
-                        {
+                        if let Err(e) = convert_summary_dp_flat(
+                            name,
+                            name_key_span,
+                            &common_spans,
+                            parsed,
+                            default_ts_ms,
+                            &mut batch,
+                        ) {
                             rejected += 1;
                             first_err.get_or_insert_with(|| e.to_string());
                         }
@@ -1071,8 +1991,9 @@ fn parse_json_exemplars(dp: &serde_json::Value) -> Vec<OtlpExemplar> {
 }
 
 fn ingest_json_number_dp(
-    metric_name: &str,
-    common: &[Label],
+    name_key_span: (u32, u32),
+    metric_val_span: (u32, u32),
+    common_spans: &[FlatLabel],
     dp: &serde_json::Value,
     default_ts_ms: i64,
     batch: &mut AgentBatch,
@@ -1098,7 +2019,14 @@ fn ingest_json_number_dp(
         flags: json_u64(dp.get("flags")) as u32,
         value,
     };
-    convert_number_dp(metric_name, common, proto_dp, default_ts_ms, batch)
+    convert_number_dp_flat(
+        name_key_span,
+        metric_val_span,
+        common_spans,
+        proto_dp,
+        default_ts_ms,
+        batch,
+    )
 }
 
 fn parse_json_histogram_dp(dp: &serde_json::Value) -> HistogramDataPoint {
@@ -1221,7 +2149,7 @@ mod tests {
     use crate::model::{get_label, metric_name};
     use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
     use opentelemetry_proto::tonic::metrics::v1::{
-        ExponentialHistogram, Gauge, Histogram, Metric, ResourceMetrics, ScopeMetrics, Sum, Summary,
+        Gauge, Metric, ResourceMetrics, ScopeMetrics, Sum,
     };
     use opentelemetry_proto::tonic::resource::v1::Resource;
     use tokio::net::TcpListener;
@@ -1344,13 +2272,21 @@ mod tests {
 
     #[test]
     fn converts_all_five_otlp_metric_types_exemplars_and_resource_attributes() {
-        let (batch, rejected, _) = convert_otlp_request(sample_otlp_request(), 1000).unwrap();
+        let req = sample_otlp_request();
+        let wire = req.encode_to_vec();
+        let (batch, rejected, _) = convert_otlp_request(req, 1000).unwrap();
+        let (stream_batch, stream_rej, _) = decode_otlp_proto(&wire, 1000).unwrap();
         assert_eq!(rejected, 0);
+        assert_eq!(stream_rej, 0);
+        assert_eq!(
+            stream_batch, batch,
+            "streaming OTLP decoder diverged from prost converter"
+        );
         assert_eq!(batch.histograms.len(), 1);
         assert_eq!(batch.exemplars.len(), 1);
 
-        let gauge = batch
-            .samples
+        let samples = batch.all_samples_cloned();
+        let gauge = samples
             .iter()
             .find(|s| metric_name(&s.labels) == Some("cpu_ratio"))
             .unwrap();
@@ -1402,9 +2338,10 @@ mod tests {
         }"#;
         let (batch, rejected, _) = decode_otlp_json(json, 1000).unwrap();
         assert_eq!(rejected, 0);
-        assert_eq!(batch.samples.len(), 1);
-        assert_eq!(batch.samples[0].value, 17.0);
-        assert_eq!(get_label(&batch.samples[0].labels, "job"), Some("billing"));
+        let samples = batch.all_samples_cloned();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value, 17.0);
+        assert_eq!(get_label(&samples[0].labels, "job"), Some("billing"));
         assert_eq!(batch.exemplars.len(), 1);
         assert_eq!(
             get_label(&batch.exemplars[0].exemplar_labels, "trace_id"),

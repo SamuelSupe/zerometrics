@@ -1,41 +1,408 @@
 //! OpenTSDB HTTP (`POST /api/put`, single JSON object or array) and Telnet TCP (`put ...`)
-//! push ingestion with strict DoS bounds and zero panics.
+//! push ingestion with streaming zero-Value/zero-BTreeMap `serde` visitor, 64 KiB chunked TCP
+//! reads, 4,096-sample flat SoA batching, strict DoS bounds, and zero panics.
 
 use crate::http_util::{decompress_bounded, now_ms};
 use crate::ingest::{
     MAX_PUSH_BODY_BYTES, MAX_PUSH_SAMPLES, MAX_TCP_CONNECTIONS, MAX_TCP_LINE_BYTES,
     PushIngestHandle, TCP_IDLE_TIMEOUT,
 };
-use crate::model::{AgentBatch, Label, SeriesSample, normalize_labels};
-use anyhow::{Context, Result, bail, ensure};
+use crate::model::{AgentBatch, FlatBatch, FlatLabel, Label, SeriesSample, normalize_labels};
+use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use axum::extract::RawQuery;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
-const TCP_BATCH_FLUSH_SIZE: usize = 512;
+const TCP_READ_CHUNK_BYTES: usize = 64 * 1024;
+const TCP_BATCH_FLUSH_SIZE: usize = 4_096;
 
-#[derive(Debug, Deserialize)]
-struct OpenTsdbPoint {
-    metric: String,
-    timestamp: serde_json::Value,
-    value: serde_json::Value,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
+/// Direct zero-`Value` deserializer for OpenTSDB numeric or string timestamps.
+struct TsdbTimestamp(i64);
+
+impl<'de> de::Deserialize<'de> for TsdbTimestamp {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct TsVisitor;
+        impl<'de> Visitor<'de> for TsVisitor {
+            type Value = TsdbTimestamp;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an integer, float, or numeric string OpenTSDB timestamp")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(TsdbTimestamp(v))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(TsdbTimestamp(v.min(i64::MAX as u64) as i64))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Err(E::custom("non-finite OpenTSDB timestamp"));
+                }
+                Ok(TsdbTimestamp(v as i64))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                v.trim()
+                    .parse::<i64>()
+                    .map(TsdbTimestamp)
+                    .map_err(|_| E::custom("invalid OpenTSDB string timestamp"))
+            }
+        }
+        deserializer.deserialize_any(TsVisitor)
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum OpenTsdbPayload {
-    Many(Vec<OpenTsdbPoint>),
-    One(OpenTsdbPoint),
+/// Direct zero-`Value` deserializer for OpenTSDB numeric or string values.
+struct TsdbValue(f64);
+
+impl<'de> de::Deserialize<'de> for TsdbValue {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct ValVisitor;
+        impl<'de> Visitor<'de> for ValVisitor {
+            type Value = TsdbValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a number or numeric string OpenTSDB value")
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(TsdbValue(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(TsdbValue(v as f64))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(TsdbValue(v as f64))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                v.trim()
+                    .parse::<f64>()
+                    .map(TsdbValue)
+                    .map_err(|_| E::custom("invalid OpenTSDB string value"))
+            }
+        }
+        deserializer.deserialize_any(ValVisitor)
+    }
+}
+
+/// Zero-alloc borrowed/owned string helper for JSON keys/values that usually have no escapes.
+struct FastStr<'a>(Cow<'a, str>);
+
+impl<'de: 'a, 'a> de::Deserialize<'de> for FastStr<'a> {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct FastStrVisitor;
+        impl<'de> Visitor<'de> for FastStrVisitor {
+            type Value = FastStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON string")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(FastStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(FastStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(FastStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(FastStrVisitor)
+    }
+}
+
+/// Streaming `DeserializeSeed` for `"tags": {k: v, ...}` writing directly into `FlatBatch`
+/// without allocating a `BTreeMap<String, String>`!
+struct TagsIntoFlat<'a> {
+    flat: &'a mut FlatBatch,
+}
+
+impl<'de> DeserializeSeed<'de> for TagsIntoFlat<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        struct TagsVisitor<'a> {
+            flat: &'a mut FlatBatch,
+        }
+        impl<'de> Visitor<'de> for TagsVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OpenTSDB tags object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+                while let Some(k) = map.next_key::<FastStr<'de>>()? {
+                    let v = map.next_value::<FastStr<'de>>()?;
+                    let ks = k.0.as_ref();
+                    let vs = v.0.as_ref();
+                    if !ks.is_empty() && !vs.is_empty() && ks != "__name__" {
+                        let (no, nl) = self
+                            .flat
+                            .push_bytes(ks.as_bytes())
+                            .ok_or_else(|| de::Error::custom("flat batch arena overflow"))?;
+                        let (vo, vl) = self
+                            .flat
+                            .push_bytes(vs.as_bytes())
+                            .ok_or_else(|| de::Error::custom("flat batch arena overflow"))?;
+                        self.flat.labels.push(FlatLabel {
+                            name_off: no,
+                            name_len: nl,
+                            val_off: vo,
+                            val_len: vl,
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(TagsVisitor { flat: self.flat })
+    }
+}
+
+/// Streaming `DeserializeSeed` parsing a single OpenTSDB JSON point directly into `FlatBatch`.
+struct PointIntoFlat<'a> {
+    flat: &'a mut FlatBatch,
+    name_key_span: (u32, u32),
+    default_ts_ms: i64,
+}
+
+impl<'de> DeserializeSeed<'de> for PointIntoFlat<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        struct PointVisitor<'a> {
+            flat: &'a mut FlatBatch,
+            name_key_span: (u32, u32),
+            default_ts_ms: i64,
+        }
+        impl<'de> Visitor<'de> for PointVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OpenTSDB point JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+                if self.flat.len() >= MAX_PUSH_SAMPLES {
+                    return Err(de::Error::custom(format!(
+                        "OpenTSDB payload exceeds maximum {MAX_PUSH_SAMPLES} samples"
+                    )));
+                }
+                let label_start = self.flat.labels.len();
+                let mut metric_span: Option<(u32, u32)> = None;
+                let mut ts_raw: Option<i64> = None;
+                let mut value: Option<f64> = None;
+
+                while let Some(key) = map.next_key::<FastStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "metric" => {
+                            let m = map.next_value::<FastStr<'de>>()?;
+                            let trimmed = m.0.trim();
+                            if trimmed.is_empty() {
+                                self.flat.labels.truncate(label_start);
+                                return Err(de::Error::custom("OpenTSDB point has empty metric"));
+                            }
+                            let span = self
+                                .flat
+                                .push_bytes(trimmed.as_bytes())
+                                .ok_or_else(|| de::Error::custom("flat batch arena overflow"))?;
+                            metric_span = Some(span);
+                        }
+                        "timestamp" => {
+                            let t = map.next_value::<TsdbTimestamp>()?;
+                            ts_raw = Some(t.0);
+                        }
+                        "value" => {
+                            let v = map.next_value::<TsdbValue>()?;
+                            value = Some(v.0);
+                        }
+                        "tags" => {
+                            map.next_value_seed(TagsIntoFlat { flat: self.flat })?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let Some((mvo, mvl)) = metric_span else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("metric"));
+                };
+                let Some(ts_n) = ts_raw else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("timestamp"));
+                };
+                let Some(val) = value else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("value"));
+                };
+
+                self.flat.labels.push(FlatLabel {
+                    name_off: self.name_key_span.0,
+                    name_len: self.name_key_span.1,
+                    val_off: mvo,
+                    val_len: mvl,
+                });
+                let ts_ms = normalize_tsdb_ts(ts_n, self.default_ts_ms);
+                self.flat.finish_sample(label_start, val, ts_ms, 0);
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(PointVisitor {
+            flat: self.flat,
+            name_key_span: self.name_key_span,
+            default_ts_ms: self.default_ts_ms,
+        })
+    }
+}
+
+/// Top-level streaming `DeserializeSeed` handling either a single `{...}` point OR `[{...}, ...]`
+/// directly into `FlatBatch` without `#[serde(untagged)]` buffering!
+struct PayloadIntoFlat<'a> {
+    flat: &'a mut FlatBatch,
+    name_key_span: (u32, u32),
+    default_ts_ms: i64,
+}
+
+impl<'de> DeserializeSeed<'de> for PayloadIntoFlat<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        struct PayloadVisitor<'a> {
+            flat: &'a mut FlatBatch,
+            name_key_span: (u32, u32),
+            default_ts_ms: i64,
+        }
+        impl<'de> Visitor<'de> for PayloadVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OpenTSDB JSON object or array of objects")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                while seq
+                    .next_element_seed(PointIntoFlat {
+                        flat: self.flat,
+                        name_key_span: self.name_key_span,
+                        default_ts_ms: self.default_ts_ms,
+                    })?
+                    .is_some()
+                {}
+                Ok(())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+                if self.flat.len() >= MAX_PUSH_SAMPLES {
+                    return Err(de::Error::custom(format!(
+                        "OpenTSDB payload exceeds maximum {MAX_PUSH_SAMPLES} samples"
+                    )));
+                }
+                let label_start = self.flat.labels.len();
+                let mut metric_span: Option<(u32, u32)> = None;
+                let mut ts_raw: Option<i64> = None;
+                let mut value: Option<f64> = None;
+
+                while let Some(key) = map.next_key::<FastStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "metric" => {
+                            let m = map.next_value::<FastStr<'de>>()?;
+                            let trimmed = m.0.trim();
+                            if trimmed.is_empty() {
+                                self.flat.labels.truncate(label_start);
+                                return Err(de::Error::custom("OpenTSDB point has empty metric"));
+                            }
+                            let span = self
+                                .flat
+                                .push_bytes(trimmed.as_bytes())
+                                .ok_or_else(|| de::Error::custom("flat batch arena overflow"))?;
+                            metric_span = Some(span);
+                        }
+                        "timestamp" => {
+                            let t = map.next_value::<TsdbTimestamp>()?;
+                            ts_raw = Some(t.0);
+                        }
+                        "value" => {
+                            let v = map.next_value::<TsdbValue>()?;
+                            value = Some(v.0);
+                        }
+                        "tags" => {
+                            map.next_value_seed(TagsIntoFlat { flat: self.flat })?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let Some((mvo, mvl)) = metric_span else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("metric"));
+                };
+                let Some(ts_n) = ts_raw else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("timestamp"));
+                };
+                let Some(val) = value else {
+                    self.flat.labels.truncate(label_start);
+                    return Err(de::Error::missing_field("value"));
+                };
+
+                self.flat.labels.push(FlatLabel {
+                    name_off: self.name_key_span.0,
+                    name_len: self.name_key_span.1,
+                    val_off: mvo,
+                    val_len: mvl,
+                });
+                let ts_ms = normalize_tsdb_ts(ts_n, self.default_ts_ms);
+                self.flat.finish_sample(label_start, val, ts_ms, 0);
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(PayloadVisitor {
+            flat: self.flat,
+            name_key_span: self.name_key_span,
+            default_ts_ms: self.default_ts_ms,
+        })
+    }
 }
 
 /// Axum HTTP handler for `POST /api/put`.
@@ -58,14 +425,14 @@ pub async fn handle_opentsdb_http(
 
     match parse_opentsdb_json(&raw, now_ms()) {
         Ok(batch) => {
-            let count = batch.samples.len();
+            let count = batch.sample_count();
             sink.submit(batch);
             let want_summary = raw_query
                 .as_deref()
                 .is_some_and(|q| q.contains("summary") || q.contains("details"));
             if want_summary {
-                let json = serde_json::json!({"success": count, "failed": 0});
-                let mut resp = (StatusCode::OK, json.to_string()).into_response();
+                let json = format!(r#"{{"success":{count},"failed":0}}"#);
+                let mut resp = (StatusCode::OK, json).into_response();
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -86,73 +453,34 @@ pub async fn handle_opentsdb_http(
     }
 }
 
-/// Parse OpenTSDB HTTP JSON (single object or array of objects) into an [`AgentBatch`].
+/// Streaming zero-`Value` OpenTSDB HTTP JSON parser writing directly into [`AgentBatch::flat`].
 pub fn parse_opentsdb_json(raw: &[u8], default_ts_ms: i64) -> Result<AgentBatch> {
-    let payload: OpenTsdbPayload =
-        serde_json::from_slice(raw).context("failed parsing OpenTSDB JSON")?;
-    let points = match payload {
-        OpenTsdbPayload::One(p) => vec![p],
-        OpenTsdbPayload::Many(v) => v,
+    let est = (raw.len() / 96).clamp(16, MAX_PUSH_SAMPLES);
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(raw.len().min(16 * 1024 * 1024), est * 4, est),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
     };
-    ensure!(
-        points.len() <= MAX_PUSH_SAMPLES,
-        "OpenTSDB payload exceeds maximum {MAX_PUSH_SAMPLES} samples"
-    );
+    let name_key_span = batch
+        .flat
+        .push_bytes(b"__name__")
+        .context("flat batch arena overflow")?;
 
-    let mut batch = AgentBatch::new();
-    batch.samples.reserve(points.len());
-
-    for p in points {
-        let metric = p.metric.trim();
-        ensure!(!metric.is_empty(), "OpenTSDB point has empty metric");
-        let ts_ms = parse_tsdb_timestamp_json(&p.timestamp, default_ts_ms)?;
-        let value = parse_tsdb_value_json(&p.value)?;
-
-        let mut labels = Vec::with_capacity(p.tags.len() + 1);
-        labels.push(Label::new("__name__", metric));
-        for (k, v) in p.tags {
-            if !k.is_empty() && !v.is_empty() && k != "__name__" {
-                labels.push(Label::new(k, v));
-            }
-        }
-        normalize_labels(&mut labels);
-
-        batch.samples.push(SeriesSample {
-            labels,
-            value,
-            ts_ms,
-            start_ts_ms: 0,
-        });
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    PayloadIntoFlat {
+        flat: &mut batch.flat,
+        name_key_span,
+        default_ts_ms,
     }
+    .deserialize(&mut de)
+    .context("failed parsing OpenTSDB JSON")?;
+    de.end().context("trailing data in OpenTSDB JSON")?;
     Ok(batch)
 }
 
-fn parse_tsdb_timestamp_json(v: &serde_json::Value, default_ts_ms: i64) -> Result<i64> {
-    let n = match v {
-        serde_json::Value::Number(num) => num
-            .as_i64()
-            .or_else(|| num.as_f64().map(|f| f as i64))
-            .context("invalid OpenTSDB numeric timestamp")?,
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .context("invalid OpenTSDB string timestamp")?,
-        _ => bail!("OpenTSDB timestamp must be integer or numeric string"),
-    };
-    Ok(normalize_tsdb_ts(n, default_ts_ms))
-}
-
-fn parse_tsdb_value_json(v: &serde_json::Value) -> Result<f64> {
-    match v {
-        serde_json::Value::Number(num) => num.as_f64().context("invalid OpenTSDB numeric value"),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .with_context(|| format!("invalid OpenTSDB string value {s:?}")),
-        _ => bail!("OpenTSDB value must be number or numeric string"),
-    }
-}
-
+#[inline]
 fn normalize_tsdb_ts(ts: i64, default_ts_ms: i64) -> i64 {
     if ts <= 0 {
         default_ts_ms
@@ -161,6 +489,76 @@ fn normalize_tsdb_ts(ts: i64, default_ts_ms: i64) -> i64 {
     } else {
         ts
     }
+}
+
+#[inline]
+fn parse_opentsdb_telnet_line_into_flat(
+    line: &str,
+    lazy_default_ts_ms: &mut Option<i64>,
+    name_key_span: (u32, u32),
+    flat: &mut FlatBatch,
+) -> Result<bool> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("version") {
+        return Ok(false);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    ensure!(
+        cmd.eq_ignore_ascii_case("put"),
+        "expected OpenTSDB 'put' command, got {cmd:?}"
+    );
+    let metric = parts.next().context("missing OpenTSDB metric name")?;
+    let ts_str = parts.next().context("missing OpenTSDB timestamp")?;
+    let val_str = parts.next().context("missing OpenTSDB value")?;
+
+    ensure!(!metric.is_empty(), "empty OpenTSDB metric");
+    let ts_raw: i64 = ts_str
+        .parse()
+        .with_context(|| format!("invalid OpenTSDB timestamp {ts_str:?}"))?;
+    let ts_ms = if ts_raw <= 0 {
+        *lazy_default_ts_ms.get_or_insert_with(now_ms)
+    } else {
+        normalize_tsdb_ts(ts_raw, 0)
+    };
+    let value: f64 = val_str
+        .parse()
+        .with_context(|| format!("invalid OpenTSDB float {val_str:?}"))?;
+
+    let (mvo, mvl) = flat
+        .push_bytes(metric.as_bytes())
+        .context("flat batch arena overflow")?;
+    let label_start = flat.labels.len();
+    flat.labels.push(FlatLabel {
+        name_off: name_key_span.0,
+        name_len: name_key_span.1,
+        val_off: mvo,
+        val_len: mvl,
+    });
+
+    for tag in parts {
+        let Some((k, v)) = tag.split_once('=') else {
+            flat.labels.truncate(label_start);
+            anyhow::bail!("invalid OpenTSDB tag {tag:?}");
+        };
+        if !k.is_empty() && !v.is_empty() && k != "__name__" {
+            let (no, nl) = flat
+                .push_bytes(k.as_bytes())
+                .context("flat batch arena overflow")?;
+            let (vo, vl) = flat
+                .push_bytes(v.as_bytes())
+                .context("flat batch arena overflow")?;
+            flat.labels.push(FlatLabel {
+                name_off: no,
+                name_len: nl,
+                val_off: vo,
+                val_len: vl,
+            });
+        }
+    }
+
+    flat.finish_sample(label_start, value, ts_ms, 0);
+    Ok(true)
 }
 
 /// Parse a single OpenTSDB Telnet `put <metric> <timestamp> <value> <tagk>=<tagv>...` line.
@@ -242,50 +640,134 @@ pub fn spawn_opentsdb_tcp(
     })
 }
 
+fn new_tcp_flat_batch() -> (AgentBatch, (u32, u32)) {
+    let mut batch = AgentBatch {
+        samples: Vec::new(),
+        flat: FlatBatch::with_capacity(
+            TCP_BATCH_FLUSH_SIZE * 64,
+            TCP_BATCH_FLUSH_SIZE * 4,
+            TCP_BATCH_FLUSH_SIZE,
+        ),
+        histograms: Vec::new(),
+        exemplars: Vec::new(),
+        metadata: Vec::new(),
+    };
+    let span = batch.flat.push_bytes(b"__name__").unwrap_or((0, 0));
+    (batch, span)
+}
+
 async fn handle_opentsdb_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     sink: PushIngestHandle,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::with_capacity(256);
-    let mut batch = AgentBatch::new();
+    let mut read_buf = vec![0u8; TCP_READ_CHUNK_BYTES];
+    let mut carry: Vec<u8> = Vec::with_capacity(512);
+    let (mut batch, mut name_key_span) = new_tcp_flat_batch();
 
     loop {
-        buf.clear();
-        let read_res = {
-            let mut limited = (&mut reader).take((MAX_TCP_LINE_BYTES + 1) as u64);
-            tokio::select! {
+        let n = if !batch.is_empty() {
+            match stream.try_read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let (next_batch, next_span) = new_tcp_flat_batch();
+                    let to_send = std::mem::replace(&mut batch, next_batch);
+                    name_key_span = next_span;
+                    sink.submit(to_send);
+                    continue;
+                }
+                Err(_) => break,
+            }
+        } else {
+            let read_res = tokio::select! {
                 biased;
                 _ = wait_shutdown(&mut shutdown_rx) => break,
-                r = tokio::time::timeout(TCP_IDLE_TIMEOUT, limited.read_until(b'\n', &mut buf)) => r,
+                r = tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read(&mut read_buf)) => r,
+            };
+            match read_res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) | Err(_) => break,
             }
         };
 
-        let n = match read_res {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => break,
-        };
-        if n > MAX_TCP_LINE_BYTES {
-            sink.record_error();
-            break;
-        }
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            sink.record_error();
-            continue;
-        };
-        match parse_opentsdb_telnet_line(line, now_ms()) {
-            Ok(Some(sample)) => {
-                batch.samples.push(sample);
-                if batch.samples.len() >= TCP_BATCH_FLUSH_SIZE {
-                    sink.submit(std::mem::take(&mut batch));
+        let mut chunk_default_ts: Option<i64> = None;
+        let mut slice = &read_buf[..n];
+
+        while !slice.is_empty() {
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let line_bytes: &[u8] = if carry.is_empty() {
+                    &slice[..nl_pos]
+                } else {
+                    if carry.len().saturating_add(nl_pos + 1) > MAX_TCP_LINE_BYTES {
+                        sink.record_error();
+                        if !batch.is_empty() {
+                            sink.submit(batch);
+                        }
+                        return;
+                    }
+                    carry.extend_from_slice(&slice[..nl_pos]);
+                    &carry
+                };
+                if line_bytes.len() > MAX_TCP_LINE_BYTES {
+                    sink.record_error();
+                    if !batch.is_empty() {
+                        sink.submit(batch);
+                    }
+                    return;
                 }
+                match std::str::from_utf8(line_bytes) {
+                    Ok(line_str) => {
+                        match parse_opentsdb_telnet_line_into_flat(
+                            line_str,
+                            &mut chunk_default_ts,
+                            name_key_span,
+                            &mut batch.flat,
+                        ) {
+                            Ok(true) if batch.flat.len() >= TCP_BATCH_FLUSH_SIZE => {
+                                let (next_batch, next_span) = new_tcp_flat_batch();
+                                let to_send = std::mem::replace(&mut batch, next_batch);
+                                name_key_span = next_span;
+                                sink.submit(to_send);
+                            }
+                            Ok(_) => {}
+                            Err(_) => sink.record_error(),
+                        }
+                    }
+                    Err(_) => sink.record_error(),
+                }
+                carry.clear();
+                slice = &slice[nl_pos + 1..];
+            } else {
+                if carry.len().saturating_add(slice.len()) > MAX_TCP_LINE_BYTES {
+                    sink.record_error();
+                    if !batch.is_empty() {
+                        sink.submit(batch);
+                    }
+                    return;
+                }
+                carry.extend_from_slice(slice);
+                break;
             }
-            Ok(None) => {}
-            Err(_) => {
+        }
+    }
+
+    if !carry.is_empty() && carry.len() <= MAX_TCP_LINE_BYTES {
+        if let Ok(line_str) = std::str::from_utf8(&carry) {
+            let mut ts = None;
+            if parse_opentsdb_telnet_line_into_flat(
+                line_str,
+                &mut ts,
+                name_key_span,
+                &mut batch.flat,
+            )
+            .is_err()
+            {
                 sink.record_error();
             }
+        } else {
+            sink.record_error();
         }
     }
 
@@ -315,17 +797,19 @@ mod tests {
     fn parses_opentsdb_single_and_array_json_and_telnet() {
         let single = br#"{"metric":"sys.cpu.user","timestamp":1700000000,"value":18.5,"tags":{"host":"web01"}}"#;
         let b1 = parse_opentsdb_json(single, 0).unwrap();
-        assert_eq!(b1.samples.len(), 1);
-        assert_eq!(metric_name(&b1.samples[0].labels), Some("sys.cpu.user"));
-        assert_eq!(get_label(&b1.samples[0].labels, "host"), Some("web01"));
-        assert_eq!(b1.samples[0].ts_ms, 1_700_000_000_000);
+        let s1 = b1.all_samples_cloned();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(metric_name(&s1[0].labels), Some("sys.cpu.user"));
+        assert_eq!(get_label(&s1[0].labels, "host"), Some("web01"));
+        assert_eq!(s1[0].ts_ms, 1_700_000_000_000);
 
         let arr = br#"[{"metric":"m1","timestamp":1700000001000,"value":"42.25","tags":{"a":"b"}},{"metric":"m2","timestamp":1700000002,"value":7,"tags":{}}]"#;
         let b2 = parse_opentsdb_json(arr, 0).unwrap();
-        assert_eq!(b2.samples.len(), 2);
-        assert_eq!(b2.samples[0].value, 42.25);
-        assert_eq!(b2.samples[0].ts_ms, 1_700_000_001_000);
-        assert_eq!(b2.samples[1].ts_ms, 1_700_000_002_000);
+        let s2 = b2.all_samples_cloned();
+        assert_eq!(s2.len(), 2);
+        assert_eq!(s2[0].value, 42.25);
+        assert_eq!(s2[0].ts_ms, 1_700_000_001_000);
+        assert_eq!(s2[1].ts_ms, 1_700_000_002_000);
 
         let s = parse_opentsdb_telnet_line("put net.rx 1700000005 1024 host=n1 iface=eth0", 0)
             .unwrap()
