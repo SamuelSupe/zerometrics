@@ -67,6 +67,7 @@ pub struct Node {
     pub dns_srv: Option<String>,
     #[serde(default = "weight")]
     pub weight: u32,
+    #[serde(default)]
     pub volume_id: String,
     #[serde(default)]
     pub object_stores: BTreeMap<String, crate::tenant::Store>,
@@ -151,6 +152,7 @@ default_struct! {
         pub checkpoint_mib_per_sec: usize = 128,
         pub commit_batch_us: u64 = 0,
         pub query_result_cache: bool = false,
+        pub discovery: super::discovery::DiscoveryConfig = super::discovery::DiscoveryConfig::default(),
     }
 }
 
@@ -286,6 +288,9 @@ impl Deployment {
     }
     pub fn route(&self) -> Result<super::ring::Route> {
         super::ring::Route::configured(self)
+    }
+    pub fn discovery(&self) -> &super::discovery::DiscoveryConfig {
+        &self.resources.discovery
     }
     pub fn layout(&self) -> [u8; 32] {
         let k = (
@@ -466,6 +471,7 @@ impl Deployment {
             ensure!(ok, "invalid management endpoint");
         }
         self.route()?;
+        self.resources.discovery.validate()?;
         let engine = self.engine();
         engine.validate()?;
         self.platform.validate(&self.cluster_id, &engine)?;

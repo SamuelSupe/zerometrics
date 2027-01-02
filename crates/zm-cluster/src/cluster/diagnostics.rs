@@ -1,6 +1,8 @@
 use super::{
-    Gateway,
+    Gateway, Hub, autoscale,
     config::{ASYNC_FLUSH_BYTES, ASYNC_FLUSH_MS},
+    discovery::{PeerRegistry, now_ms_u64},
+    publication,
     ring::WriteMode,
     rpc::Network,
     snapshot::Images,
@@ -58,6 +60,47 @@ fn common(net: &Network, role: &str) -> String {
     text
 }
 
+impl Network {
+    pub(super) fn autoscale_status_sync(&self) -> Value {
+        if let Some(local) = self.publication.get() {
+            local.reshard_tracker().status_json(&self.cfg)
+        } else {
+            autoscale::status_for_deployment(&self.cfg)
+        }
+    }
+    pub(super) fn discovery_snapshot_sync(&self) -> Value {
+        if let Some(local) = self.publication.get() {
+            local.peer_registry().snapshot_json()
+        } else {
+            PeerRegistry::from_deployment(&self.cfg).snapshot_json()
+        }
+    }
+    pub async fn autoscale_status(&self) -> Value {
+        self.autoscale_status_sync()
+    }
+    pub async fn discovery_snapshot(&self) -> Value {
+        self.discovery_snapshot_sync()
+    }
+}
+
+impl Hub {
+    pub async fn autoscale_status(&self) -> Value {
+        let cfg = self.deployment();
+        if let Some(local) = publication::local_for_hub(self) {
+            local.reshard_tracker().status_json(&cfg)
+        } else {
+            autoscale::status_for_deployment(&cfg)
+        }
+    }
+    pub async fn discovery_snapshot(&self) -> Value {
+        if let Some(local) = publication::local_for_hub(self) {
+            local.peer_registry().snapshot_json()
+        } else {
+            PeerRegistry::from_deployment(&self.deployment()).snapshot_json()
+        }
+    }
+}
+
 impl Gateway {
     pub fn status(&self) -> Value {
         let (net, layout, nodes) = (
@@ -65,6 +108,11 @@ impl Gateway {
             self.client.current().ok(),
             self.client.node_status(),
         );
+        if let Some(local) = net.publication.get() {
+            local
+                .peer_registry()
+                .update_from_loads(&net.cfg, &nodes, now_ms_u64());
+        }
         let (mut unavail, mut under, cfg) = (vec![], vec![], &net.cfg);
         if let Some(d) = &layout {
             for (slot, n, need) in self.client.coverage(d, &nodes) {
@@ -87,7 +135,9 @@ impl Gateway {
             "write_copies": cfg.write_mode.acks(), "shard_count": layout.as_ref().map_or(0, |d| d.route.ring.ranges.len()),
             "virtual_slots": cfg.shard_count, "ready": self.ready(),
             "complete": layout.is_some() && unavail.is_empty(), "unavailable": unavail,
-            "under_replicated": under, "route": layout.as_ref().map(|d| &d.route), "members": nodes
+            "under_replicated": under, "route": layout.as_ref().map(|d| &d.route), "members": nodes,
+            "autoscale": net.autoscale_status_sync(),
+            "discovery": net.discovery_snapshot_sync()
         })
     }
     pub fn prometheus(&self) -> String {
@@ -186,7 +236,7 @@ fn storage_metrics(net: &Network, view: &View, images: &Images) -> String {
 
 pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyhow::Result<Router> {
     let auth = Arc::new(net.cfg.verifier()?);
-    let (n1, v1, n2) = (net.clone(), view.clone(), net.clone());
+    let (n1, v1, n2, n3) = (net.clone(), view.clone(), net.clone(), net.clone());
     let (v2, v3) = (view.clone(), view.clone());
     let ready = move || async move {
         let live = n1.publication.get().is_some_and(|v| v.serves()) && n1.witnessed();
@@ -197,8 +247,17 @@ pub fn storage(net: Arc<Network>, view: Arc<View>, images: Arc<Images>) -> anyho
             (StatusCode::SERVICE_UNAVAILABLE, "recovery pending\n")
         }
     };
-    let status =
-        move || async move { Json(json!({"status": "success", "data": &*v2.health.read()})) };
+    let status = move || {
+        let (v2, n3) = (v2.clone(), n3.clone());
+        async move {
+            let mut data = serde_json::to_value(&*v2.health.read()).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("autoscale".into(), n3.autoscale_status().await);
+                obj.insert("discovery".into(), n3.discovery_snapshot().await);
+            }
+            Json(json!({"status": "success", "data": data}))
+        }
+    };
     let metrics = move || async move { storage_metrics(&net, &view, &images) };
     let guard = move |req: axum::extract::Request, next: axum::middleware::Next| {
         let (auth, view, net) = (auth.clone(), v3.clone(), n2.clone());

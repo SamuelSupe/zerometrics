@@ -242,16 +242,56 @@ impl Ring {
     pub fn reads(&self, mode: WriteMode) -> usize {
         mode.reads() + usize::from(self.ranges.iter().any(|r| !r.spares.is_empty()))
     }
+    pub fn replica_counts(&self) -> BTreeMap<NodeId, usize> {
+        let mut counts = BTreeMap::new();
+        for &n in &self.active {
+            counts.insert(n, 0);
+        }
+        for r in &self.ranges {
+            let width = (r.end.saturating_sub(r.start)) as usize;
+            for &owner in &r.owners {
+                *counts.entry(owner).or_insert(0) += width;
+            }
+        }
+        counts
+    }
 }
 
-fn pick_spares(cfg: &Deployment, ord: &[(&Node, NodeId, String)], owners: &[NodeId]) -> Vec<Spare> {
+fn replace_ok_nodes(
+    ord: &[(&Node, NodeId, String)],
+    owners: &[NodeId],
+    failed: NodeId,
+    node: NodeId,
+    min_zones: usize,
+) -> bool {
+    let mut hosts = BTreeSet::new();
+    let mut zones = BTreeSet::new();
+    for &n in owners {
+        let target = if n == failed { node } else { n };
+        let Some(&(meta, _, ref host)) = ord.iter().find(|&&(_, id, _)| id == target) else {
+            return false;
+        };
+        if !hosts.insert(host.as_str()) {
+            return false;
+        }
+        zones.insert(meta.zone.as_str());
+    }
+    hosts.len() == owners.len() && zones.len() >= min_zones.min(owners.len())
+}
+
+fn pick_spares_for(
+    ord: &[(&Node, NodeId, String)],
+    owners: &[NodeId],
+    min_zones: usize,
+    write_mode: WriteMode,
+) -> Vec<Spare> {
     let mut spares: Vec<Spare> = Vec::new();
-    if cfg.write_mode != WriteMode::All || ord.len() <= 3 {
+    if write_mode != WriteMode::All || ord.len() <= 3 {
         return spares;
     }
     for &failed in owners {
         let can = |&&(_, n, _): &&(&Node, NodeId, String)| {
-            !owners.contains(&n) && replace_ok(cfg, owners, failed, n).is_ok()
+            !owners.contains(&n) && replace_ok_nodes(ord, owners, failed, n, min_zones)
         };
         if let Some(&(_, node, _)) = ord.iter().find(can) {
             if let Some(sp) = spares.iter_mut().find(|s| s.node == node) {
@@ -267,16 +307,20 @@ fn pick_spares(cfg: &Deployment, ord: &[(&Node, NodeId, String)], owners: &[Node
     spares
 }
 
-fn placement(
-    cfg: &Deployment,
+pub(crate) fn place_nodes(
+    nodes: &[&Node],
     weights: &BTreeMap<String, u32>,
     start: u32,
+    min_zones: usize,
+    write_mode: WriteMode,
 ) -> Result<(Vec<NodeId>, Vec<Spare>)> {
-    let nodes: Vec<_> = cfg
-        .storage
-        .iter()
-        .filter(|n| weights.contains_key(&n.id))
-        .collect();
+    ensure!(nodes.len() >= 3, "RF3 needs at least 3 active nodes");
+    let avail_zones: BTreeSet<&str> = nodes.iter().map(|n| n.zone.as_str()).collect();
+    ensure!(
+        avail_zones.len() >= min_zones,
+        "RF3 needs at least {min_zones} distinct zones (got {})",
+        avail_zones.len()
+    );
     let seed = start.to_le_bytes();
     let hash = |n: &&Node| xxhash_rust::xxh3::xxh3_64_with_seed(&seed, n.number());
     let hashes: SmallVec<[_; 16]> = nodes.iter().map(hash).collect();
@@ -301,24 +345,63 @@ fn placement(
         .into_iter()
         .map(|(_, n)| (n, n.number(), host_key(&n.rpc)))
         .collect();
-    for (i, (a, na, ha)) in ord.iter().enumerate() {
-        for (j, (b, nb, hb)) in ord.iter().enumerate().skip(i + 1) {
-            if a.zone == b.zone || ha == hb {
-                continue;
-            }
-            for (c, nc, hc) in &ord[j + 1..] {
-                if c.zone == a.zone || c.zone == b.zone || hc == ha || hc == hb {
+    // Maximize distinct failure domains up to 3 when available, while honoring min_zones.
+    let target_zones = avail_zones.len().min(3);
+    let floor_zones = min_zones.min(3);
+    for want in (floor_zones..=target_zones).rev() {
+        for (i, (a, na, ha)) in ord.iter().enumerate() {
+            for (j, (b, nb, hb)) in ord.iter().enumerate().skip(i + 1) {
+                if ha == hb || (want == 3 && a.zone == b.zone) {
                     continue;
                 }
-                let owners = vec![*na, *nb, *nc];
-                if cfg.validate_placement(&owners).is_ok() {
-                    let spares = pick_spares(cfg, &ord, &owners);
+                for (c, nc, hc) in &ord[j + 1..] {
+                    if hc == ha || hc == hb {
+                        continue;
+                    }
+                    let distinct_z = if a.zone == b.zone && b.zone == c.zone {
+                        1
+                    } else if a.zone != b.zone && a.zone != c.zone && b.zone != c.zone {
+                        3
+                    } else {
+                        2
+                    };
+                    if distinct_z < want {
+                        continue;
+                    }
+                    let owners = vec![*na, *nb, *nc];
+                    let spares = pick_spares_for(&ord, &owners, want, write_mode);
                     return Ok((owners, spares));
                 }
             }
         }
     }
-    bail!("RF3 needs 3 hosts and zones")
+    bail!("RF3 needs 3 hosts and {min_zones} zones")
+}
+
+fn placement(
+    cfg: &Deployment,
+    weights: &BTreeMap<String, u32>,
+    start: u32,
+) -> Result<(Vec<NodeId>, Vec<Spare>)> {
+    let nodes: Vec<_> = cfg
+        .storage
+        .iter()
+        .filter(|n| weights.contains_key(&n.id))
+        .collect();
+    let (owners, spares) = place_nodes(
+        &nodes,
+        weights,
+        start,
+        cfg.placement.distinct_zones,
+        cfg.write_mode,
+    )?;
+    cfg.validate_placement(&owners)?;
+    for sp in &spares {
+        for &failed in &sp.replaces {
+            replace_ok(cfg, &owners, failed, sp.node)?;
+        }
+    }
+    Ok((owners, spares))
 }
 pub type Loads = BTreeMap<NodeId, super::wire::Health>;
 

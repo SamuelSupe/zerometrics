@@ -1,7 +1,9 @@
 //! Stateless administration. Local commands never require a live cluster.
 use super::{
     Client, Network, Role, archive,
-    config::{Shard, VERSION},
+    autoscale::{ReshardCoordinator, ScaleAction, ScaleRequest, parse_inline_node},
+    config::{Node, Shard, VERSION},
+    discovery::{PeerRegistry, now_ms_u64},
     manifest::{self, Catalog, Signed},
     publication, repair,
     ring::Loads,
@@ -12,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ring::signature::KeyPair;
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -34,6 +37,10 @@ pub enum Op {
     Backup,
     Verify,
     Restore,
+    ScaleAdd,
+    ScaleRemove,
+    Rebalance,
+    ScaleStatus,
 }
 #[derive(clap::Args, Debug, Default)]
 pub struct AdminArgs {
@@ -63,6 +70,16 @@ pub struct AdminArgs {
     pub isolate: Vec<String>,
     #[arg(long)]
     pub require_all: bool,
+    #[arg(long, value_delimiter = ',')]
+    pub scale_nodes: Vec<String>,
+    #[arg(long)]
+    pub nodes_file: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    pub weights: Vec<String>,
+    #[arg(long)]
+    pub keep_standby: bool,
+    #[arg(long)]
+    pub dry_run: bool,
 }
 fn req_path<'a>(p: &'a Option<PathBuf>, flag: &str) -> Result<&'a Path> {
     p.as_deref().with_context(|| format!("{flag} required"))
@@ -197,10 +214,148 @@ pub(super) async fn run(
             v["inventory_digest"] = dig.into();
             v
         }
+        (Role::Admin, Op::ScaleAdd | Op::ScaleRemove | Op::Rebalance) => {
+            let action = build_scale_action(op, args)?;
+            let coordinator = ReshardCoordinator::for_network(&c.net);
+            let out_path = if args.dry_run {
+                args.output.clone()
+            } else {
+                Some(req_path(&args.output, "--output")?.to_owned())
+            };
+            let work_dir = out_path
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(std::env::temp_dir, Path::to_owned)
+                .join(format!(".zm-autoscale-{}", now_ms_u64()));
+            let pair = if args.dry_run {
+                let rng = ring::rand::SystemRandom::new();
+                let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                    .map_err(|_| anyhow::anyhow!("ephemeral dry-run keygen failed"))?;
+                ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+                    .map_err(|_| anyhow::anyhow!("ephemeral dry-run key failed"))?
+            } else {
+                let pair = manifest::private(req_path(&args.signing_key, "--signing-key")?)?;
+                ensure!(pair.public_key().as_ref() == key, "wrong signing key");
+                pair
+            };
+            let req = ScaleRequest {
+                action,
+                operation_id: None,
+                output_dir: work_dir,
+                final_receipt: out_path,
+                dry_run: args.dry_run,
+                repair_jobs: args.scope.jobs.clamp(1, 64),
+                rate_mib: args.scope.rate_mib,
+                isolate: args.isolate.clone(),
+                require_all: args.require_all,
+            };
+            let outcome = coordinator.execute_scale(&c, doc, &pair, req, end).await?;
+            json!({
+                "status": outcome.status,
+                "plan": outcome.plan.summary_json(),
+                "dry_run": outcome.dry_run,
+                "overlap_generation": outcome.overlap_generation,
+                "final_generation": outcome.final_generation,
+                "retired_generation": outcome.retired_generation,
+                "receipt": outcome.receipt_path,
+                "caught_up_members": outcome.caught_up_members,
+            })
+        }
+        (Role::Admin, Op::ScaleStatus) => {
+            let loads = c.observe(c.deadline().min(end)).await;
+            let registry = PeerRegistry::from_deployment(cfg);
+            registry.update_from_loads(cfg, &loads, now_ms_u64());
+            let poll_report = registry.poll_once(Some(&c.net)).await;
+            let autoscale = c.net.autoscale_status().await;
+            let discovery = registry.snapshot_json();
+            json!({
+                "cluster_id": cfg.cluster_id,
+                "generation": cfg.generation,
+                "virtual_slots": cfg.shard_count,
+                "pending_transition": d.route.pending.is_some(),
+                "autoscale": autoscale,
+                "discovery": discovery,
+                "poll_report": poll_report,
+            })
+        }
         _ => bail!("unsupported operation"),
     };
     println!("{val}");
     Ok(())
+}
+
+fn build_scale_action(op: Op, args: &AdminArgs) -> Result<ScaleAction> {
+    match op {
+        Op::ScaleAdd => {
+            let mut nodes = Vec::new();
+            let mut promote_standby = Vec::new();
+            if let Some(path) = &args.nodes_file {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                if let Ok(list) = serde_yaml_ng::from_str::<Vec<Node>>(&raw) {
+                    nodes.extend(list);
+                } else {
+                    let single: Node = serde_yaml_ng::from_str(&raw).with_context(|| {
+                        format!("parse storage node(s) from {}", path.display())
+                    })?;
+                    nodes.push(single);
+                }
+            }
+            for item in args.scale_nodes.iter().chain(args.to.iter()) {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('=') {
+                    nodes.push(parse_inline_node(trimmed)?);
+                } else {
+                    promote_standby.push(trimmed.to_owned());
+                }
+            }
+            ensure!(
+                !nodes.is_empty() || !promote_standby.is_empty(),
+                "scale-add requires --scale-nodes, --to, or --nodes-file"
+            );
+            Ok(ScaleAction::Add {
+                nodes,
+                promote_standby,
+            })
+        }
+        Op::ScaleRemove => {
+            let node_ids: Vec<String> = args
+                .scale_nodes
+                .iter()
+                .chain(args.to.iter())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            ensure!(
+                !node_ids.is_empty(),
+                "scale-remove requires --scale-nodes or --to"
+            );
+            Ok(ScaleAction::Remove {
+                node_ids,
+                keep_standby: args.keep_standby,
+            })
+        }
+        Op::Rebalance => {
+            let mut weights = BTreeMap::new();
+            for entry in &args.weights {
+                let Some((id, val)) = entry.split_once('=') else {
+                    bail!("invalid --weights entry {entry}, expected <node_id>=<weight>");
+                };
+                let w: u32 = val
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid weight in {entry}"))?;
+                weights.insert(id.trim().to_owned(), w);
+            }
+            Ok(ScaleAction::Rebalance { weights })
+        }
+        _ => bail!("unexpected scale op {op:?}"),
+    }
 }
 
 fn supported(d: &Catalog, loads: &Loads) -> Result<()> {
@@ -255,5 +410,92 @@ async fn checkpoint(c: &Client, d: &Catalog, only: Option<Shard>, until: Instant
             return Ok(());
         }
         sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[arg(long)]
+        role: Option<String>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    }
+
+    #[test]
+    fn scale_admin_ops_parse_and_build_actions() {
+        let add = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "scale-add",
+            "--scale-nodes",
+            "store-3",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(add.admin.operation, Some(Op::ScaleAdd));
+        assert!(add.admin.dry_run);
+        match build_scale_action(Op::ScaleAdd, &add.admin).unwrap() {
+            ScaleAction::Add {
+                nodes,
+                promote_standby,
+            } => {
+                assert!(nodes.is_empty());
+                assert_eq!(promote_standby, vec!["store-3"]);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let rem = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "scale-remove",
+            "--scale-nodes",
+            "store-3,store-4",
+            "--keep-standby",
+        ])
+        .unwrap();
+        assert_eq!(rem.admin.operation, Some(Op::ScaleRemove));
+        match build_scale_action(Op::ScaleRemove, &rem.admin).unwrap() {
+            ScaleAction::Remove {
+                node_ids,
+                keep_standby,
+            } => {
+                assert_eq!(node_ids, vec!["store-3", "store-4"]);
+                assert!(keep_standby);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let reb = Cli::try_parse_from([
+            "zm",
+            "--role",
+            "zm-admin",
+            "--operation",
+            "rebalance",
+            "--weights",
+            "store-0=100,store-1=200",
+        ])
+        .unwrap();
+        assert_eq!(reb.admin.operation, Some(Op::Rebalance));
+        match build_scale_action(Op::Rebalance, &reb.admin).unwrap() {
+            ScaleAction::Rebalance { weights } => {
+                assert_eq!(weights["store-0"], 100);
+                assert_eq!(weights["store-1"], 200);
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let st = Cli::try_parse_from(["zm", "--role", "zm-admin", "--operation", "scale-status"])
+            .unwrap();
+        assert_eq!(st.admin.operation, Some(Op::ScaleStatus));
     }
 }

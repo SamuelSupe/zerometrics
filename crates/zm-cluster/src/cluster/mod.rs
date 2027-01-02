@@ -1,9 +1,11 @@
 //! Independent local volumes, gateway fan-out and a single PromQL evaluator.
 mod admin;
 mod archive;
+pub mod autoscale;
 mod client;
 mod config;
 mod diagnostics;
+pub mod discovery;
 mod indexed;
 mod insert;
 pub mod machine;
@@ -27,13 +29,24 @@ pub mod wire;
 
 pub use crate::codec::Orders;
 pub use admin::{AdminArgs, Op};
+pub use autoscale::{
+    RebalancePlan, ReshardCoordinator, ReshardPhase, ReshardStatus, ReshardTracker, ScaleAction,
+    ScaleOutcome, ScaleRequest, SlotTransfer, plan_rebalance, plan_rebalance_with_mode,
+    plan_scale_add, plan_scale_remove,
+};
+pub use config::{Deployment, Node, NodeId, Shard};
+pub use discovery::{
+    DiscoveryConfig, DiscoveryMode, DiscoveryPollReport, PeerInfo, PeerRegistry, PeerRole,
+    PeerState, ProbeOutcome,
+};
+pub use ring::{Loads, Range, Ring, Route, Spare, Transition, WriteMode};
+pub use rpc::Network;
 pub use runtime::{Args, BoxFuture, HttpBridge, Mode, Options, run_with_http};
 pub use tenants::{Hub, LocalQueries};
 
 use anyhow::{Context, Result, ensure};
 use client::Client;
-use config::{Deployment, NodeId};
-use rpc::{Metrics, Network, Role};
+use rpc::{Metrics, Role};
 use std::{
     fs::File,
     path::Path,

@@ -3,8 +3,10 @@ use super::{
     Client, Hub, Network, Role,
     admin::AdminArgs,
     archive::{Backup, Barrier},
+    autoscale::ReshardTracker,
     client::AUTHORITY_TTL,
     config::hex_len,
+    discovery::{DiscoveryMode, PeerRegistry, now_ms_u64},
     hash_id,
     manifest::Signed,
     repair,
@@ -18,11 +20,11 @@ use parking_lot::RwLock as SyncRwLock;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, LazyLock, OnceLock, Weak,
         atomic::{
             AtomicBool,
             Ordering::{Acquire, Relaxed, Release},
@@ -38,6 +40,14 @@ use tokio::{
 const ACTIVE: &str = "active.yaml";
 const OVERLAP: &str = "overlap.yaml";
 const PENDING: &str = "pending.json";
+
+static HUB_LOCALS: LazyLock<SyncRwLock<BTreeMap<usize, Weak<Local>>>> =
+    LazyLock::new(|| SyncRwLock::new(BTreeMap::new()));
+
+pub(super) fn local_for_hub(hub: &Hub) -> Option<Arc<Local>> {
+    let key = std::ptr::from_ref(hub) as usize;
+    HUB_LOCALS.read().get(&key).and_then(Weak::upgrade)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Change {
@@ -178,6 +188,8 @@ pub(super) struct Local {
     retired: AtomicBool,
     stage: Mutex<Option<Vote>>,
     backup: parking_lot::Mutex<Option<Backup>>,
+    peers: Arc<PeerRegistry>,
+    reshard: Arc<ReshardTracker>,
 }
 
 impl Local {
@@ -221,6 +233,13 @@ impl Local {
             cfg.digest,
             !live.active || staged.as_ref().is_some_and(|v| v.fenced),
         );
+        let peers = Arc::new(PeerRegistry::from_deployment(cfg));
+        let reshard = Arc::new(ReshardTracker::from_deployment(cfg));
+        if cfg.discovery().mode != DiscoveryMode::Static
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            drop(peers.spawn_poller(None));
+        }
         Ok(Arc::new(Self {
             writers_open: AtomicBool::new(has_marker(&dir, "writers.open", dig)?),
             readers_closed: AtomicBool::new(has_marker(&dir, "readers.closed", dig)?),
@@ -238,6 +257,8 @@ impl Local {
             retired: AtomicBool::new(false),
             stage: Mutex::new(staged),
             backup: Default::default(),
+            peers,
+            reshard,
         }))
     }
     fn drained(&self) -> bool {
@@ -262,11 +283,21 @@ impl Local {
             .ok()
             .context("dup storage")
     }
-    pub(in crate::cluster) fn gateway(&self, hub: &Arc<Hub>) -> Result<()> {
+    pub(super) fn peer_registry(&self) -> Arc<PeerRegistry> {
+        self.peers.clone()
+    }
+    pub(super) fn reshard_tracker(&self) -> Arc<ReshardTracker> {
+        self.reshard.clone()
+    }
+    pub(in crate::cluster) fn gateway(self: &Arc<Self>, hub: &Arc<Hub>) -> Result<()> {
         self.endpoint
             .set(Endpoint::Gateway(Arc::downgrade(hub)))
             .ok()
-            .context("dup hub")
+            .context("dup hub")?;
+        let mut map = HUB_LOCALS.write();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(Arc::as_ptr(hub) as usize, Arc::downgrade(self));
+        Ok(())
     }
     pub(in crate::cluster) fn previous_route(&self) -> Result<Option<Route>> {
         self.previous
@@ -440,7 +471,10 @@ impl Local {
                 *self.draining.write() = hub.switch(ready);
             }
         }
+        let next_cfg = next.cfg.clone();
         *self.live.write() = next;
+        self.peers.sync_deployment(&next_cfg, now_ms_u64());
+        self.reshard.observe_deployment(&next_cfg);
         self.fenced.store(false, Release);
         Ok(())
     }
