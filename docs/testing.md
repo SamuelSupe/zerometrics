@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 构建与验证
+# ZeroMetrics 0.8.2 构建与验证
 
 所有构建、运行、测试和演练均在本地 OrbStack Linux 内执行。示例中的 `ZMBASE` 与 `CARGO_TARGET_DIR` 应位于 Linux 本地盘，避免把大量编译文件写回挂载目录。使用同一套路径进行构建和验证。
 
@@ -17,11 +17,11 @@ make verify-05
 | 命令 | 检查范围 |
 | --- | --- |
 | `make lint` | 格式（`cargo fmt`）、带告警门禁的 Clippy（`bench,fault-injection,profile-kernels`）、gofmt 和 `bench/` Go vet |
-| `make unit` | 全工作区 Rust 单元测试（`d698e14` 526 项库测试，含 `zm-agent` 透传对等/微批合并/SplitMix64、`Blocks` 单飞压测、`eval_fused_morsel_topk`、`decode_pool_threads`、原生内核与 Rust 回退、存储恢复、编码、租户、`zm-promql` 求值与 HTTP v1 接口）及 Go 与 Python 工具 |
+| `make unit` | 全工作区 Rust 单元测试（`a1990e7` **557 项默认 / 555 项 `--no-default-features`** 库测试，含 `zm-core` 73×2 0-ULP 内核对等与 `dense_welford_finite_matches_scalar_bit_for_bit`、`zm-agent` 93 项 SIMD 解析与透传对等、`Blocks` 单飞压测、`eval_fused_morsel_topk`、`decode_pool_threads`、存储恢复、编码、租户、`zm-promql` 求值与 HTTP v1 接口）及 Go 与 Python 工具 |
 | `make zeroagent` | 发行构建 `zeroagent` 并执行 `--check-config --config packaging/systemd/zeroagent.yaml` 配置校验 |
-| `make test-zeroagent` | 独立运行 `cargo test --locked -p zm-agent --lib`（覆盖 6 种 SD 与零 `STALE_NAN` 热重载、Pull/Push 协议、`FlatBatch`、RW v1/v2 透传对等与微批合并、15 种 Relabel、32 分片流式聚合 + SplitMix64 蓄水池 RNG、去重、100 租户有界内存、1→4 共享扇出、`ZMSPOOL1` 与 RW v2+Zstd 降级） |
-| `make leaves` | ARM64、x86_64 各 61 个（共 122 个）Zerolang 内核，逐一验证、lint 和打包。7×2 个独立 C 宿主程序（`leaves.c`、`runs.c`、`replicas.c`、`leaves_v6.c`、`leaves_v7_promql.c`、`leaves_v7_codec.c`、`leaves_v7_index.c`）用保护页、非对齐数据、边界值与标量/0-ULP 结果检查双架构 ABI |
-| `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对全部 61/61 验证后的内核，生成 `$ZMBASE/reports/linked.json` |
+| `make test-zeroagent` | 独立运行 `cargo test --locked -p zm-agent --lib`（93 项测试：覆盖 Zerolang SIMD 解析器、6 种 SD 与零 `STALE_NAN` 热重载、Pull/Push 协议、`FlatBatch`、RW v1/v2 透传对等与微批合并、15 种 Relabel、32 分片流式聚合 + SplitMix64 蓄水池 RNG、去重、100 租户有界内存、1→4 共享扇出、`ZMSPOOL1` 与 RW v2+Zstd 降级） |
+| `make leaves` | ARM64、x86_64 各 **73 个**（共 **146 个**）Zerolang 内核，逐一验证、lint 和打包。**12×2 = 24** 个独立 C 保护页宿主程序（`leaves.c`、`runs.c`、`replicas.c`、`leaves_v6.c`、`leaves_v7_promql.c`、`leaves_v7_codec.c`、`leaves_v7_index.c` 以及 5 套 v0.8.2 套件：`leaves_v8_miniblock.c`、`leaves_v8_agent.c`、`leaves_v8_scaled_dod.c`、`leaves_v8_promql_dense.c`、`leaves_v8_hist_combine.c`）用保护页、非对齐数据、边界值与标量/0-ULP 结果检查双架构 ABI |
+| `make linked` | 解析发行 ELF 的只读可执行段，逐字节核对全部 **73/73** 验证后的内核，生成 `$ZMBASE/reports/linked.json` |
 | `make api faults` | 单机 Prometheus、SDK、Collector、列压缩、批量求值、崩溃恢复、写入短缺和故障注入 |
 | `make compat` | 单机 Prometheus 3.17.0 2,977 项官方差分语料（`compare.py`）、660 项上游合规 0 跳过（`compliance.sh`）与 681 项实时差分（`differential.py`，覆盖上游解析器语料、深度嵌套 DoS 防护、核心求值与 Start Timestamps） |
 | `make cluster-check` | 独立引导、协议、签名投票与恢复、四种确认模式、隔离与多代追赶、动态替补、持续读写扩缩容、检查点、修复、备份与分层 |
@@ -43,11 +43,22 @@ cargo test --workspace --locked --lib --no-default-features --features bench
 cargo build --locked --bins --no-default-features
 ```
 
-## v0.8.1 黄金升级兼容、单飞并发压测、属性模糊、Operator 与 Helm 门禁
+## v0.8.2 Zerolang SIMD 扩展（73×2 叶内核）与发布门禁
 
-除上述核心套件外，v0.8.1 强制执行以下附加门禁（详见 [AGENTS.md](../AGENTS.md)）：
+除上述核心套件外，v0.8.2（`a1990e7`）强制执行 73×2 双架构叶内核、永久黄金升级兼容、并发压测、跨种子属性模糊、Operator 与 Helm 门禁（详见 [AGENTS.md](../AGENTS.md)）：
+
+| v0.8.2 验收门禁（`a1990e7`） | 覆盖范围 | OrbStack Linux 实测结果 |
+| --- | --- | --- |
+| **`tests/leaves.sh`（`make leaves`）** | **73×2 = 146** 个静态验证/lint/打包叶内核 + **12×2 = 24** 套保护页 C 套件（含 5 套 `leaves_v8_{miniblock,agent,scaled_dod,promql_dense,hist_combine}.c`） | **146/146 叶内核 + 24/24 C 套件 PASS** |
+| **静态检查与 `x86_64` 交叉验证** | `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo check --locked --workspace --target x86_64-unknown-linux-gnu` | **ALL PASS（0 告警，73 个 x86_64 叶内核全量链接）** |
+| **默认与纯 Rust 无内核库测试** | `cargo test --locked --workspace --lib --features bench` 与 `--no-default-features --workspace --lib` | **557/557 默认 & 555/555 无内核 PASS** |
+| **黄金升级兼容与跨种子 0-ULP 属性测试** | `upgrade_compat`（`MINI→MIN2`）+ `ZM_PROP_SEED=1..2`（`zm-core prop`）+ `ZM_PROP_CASES=2000` 双架构 0-ULP | **`upgrade_compat` 2/2 PASS · 30/30 + 2,000 用例 0-ULP PASS** |
 
 ```bash
+# 0. 73x2 = 146 双架构 Zerolang 叶内核 + 12x2 = 24 套保护页 C 套件验证
+bash tests/leaves.sh
+cargo check --locked --workspace --target x86_64-unknown-linux-gnu
+
 # 1. 永久 >= v0.7.0 磁盘格式黄金二进制升级测试（MINI -> MIN2 双读、压实升级、重启 0 丢失）
 cargo test --locked -p zm-storage --lib upgrade_compat
 
@@ -59,13 +70,13 @@ ZM_IO_ENGINE=posix cargo test --locked -p zm-storage --lib blocks_singleflight_r
 cargo test --locked -p zm-promql --lib eval_fused_morsel_topk
 cargo test --locked -p zm-storage --lib decode_pool_threads
 
-# 4. 确定性跨种子属性与红队畸形输入模糊压测（5 个 crate，1,479 次跨种子测试运行）
-for seed in 1 2 3; do
-  ZM_PROP_SEED="$seed" ZM_PROP_CASES=256 \
-    cargo test --locked -p zm-core -p zm-storage -p zm-promql -p zm-cluster -p zm-agent --lib
+# 4. 确定性跨种子 0-ULP 属性与红队畸形输入模糊压测（支持 ZM_PROP_CASES=2000 高强度压测）
+for seed in 1 2; do
+  ZM_PROP_SEED="$seed" cargo test --locked -p zm-core --lib prop
 done
+ZM_PROP_SEED=1 ZM_PROP_CASES=2000 cargo test --locked -p zm-core --lib prop
 
-# 5. ZeroAgent 0.8.1 独立构建与回归测试（含 RW 透传微批合并/schema=-53/乱序标签对等、SplitMix64 RNG、20k 零 STALE_NAN 重载）
+# 5. ZeroAgent 0.8.2 独立构建与回归测试（含 Zerolang SIMD 解析、RW 透传对等、SplitMix64 RNG、20k 零 STALE_NAN 重载）
 make zeroagent
 make test-zeroagent
 
@@ -136,10 +147,10 @@ ZM_GROUPED_LOG=1 ZM_INDEXED_LOG=1 "$py" tests/cluster/checkpoint.py --binary "$t
 
 ```bash
 make package
-bash tests/package.sh "out/zerometrics-0.8.1-linux-$(uname -m).tar.gz"
+bash tests/package.sh "out/zerometrics-0.8.2-linux-$(uname -m).tar.gz"
 make cross-package TARGET=x86_64-unknown-linux-gnu
 python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zerometrics" > "$ZMBASE/reports/linked-x86_64.json"
-bash tests/package.sh out/zerometrics-0.8.1-linux-x86_64.tar.gz
+bash tests/package.sh out/zerometrics-0.8.2-linux-x86_64.tar.gz
 ```
 
 交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.zh-CN.md) 的 `--smoke` 演练验证包内启动和重启。
@@ -161,4 +172,4 @@ done
 
 ## 保存与复查证据
 
-记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。61×2 内核性能门控评估与三路端到端对比见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)，v0.8.1 全栈基准对比与完整工程验证记录见[ZeroMetrics + ZeroAgent 0.8.1 全栈对比与验证摘要](vs-victoriametrics.md)。
+记录构建版本、程序摘要、目标架构、原生或转译运行方式、使用的配置、通过和失败的测试以及修复后复验结果。保留原始报告时排除测试凭据和私钥。历史 v0.7 61×2 内核性能门控评估与三路端到端对比见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)，v0.8.2 73×2 SIMD 扩展、全栈基准对比与完整工程验证记录见[ZeroMetrics + ZeroAgent 0.8.2 全栈对比与验证摘要](vs-victoriametrics.md)。

@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 Fault Isolation and Online Changes
+# ZeroMetrics 0.8.2 Fault Isolation and Online Changes
 
 **To maintain 3-way synchronous durability even when any single storage node fails, use `all` and verify `w3_single_failure_slots == virtual_slots`.** The [four-node example](../../examples/cluster.yaml) below is for local walkthroughs; production hosts must have genuinely independent addresses, disks, and failure domains. Normal publication, isolation, and scaling never downgrade write acknowledgment guarantees.
 

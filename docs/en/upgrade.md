@@ -9,10 +9,10 @@ Starting with **v0.7.0**, every future ZeroMetrics release permanently guarantee
 - **Full Auxiliary & Metadata Compatibility**: `MANIFEST` (format v3+), `series.log`, `postings.idx` (`ZMPS0003`+ lazy-mmap postings and trigram snapshots), `wal-*.log`, `latest-*.idx` (`ZMLAST03`+), rollup/boundary segments, and exemplar snapshots (`exemplars.bin`, `ZMEX0001`+) remain backward-readable across upgrades.
 - **Automated Golden Binary Upgrade Gate**: Every storage format change must pass `crates/zm-storage/src/storage/tests/upgrade_compat.rs`, verifying live open, bit-exact queries, new writes, compaction upgrade, and clean restart parity (codified permanently in [AGENTS.md](../../AGENTS.md)).
 
-### `v0.7.0 / v0.8.0 → v0.8.1` Upgrade Checklist
+### `v0.7.0 / v0.8.0 / v0.8.1 → v0.8.2` Upgrade Checklist
 
-- **Seamless In-Place Upgrade**: v0.8.1 opens v0.7.0 and v0.8.0 standalone `data_dir`s and cluster volumes directly, reading both `MINI` and `MIN2` pages losslessly and upgrading legacy segments during background compaction (v0.8.1 also consolidates overlapping `late` segments during leveled compaction); `exemplars.bin` (`ZMEX0001`) initializes atomically on the first exemplar checkpoint and degrades safely to empty if missing or corrupt.
-- **Optional ZeroAgent 0.8.1 Pairing**: Deploy [ZeroAgent 0.8.1](zeroagent.md) with default `protocol: v2` and `compression: zstd` against ZeroMetrics 0.8.1 (any legacy Snappy-only receiver returning HTTP 415 triggers automatic zero-loss `Zstd → Snappy` fallback).
+- **Seamless In-Place Upgrade**: v0.8.2 opens v0.7.0, v0.8.0, and v0.8.1 standalone `data_dir`s and cluster volumes directly, reading both `MINI` and `MIN2` pages losslessly and upgrading legacy segments during background compaction (v0.8.2's new `MIN2` byte-plane transpose and `SCALED_DOD` Zerolang SIMD leaves are 100% 0-ULP bit-for-bit identical to existing on-disk layouts, requiring zero offline migration; leveled compaction also consolidates overlapping `late` segments); `exemplars.bin` (`ZMEX0001`) initializes atomically on the first exemplar checkpoint and degrades safely to empty if missing or corrupt.
+- **Optional ZeroAgent 0.8.2 Pairing**: Deploy [ZeroAgent 0.8.2](zeroagent.md) (featuring ZeroAgent's first Zerolang SIMD parser acceleration) with default `protocol: v2` and `compression: zstd` against ZeroMetrics 0.8.2 (any legacy Snappy-only receiver returning HTTP 415 triggers automatic zero-loss `Zstd → Snappy` fallback).
 
 Standalone instances upgrading from `>= v0.7.0` can drain traffic, stop the previous binary, install the new binary, and start directly on the existing `data_dir`. Versions 0.5 and earlier still require [Data Migration](migration.md).
 

@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 故障隔离与在线变更
+# ZeroMetrics 0.8.2 故障隔离与在线变更
 
 **要在任意一台存储故障后仍然同步落盘三份，使用 `all` 并确认 `w3_single_failure_slots == virtual_slots`。** 下面的[四节点示例](../examples/cluster.yaml)适用于本地演练。生产机的地址、磁盘和故障域必须真实独立。正常发布、隔离或扩缩容都不会下调写入确认数。
 

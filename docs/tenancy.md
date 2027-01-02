@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 租户与冷热分层运维
+# ZeroMetrics 0.8.2 租户与冷热分层运维
 
 单机使用一个 HTTP 入口。集群把 Remote Write 和 OTLP 发给 `zm-insert`，PromQL、Remote Read 和租户状态查询发给 `zm-select`。**集群的租户变更走签名发布**。以下单机管理 API 仅适用于单机，不能用来改写集群配置。
 

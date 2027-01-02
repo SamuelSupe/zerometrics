@@ -2,6 +2,11 @@
 
 单机和集群查询入口都支持纯 Rust PromQL 即时/范围查询（`/api/v1/query`、`/api/v1/query_range`）、Exemplars 查询（`/api/v1/query_exemplars`）、表达式格式化与 AST 解析（`/api/v1/format_query`、`/api/v1/parse_query`）、Prometheus 3.x `U__` UTF-8 标签名解码（`/api/v1/label/<名称>/values`）、Start Timestamps（请求头 `X-Prometheus-Use-Start-Timestamps: true`）以及 Prometheus Remote Read。每个请求带一个租户 ID 和相应凭据。自 v0.8.0 起支持企业级 OIDC/JWKS 与零绕过标签级 RBAC（在 `RangeCache` 查表前自动向 AST 注入标签约束，统一覆盖查询、序列、标签、元数据、Exemplars 与 Remote Read，详见[租户运维](tenancy.md)）。查询及上述只读接口使用 `read`，诊断与取消需要同一租户的 `operate`（标签受限角色禁止访问不可过滤的租户级诊断端点）。集群可以在另一台 `zm-select` 上查看和取消。
 
+## v0.8.2 查询引擎 Zerolang SIMD 向量化加速（73×2 扩展）
+
+- **PromQL 稠密 SoA SIMD 叶内核（`dense_extrema`、`dense_binop_f64`、`dense_welford` + 零拷贝 `dense_welford_finite`）**：在 OrbStack Linux `aarch64`（`a1990e7`，0-ULP 逐位一致）下，零拷贝 `dense_welford_finite` 提速 **1.78×**（4,096×240 耗时 `1,650 → 925 µs`，端到端 `stddev` 较 v0.8.1 基线提速 **1.26×**），`accumulate_extrema` 提速 **1.24×–1.48×**（**`5.4 G/s`**），`m * 2.5 + 1.0` / `a / b` 保持 **1.00×–1.07×**（门控短切片零 FFI 税）。
+- **原生直方图 Kahan SIMD 合并（`hist_combine_kahan`）**：`HistAccumulator::add` 的 Kahan 补偿 `sum` 提速 **2.08×–2.71×**（2k×160 桶 `130–145 µs`）、`avg` 提速 **1.41×–1.42×**；无补偿 `FloatHistogram::add`/`sub` 保持内联特化快路径 **1.00×**（零回退）。
+
 ## v0.8.1 查询引擎与并发治理强化
 
 - **流式波次内存退还与 Wave-1 自适应调度（消除高基数 422 误报 OOM）**：`eval_fused_morsel_agg` 与 `eval_fused_morsel_topk`（`050e27c`）在每波折叠释放瞬态输入/输出后立即退还 `query_memory_mib` 瞬态配额，并基于首波实测单序列开销动态调整后续波次大小。在默认 `256 MiB` 配额下彻底消除 100k–500k 高基数 `sum`/`avg`/`quantile`/`topk`、W1 33.3h 稠密范围查询及 W4 全部原生直方图 60 步查询的 HTTP 422 误报 OOM（W1–W4 查询峰值 RSS 下降 **-42.4% ~ -80.3%**）。

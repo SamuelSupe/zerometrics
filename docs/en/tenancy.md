@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 Multi-Tenancy and Tiered Storage Operations
+# ZeroMetrics 0.8.2 Multi-Tenancy and Tiered Storage Operations
 
 Standalone deployments expose a single HTTP endpoint. In clusters, send Remote Write and OTLP traffic to `zm-insert`, and send PromQL, Remote Read, and tenant status queries to `zm-select`. **Cluster tenant changes go through signed configuration publication.** The standalone tenant management APIs below apply only to standalone instances and cannot mutate cluster configurations.
 

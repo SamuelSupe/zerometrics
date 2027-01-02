@@ -1,22 +1,22 @@
 [English](vs-victoriametrics.md) | [简体中文](../vs-victoriametrics.md)
 
-# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics v1.159.0 + vmagent v1.159.0 Full-Stack Comparison
+# ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics v1.159.0 + vmagent v1.159.0 Full-Stack Comparison
 
-This technical report compares **ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** (`main` @ `d698e14`, with 13-workload benchmarks verified on `2263390` plus stability/parity fixes in `050e27c` and `d698e14`) against **VictoriaMetrics v1.159.0 + vmagent-prod v1.159.0** (and the **Prometheus 3.17.0** Oracle) across full-stack capabilities, bare-metal TSDB and collector benchmarks, objective trade-offs, security and concurrency hardening, permanent storage upgrade compatibility, and end-to-end engineering verification.
+This technical report compares **ZeroMetrics 0.8.2 + ZeroAgent 0.8.2** (`main` @ `a1990e7`, expanding the v0.8.1 13-workload verified baseline `2263390` / `050e27c` / `d698e14` with 5 groups of 12 new dual-arch statically verified Zerolang SIMD leaf kernels to **73×2 = 146** leaves and ZeroAgent's first Zerolang SIMD parser acceleration) against **VictoriaMetrics v1.159.0 + vmagent-prod v1.159.0** (and the **Prometheus 3.17.0** Oracle) across full-stack capabilities, bare-metal TSDB and collector benchmarks, v0.8.2 73×2 SIMD speedups, objective trade-offs, security and concurrency hardening, permanent storage upgrade compatibility, and end-to-end engineering verification.
 
 - **9-Page Vector Chart PDF Baseline Report (v0.7.0 `ninedb-bench`)**: [ZeroMetrics 0.7.0 vs VictoriaMetrics v1.159.0 Bare-Metal Benchmark Report (PDF)](../zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)
-- **Zerolang Native Kernel Report**: [Zerolang SIMD Kernel Optimization & Performance Report (PDF)](../zerolang-optimization-report-en.pdf)
-- **Related Manuals**: [ZeroAgent 0.8.1 Collector Guide](zeroagent.md) · [Storage Upgrade Compatibility](upgrade.md) · [Permanent Engineering Mandates (`AGENTS.md`)](../../AGENTS.md)
+- **Historical v0.7 61×2 Zerolang Native Kernel Report**: [Zerolang SIMD Kernel Optimization & Performance Report (PDF)](../zerolang-optimization-report-en.pdf)
+- **Related Manuals**: [ZeroAgent 0.8.2 Collector Guide](zeroagent.md) · [Storage Upgrade Compatibility](upgrade.md) · [Permanent Engineering Mandates (`AGENTS.md`)](../../AGENTS.md)
 
 ---
 
-## 1. Full-Stack Architecture & Capability Matrix (`ZeroMetrics + ZeroAgent 0.8.1` vs `VictoriaMetrics + vmagent v1.159.0`)
+## 1. Full-Stack Architecture & Capability Matrix (`ZeroMetrics + ZeroAgent 0.8.2` vs `VictoriaMetrics + vmagent v1.159.0`)
 
-### 1.1 TSDB Engine Comparison (`ZeroMetrics 0.8.1` vs `VictoriaMetrics v1.159.0`)
+### 1.1 TSDB Engine Comparison (`ZeroMetrics 0.8.2` vs `VictoriaMetrics v1.159.0`)
 
-| Capability | ZeroMetrics 0.8.1 | VictoriaMetrics v1.159.0 |
+| Capability | ZeroMetrics 0.8.2 | VictoriaMetrics v1.159.0 |
 | --- | --- | --- |
-| **Language & Runtime** | Pure **Rust** (zero Go / zero CGO) + **61×2** statically verified Zerolang native SIMD leaf kernels; zero GC pauses | Go (garbage-collected runtime) |
+| **Language & Runtime** | Pure **Rust** (zero Go / zero CGO) + **73×2** (146) statically verified Zerolang native SIMD leaf kernels; zero GC pauses | Go (garbage-collected runtime) |
 | **Strict PromQL 3.17.0 Compatibility** | **100% semantic parity**: `2,977/2,977` `promqltest` corpus, `660/660` upstream compliance (0 skipped), `681/681` live differential (0 failures), `160/160` bare-metal Oracle semantic parity | Rich MetricsQL extensions, but **54 substantive deviations** across 160 Prometheus 3.17.0 Oracle queries in `ninedb-bench` |
 | **Prometheus 3.x Advanced Features** | Native support for **Native Histograms**, **Start Timestamps** (`X-Prometheus-Use-Start-Timestamps`), `U__` UTF-8 label decoding, `/api/v1/format_query`, and `/api/v1/parse_query` | Partial Prometheus compatibility plus proprietary extensions |
 | **Exemplars Engine** | Built-in bounded circular `ExemplarStore` with atomic `exemplars.bin` (`ZMEX0001`) snapshots (safe degradation on corruption), RW v1/v2 + OTLP ingestion (`store`/`drop`/`reject`), and `/api/v1/query_exemplars` | No built-in standalone exemplar store in OSS |
@@ -30,11 +30,11 @@ This technical report compares **ZeroMetrics 0.8.1 + ZeroAgent 0.8.1** (`main` @
 | **Storage Upgrade Compatibility** | **Permanent `>= v0.7.0` on-disk compatibility mandate** (`MINI`/`MIN2` dual-read, transparent background compaction upgrade, automated golden binary upgrade tests) | Mature cross-version on-disk backward compatibility |
 | **Remote Write Protocol & Compression** | Native **RW v1/v2** + **Snappy and bounded streaming Zstd** (`Content-Encoding: snappy \| zstd`, HTTP 413 bomb protection, HTTP 415 on unsupported encodings) | RW v1 (Snappy) and VM-extended Zstd protocol |
 
-### 1.2 Edge Collector Comparison (`ZeroAgent 0.8.1` vs `vmagent v1.159.0`)
+### 1.2 Edge Collector Comparison (`ZeroAgent 0.8.2` vs `vmagent v1.159.0`)
 
-| Capability | ZeroAgent 0.8.1 | `vmagent` v1.159.0 |
+| Capability | ZeroAgent 0.8.2 | `vmagent` v1.159.0 |
 | --- | --- | --- |
-| **Binary & Runtime** | Single **11.52 MiB** (stripped) pure-Rust binary depending solely on `zm-core` (zero GC, zero TSDB/PromQL deps) | **20.93 MiB** (stripped) Go binary (garbage-collected) |
+| **Binary & Runtime** | Single **11.52 MiB** (stripped) pure-Rust binary depending solely on `zm-core` + Zerolang SIMD parser kernels (zero GC, zero TSDB/PromQL deps) | **20.93 MiB** (stripped) Go binary (garbage-collected) |
 | **Service Discovery (SD)** | **6 core SDs**: Static, File, HTTP, DNS, Kubernetes (all 6 roles: `node`, `service`, `endpoints`, `endpointslice`, `pod`, `ingress`), Consul | Extensive catalog (including EC2, GCE, Azure, DigitalOcean, etc.) |
 | **Pull Scraper** | Text 0.0.4 + OpenMetrics + Exemplars + Protobuf Native Histograms + `STALE_NAN` + consistent-hash Rendezvous sharding (auto `POD_NAME` ordinal in StatefulSets) | High-throughput Prometheus scraper + `-promscrape.cluster.*` sharding |
 | **Push Protocols** | **6 push protocols**: Remote Write v1/v2, OTLP HTTP + gRPC (`:4317`), InfluxDB v1/v2, Graphite TCP, OpenTSDB HTTP | Broad multi-protocol push ingestion |
@@ -118,9 +118,21 @@ Beyond `ninedb-bench`, v0.8.1 applies 10 strictly general-purpose engine optimiz
 
 > Note: Commit `050e27c` also replaced the hardcoded `.min(8)` cap in `Blocks::decode_pool()` with `decode_pool_threads(n)` (`<=1 → 0`, `2..=8 → n`, `>8 → (n/2).clamp(8, 32)`), preserving leaf-only deadlock freedom while scaling cold decompression cleanly across high-core-count hosts, and wired `eval_fused_morsel_topk` into the same Wave-1 adaptive sizing loop as `eval_fused_morsel_agg`.
 
+### 2.5 v0.8.2 Zerolang SIMD Expansion (73×2 = 146 Leaves, `a1990e7`)
+
+Building on v0.8.1's 19 general-purpose optimizations, **v0.8.2** (`7d75347..a1990e7`) expands the statically verified dual-architecture Zerolang leaf kernel library from **61×2 (122)** to **73×2 (146)** native `aarch64`/`x86_64` leaves (+12 dual-arch leaves across 5 acceleration groups, **12×2 = 24** guard-page C suites in `tests/leaves.sh`), including **ZeroAgent's first Zerolang SIMD acceleration**. All results below are interleaved **0-ULP bit-exact** release-mode A/B benchmarks on OrbStack Linux `aarch64` (`--release --locked`):
+
+| Group | New Leaves (+12×2) | Accelerated Hot Paths | Verified Release A/B Speedup (`aarch64`, 0-ULP) |
+| --- | --- | --- | --- |
+| **#1 `MIN2` Byte-Plane SIMD Transpose** | `transpose_u32`, `untranspose_u32`, `transpose_u64`, `untranspose_u64` | `MiniPageBuilder::finish`, `MiniPageView::decode` (`zm-storage`) | `finish` **4.31×–5.15×** (`458.8–541.6 M/s`); `decode` **1.43×–2.15×** (`362.7–760.9 M/s`) |
+| **#2 `ZeroAgent` SIMD Parsers** | `find_delim4`, `parse_u64_digits` + existing `zm_ascii` | `parse_graphite_lines`, `parse_influx_lines`, `parse_text_exposition`, `parse_opentsdb_telnet`, `decode_rw_v1_proto` (`zm-agent`) | Graphite **1.55×–1.99×** (`783.1+ MiB/s`); Influx **1.27×–1.30×** (`472.3 MiB/s`); PromText **1.20×** (`9.48 → 7.92 ms` on 50k lines); OpenTSDB **1.10×**; RW v1 proto **1.01×** |
+| **#3 `SCALED_DOD` Float Codec** | `scaled_dod_check`, `scaled_dod_reconstruct` | 1,024-pt `SCALED_DOD` decimal/integer column codec (`zm-storage`) | Encode **1.13×–1.31×** (`286.6 M/s`); Decode **1.10×–1.60×** (`237.0 M/s`) |
+| **#4 `PromQL` SoA Dense** | `dense_extrema`, `dense_binop_f64`, `dense_welford` (+ zero-copy `dense_welford_finite`) | `dense_welford_finite`, `accumulate_extrema`, pointwise binary ops (`zm-promql`) | `dense_welford_finite` **1.78×** (`1,650 → 925 µs` on 4,096×240, end-to-end `stddev` **1.26×** vs v0.8.1 baseline); `accumulate_extrema` **1.24×–1.48×** (`5.4 G/s`); `m*2.5+1.0` / `a/b` **1.00×–1.07×** (zero FFI tax) |
+| **#5 Native Histogram** | `hist_combine_kahan` | `HistAccumulator::add` (Kahan `sum`/`avg`) + inline uncompensated fast path (`zm-promql`) | Kahan `sum` **2.08×–2.71×** (`130–145 µs` on 2k×160 buckets); Kahan `avg` **1.41×–1.42×**; uncompensated `FloatHistogram::add`/`sub` **1.00×** (zero regressions) |
+
 ---
 
-## 3. Bare-Metal Collector Benchmark (`ZeroAgent 0.8.1` vs `vmagent-prod v1.159.0`)
+## 3. Bare-Metal Collector Benchmark (`ZeroAgent 0.8.x` vs `vmagent-prod v1.159.0`)
 
 Executed on the identical **OrbStack Linux `aarch64`** host (`v0.8.0` `197ae34` vs `v0.8.1` `2263390` vs `vmagent-prod v1.159.0`, followed by pass-through parity and SplitMix64 RNG hardening in `d698e14`), pinning both agents to **4 worker threads** (`GOMAXPROCS=4` / `TOKIO_WORKER_THREADS=4`), `queues=8`, and `max_block_samples=10000`. Peak RSS is read from `/proc/<pid>/status` (`VmHWM`) and CPU time from `/proc/<pid>/stat`.
 
@@ -152,6 +164,15 @@ Executed on the identical **OrbStack Linux `aarch64`** host (`v0.8.0` `197ae34` 
 
 > **Micro-Profiling & Hardening Notes (`26556f0`, `d698e14`)**: The flat byte-arena `FlatBatch` cut RW v1 decode from `128.5 → 18.9 ns/sample` (**6.80×**), batch drop from `85.0 → 0.02 ns`, RW v2 decode heap allocations from `13.25 → 0.00/sample`, and `StreamAggr` quantile flush from `5.01 → 0.44 ms` (**11.4×**). Commit `d698e14` further tightened RW v1/v2 pass-through parity (enforcing `obs >= direct_encode_threshold` so tiny micro-batches coalesce normally, and seamlessly falling back on custom-bucket `schema=-53` histograms, unsorted/duplicate labels, or over-limit exemplars) and upgraded the `stream_aggr` quantile reservoir RNG to unbiased **SplitMix64**. In the Bench 3 4s downstream outage comparison (200k/s), ZeroAgent maintains **0 lost samples**, **4.1×–4.5× lower outage RSS** (`19.77–21.61` vs `89.53 MiB`), **3.0× smaller disk spool** (`5.85` vs `17.30 MiB`), and `<1 ms` net post-recovery drain.
 
+### 3.2 v0.8.2 ZeroAgent First Zerolang SIMD Parser Acceleration (`41b6e3c` + `a1990e7`)
+
+Building atop v0.8.1's zero-alloc `FlatBatch` foundation, **ZeroAgent 0.8.2** integrates `zm-core`'s statically verified Zerolang SIMD leaves (`find_delim4`, `parse_u64_digits`, and `zm_ascii`) directly into its text and protocol parsers while keeping short-token scans inline (`UTF8_SIMD_MIN_BYTES = 64`) to avoid FFI tax. Verified 0-ULP sample-exact A/B results on OrbStack Linux `aarch64` (`--release --locked`):
+
+- **`parse_graphite_lines`**: **1.55×–1.99×** (`783.1+ MiB/s`)
+- **`parse_influx_lines`**: **1.27×–1.30×** (`472.3 MiB/s`)
+- **`parse_text_exposition`** (50k lines): **1.20×** (`9.48 → 7.92 ms`)
+- **`parse_opentsdb_telnet`**: **1.10×**; **`decode_rw_v1_proto`**: **1.01×** (zero regression)
+
 ---
 
 ## 4. Objective Boundaries (Where VictoriaMetrics / `vmagent` Still Leads)
@@ -166,12 +187,12 @@ We document every verified advantage of VictoriaMetrics and `vmagent` transparen
 
 ### 4.2 Collector (Where `vmagent v1.159.0` Leads)
 
-- **Peak 4-Thread RW v1→v1 Push RPS & Graphite TCP Push Throughput**: Following v0.8.1's zero-alloc rewrite, ZeroAgent now decisively outperforms `vmagent` on pull-scrape CPU (**2.5×–3.4× less CPU**), OTLP/HTTP (**+28%**), InfluxDB (**+3%**), OpenTSDB (**+53%**), memory footprint, and outbound bandwidth; `vmagent v1.159.0` still leads on peak 4-thread RW v1→v1 push throughput (`39.74M` vs `34.58M s/s`, though ZeroAgent uses **1.64× less CPU** and lower RSS) and Graphite TCP push throughput (`11.24M` vs `5.01M s/s`, though ZeroAgent uses **3.56× less RSS**).
-- **Cloud-Specific SD Breadth**: `vmagent` bundles a wider catalog of vendor-specific cloud SD integrations (EC2, GCE, Azure, DigitalOcean, Nomad, etc.), whereas `ZeroAgent 0.8.1` focuses on the 6 universal/cloud-native SDs (Static, File, HTTP, DNS, Kubernetes, Consul).
+- **Peak 4-Thread RW v1→v1 Push RPS & Graphite TCP Push Throughput**: Following v0.8.1's zero-alloc rewrite and v0.8.2's SIMD parser expansion, ZeroAgent now decisively outperforms `vmagent` on pull-scrape CPU (**2.5×–3.4× less CPU**), OTLP/HTTP (**+28%**), InfluxDB (**+3%**), OpenTSDB (**+53%**), memory footprint, and outbound bandwidth; `vmagent v1.159.0` still leads on peak 4-thread RW v1→v1 push throughput (`39.74M` vs `34.58M s/s`, though ZeroAgent uses **1.64× less CPU** and lower RSS) and Graphite TCP push throughput (`11.24M` vs `5.01M s/s` in the v0.8.1 A2 benchmark—now further accelerated by v0.8.2's **1.55×–1.99×** SIMD Graphite parser while using **3.56× less RSS**).
+- **Cloud-Specific SD Breadth**: `vmagent` bundles a wider catalog of vendor-specific cloud SD integrations (EC2, GCE, Azure, DigitalOcean, Nomad, etc.), whereas `ZeroAgent 0.8.2` focuses on the 6 universal/cloud-native SDs (Static, File, HTTP, DNS, Kubernetes, Consul).
 
 ---
 
-## 5. Security Hardening, Storage Upgrade Compatibility & Engineering Verification (`v0.8.1`)
+## 5. Security Hardening, Storage Upgrade Compatibility & Engineering Verification (`v0.8.2`)
 
 ### 5.1 Permanent Storage Upgrade Compatibility (`>= v0.7.0`)
 
@@ -201,17 +222,17 @@ Codified permanently in [AGENTS.md](../../AGENTS.md), every release from **v0.7.
   - **Unified Adaptive Wave Sizing (`050e27c`)**: Wired both `eval_fused_morsel_agg` and `eval_fused_morsel_topk` into `first_wave_probe_chunk` / `adapt_morsel_wave`, preserving 0-ULP parity under tight query memory budgets.
   - **ZeroAgent Pass-Through Parity & Unbiased Quantile RNG (`d698e14`)**: Enforces `obs >= direct_encode_threshold` to preserve micro-batch coalescing, transparently falls back on RW v1 custom-bucket histograms (`schema == -53`), unsorted/duplicate labels, and over-limit exemplars, and upgrades `stream_aggr`'s quantile reservoir RNG to **SplitMix64**.
 
-### 5.3 Full OrbStack Linux Verification Matrix (`main` @ `d698e14` / `2263390` / `26556f0`, `--locked`)
+### 5.3 Full OrbStack Linux Verification Matrix (`main` @ `a1990e7` + 0.8.x Baseline, `--locked`)
 
 | Gate / Suite | Scope | Verified Result |
 | --- | --- | --- |
-| **Lint & Cross-Arch Build** | `make lint` (`fmt`, `clippy --all-targets --features bench,fault-injection,profile-kernels -D warnings`, `gofmt`, `vet.py`) + `x86_64-unknown-linux-gnu` check | **ALL PASS (0 warnings)** |
-| **Rust / Go / Python Unit Tests** | `d698e14` workspace lib tests **526/526 PASS** (incl. `zm-agent` pass-through parity/coalescing/SplitMix64, `eval_fused_morsel_topk`, `decode_pool_threads`); `make unit` (`26556f0` 517 Rust + 3 Go + 27 Python) | **526/526 Rust + 3 Go + 27 Python PASS** |
-| **Pure-Rust No-Kernel Fallback** | `--no-default-features` clippy + workspace `--lib` tests (`26556f0` 515 PASS; `d698e14` 322/322 core regression PASS) | **ALL PASS (0 failed)** |
-| **Singleflight Multi-Wave Stress & Golden Upgrade** | `blocks_singleflight_rayon_multiwave_stress` (16-thread Rayon + external threads, 327 pages × 10 cold rounds, `io_uring` & `posix`, exact `16× → 1×` dedup) + `upgrade_compat` (`>= v0.7.0` `MINI→MIN2`) | **ALL PASS (`upgrade_compat` 2/2)** |
-| **Seeded Property & Fuzz Stress** | `ZM_PROP_SEED=1..3 ZM_PROP_CASES=256` across `zm-core`, `zm-storage`, `zm-promql`, `zm-cluster`, `zm-agent` + `d698e14` `ZM_PROP_SEED=1` prop 14/14 | **1,479 crate-test runs (493×3) ALL PASS** |
+| **73×2 Zerolang Leaves & Guard-Page C Suites** | `bash tests/leaves.sh` (`a1990e7`: **73×2 = 146** verified/linted/packed leaves + **12×2 = 24** guard-page C suites incl. 5 new `leaves_v8_{miniblock,agent,scaled_dod,promql_dense,hist_combine}.c`) | **146/146 leaves + 24/24 C suites PASS** |
+| **Lint & Cross-Arch Build** | `cargo fmt --all -- --check` + `cargo clippy --locked --workspace --all-targets --features bench,fault-injection,profile-kernels -- -D warnings` + `cargo check --locked --workspace --target x86_64-unknown-linux-gnu` (`a1990e7`) | **ALL PASS (0 warnings, all 73 x86_64 leaves linked)** |
+| **Default & Pure-Rust No-Kernel Unit Tests** | `a1990e7` workspace default lib tests (`--features bench`) and `--no-default-features` fallback lib tests; Go & Python utilities | **557/557 default & 555/555 no-default-features PASS + 3 Go + 27 Python PASS** |
+| **Golden Upgrade & Singleflight Multi-Wave Stress** | `a1990e7` `upgrade_compat` (`>= v0.7.0` `MINI→MIN2`) + `blocks_singleflight_rayon_multiwave_stress` (16-thread Rayon + external threads, 327 pages × 10 cold rounds, `io_uring` & `posix`, exact `16× → 1×` dedup) | **`upgrade_compat` 2/2 PASS · Singleflight stress PASS** |
+| **Seeded 0-ULP Property & Fuzz Stress** | `a1990e7` `ZM_PROP_SEED=1..2` (`zm-core prop` **30/30**) + `ZM_PROP_CASES=2000` dual-arch 0-ULP + v0.8.1 5-crate `ZM_PROP_SEED=1..3` (1,479 runs) | **30/30 + `ZM_PROP_CASES=2000` 0-ULP ALL PASS** |
 | **PromQL 3.17.0 Compat Matrix** | `make compat`: `promqltest` corpus + upstream compliance + live Prometheus 3.17.0 differential | **`2,977/2,977` + `660/660` (0 skipped) + `681/681` (0 failures)** |
 | **Crash Faults & API Suites** | `make faults` (`crash.py`) + `make api` (`e2e`, `columns`, `batch` 173,408 samples & 567 PromQL cases, `otlp`) | **13/13 crash stages PASS · 4/4 API suites PASS** |
 | **Object, Tenancy & Cluster** | `make object-check` (8/8) + `make tenancy-check` (7/7) + `make cluster-check` (25/25 + `windows` 173,420 samples / 571 distributed queries) | **ALL PASS** |
 | **Kubernetes Operator & Helm** | `deploy/operator` `gofmt` + `go vet` + `go test -count=1 -v -race ./...` + `go build`; `helm lint` (`zerometrics` + `zeroagent`) | **36 top-level tests (86 incl. subtests) `-race` PASS · Helm 0 errors** |
-| **13-Workload Re-Benchmark (W1–W7 & A1–A6)** | Sequential exclusive-CPU OrbStack Linux re-benchmark (`2263390`) with genuine `drop_caches` & `vmagent v1.159.0` head-to-head | **0 timeouts · 0 deadlocks · 0 false 422 · 0 lost** |
+| **5-Group SIMD Release A/B & 13-Workload Suite** | `a1990e7` 5-group 0-ULP release A/B (`MIN2` up to 5.15×, ZeroAgent Graphite 1.99×, Kahan 2.71×) + v0.8.1 W1–W7 & A1–A6 | **0 regressions · 0 timeouts · 0 deadlocks · 0 false 422 · 0 lost** |

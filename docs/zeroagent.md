@@ -1,8 +1,8 @@
-# ZeroAgent 0.8.1 指标采集代理使用与运维手册
+# ZeroAgent 0.8.2 指标采集代理使用与运维手册
 
-`zeroagent` 是 **ZeroMetrics 0.8.1** 生态中的轻量级、高吞吐指标采集与转发代理（对标并超越 `vmagent`），专为大规模 Prometheus 拉取采集、多协议推送接入、边缘流式聚合与断网零丢失远程写入而设计。
+`zeroagent` 是 **ZeroMetrics 0.8.2** 生态中的轻量级、高吞吐指标采集与转发代理（对标并超越 `vmagent`），专为大规模 Prometheus 拉取采集、多协议推送接入、边缘流式聚合与断网零丢失远程写入而设计。
 
-`zeroagent` 仅依赖核心底层库 `zm-core`，**不引入** `zm-storage`、`zm-promql`、`zm-cluster` 或 `zm-http`，编译为单一静态友好二进制 `/usr/bin/zeroagent`（stripped 仅 **11.52 MiB**，较 `vmagent-prod` 缩小 45%），在低内存与高基数边缘节点上同样具备极低资源占用与确定性延迟。
+`zeroagent` 仅依赖核心底层库 `zm-core`（并在 v0.8.2 中首次直接集成 `zm-core` 静态验证的 Zerolang SIMD 解析叶内核），**不引入** `zm-storage`、`zm-promql`、`zm-cluster` 或 `zm-http`，编译为单一静态友好二进制 `/usr/bin/zeroagent`（stripped 仅 **11.52 MiB**，较 `vmagent-prod` 缩小 45%），在低内存与高基数边缘节点上同样具备极低资源占用与确定性延迟。
 
 ---
 
@@ -44,9 +44,9 @@
 
 ## 二、与 `vmagent` 的特性与裸机实测对比
 
-| 能力维度 | `zeroagent` (ZeroMetrics 0.8.1) | `vmagent` (VictoriaMetrics v1.159.0) |
+| 能力维度 | `zeroagent` (ZeroMetrics 0.8.2) | `vmagent` (VictoriaMetrics v1.159.0) |
 | --- | --- | --- |
-| **实现语言与运行时** | Pure Rust + `zm-core`（**11.52 MiB** stripped，无 GC 抖动，确定性尾延迟） | Go（**20.93 MiB** stripped，带 GC） |
+| **实现语言与运行时** | Pure Rust + `zm-core` + Zerolang SIMD 解析内核（**11.52 MiB** stripped，无 GC 抖动，确定性尾延迟） | Go（**20.93 MiB** stripped，带 GC） |
 | **Remote Write v2 原生支持** | **原生一等支持**（`symbols` 符号表去重 + Zstd/Snappy + `start_timestamp` + 原生直方图 + Exemplars + 元数据，遇 HTTP 415 自动零丢失降级 `Zstd → Snappy`） | 以 RW v1 / VM 私有扩展协议为主 |
 | **持久化磁盘缓冲** | **`ZMSPOOL1` 分段帧格式**（每帧独立 CRC32、`O_NOFOLLOW` 防符号链接攻击、严格 `max_disk_usage` 淘汰、原生 `io_uring` + POSIX 自动回退） | `persistentqueue`（标准 POSIX 文件 I/O） |
 | **`prometheus.yml` 兼容** | 原生兼容 `global`、`scrape_configs`、`relabel_configs`、`metric_relabel_configs`、`remote_write` | 兼容大部分抓取与 relabel 配置 |
@@ -58,7 +58,7 @@
 | **高基数边缘保护** | 原生 `cardinality`（按指标/按标签隔离拒绝，不波及健康序列） | 支持基数限制器 |
 | **Kubernetes Operator 深度集成** | `ZeroMetricsCluster` `spec.agent` 原生托管，自动绑定 `http://<cluster>-insert:8428/api/v1/write` 并支持无重启热加载 | 需独立部署 `VMAgent` CRD |
 
-### 裸机实测摘要（`ZeroAgent 0.8.1` vs `vmagent-prod v1.159.0`）
+### 裸机实测摘要（`ZeroAgent 0.8.x` vs `vmagent-prod v1.159.0`）
 
 OrbStack Linux `aarch64` 同机背靠背实测（锁定 4 线程、`queues=8`、`max_block_samples=10000`，完整 6 类负载矩阵与客观边界见 [全栈对比手册](vs-victoriametrics.md)）：
 
@@ -73,6 +73,18 @@ OrbStack Linux `aarch64` 同机背靠背实测（锁定 4 线程、`queues=8`、
 | **A3 100 租户分流 吞吐 / 峰值 RSS / p99** | — | 1.95M s/s · 1,500 MiB · 319ms | **6.61M s/s（3.40×）** · **61.8 MiB（-24.3× RSS）** · **16.8ms** |
 | **A5 1→4 扇出（含 1 路 503 落盘，`uring`）** | — | 4.10M s/s · p99 28.1ms | **8.52M s/s（0 队头阻塞）** · **p99 19.4ms** |
 | **A6 20k `file_sd` 热重载活跃数 / `/targets`** | — | `active=0`（`STALE_NAN` 风暴） · 76.3ms | **`active=2,523`（0 风暴）** · **14.8ms（5.14×）** |
+
+### v0.8.2 ZeroAgent 首次 Zerolang SIMD 解析加速（73×2 扩展，`41b6e3c` + `a1990e7`）
+
+**ZeroAgent 0.8.2** 首次直接启用 `zm-core` 中经双架构静态验证的 Zerolang SIMD 叶内核（新增 `find_delim4`、`parse_u64_digits` 并协同既有 `zm_ascii`，对应保护页 C 套件 `leaves_v8_agent.c`），同时在短标签/短 Token 路径保持内联标量扫描（`UTF8_SIMD_MIN_BYTES = 64`）彻底消除 FFI 税。OrbStack Linux `aarch64`（`--release --locked`）0-ULP 逐样本等价实测：
+
+| 解析器（`crates/zm-agent`） | 接入的 Zerolang SIMD 能力 | Release A/B 实测提速（`aarch64`，0-ULP） |
+| --- | --- | --- |
+| **`parse_graphite_lines`** | 整包 ASCII/UTF-8 校验 + `find_delim4` 分隔扫描 + `parse_u64_digits` | **1.55×–1.99×**（**`783.1+ MiB/s`**） |
+| **`parse_influx_lines`** | 整包 ASCII 快路径 + `find_delim4` 字段/标签扫描 + 整数解析 | **1.27×–1.30×**（**`472.3 MiB/s`**） |
+| **`parse_text_exposition`**（50k 行） | 整包 `validate_utf8` + `split_lines` + 数值解析 + 短 Token 内联免 FFI 税 | **1.20×**（`9.48 → 7.92 ms`） |
+| **`parse_opentsdb_telnet`** | 空白与行界 SIMD 扫描 + 时间戳解析 | **1.10×** |
+| **`decode_rw_v1_proto`** | 长度阈值门控 SIMD UTF-8 校验（`>= 64 B`） | **1.01×**（零回退） |
 
 ### v0.8.1 引擎核心优化与稳定性亮点（`26556f0`、`d698e14`）
 
@@ -146,7 +158,7 @@ zeroagent --check-config --config /etc/zeroagent/zeroagent.yaml
 
 1. **直接复用段落**：`global`（`scrape_interval`、`scrape_timeout`、`external_labels`）、`scrape_configs`（`job_name`、`metrics_path`、`scheme`、`honor_labels`、`honor_timestamps`、`sample_limit`、`target_limit`、`label_limit`、`basic_auth`、`bearer_token`/`bearer_token_file`、`tls_config`、6 种 `*_sd_configs`、`relabel_configs`、`metric_relabel_configs`）以及 `remote_write`（`url`、`write_relabel_configs`、`basic_auth`、`bearer_token`/`bearer_token_file`、`tls_config`、`send_exemplars`、`send_native_histograms`）。
 2. **建议开启的 `zeroagent` 增强项**：
-   - 将 `remote_write[].protocol` 设为 `v2`，`compression` 设为 `zstd`（推送到 ZeroMetrics 0.8.1 时压缩率与吞吐最优；若下游仅支持 Snappy 并返回 HTTP 415，将自动无损降级至 Snappy）。
+   - 将 `remote_write[].protocol` 设为 `v2`，`compression` 设为 `zstd`（推送到 ZeroMetrics 0.8.2 时压缩率与吞吐最优；若下游仅支持 Snappy 并返回 HTTP 415，将自动无损降级至 Snappy）。
    - 配置 `spool_dir` 与 `remote_write[].max_disk_usage`（例如 `1073741824` = 1 GiB），在后端维护或网络抖动时自动落盘缓冲。
    - 在高基数环境下配置 `cardinality` 与 `stream_aggr`，在采集侧提前消峰。
 3. **验证与切换**：先使用 `zeroagent --check-config --config prometheus.yml` 校验，再通过 `/targets` 与 `/relabel-debug` 核对目标发现和标签重写结果。
@@ -387,7 +399,7 @@ ZM_BIN_DIR=target/release ZM_ARCH=amd64 nfpm package -f packaging/nfpm-zeroagent
 ZM_BIN_DIR=target/release ZM_ARCH=arm64 nfpm package -f packaging/nfpm-zeroagent.yaml -p rpm -t out/
 
 # 安装并启动（非 root zerometrics 用户，ProtectSystem=strict，LimitNOFILE=1048576）
-sudo dpkg -i out/zeroagent_0.8.1_amd64.deb
+sudo dpkg -i out/zeroagent_0.8.2_amd64.deb
 sudo systemctl enable --now zeroagent
 sudo systemctl reload zeroagent
 ```
@@ -402,7 +414,7 @@ sudo systemctl reload zeroagent
 
 ```bash
 # 仅编译 zeroagent 轻量镜像（多阶段构建，非 root 用户 10001）
-docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.8.1 .
+docker build -f deploy/docker/Dockerfile.zeroagent -t zeroagent:0.8.2 .
 
 # 一键启动 ZeroMetrics + ZeroAgent 端到端本地验证栈（RW v2 + Zstd + 持久化 spool 卷）
 cd deploy/docker

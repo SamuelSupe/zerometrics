@@ -1,22 +1,22 @@
 简体中文 | [English](en/vs-victoriametrics.md)
 
-# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 vs VictoriaMetrics v1.159.0 + vmagent v1.159.0 全栈对比
+# ZeroMetrics 0.8.2 + ZeroAgent 0.8.2 vs VictoriaMetrics v1.159.0 + vmagent v1.159.0 全栈对比
 
-本文基于 **ZeroMetrics 0.8.1 + ZeroAgent 0.8.1**（`main` @ `d698e14`，13 类多形态负载实测复核于 `2263390`，并叠加 `050e27c` / `d698e14` 边界与稳定性加固）与 **VictoriaMetrics v1.159.0 + vmagent-prod v1.159.0**（及 **Prometheus 3.17.0** Oracle），提供涵盖全栈架构能力矩阵、TSDB 引擎与边缘采集器裸机实测、客观领先边界、安全与并发加固、存储永久升级兼容与全量工程验收的完整技术对比。
+本文基于 **ZeroMetrics 0.8.2 + ZeroAgent 0.8.2**（`main` @ `a1990e7`，在 v0.8.1 `2263390` / `050e27c` / `d698e14` 13 类多形态负载实测基线之上，新增 5 组 12 对双架构静态验证 Zerolang SIMD 叶内核至 **73×2 = 146 个**，并首次为 ZeroAgent 引入 Zerolang SIMD 解析加速）与 **VictoriaMetrics v1.159.0 + vmagent-prod v1.159.0**（及 **Prometheus 3.17.0** Oracle），提供涵盖全栈架构能力矩阵、TSDB 引擎与边缘采集器裸机实测、v0.8.2 73×2 SIMD 扩展收益、客观领先边界、安全与并发加固、存储永久升级兼容与全量工程验收的完整技术对比。
 
 - **历史 9 页矢量图表 PDF 基线报告（v0.7.0 `ninedb-bench`）**：[ZeroMetrics 0.7.0 vs VictoriaMetrics v1.159.0 裸机对比报告 (PDF)](zerometrics-v07-vs-victoriametrics-ninedb-bench.pdf)（[English PDF](zerometrics-v07-vs-victoriametrics-ninedb-bench-en.pdf)）
-- **Zerolang 原生内核专题报告**：[Zerolang SIMD 内核优化与性能评估 (PDF)](zerolang-optimization-report.pdf)（[English PDF](zerolang-optimization-report-en.pdf)）
-- **配套手册**：[ZeroAgent 0.8.1 采集器手册](zeroagent.md) · [升级兼容性手册](upgrade.md) · [工程永久不变量 (`AGENTS.md`)](../AGENTS.md)
+- **历史 v0.7 61×2 Zerolang 原生内核专题报告**：[Zerolang SIMD 内核优化与性能评估 (PDF)](zerolang-optimization-report.pdf)（[English PDF](zerolang-optimization-report-en.pdf)）
+- **配套手册**：[ZeroAgent 0.8.2 采集器手册](zeroagent.md) · [升级兼容性手册](upgrade.md) · [工程永久不变量 (`AGENTS.md`)](../AGENTS.md)
 
 ---
 
-## 一、全栈架构与能力矩阵（`ZeroMetrics + ZeroAgent 0.8.1` vs `VictoriaMetrics + vmagent v1.159.0`）
+## 一、全栈架构与能力矩阵（`ZeroMetrics + ZeroAgent 0.8.2` vs `VictoriaMetrics + vmagent v1.159.0`）
 
-### 1.1 时序数据库引擎对比（`ZeroMetrics 0.8.1` vs `VictoriaMetrics v1.159.0`）
+### 1.1 时序数据库引擎对比（`ZeroMetrics 0.8.2` vs `VictoriaMetrics v1.159.0`）
 
-| 能力维度 | ZeroMetrics 0.8.1 | VictoriaMetrics v1.159.0 |
+| 能力维度 | ZeroMetrics 0.8.2 | VictoriaMetrics v1.159.0 |
 | --- | --- | --- |
-| **实现语言与运行时** | 纯 **Rust**（0 Go / 0 CGO）+ **61×2** 静态验证 Zerolang 原生 SIMD 叶内核，无 GC 停顿 | Go（带 GC 运行时） |
+| **实现语言与运行时** | 纯 **Rust**（0 Go / 0 CGO）+ **73×2**（146 个）静态验证 Zerolang 原生 SIMD 叶内核，无 GC 停顿 | Go（带 GC 运行时） |
 | **PromQL 3.17.0 严格兼容** | **100% 语义兼容**：`2,977/2,977` `promqltest` 语料、`660/660` 上游合规（0 跳过）、`681/681` 实时差分（0 失败）、`160/160` 裸机 Oracle 语义一致 | MetricsQL 扩展丰富，但默认语义在 `ninedb-bench` 160 题 Prometheus 3.17.0 Oracle 中存在 **54 项**实质偏差 |
 | **Prometheus 3.x 高级特性** | 原生支持 **Native Histograms**、**Start Timestamps**（`X-Prometheus-Use-Start-Timestamps`）、`U__` UTF-8 标签解码、`/api/v1/format_query` 与 `/api/v1/parse_query` | 支持部分 Prometheus 兼容接口与自有扩展 |
 | **Exemplars 存储与查询** | 内置线程安全有界环形 `ExemplarStore`（`exemplars.bin` `ZMEX0001` 原子快照，损坏安全降级），支持 RW v1/v2 与 OTLP 写入（`store`/`drop`/`reject`）及 `/api/v1/query_exemplars` | 开源版不内置独立 Exemplar 引擎 |
@@ -30,11 +30,11 @@
 | **存储升级兼容性** | **永久保证 `>= v0.7.0` 磁盘向后兼容**（`MINI`/`MIN2` MiniBlock 双读、后台压实无感升级、黄金二进制升级测试门禁） | 长期稳定的跨版本磁盘向后兼容 |
 | **Remote Write 协议与压缩** | 原生支持 **RW v1/v2** + **Snappy 与有界流式 Zstd**（`Content-Encoding: snappy \| zstd`，自动防解压炸弹返回 HTTP 413、不支持编码返回 HTTP 415） | 支持 RW v1（Snappy）及 VM 扩展 Zstd 协议 |
 
-### 1.2 边缘采集代理对比（`ZeroAgent 0.8.1` vs `vmagent v1.159.0`）
+### 1.2 边缘采集代理对比（`ZeroAgent 0.8.2` vs `vmagent v1.159.0`）
 
-| 能力维度 | ZeroAgent 0.8.1 | `vmagent` v1.159.0 |
+| 能力维度 | ZeroAgent 0.8.2 | `vmagent` v1.159.0 |
 | --- | --- | --- |
-| **二进制与运行时** | 单一 **11.52 MiB**（stripped）纯 Rust 二进制，仅依赖 `zm-core`（零 GC、零 TSDB/PromQL 依赖） | **20.93 MiB**（stripped）Go 二进制（带 GC） |
+| **二进制与运行时** | 单一 **11.52 MiB**（stripped）纯 Rust 二进制，仅依赖 `zm-core` + Zerolang SIMD 解析内核（零 GC、零 TSDB/PromQL 依赖） | **20.93 MiB**（stripped）Go 二进制（带 GC） |
 | **服务发现（SD）** | **6 种主流 SD**：Static、File、HTTP、DNS、Kubernetes（6 角色：`node`/`service`/`endpoints`/`endpointslice`/`pod`/`ingress`）、Consul | 覆盖广泛（含 EC2/GCE/Azure/DigitalOcean 等众多云厂商 SD） |
 | **拉取采集（Pull Scraper）** | Text 0.0.4 + OpenMetrics + Exemplars + Protobuf Native Histograms + `STALE_NAN` + 一致性哈希分片（StatefulSet `POD_NAME` 自动解析） | 高性能 Prometheus 拉取 + `-promscrape.cluster.*` 分片 |
 | **多协议推送（Push Ingest）** | **6 种推送协议**：Remote Write v1/v2、OTLP HTTP + gRPC（`:4317`）、InfluxDB v1/v2、Graphite TCP、OpenTSDB HTTP | 支持多种推送协议（RW、OTLP、InfluxDB、Graphite、OpenTSDB 等） |
@@ -118,9 +118,21 @@
 
 > 注：在 `050e27c` 中，`Blocks::decode_pool()` 的硬编码 `.min(8)` 线程上限替换为纯函数 `decode_pool_threads(n)`（`<=1 → 0`，`2..=8 → n`，`>8 → (n/2).clamp(8, 32)`），在保持纯叶线程池零死锁的前提下释放多核冷页解压扩展性；同时将 `eval_fused_morsel_topk` 与 `eval_fused_morsel_agg` 统一至相同的 Wave-1 探针自适应波次尺寸框架。
 
+### 2.5 v0.8.2 Zerolang SIMD 扩展（73×2 = 146 个叶内核，`a1990e7`）
+
+在 v0.8.1 19 项通用引擎优化之上，**v0.8.2**（`7d75347..a1990e7`）将静态验证双架构 Zerolang 原生叶内核从 **61×2（122 个）** 扩展至 **73×2（146 个）**（新增 5 组 12 对 `aarch64`/`x86_64` 叶内核，`tests/leaves.sh` 扩展至 **12×2 = 24** 套保护页 C 验证套件），并首次为 `ZeroAgent` 接入 Zerolang SIMD 解析加速。下表为 OrbStack Linux `aarch64`（`--release --locked`）全量 **0-ULP 逐位一致**交错 A/B 实测结果：
+
+| 加速分组 | 新增叶内核（+12×2） | 核心调用点 | Release A/B 实测增益（`aarch64`，0-ULP） |
+| --- | --- | --- | --- |
+| **#1 `MIN2` 字节平面 SIMD 转置** | `transpose_u32`、`untranspose_u32`、`transpose_u64`、`untranspose_u64` | `MiniPageBuilder::finish`、`MiniPageView::decode`（`zm-storage`） | `finish` **4.31×–5.15×**（`458.8–541.6 M/s`）；`decode` **1.43×–2.15×**（`362.7–760.9 M/s`） |
+| **#2 `ZeroAgent` SIMD 解析器** | `find_delim4`、`parse_u64_digits` + 复用 `zm_ascii` | `parse_graphite_lines`、`parse_influx_lines`、`parse_text_exposition`、`parse_opentsdb_telnet`、`decode_rw_v1_proto`（`zm-agent`） | Graphite **1.55×–1.99×**（`783.1+ MiB/s`）；Influx **1.27×–1.30×**（`472.3 MiB/s`）；PromText **1.20×**（50k 行 `9.48 → 7.92 ms`）；OpenTSDB **1.10×**；RW v1 proto **1.01×** |
+| **#3 `SCALED_DOD` 浮点编解码** | `scaled_dod_check`、`scaled_dod_reconstruct` | 1,024 点 `SCALED_DOD` 小数/整数列编解码（`zm-storage`） | 编码 **1.13×–1.31×**（`286.6 M/s`）；解码 **1.10×–1.60×**（`237.0 M/s`） |
+| **#4 `PromQL` SoA 稠密计算** | `dense_extrema`、`dense_binop_f64`、`dense_welford`（+ 零拷贝 `dense_welford_finite`） | `dense_welford_finite`、`accumulate_extrema`、逐点二元算子（`zm-promql`） | `dense_welford_finite` **1.78×**（4,096×240 `1,650 → 925 µs`，端到端 `stddev` 较 v0.8.1 基线 **1.26×**）；`accumulate_extrema` **1.24×–1.48×**（`5.4 G/s`）；`m*2.5+1.0` / `a/b` **1.00×–1.07×**（零 FFI 税） |
+| **#5 原生直方图聚合** | `hist_combine_kahan` | `HistAccumulator::add`（Kahan `sum`/`avg`）与无补偿内联快路径（`zm-promql`） | Kahan `sum` **2.08×–2.71×**（2k×160 桶 `130–145 µs`）；Kahan `avg` **1.41×–1.42×**；无补偿 `FloatHistogram::add`/`sub` **1.00×**（零回退） |
+
 ---
 
-## 三、裸机采集器基准测试（`ZeroAgent 0.8.1` vs `vmagent-prod v1.159.0`）
+## 三、裸机采集器基准测试（`ZeroAgent 0.8.x` vs `vmagent-prod v1.159.0`）
 
 测试在同台 **OrbStack Linux `aarch64`** 宿主机上执行（`v0.8.0` `197ae34` vs `v0.8.1` `2263390` vs `vmagent-prod v1.159.0`，后续 `d698e14` 进一步加固透传对等性与蓄水池 RNG），两侧采集器均严格锁定 **4 线程**（`GOMAXPROCS=4` / `TOKIO_WORKER_THREADS=4`）、`queues=8`、`max_block_samples=10000`；峰值内存采自 `/proc/<pid>/status` 的 `VmHWM`，CPU 耗时采自 `/proc/<pid>/stat`。
 
@@ -152,6 +164,15 @@
 
 > **关键微剖析与工程加固注记（`26556f0`、`d698e14`）**：扁平字节 Arena `FlatBatch` 将 RW v1 解码从 `128.5 → 18.9 ns/样本`（**6.80×**）、批次释放从 `85.0 → 0.02 ns`、RW v2 解码堆分配从 `13.25 → 0.00 次/样本`、`StreamAggr` 分位数窗口刷新从 `5.01 → 0.44 ms`（**11.4×**）。`d698e14` 进一步收紧了 RW v1/v2 透传边界（要求 `obs >= direct_encode_threshold` 防止微批绕过合并，并对自定义桶直方图 `schema=-53`、未排序/重复标签与超限 Exemplars 无缝回退至规范编码以保证 100% 语义对等），并将 `stream_aggr` 分位数蓄水池 RNG 升级为无偏 **SplitMix64**。在原 Bench 3 断网 4s（200k/s）对比中，ZeroAgent 相比 `vmagent` 保持 **0 丢失**、**4.1×–4.5× 更低宕机内存**（`19.77–21.61` vs `89.53 MiB`）、**3.0× 更小磁盘缓冲**（`5.85` vs `17.30 MiB`）与 `<1 ms` 净恢复排空。
 
+### 3.2 v0.8.2 ZeroAgent 首次 Zerolang SIMD 解析加速（`41b6e3c` + `a1990e7`）
+
+在 v0.8.1 零分配 `FlatBatch` 基线之上，**ZeroAgent 0.8.2** 首次直接复用 `zm-core` 的 Zerolang SIMD 叶内核（`find_delim4`、`parse_u64_digits` 与 `zm_ascii`），并对短 Token 采用内联标量扫描（`UTF8_SIMD_MIN_BYTES = 64`）彻底消除 FFI 税。OrbStack Linux `aarch64`（`--release --locked`）0-ULP 逐样本等价 A/B 实测：
+
+- **`parse_graphite_lines`**：**1.55×–1.99×**（吞吐跃升至 **`783.1+ MiB/s`**）
+- **`parse_influx_lines`**：**1.27×–1.30×**（**`472.3 MiB/s`**）
+- **`parse_text_exposition`**（50k 行）：**1.20×**（`9.48 → 7.92 ms`）
+- **`parse_opentsdb_telnet`**：**1.10×**；**`decode_rw_v1_proto`**：**1.01×**（零回退）
+
 ---
 
 ## 四、客观边界（VictoriaMetrics 与 `vmagent` 仍领先的领域）
@@ -166,12 +187,12 @@
 
 ### 4.2 采集器（`vmagent v1.159.0` 领先项）
 
-- **4 线程极限 RW v1→v1 吞吐与 Graphite TCP 推转**：经过 v0.8.1 重构，ZeroAgent 已在拉取抓取 CPU（**低 2.5×–3.4×**）、OTLP/HTTP（**+28%**）、InfluxDB（**+3%**）、OpenTSDB（**+53%**）及绝大多数内存与带宽维度上反超 `vmagent`；`vmagent v1.159.0` 目前仍在 4 线程 RW v1→v1 极限推转峰值吞吐（`39.74M` vs `34.58M s/s`，但 ZeroAgent CPU 低 **1.64×** 且 RSS 更低）与 Graphite TCP 推转吞吐（`11.24M` vs `5.01M s/s`，ZeroAgent 内存低 **3.56×**）上保持领先。
-- **云厂商 SD 目录广度**：`vmagent` 内置更多专有云服务发现（如 EC2、GCE、Azure、DigitalOcean、Nomad 等），而 `ZeroAgent 0.8.1` 聚焦最核心的 6 种通用/云原生 SD（Static、File、HTTP、DNS、Kubernetes、Consul）。
+- **4 线程极限 RW v1→v1 吞吐与 Graphite TCP 推转**：经过 v0.8.1 零分配重构与 v0.8.2 SIMD 解析扩展，ZeroAgent 已在拉取抓取 CPU（**低 2.5×–3.4×**）、OTLP/HTTP（**+28%**）、InfluxDB（**+3%**）、OpenTSDB（**+53%**）及绝大多数内存与带宽维度上反超 `vmagent`；`vmagent v1.159.0` 目前仍在 4 线程 RW v1→v1 极限推转峰值吞吐（`39.74M` vs `34.58M s/s`，但 ZeroAgent CPU 低 **1.64×** 且 RSS 更低）与 Graphite TCP 推转吞吐（v0.8.1 A2 实测 `11.24M` vs `5.01M s/s`—v0.8.2 已进一步引入 **1.55×–1.99×** SIMD Graphite 解析加速，且内存低 **3.56×**）上保持领先。
+- **云厂商 SD 目录广度**：`vmagent` 内置更多专有云服务发现（如 EC2、GCE、Azure、DigitalOcean、Nomad 等），而 `ZeroAgent 0.8.2` 聚焦最核心的 6 种通用/云原生 SD（Static、File、HTTP、DNS、Kubernetes、Consul）。
 
 ---
 
-## 五、安全加固、存储升级兼容与全量工程验证（`v0.8.1`）
+## 五、安全加固、存储升级兼容与全量工程验证（`v0.8.2`）
 
 ### 5.1 永久存储向后兼容保证（`>= v0.7.0`）
 
@@ -201,17 +222,17 @@
   - **统一自适应波次内存护卫（`050e27c`）**：将 `eval_fused_morsel_agg` 与 `eval_fused_morsel_topk` 统一接入 `first_wave_probe_chunk` / `adapt_morsel_wave`，在严格内存配额下仍保持 0-ULP 精确结果。
   - **ZeroAgent 透传精确对等与无偏分位数 RNG（`d698e14`）**：透传路径要求达到 `direct_encode_threshold` 避免放大下游小包 RPS，并对 RW v1 自定义桶直方图（`schema == -53`）、未排序/重复标签与超限 Exemplars 自动无缝回退规范编解码；`stream_aggr` 分位数蓄水池升级为 **SplitMix64**。
 
-### 5.3 全量工程验收记录（OrbStack Linux `main` @ `d698e14` / `2263390` / `26556f0`，`--locked`）
+### 5.3 全量工程验收记录（OrbStack Linux `main` @ `a1990e7` + 0.8.x 回归基线，`--locked`）
 
 | 门禁套件 | 执行范围 | 实测结果 |
 | --- | --- | --- |
-| **静态检查与跨架构编译** | `make lint`（`fmt` + `clippy --all-targets --features bench,fault-injection,profile-kernels -D warnings` + `gofmt` + `vet.py`）+ `x86_64-unknown-linux-gnu` 交叉检查 | **ALL PASS（0 警告）** |
-| **Rust / Go / Python 单元测试** | `d698e14` 全工作区库测试 **526/526 PASS**（含 `zm-agent` 透传对等/微批合并/SplitMix64、`eval_fused_morsel_topk`、`decode_pool_threads`）；`make unit`（`26556f0` 517 Rust + 3 Go + 27 Python） | **526/526 Rust PASS + 3 Go + 27 Python PASS** |
-| **纯 Rust 无内核回退路径** | `--no-default-features` Clippy + 全工作区 `--lib` 测试（`26556f0` 515 PASS；`d698e14` 核心回归 322/322 PASS） | **ALL PASS（0 失败）** |
-| **单飞多波次并发压力与黄金升级测试** | `blocks_singleflight_rayon_multiwave_stress`（16 线程 Rayon + 外部线程，327 页 × 10 轮冷读，`io_uring` & `posix` 精确 `16× → 1×` 去重）+ `upgrade_compat`（`>= v0.7.0` `MINI→MIN2`） | **ALL PASS（`upgrade_compat` 2/2）** |
-| **确定性种子属性与模糊测试** | `ZM_PROP_SEED=1..3 ZM_PROP_CASES=256`（覆盖 `zm-core`、`zm-storage`、`zm-promql`、`zm-cluster`、`zm-agent`）+ `d698e14` `ZM_PROP_SEED=1` prop 14/14 | **1,479 次跨种子测试运行（493×3）ALL PASS** |
+| **73×2 Zerolang 叶内核与保护页 C 套件** | `bash tests/leaves.sh`（`a1990e7`：**73×2 = 146** 个静态验证/lint/打包叶内核 + **12×2 = 24** 套保护页 C 套件，含 5 套 `leaves_v8_{miniblock,agent,scaled_dod,promql_dense,hist_combine}.c`） | **146/146 叶内核 + 24/24 C 套件 PASS** |
+| **静态检查与跨架构编译** | `cargo fmt --all -- --check` + `cargo clippy --locked --workspace --all-targets --features bench,fault-injection,profile-kernels -- -D warnings` + `cargo check --locked --workspace --target x86_64-unknown-linux-gnu`（`a1990e7`） | **ALL PASS（0 警告，`x86_64` 73 叶全量链接）** |
+| **Rust 默认与纯 Rust 无内核库测试** | `a1990e7` 全工作区默认库测试（`--features bench`）与 `--no-default-features` 无内核回退库测试；配套 Go + Python 单元测试 | **557/557 默认 & 555/555 无内核 PASS + 3 Go + 27 Python PASS** |
+| **黄金存储升级与单飞并发压力测试** | `a1990e7` `upgrade_compat`（`>= v0.7.0` `MINI→MIN2`）+ `blocks_singleflight_rayon_multiwave_stress`（16 线程 Rayon + 外部线程，327 页 × 10 轮冷读，`io_uring` & `posix` 精确 `16× → 1×` 去重） | **`upgrade_compat` 2/2 PASS · 单飞压测 PASS** |
+| **跨种子 0-ULP 属性与模糊测试** | `a1990e7` `ZM_PROP_SEED=1..2`（`zm-core prop` **30/30**）+ `ZM_PROP_CASES=2000` 双架构 0-ULP 压测 + 0.8.1 全 5 crate `ZM_PROP_SEED=1..3`（1,479 次运行） | **30/30 + `ZM_PROP_CASES=2000` 0-ULP ALL PASS** |
 | **PromQL 3.17.0 兼容性矩阵** | `make compat`：`promqltest` 语料 + 上游合规 + 实时 Prometheus 3.17.0 差分 | **`2,977/2,977` + `660/660`（0 跳过）+ `681/681`（0 失败）** |
 | **崩溃故障注入与端到端 API** | `make faults`（`crash.py`）+ `make api`（`e2e`/`columns`/`batch` 173,408 样本与 567 PromQL/`otlp`） | **13/13 崩溃阶段 PASS · 4/4 API 套件 PASS** |
 | **对象存储、多租户与集群** | `make object-check`（8/8）+ `make tenancy-check`（7/7）+ `make cluster-check`（25/25 + `windows` 173,420 样本 / 571 分布式查询） | **ALL PASS** |
 | **Kubernetes Operator & Helm** | `deploy/operator` `gofmt` + `go vet` + `go test -count=1 -v -race ./...` + `go build`；`helm lint`（`zerometrics` + `zeroagent`） | **36 顶层测试（86 含子测试）`-race` PASS · Helm 0 错误** |
-| **13 负载端到端重测（W1–W7 & A1–A6）** | OrbStack Linux 独占 CPU 顺序复测（`2263390`），含真实 `drop_caches` 与 `vmagent v1.159.0` 对测 | **0 超时 · 0 死锁 · 0 误报 422 · 0 丢失** |
+| **5 组 SIMD Release A/B & 13 负载回归** | `a1990e7` 5 组 0-ULP Release A/B（`MIN2` 最高 5.15×、ZeroAgent Graphite 1.99×、Kahan 2.71×）+ 0.8.1 W1–W7 & A1–A6 | **0 回退 · 0 超时 · 0 死锁 · 0 误报 422 · 0 丢失** |

@@ -2,16 +2,16 @@
 
 ## 严格无环 Workspace 与进程职责
 
-ZeroMetrics 0.8.1 的 TSDB 核心采用严格无环 6-crate Cargo Workspace（详见 [AGENTS.md](../AGENTS.md)），既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`），并配套独立依赖 `zm-core` 的边缘采集代理 crate `crates/zm-agent`（产出 **11.52 MiB** stripped 单二进制 `zeroagent`，零 TSDB/PromQL 依赖）：
+ZeroMetrics 0.8.2 的 TSDB 核心采用严格无环 6-crate Cargo Workspace（详见 [AGENTS.md](../AGENTS.md)），既可打包为统一二进制 `zerometrics`，也提供专用角色二进制（`zm-storage`、`zm-insert`、`zm-select`、`zm-ops`），并配套独立依赖 `zm-core` 的边缘采集代理 crate `crates/zm-agent`（产出 **11.52 MiB** stripped 单二进制 `zeroagent`，内置 Zerolang SIMD 解析加速，零 TSDB/PromQL 依赖）：
 
 | Crate / 模块 | 依赖边界 | 状态与职责 |
 | --- | --- | --- |
 | `crates/zm-promql` | 纯叶 crate（无内部依赖） | 纯 Rust Prometheus 3.17.0 兼容 PromQL 解析/求值、原生直方图、零绕过标签级 RBAC AST 注入与 Remote Read 编解码（零 Go / 零 CGO） |
-| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、纯 `libc` 原生 Linux `io_uring`、SHA-256/bincode 编解码、61×2 Zerolang 原生叶内核（共 122 个双架构静态验证叶函数） |
-| `crates/zm-storage` | 仅依赖 `zm-core` | 稀疏二级分页 `Head`（`LINK_PAGE = 4096`）、单机分层目录（`TENANTS` + `AUDIT.log` + 分片 `LEDGER.log`/`LEDGER.snap`）、WAL、不可变分段（`MINI`/`MIN2` 双读）、Exemplars、实时基数限流、降采样、6 云 OpenDAL 冷层与 Ambient IAM、OIDC/JWKS 认证及 RW v1/v2（Snappy + 有界 Zstd）与 OTLP 解码 |
+| `crates/zm-core` | 纯叶 crate（无内部依赖） | 规范标签模型、倒排字典、Delta 状态机、纯 `libc` 原生 Linux `io_uring`、SHA-256/bincode 编解码、73×2 Zerolang 原生叶内核（共 146 个双架构静态验证叶函数） |
+| `crates/zm-storage` | 仅依赖 `zm-core` | 稀疏二级分页 `Head`（`LINK_PAGE = 4096`）、单机分层目录（`TENANTS` + `AUDIT.log` + 分片 `LEDGER.log`/`LEDGER.snap`）、WAL、不可变分段（`MINI`/`MIN2` 双读与 SIMD 字节平面转置）、`SCALED_DOD` SIMD 编解码、Exemplars、实时基数限流、降采样、6 云 OpenDAL 冷层与 Ambient IAM、OIDC/JWKS 认证及 RW v1/v2（Snappy + 有界 Zstd）与 OTLP 解码 |
 | `crates/zm-cluster` | 依赖 `zm-core`、`zm-promql`、`zm-storage` | 签名配置、v6 控制/数据分离分段 WAL、多核 `ShardGroup` 并行管线、CAS Blob Pool + `ZMSN06CS` 轻量清单、惰性槽工作目录、动态节点发现、最小迁移 RF3 在线自动扩缩容、RBAC 域隔离安全水位 `RangeCache` 与 4+ 节点部分聚合下推 |
 | `crates/zm-http` | 依赖上述四个 crate | 统一 HTTP/gRPC 查询与元信息层、内嵌零 CDN SHA-256 CSP Web UI、`SIGHUP`/`/-/reload` 序列化热重载、并发 mTLS 接入、OTLP Collector、单机与集群角色桥接 |
-| `crates/zm-agent` | **仅依赖 `zm-core`**（零 TSDB/PromQL 依赖） | 轻量级边缘指标采集代理 `zeroagent`（6 种 SD、Pull Scraper、6 种 Push 协议、15 种 Relabel + `/relabel-debug`、流式聚合/去重/基数保护、`ZMSPOOL1` `io_uring` 缓冲、RW v2 + Zstd 出站，详见[ZeroAgent 手册](zeroagent.md)） |
+| `crates/zm-agent` | **仅依赖 `zm-core`**（零 TSDB/PromQL 依赖） | 轻量级边缘指标采集代理 `zeroagent`（6 种 SD、Pull Scraper、6 种 Push 协议、Zerolang SIMD 解析加速、15 种 Relabel + `/relabel-debug`、流式聚合/去重/基数保护、`ZMSPOOL1` `io_uring` 缓冲、RW v2 + Zstd 出站，详见[ZeroAgent 手册](zeroagent.md)） |
 | 根 crate `zerometrics` | Facade + 二进制入口 | 统一入口 `zerometrics`、专用角色入口 `zm-storage`/`zm-insert`/`zm-select`/`zm-ops` 与独立采集代理入口 `zeroagent` |
 
 PromQL 由纯 Rust crate `crates/zm-promql` 直接在进程内完成语法解析、静态类型检查、求值、原生直方图算术、Start Timestamps、Prometheus 3.x `U__` UTF-8 标签解码、`/api/v1/format_query` 与 `/api/v1/parse_query` 以及 Remote Read 编码，完全移除了 Go 工具链与 CGO 静态库依赖（所有生产二进制含 0 个 Go 运行时符号），实现了 100% Prometheus 3.17.0 默认标准 PromQL 兼容（2,977 项官方差分语料 + 660 项上游合规 0 跳过 + 681 项实时差分 0 失败）。独立的 Prometheus 进程仅用于测试对照或作为写入客户端。
@@ -165,7 +165,24 @@ Delta 原始起止时间保留纳秒细节。查询对当前可见区间按时�
 | point24_extrema、point24_clamp、point24_div_scalar | ARM64、x86_64 零拷贝 `Point24` 范围向量算子 | 24 字节步幅直接执行单趟极值与特殊值检测、无分支 IEEE-754 区间夹逼（`clamp`/`clamp_min`/`clamp_max`）与双流水标量除法（`x/k` 与 `k/x`） |
 | postings_union、postings_diff | ARM64、x86_64 有序倒排表 SIMD 并集与差集 | 4×4 SIMD 双调归并与块跳过过滤，加速 `=~` 多值正则合并及 `!=`/`!~` 排除匹配 |
 | ascii_scan、json_safe | ARM64、x86_64 长字节串 ASCII 早退与 JSON 转义快路径 | `ascii_scan` 覆盖 193 字节及以上长输入（与 `ascii` 互补），`json_safe` 在 16 字节起快速判定免转义 JSON 字符串 |
+| transpose_u32、untranspose_u32、transpose_u64、untranspose_u64 | ARM64、x86_64 `MIN2` MiniBlock 字节平面 SIMD 转置与还原 | 向量化拆分/重组 4 字节与 8 字节平面，保持与既有 `MIN2` 磁盘格式逐字节等价，无损保留全部 IEEE-754 位型与尾部标量补齐 |
+| find_delim4、parse_u64_digits | ARM64、x86_64 `ZeroAgent` 文本与多协议解析 SIMD 扫描（协同既有 `zm_ascii`） | 一次并行扫描 4 个分隔字节及无溢出解析十进制无符号整数，短 Token 内联标量避免 FFI 税，完整保留 UTF-8、转义与非法数字错误语义 |
+| scaled_dod_check、scaled_dod_reconstruct | ARM64、x86_64 `SCALED_DOD` 浮点列检测与前缀和重构 | 批量验证有限十进制/整数缩放边界（`<= 2^53`）并执行 1 阶 / 2 阶差分重构，保持 0-ULP 逐位一致 |
+| dense_extrema、dense_binop_f64、dense_welford | ARM64、x86_64 PromQL 稠密 SoA 极值、逐点二元算子与零拷贝 `dense_welford_finite` 方差累加 | 按严格 IEEE-754 NaN/`-0.0` 与 Prometheus 3.17.0 语义执行稠密行向极值、向量/标量二元算术与无备份拷贝有限 Welford 累加（超短切片走内联标量消除 FFI 税） |
+| hist_combine_kahan | ARM64、x86_64 原生直方图 Kahan 补偿桶合并 | 为 `HistAccumulator::add`（`sum`/`avg`）执行融合零桶检测的 Kahan 补偿乘/除累加（无补偿 `FloatHistogram::add`/`sub` 走内联特化快路径，零回退） |
 
-Linux ARM64 和 x86_64 的默认构建各包含 **61 个**静态验证内核（双架构共 122 个叶函数；ARM64 总机器码 12.68 KiB，x86_64 总机器码 14.98 KiB）。x86_64 在执行 `indexed_expand`、`pack`、`pack_wide`、`unpack`、`unpack_values`、`packed_flags`、`packed_reduce` 和 `packed_bins` 前检测 SSSE3；缺少 SSSE3 时，Rust 处理这 8 项，其余 53 项仅依赖基线 x86_64/SSE2 仍可使用。编译期 `--no-default-features` 与运行时 `--no-zerolang` 均会关闭全部内核并切回等价的纯 Rust 路径。
+Linux ARM64 和 x86_64 的默认构建各包含 **73 个**静态验证内核（双架构共 **146 个**叶函数；ARM64 总机器码 **19.02 KiB**，x86_64 总机器码 **23.02 KiB**）。x86_64 在执行 `indexed_expand`、`pack`、`pack_wide`、`unpack`、`unpack_values`、`packed_flags`、`packed_reduce` 和 `packed_bins` 前检测 SSSE3；缺少 SSSE3 时，Rust 处理这 8 项，其余 **65 项**（含全部 12 项 v0.8.2 新增叶内核）仅依赖基线 x86_64/SSE2 仍可使用。编译期 `--no-default-features` 与运行时 `--no-zerolang` 均会关闭全部内核并切回等价的纯 Rust 路径。
 
-每个输入或输出区最长 4,096 字节。等差检测跨块重叠两条记录。短输入和不在收益范围内的长度走 Rust。分组补偿累加从 64 个时间步起使用跨步处理。分段聚合要求至少 8 个时间步、每步新增 8 到 256 个采样点，且窗口宽度是该点数的整数倍。内核输出由 7×2 个独立 C 保护页宿主程序和 Rust 行为测试比对。静态验证覆盖执行边界，语义正确性还需要独立样本、错误路径和端到端对照。内核 ABI 与回退边界见[内核说明](../kernels/intent.md)，全量 21 项候选的性能门控筛选矩阵与三路端到端基准实测见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)。
+### v0.8.2 Zerolang SIMD 扩展（73×2 = 146 叶内核）实测摘要
+
+v0.8.2（`a1990e7`）在 61×2 基础上新增 5 组共 12 对静态验证双架构叶内核，首次覆盖 `ZeroAgent` 解析热路径，OrbStack Linux `aarch64`（`--release --locked`）0-ULP 逐位一致 A/B 实测如下：
+
+| 加速分组 | 新增叶内核（+12×2） | 加速调用点 | 实测提速（`aarch64`，0-ULP） |
+| --- | --- | --- | --- |
+| **#1 `MIN2` 字节平面转置** | `transpose_u32`、`untranspose_u32`、`transpose_u64`、`untranspose_u64` | `MiniPageBuilder::finish`、`MiniPageView::decode` | 编码 **4.31×–5.15×**（`458.8–541.6 M/s`）；解码 **1.43×–2.15×**（`362.7–760.9 M/s`） |
+| **#2 `ZeroAgent` SIMD 解析器** | `find_delim4`、`parse_u64_digits` + `zm_ascii` | `parse_graphite_lines`、`parse_influx_lines`、`parse_text_exposition`、`parse_opentsdb_telnet`、`decode_rw_v1_proto` | Graphite **1.55×–1.99×**（`783.1+ MiB/s`）；Influx **1.27×–1.30×**（`472.3 MiB/s`）；PromText **1.20×**（`9.48 → 7.92 ms`）；OpenTSDB **1.10×**；RW v1 proto **1.01×** |
+| **#3 `SCALED_DOD` 浮点编解码** | `scaled_dod_check`、`scaled_dod_reconstruct` | 1,024 点 `SCALED_DOD` 编码与解码 | 编码 **1.13×–1.31×**（`286.6 M/s`）；解码 **1.10×–1.60×**（`237.0 M/s`） |
+| **#4 `PromQL` SoA 稠密计算** | `dense_extrema`、`dense_binop_f64`、`dense_welford`（+ 零拷贝 `dense_welford_finite`） | `accumulate_extrema`、`dense_welford_finite`、逐点算子 | `dense_welford_finite` **1.78×**（`1,650 → 925 µs`，端到端 `stddev` 较 v0.8.1 **1.26×**）；`accumulate_extrema` **1.24×–1.48×**（`5.4 G/s`）；`m*2.5+1.0` / `a/b` **1.00×–1.07×** |
+| **#5 原生直方图聚合** | `hist_combine_kahan` | `HistAccumulator::add`（Kahan `sum`/`avg`）与无补偿内联快路径 | Kahan `sum` **2.08×–2.71×**（`130–145 µs`，2k×160 桶）；Kahan `avg` **1.41×–1.42×**；无补偿 `FloatHistogram::add`/`sub` **1.00×** |
+
+每个输入或输出区最长 4,096 字节。等差检测跨块重叠两条记录。短输入和不在收益范围内的长度走 Rust。分组补偿累加从 64 个时间步起使用跨步处理。分段聚合要求至少 8 个时间步、每步新增 8 到 256 个采样点，且窗口宽度是该点数的整数倍。内核输出由 **12×2 = 24** 个独立 C 保护页宿主程序（`tests/leaves.sh`）和 Rust 行为/属性测试比对。静态验证覆盖执行边界，语义正确性还需要独立样本、错误路径和端到端对照。内核 ABI 与回退边界见[内核说明](../kernels/intent.md)，历史 v0.7 阶段 61×2 内核的 21 项候选性能门控筛选矩阵与三路端到端基准实测见[Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)。

@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.1 单机运维手册
+# ZeroMetrics 0.8.2 单机运维手册
 
 首次部署使用空卷。鉴权、配额、OpenDAL、在线备份和删除步骤见[租户与冷热分层运维](tenancy.md)。
 
@@ -36,7 +36,7 @@ python3 scripts/tenant_dev.py --tenant 202
 | `query_block_cache_mib` | 2048 | 实例共享的浮点数据页预算，按需增长。长定宽列保留紧凑的 XOR 差值。设为 0 可关闭页复用。淘汰后仍被查询引用的列、哈希表和临时解码内存另计 |
 | `query_result_cache` | `true` | 允许在快照边界内复用完整或重叠的历史范围结果。用 `--no-query-cache` 临时关闭，仍可复用存储页 |
 | `batch_queries` | `true` | 允许在已通过 Prometheus 类型检查的表达式上批量计算浮点窗口。用 `--no-batch-queries` 临时关闭 |
-| `zerolang` | `true` | Linux ARM64 与 x86_64 默认启用 61 个静态验证内核。临时对照用 `--no-zerolang` |
+| `zerolang` | `true` | Linux ARM64 与 x86_64 默认启用 73 个静态验证内核（73×2 = 146 叶函数）。临时对照用 `--no-zerolang` |
 | `tenants[].policy.tiers` | `[]` | 按需启用，示例见 [tiers.yaml](../examples/tiers.yaml) |
 
 ### 确认、重试和过载
@@ -52,7 +52,7 @@ python3 scripts/tenant_dev.py --tenant 202
 ### 数据接入约定
 
 - 同名指标按完整标签集区分序列。标签按名称字节序排列，空值等同缺失，重复名称被拒绝。每组最多 256 个标签，规范编码最长 65,535 字节。名称和值支持 UTF‑8。包含特殊字符时使用 PromQL 的引号语法。
-- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy` 或 `zstd`（自 v0.8.0 起原生支持有界流式 Zstd 解压；解压炸弹返回 HTTP `413`，不支持或堆叠编码返回 HTTP `415`）。v2 追加 `proto=io.prometheus.write.v2.Request`。支持在 Remote Write v1/v2 与 OTLP 中随指标采集 exemplar（受 `exemplars.mode` 控制：`store`、`drop` 或 `reject`），v2 在 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数。自定义桶原生直方图走 v2。配合边缘采集推荐直接使用 [ZeroAgent 0.8.1](zeroagent.md) 默认的 RW v2 + Zstd 推送。
+- 写入 Remote Write 时指定 `Content-Type: application/x-protobuf` 与 `Content-Encoding: snappy` 或 `zstd`（自 v0.8.0 起原生支持有界流式 Zstd 解压；解压炸弹返回 HTTP `413`，不支持或堆叠编码返回 HTTP `415`）。v2 追加 `proto=io.prometheus.write.v2.Request`。支持在 Remote Write v1/v2 与 OTLP 中随指标采集 exemplar（受 `exemplars.mode` 控制：`store`、`drop` 或 `reject`），v2 在 `X-Prometheus-Remote-Write-Exemplars-Written` 返回实际写入条数。自定义桶原生直方图走 v2。配合边缘采集推荐直接使用 [ZeroAgent 0.8.2](zeroagent.md) 默认的 RW v2 + Zstd 推送。
 - OTLP 使用原始指标名。资源中的 `service.name` 映射到 `job`，有命名空间时使用 `namespace/service`。`service.instance.id` 映射到 `instance`，其他资源属性加 `resource_`。保留作用域名称、版本、schema URL 和作用域属性。数据点属性使用原名，不能与生成的标签同名。
 - 支持 Gauge、Sum、显式桶和指数直方图、Summary。Summary 转为 count、sum 和 quantile 序列，整组冲突按一个输入点拒绝。OTLP 终点按毫秒对齐，另存起点和终点的纳秒细节。同一毫秒内的不同纳秒点会冲突。
 - Delta 必须有起点且起点早于终点。相邻区间连续累加，缺口、失效标识、直方图布局变化会重置累计基线。区间重叠会被拒绝。补上缺口后，新查询立即基于修复的时间顺序累加。一个标签集不能在 Delta 与 Cumulative 间切换。不同来源、单位或语义请使用可区分的指标名或标签。
@@ -121,7 +121,17 @@ curl -fsS -H @run/local/auth/101.archive.headers "$base/api/v1/status/archive"
 
 对照某条查询时，先在两个进程关闭范围结果缓存，使用同一检查点的独立副本，在其中一个进程加 `--no-batch-queries`。保持表达式、数据版本、时间戳与步长相同。只想测量机器码内核的作用时，保持批量求值开启，仅在一侧设置 `--no-zerolang`。这三个开关互相独立。
 
-0.8.1 在 Linux ARM64 与 x86_64 双架构上均默认启用 61 个静态验证 Zerolang 内核（双架构共 122 个叶函数），覆盖批量写入、检查点与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图以及 0-ULP PromQL 向量求值（详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
+0.8.2 在 Linux ARM64 与 x86_64 双架构上均默认启用 **73 个**静态验证 Zerolang 内核（双架构共 **146 个**叶函数，较 v0.8.1 的 61×2 新增 12 对），覆盖 `MIN2` 字节平面转置、`ZeroAgent` 解析器 SIMD、`SCALED_DOD` 浮点编解码、批量写入与变长列编解码、倒排集合运算、ASCII/JSON 扫描、副本归并、原生直方图 Kahan 聚合以及 0-ULP PromQL 稠密 SoA 向量求值（历史 v0.7 61×2 基线详测见 [Zerolang 优化与性能对比报告 (PDF)](zerolang-optimization-report.pdf)）。以 `profile-kernels` 特性单独编译可以读取 `zerometrics_zerolang_calls_total` 检查实际分派。正式性能对测使用普通发布构建。
+
+### v0.8.2 Zerolang SIMD 扩展（73×2 叶内核）运维速览
+
+| 加速分组 | 新增叶内核（+12×2） | 受益组件与热路径 | 实测增益（OrbStack `aarch64`，0-ULP） |
+| --- | --- | --- | --- |
+| **#1 `MIN2` 转置** | `transpose_u32/u64`、`untranspose_u32/u64` | `zm-storage` `MiniPageBuilder::finish` / `MiniPageView::decode` | 编码 **4.31×–5.15×**（`458.8–541.6 M/s`）；解码 **1.43×–2.15×**（`362.7–760.9 M/s`） |
+| **#2 `ZeroAgent` 解析** | `find_delim4`、`parse_u64_digits` + `zm_ascii` | `zm-agent` 首次 Zerolang SIMD 解析加速 | Graphite **1.55×–1.99×**（`783.1+ MiB/s`）；Influx **1.27×–1.30×**；PromText **1.20×**；OpenTSDB **1.10×**；RW v1 proto **1.01×** |
+| **#3 `SCALED_DOD`** | `scaled_dod_check`、`scaled_dod_reconstruct` | `zm-storage` 1,024 点浮点列编解码 | 编码 **1.13×–1.31×**（`286.6 M/s`）；解码 **1.10×–1.60×**（`237.0 M/s`） |
+| **#4 `PromQL` SoA** | `dense_extrema`、`dense_binop_f64`、`dense_welford` | `zm-promql` `dense_welford_finite` / `accumulate_extrema` / 逐点算子 | `dense_welford_finite` **1.78×**（端到端 `stddev` **1.26×**）；`accumulate_extrema` **1.24×–1.48×**（`5.4 G/s`）；逐点算子 **1.00×–1.07×** |
+| **#5 原生直方图** | `hist_combine_kahan` | `zm-promql` `HistAccumulator::add`（Kahan `sum`/`avg`） | Kahan `sum` **2.08×–2.71×**（`130–145 µs`）；Kahan `avg` **1.41×–1.42×**；无补偿 `add`/`sub` **1.00×** |
 
 `batch_fallbacks_total` 只计入已尝试批量求值、随后转回上游引擎的请求。复杂表达式、显式统计请求等可以直接进入上游引擎。页命中按读取的页计数，每个查询可访问多页。小内存部署建议结合容器内存上限、写入尖峰和实际命中率调整页预算，重启后逐渐预热。缓存、并发查询工作区与写入占用应分别预留空间。
 
@@ -138,7 +148,7 @@ increase(zerometrics_wal_sync_duration_seconds_count[5m])
 
 ## 停机备份与恢复
 
-ZeroMetrics v0.8.1 永久兼容 `>= v0.7.0` 写入的带租户身份卷（`MINI`/`MIN2` 双读与后台压实无感升级，详见[升级兼容性](upgrade.md)）。WAL 模式、I/O 引擎和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单、Exemplars 与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
+ZeroMetrics v0.8.2 永久兼容 `>= v0.7.0` 写入的带租户身份卷（`MINI`/`MIN2` 双读与后台压实无感升级，详见[升级兼容性](upgrade.md)）。WAL 模式、I/O 引擎和 zerolang 开关不改变租户身份。根目录下 `directory/TENANTS`、`directory/AUDIT.log` 与 `directory/LEDGER.{snap,log}` 持有权威租户记录、审计与分片配额账本，每个租户在 `shards/0000/tenants/<id>` 保存字典、段、清单、Exemplars 与日志。在线单租户备份和恢复操作见[独立备份与恢复](tenancy.md#独立备份与恢复)。
 
 1. 暂停上游写入，确认队列排空。请求一次检查点。发送 SIGTERM，等待进程完全退出。
 2. 备份整个数据目录、配置及所用二进制的摘要。检查点、字典和 WAL 有共同的版本边界，仅复制其中一部分不能形成有效备份。保留独立副本。启用对象层时仅复制本地卷无法恢复已淘汰的原始块和汇总，必须保护该快照引用的全部远程对象、对应绑定、凭据与密钥，或另外生成独立租户备份。
