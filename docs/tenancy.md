@@ -57,7 +57,7 @@ auth:
 
 ## 单机创建与变更租户
 
-以下命令在 OrbStack Linux 运行，沿用[快速启动](../README.md)生成的短期凭据和 `http://127.0.0.1:8428` 地址。
+以下命令在 OrbStack Linux 运行，沿用[快速启动](../README.zh-CN.md)生成的短期凭据和 `http://127.0.0.1:8428` 地址。
 
 对 `/api/v1/admin/tenant/<动作>` 发送 JSON POST。每次提供非空 `reason`，最多 1024 字节。创建使用尚未分配的 ID 和代次 0。未给 `state` 时直接启用，也可创建为 `creating` 再显式启用。下例演练创建、启用与读取当前状态。
 

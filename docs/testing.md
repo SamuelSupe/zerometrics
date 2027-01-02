@@ -142,7 +142,7 @@ python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zero
 bash tests/package.sh out/zerometrics-0.8.1-linux-x86_64.tar.gz
 ```
 
-交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.md) 的 `--smoke` 演练验证包内启动和重启。
+交叉构建需要目标 Rust 标准库、GNU C 交叉工具链和 libc。ARM64 OrbStack 中执行 x86_64 测试时依赖转译和目标动态加载器。这能验证行为和 ABI，无法代表原生 x86_64 性能。包校验覆盖两个可执行文件、依赖声明、角色配置和引导脚本。发行归档只包含发行构建。使用 [README](../README.zh-CN.md) 的 `--smoke` 演练验证包内启动和重启。
 
 在 ARM64 OrbStack 中，还可以把两种架构的发行程序放进同一个集群。该用例轮流停止三台存储并重复提交，两个查询入口分别核对普通样本、`increase()`、Delta、原生直方图与元数据。修复并生成检查点后，强杀所有进程，让各角色改用另一架构的程序打开原卷，再核对查询、修复清单和存储出站 RPC 计数。
 

@@ -57,7 +57,7 @@ Track deletion progress via `GET /api/v1/status/deletion`. Check logical inacces
 
 ## Creating and Modifying Standalone Tenants
 
-Run the commands below in OrbStack Linux using the short-lived credentials and `http://127.0.0.1:8428` endpoint from the [Quick Start](../../README.en.md).
+Run the commands below in OrbStack Linux using the short-lived credentials and `http://127.0.0.1:8428` endpoint from the [Quick Start](../../README.md).
 
 Send JSON `POST` requests to `/api/v1/admin/tenant/<action>`. Every request requires a non-empty `reason` (at most 1,024 bytes). Creation uses an unused tenant ID and epoch `0`. Omitting `state` activates the tenant immediately, or you can create it in `creating` state and activate explicitly. The example below creates, activates, and inspects tenant `303`:
 

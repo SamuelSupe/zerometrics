@@ -142,7 +142,7 @@ python3 tests/linked.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/zero
 bash tests/package.sh out/zerometrics-0.8.1-linux-x86_64.tar.gz
 ```
 
-Cross-builds require the target Rust stdlib, GNU C cross-toolchain, and libc. Running x86_64 binaries inside ARM64 OrbStack relies on emulation and the target dynamic loader—validating behavior and ABI, not native x86_64 performance. Package checks validate both binaries, dependency declarations, role configs, and bootstrap scripts. Release archives contain release builds only. Run the `--smoke` walkthrough from [README.en.md](../../README.en.md) to verify unpackaged startup and restart.
+Cross-builds require the target Rust stdlib, GNU C cross-toolchain, and libc. Running x86_64 binaries inside ARM64 OrbStack relies on emulation and the target dynamic loader—validating behavior and ABI, not native x86_64 performance. Package checks validate both binaries, dependency declarations, role configs, and bootstrap scripts. Release archives contain release builds only. Run the `--smoke` walkthrough from [README.md](../../README.md) to verify unpackaged startup and restart.
 
 Inside ARM64 OrbStack, you can also run both architectures inside the same mixed cluster: rotating stops across three storage nodes with duplicate retries while two query gateways verify plain samples, `increase()`, Delta, native histograms, and metadata. After repair and checkpointing, all processes are killed and each role reopens its volume using the opposite architecture's binary, re-checking queries, repair manifests, and zero outbound storage RPCs.
 
