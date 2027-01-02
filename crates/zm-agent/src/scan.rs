@@ -15,6 +15,11 @@ use zm_core::kernel::scan::{MAX_U64_DIGITS, find_delim4, parse_u64_digits};
 /// Minimum span length at which SIMD scanning kernels are attempted.
 pub(crate) const SIMD_MIN_BYTES: usize = 16;
 
+/// Minimum byte length at which UTF-8 validation routes through the SIMD ASCII leaf.
+/// Shorter strings (such as 4–32 byte Remote Write label names/values) stay on inline
+/// `std::str::from_utf8` / `<[u8]>::is_ascii` to avoid per-string FFI overhead.
+pub(crate) const UTF8_SIMD_MIN_BYTES: usize = 64;
+
 /// Maximum decimal digit count for which every unsigned integer is exactly representable as
 /// an IEEE-754 `f64` (`999_999_999_999_999 < 2^53`), making `u64 as f64` bit-identical to
 /// `str::parse::<f64>()`.
@@ -22,12 +27,12 @@ pub(crate) const MAX_EXACT_F64_DIGITS: usize = 15;
 
 /// ASCII-gated UTF-8 validation: bit-identical to [`std::str::from_utf8`].
 ///
-/// Spans of at least [`SIMD_MIN_BYTES`] bytes are first checked with the vectorized
+/// Spans of at least [`UTF8_SIMD_MIN_BYTES`] bytes are first checked with the vectorized
 /// [`zm_core::kernel::ascii`] leaf; pure ASCII is trivially valid UTF-8, so no per-codepoint
 /// validation is needed. Anything else (short or non-ASCII) goes through `std`.
 #[inline]
 pub(crate) fn validate_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
-    if bytes.len() >= SIMD_MIN_BYTES && zm_core::kernel::ascii(bytes) {
+    if bytes.len() >= UTF8_SIMD_MIN_BYTES && zm_core::kernel::ascii(bytes) {
         debug_assert!(bytes.is_ascii());
         // SAFETY: `zm_core::kernel::ascii` returns `true` only when every byte of `bytes` is
         // `< 0x80` (scalar `<[u8]>::is_ascii` fallback, or verified leaves whose folded OR of
@@ -42,7 +47,12 @@ pub(crate) fn validate_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
 /// letting callers select ASCII-only tokenizers (see [`ws_tokens`]) without a second pass.
 #[inline]
 pub(crate) fn validate_utf8_ascii(bytes: &[u8]) -> Result<(&str, bool), Utf8Error> {
-    if zm_core::kernel::ascii(bytes) {
+    let ascii = if bytes.len() >= UTF8_SIMD_MIN_BYTES {
+        zm_core::kernel::ascii(bytes)
+    } else {
+        bytes.is_ascii()
+    };
+    if ascii {
         debug_assert!(bytes.is_ascii());
         // SAFETY: see `validate_utf8` — every byte was proven `< 0x80`, hence valid UTF-8.
         return Ok((unsafe { std::str::from_utf8_unchecked(bytes) }, true));
@@ -83,6 +93,7 @@ pub(crate) fn find_newline(bytes: &[u8]) -> Option<usize> {
 
 /// Index of the first byte that is `extra` or [`u8::is_ascii_whitespace`]
 /// (`' '`, `\t`, `\n`, `\x0C`, `\r`), or `bytes.len()`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn find_ascii_ws_or(bytes: &[u8], extra: u8) -> usize {
     if bytes.len() < SIMD_MIN_BYTES {

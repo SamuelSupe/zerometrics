@@ -7,10 +7,7 @@ use crate::model::{
     AgentBatch, FlatBatch, FlatLabel, Label, SeriesExemplar, SeriesMetadata,
     canonicalize_flat_slice, normalize_labels, slice_in,
 };
-use crate::scan::{
-    SIMD_MIN_BYTES, find_ascii_ws_or, find_byte, find4, parse_f64, parse_i64_fast, split_lines,
-    validate_utf8,
-};
+use crate::scan::{parse_f64, parse_i64_fast, split_lines, validate_utf8};
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
 use std::borrow::Cow;
@@ -472,34 +469,50 @@ fn next_ascii_token(s: &str) -> Option<(&str, &str)> {
     if s.is_empty() {
         return None;
     }
-    // The split point is ASCII whitespace (or the end), hence a char boundary.
-    let i = find_ascii_ws_or(s.as_bytes(), b' ');
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
     Some((&s[..i], &s[i..]))
 }
 
 /// End of an unquoted metric name: first `{` or [`u8::is_ascii_whitespace`] byte.
 #[inline]
 fn metric_name_end(bytes: &[u8]) -> usize {
-    find_ascii_ws_or(bytes, b'{')
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b'{' && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    end
 }
 
 /// End of an unquoted label name: first `=`, `,`, `}` or [`u8::is_ascii_whitespace`] byte.
 #[inline]
 fn label_name_end(bytes: &[u8]) -> usize {
-    if bytes.len() < SIMD_MIN_BYTES {
-        return bytes
-            .iter()
-            .position(|&b| matches!(b, b'=' | b',' | b'}') || b.is_ascii_whitespace())
-            .unwrap_or(bytes.len());
+    let mut end = 0;
+    while end < bytes.len()
+        && bytes[end] != b'='
+        && bytes[end] != b','
+        && bytes[end] != b'}'
+        && !bytes[end].is_ascii_whitespace()
+    {
+        end += 1;
     }
-    let first = find4(bytes, b'=', b',', b'}', b' ');
-    find4(&bytes[..first], b'\t', b'\r', b'\n', 0x0C)
+    end
 }
 
 /// First `"`, `\\`, or `\n` inside a quoted string body (or `bytes.len()`).
 #[inline]
 fn quoted_stop(bytes: &[u8]) -> usize {
-    find4(bytes, b'"', b'\\', b'\n', b'"')
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\\' | b'\n' => break,
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,12 +573,12 @@ fn parse_sample_line_flat(
     }
 
     // Split optional trailing exemplar (`# {trace_id="..."} val [ts]`).
-    let (val_ts_part, exemplar_part) = match find_byte(rest.as_bytes(), b'#') {
-        hash_idx if hash_idx < rest.len() => (
+    let (val_ts_part, exemplar_part) = match rest.as_bytes().iter().position(|&b| b == b'#') {
+        Some(hash_idx) => (
             &rest[..hash_idx],
             Some(trim_ascii_whitespace(&rest[hash_idx + 1..])),
         ),
-        _ => (rest, None),
+        None => (rest, None),
     };
 
     let (val_tok, after_val) =

@@ -4,7 +4,7 @@ use super::{
     batch::{
         EvalBatchOut, KeyInterner, RowAcc, SeriesBatch, hist_map_of, resolve_storage_keys_batched,
     },
-    pointwise::{dense_arith_op, dense_scalar_arith_in_place},
+    pointwise::{DENSE_BINOP_FFI_MIN, dense_arith_op, dense_scalar_arith_in_place},
 };
 use crate::{
     ast::{BinOp, Expr, MatchCardinality, VectorMatching},
@@ -357,14 +357,16 @@ fn eval_unique_pairs(
     let (steps, filter_cmp) = (lhs.grid.count, op.is_comparison() && !return_bool);
     let eval_p = |p: &Pair| -> (u32, Vec<(u32, f64)>) {
         let (l_si, r_si) = if swap { (p.oi, p.mi) } else { (p.mi, p.oi) };
-        // Dense SIMD `lhs op rhs` for fully-present pure-float rows (`+ - * /`).
+        // Dense SIMD `lhs op rhs` for large contiguous fully-present pure-float rows (`+ - * /`).
+        // Smaller per-row slices (`< 4096`, e.g. 240 steps) skip the extra `to_vec()` + FFI hop
+        // and write directly into `row` with inline LLVM-vectorized loops below.
         if !filter_cmp
             && let Some(kop) = dense_arith_op(op, false)
             && let (Some(lr), Some(rr)) = (
                 lhs.values.dense_full_row(l_si),
                 rhs.values.dense_full_row(r_si),
             )
-            && lr.len() >= 16
+            && lr.len() >= DENSE_BINOP_FFI_MIN
             && lr.len() == rr.len()
         {
             let mut out = lr.to_vec();

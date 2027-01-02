@@ -402,6 +402,34 @@ impl WelfordSlot {
     }
 }
 
+/// Pushes `row[i]` into `slots[i]` as sample number `count_f64` without backup/rollback
+/// overhead. Caller guarantees inputs are finite and bounded (e.g. `all_safe_finite`, `|v| < 1e290`,
+/// `count_f64 >= 2.0`) so intermediate mean arithmetic stays finite and the native leaf is 0-ULP
+/// bit-identical to [`WelfordSlot::push`].
+#[inline]
+pub fn dense_welford_finite(slots: &mut [WelfordSlot], row: &[f64], count_f64: f64) {
+    assert_eq!(
+        slots.len(),
+        row.len(),
+        "dense_welford_finite requires equal-length slices"
+    );
+    let done = native_chunks!(row.len(), 2, 2, 128, |i, n| {
+        called!(DENSE_WELFORD);
+        unsafe {
+            ffi::zm_dense_welford(
+                slots.as_mut_ptr().add(i),
+                n * 8,
+                row.as_ptr().add(i),
+                &count_f64,
+            );
+        }
+        true
+    });
+    for (s, &v) in slots[done..].iter_mut().zip(&row[done..]) {
+        s.push(v, count_f64);
+    }
+}
+
 /// Pushes `row[i]` into `slots[i]` as sample number `count_f64` (see [`WelfordSlot::push`]).
 pub fn dense_welford(slots: &mut [WelfordSlot], row: &[f64], count_f64: f64) {
     assert_eq!(
@@ -791,6 +819,34 @@ mod tests {
             st: 0,
         }; 2];
         let _ = welford_var4(&a, &b, &a, &a);
+    }
+
+    #[test]
+    fn dense_welford_finite_matches_scalar_bit_for_bit() {
+        for n in [0, 1, 2, 3, 15, 16, 127, 128, 129, 240, 256, 257] {
+            let mut got: Vec<WelfordSlot> = (0..n)
+                .map(|i| WelfordSlot {
+                    mean: ((i as f64) * 0.37).sin() * 1e6 + if i % 7 == 0 { -0.0 } else { 0.0 },
+                    ..WelfordSlot::default()
+                })
+                .collect();
+            let mut want = got.clone();
+            for step in 2..=12 {
+                let row: Vec<f64> = (0..n)
+                    .map(|i| ((i as f64 + step as f64 * 1.13) * 0.29).cos() * 1e5)
+                    .collect();
+                dense_welford_finite(&mut got, &row, step as f64);
+                for (w, &v) in want.iter_mut().zip(&row) {
+                    w.push(v, step as f64);
+                }
+            }
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.mean.to_bits(), w.mean.to_bits(), "n={n} i={i} mean");
+                assert_eq!(g.c_mean.to_bits(), w.c_mean.to_bits(), "n={n} i={i} c_mean");
+                assert_eq!(g.m2.to_bits(), w.m2.to_bits(), "n={n} i={i} m2");
+                assert_eq!(g.c_m2.to_bits(), w.c_m2.to_bits(), "n={n} i={i} c_m2");
+            }
+        }
     }
 
     #[test]

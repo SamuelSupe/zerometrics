@@ -23,10 +23,37 @@ use rayon::prelude::*;
 use regex::Regex;
 use zm_core::kernel::promql::{DenseBinOp, dense_binop_scalar, dense_binop_vec};
 
-/// Minimum contiguous slice length routed to the dense SIMD arithmetic leaves.
+/// Minimum contiguous slice length routed to the dense arithmetic fast path.
 const DENSE_ARITH_MIN: usize = 16;
+/// Minimum single-call contiguous slice length routed through the FFI `dense_binop` leaf
+/// (smaller per-row slices use inline LLVM-vectorized Rust loops to avoid per-row FFI tax).
+pub(super) const DENSE_BINOP_FFI_MIN: usize = 4_096;
 /// Element count above which dense arithmetic is split across rayon workers.
 const DENSE_ARITH_PAR: usize = 65_536;
+
+#[inline]
+fn apply_binop_scalar_inline(dst: &mut [f64], c: f64, kop: DenseBinOp) {
+    match kop {
+        DenseBinOp::Add => dst.iter_mut().for_each(|d| *d += c),
+        DenseBinOp::Sub => dst.iter_mut().for_each(|d| *d -= c),
+        DenseBinOp::Mul => dst.iter_mut().for_each(|d| *d *= c),
+        DenseBinOp::Div => dst.iter_mut().for_each(|d| *d /= c),
+        DenseBinOp::RSub => dst.iter_mut().for_each(|d| *d = c - *d),
+        DenseBinOp::RDiv => dst.iter_mut().for_each(|d| *d = c / *d),
+    }
+}
+
+#[inline]
+fn apply_binop_vec_inline(dst: &mut [f64], rhs: &[f64], kop: DenseBinOp) {
+    match kop {
+        DenseBinOp::Add => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d += r),
+        DenseBinOp::Sub => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d -= r),
+        DenseBinOp::Mul => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d *= r),
+        DenseBinOp::Div => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d /= r),
+        DenseBinOp::RSub => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d = r - *d),
+        DenseBinOp::RDiv => dst.iter_mut().zip(rhs).for_each(|(d, &r)| *d = r / *d),
+    }
+}
 
 /// Dense SoA leaf operator for `l op r` (`swap` = `r op l`, i.e. `scalar op vector`), limited to
 /// `+ - * /`, whose per-element IEEE-754 result is identical to `scalar_binop`.
@@ -67,8 +94,10 @@ pub(super) fn dense_scalar_arith_in_place(
         if vals.len() >= DENSE_ARITH_PAR {
             vals.par_chunks_mut(DENSE_ARITH_PAR / 4)
                 .for_each(|ch| dense_binop_scalar(ch, c, kop));
-        } else {
+        } else if vals.len() >= DENSE_BINOP_FFI_MIN {
             dense_binop_scalar(vals, c, kop);
+        } else {
+            apply_binop_scalar_inline(vals, c, kop);
         }
         true
     };
@@ -95,15 +124,19 @@ pub(super) fn dense_scalar_arith_in_place(
             && !sv.iter().any(|v| v.is_nan()) =>
         {
             let st = *steps;
+            let apply_row = |row: &mut [f64]| {
+                if st >= DENSE_BINOP_FFI_MIN {
+                    dense_binop_vec(row, sv, kop);
+                } else {
+                    apply_binop_vec_inline(row, sv, kop);
+                }
+            };
             if vals.len() >= DENSE_ARITH_PAR {
                 let rows_per = (DENSE_ARITH_PAR / 4 / st).max(1);
-                vals.par_chunks_mut(rows_per * st).for_each(|ch| {
-                    ch.chunks_exact_mut(st)
-                        .for_each(|row| dense_binop_vec(row, sv, kop))
-                });
+                vals.par_chunks_mut(rows_per * st)
+                    .for_each(|ch| ch.chunks_exact_mut(st).for_each(apply_row));
             } else {
-                vals.chunks_exact_mut(st)
-                    .for_each(|row| dense_binop_vec(row, sv, kop));
+                vals.chunks_exact_mut(st).for_each(apply_row);
             }
             true
         }

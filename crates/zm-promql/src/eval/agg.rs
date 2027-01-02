@@ -486,12 +486,20 @@ impl FastWelfordGroup {
     #[inline]
     fn acc(&self, s: usize) -> WelfordAcc {
         let sl = self.slots[s];
+        // For `all_safe_finite` (`|v| < 1e290`), `mean`/`c_mean` cannot overflow, while `d1 * d2`
+        // can overflow monotonically to `+Inf` (leaving `c_m2 = NaN` in the rollback-free leaf).
+        // Restore Neumaier's `(aux = +Inf, c_aux = 0.0)` invariant at readout with zero per-row tax.
+        let (aux, c_aux) = if sl.m2 == f64::INFINITY && sl.c_m2.is_nan() {
+            (f64::INFINITY, 0.0)
+        } else {
+            (sl.m2, sl.c_m2)
+        };
         WelfordAcc {
             count: self.step_count(s),
             mean: sl.mean,
             c_mean: sl.c_mean,
-            aux: sl.m2,
-            c_aux: sl.c_m2,
+            aux,
+            c_aux,
             non_finite: false,
         }
     }
@@ -508,7 +516,7 @@ impl FastWelfordGroup {
             .collect()
     }
     #[inline]
-    fn fold_values(&mut self, values: &BatchValues, si: usize) {
+    fn fold_values(&mut self, values: &BatchValues, si: usize, safe_finite: bool) {
         if let Some(row) = values.dense_full_row(si)
             && self.counts.is_empty()
         {
@@ -516,9 +524,19 @@ impl FastWelfordGroup {
             self.uniform += 1;
             if prev == 0 {
                 for (sl, &v) in self.slots.iter_mut().zip(row) {
-                    let mut c = 0;
-                    Self::push_slot(sl, &mut c, v);
+                    *sl = WelfordSlot {
+                        mean: v,
+                        c_mean: 0.0,
+                        m2: 0.0,
+                        c_m2: 0.0,
+                    };
                 }
+            } else if safe_finite {
+                zm_core::kernel::promql::dense_welford_finite(
+                    &mut self.slots,
+                    row,
+                    (prev + 1) as f64,
+                );
             } else {
                 zm_core::kernel::promql::dense_welford(&mut self.slots, row, (prev + 1) as f64);
             }
@@ -533,11 +551,19 @@ impl FastWelfordGroup {
             let end = start + row.len();
             let c0 = self.counts[start];
             if c0 > 0 && self.counts[start..end].iter().all(|&c| c == c0) {
-                zm_core::kernel::promql::dense_welford(
-                    &mut self.slots[start..end],
-                    row,
-                    (c0 + 1) as f64,
-                );
+                if safe_finite {
+                    zm_core::kernel::promql::dense_welford_finite(
+                        &mut self.slots[start..end],
+                        row,
+                        (c0 + 1) as f64,
+                    );
+                } else {
+                    zm_core::kernel::promql::dense_welford(
+                        &mut self.slots[start..end],
+                        row,
+                        (c0 + 1) as f64,
+                    );
+                }
                 self.counts[start..end].iter_mut().for_each(|c| *c += 1);
                 return;
             }
@@ -665,8 +691,10 @@ impl AggState {
                     });
                 }),
                 Self::FastWelford(fg) => fg.par_iter_mut().zip(&by_g).for_each(|(g, es)| {
-                    es.iter()
-                        .for_each(|&(mi, si)| g.fold_values(slices[mi as usize].0, si as usize));
+                    es.iter().for_each(|&(mi, si)| {
+                        let (vals, _, safe) = slices[mi as usize];
+                        g.fold_values(vals, si as usize, safe);
+                    });
                 }),
                 Self::Gen(gg) => gg.par_iter_mut().zip(&by_g).for_each(|(gs, es)| {
                     es.iter().for_each(|&(mi, si)| {
@@ -725,22 +753,43 @@ impl AggState {
                             let prev = fg[0].uniform;
                             fg[0].uniform += total_rows as u32;
                             if !matches!(op, AggOp::Count | AggOp::Group) {
-                                fg[0].slots.par_chunks_mut(8).enumerate().for_each(
+                                // Striped row-major parallelism: each rayon worker folds a
+                                // contiguous even-sized step stripe across all rows in deterministic
+                                // `SeriesId` order using the SIMD `accumulate` /
+                                // `accumulate_extrema` leaves with full cache-line utilization.
+                                let stripe = ((steps / rayon::current_num_threads().max(1))
+                                    .clamp(16, 64)
+                                    + 1)
+                                    & !1;
+                                let is_sum_avg = matches!(op, AggOp::Sum | AggOp::Avg);
+                                let is_max = op == AggOp::Max;
+                                fg[0].slots.par_chunks_mut(stripe).enumerate().for_each(
                                     |(ci, chunk)| {
-                                        let s0 = ci * 8;
-                                        for (off, sl) in chunk.iter_mut().enumerate() {
-                                            let s = s0 + off;
-                                            let mut c = prev;
-                                            for &(vals, gm, _) in slices {
-                                                if let BatchValues::Dense {
-                                                    vals: v,
-                                                    steps: st,
-                                                    ..
-                                                } = vals
-                                                {
-                                                    for si in 0..gm.len() {
-                                                        fold_slot(op, sl, &mut c, v[si * st + s]);
+                                        let s0 = ci * stripe;
+                                        let len = chunk.len();
+                                        let mut c = prev;
+                                        for &(vals, gm, _) in slices {
+                                            if let BatchValues::Dense {
+                                                vals: v, steps: st, ..
+                                            } = vals
+                                            {
+                                                for si in 0..gm.len() {
+                                                    let row = &v[si * st + s0..si * st + s0 + len];
+                                                    if c == 0 {
+                                                        for (sl, &x) in chunk.iter_mut().zip(row) {
+                                                            sl.value = x;
+                                                            sl.correction = 0.0;
+                                                        }
+                                                    } else if is_sum_avg {
+                                                        zm_core::kernel::steps::accumulate(
+                                                            chunk, row,
+                                                        );
+                                                    } else {
+                                                        zm_core::kernel::steps::accumulate_extrema(
+                                                            chunk, row, is_max,
+                                                        );
                                                     }
+                                                    c += 1;
                                                 }
                                             }
                                         }
@@ -758,42 +807,54 @@ impl AggState {
                         if all_full && total_rows.saturating_mul(steps) >= 16_384 {
                             let prev = fg[0].uniform;
                             fg[0].uniform += total_rows as u32;
-                            fg[0]
-                                .slots
-                                .par_chunks_mut(8)
-                                .enumerate()
-                                .for_each(|(ci, chunk)| {
-                                    let s0 = ci * 8;
-                                    for (off, sl) in chunk.iter_mut().enumerate() {
-                                        let s = s0 + off;
-                                        let mut c = prev;
-                                        for &(vals, gm, _) in slices {
-                                            if let BatchValues::Dense {
-                                                vals: v, steps: st, ..
-                                            } = vals
-                                            {
-                                                for si in 0..gm.len() {
-                                                    FastWelfordGroup::push_slot(
-                                                        sl,
-                                                        &mut c,
-                                                        v[si * st + s],
+                            // Striped row-major parallelism with zero-copy `dense_welford_finite`
+                            // (all slices here are guaranteed `all_safe_finite` by the check above).
+                            let stripe =
+                                ((steps / rayon::current_num_threads().max(1)).clamp(16, 64) + 1)
+                                    & !1;
+                            fg[0].slots.par_chunks_mut(stripe).enumerate().for_each(
+                                |(ci, chunk)| {
+                                    let s0 = ci * stripe;
+                                    let len = chunk.len();
+                                    let mut c = prev;
+                                    for &(vals, gm, _) in slices {
+                                        if let BatchValues::Dense {
+                                            vals: v, steps: st, ..
+                                        } = vals
+                                        {
+                                            for si in 0..gm.len() {
+                                                let row = &v[si * st + s0..si * st + s0 + len];
+                                                c += 1;
+                                                if c == 1 {
+                                                    for (sl, &x) in chunk.iter_mut().zip(row) {
+                                                        *sl = WelfordSlot {
+                                                            mean: x,
+                                                            c_mean: 0.0,
+                                                            m2: 0.0,
+                                                            c_m2: 0.0,
+                                                        };
+                                                    }
+                                                } else {
+                                                    zm_core::kernel::promql::dense_welford_finite(
+                                                        chunk, row, c as f64,
                                                     );
                                                 }
                                             }
                                         }
                                     }
-                                });
+                                },
+                            );
                             return;
                         }
                     }
                 }
             }
         }
-        for &(vals, gm, _) in slices {
+        for &(vals, gm, safe) in slices {
             for (si, &gi) in gm.iter().enumerate() {
                 match self {
                     Self::Fast(fg) => fg[gi].fold_values(op, vals, si),
-                    Self::FastWelford(fg) => fg[gi].fold_values(vals, si),
+                    Self::FastWelford(fg) => fg[gi].fold_values(vals, si, safe),
                     Self::Gen(gg) => {
                         vals.for_each_present(si, |s, v| gg[gi][s as usize].push_float(op, v))
                     }
