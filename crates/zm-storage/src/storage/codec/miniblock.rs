@@ -112,6 +112,24 @@ fn val_count(count_m1: u8, meta: u8) -> usize {
     }
 }
 
+#[inline]
+fn read_u32_plane(p: &[u8], s: usize, i: usize) -> u32 {
+    u32::from_le_bytes([p[i], p[s + i], p[2 * s + i], p[3 * s + i]])
+}
+#[inline]
+fn read_u64_plane(p: &[u8], s: usize, i: usize) -> u64 {
+    u64::from_le_bytes([
+        p[i],
+        p[s + i],
+        p[2 * s + i],
+        p[3 * s + i],
+        p[4 * s + i],
+        p[5 * s + i],
+        p[6 * s + i],
+        p[7 * s + i],
+    ])
+}
+
 fn push_transposed_u32(out: &mut Vec<u8>, vals: &[u32]) {
     for b in 0..4 {
         out.extend(vals.iter().map(|&v| (v >> (b * 8)) as u8));
@@ -159,8 +177,12 @@ impl MiniPageBuilder {
         points: &[SampleRef<'_>],
         page_target: usize,
     ) -> bool {
+        if points.is_empty() {
+            return false;
+        }
         if self.entries.is_empty() {
-            return true;
+            return (points[points.len() - 1].ts as i128) - (points[0].ts as i128)
+                <= u32::MAX as i128;
         }
         if self.entries.len() >= MINI_MAX_SERIES
             || self.est_bytes >= page_target
@@ -195,7 +217,10 @@ impl MiniPageBuilder {
         out: &mut Vec<u8>,
         ids_out: &mut Vec<SeriesId>,
     ) -> Result<(u32, u32, i64, i64)> {
-        ensure!(!self.entries.is_empty(), "empty miniblock page");
+        ensure!(
+            !self.entries.is_empty() && self.entries.len() <= MINI_MAX_SERIES,
+            "invalid miniblock series count"
+        );
         if !self.entries.is_sorted_by_key(|e| e.0) {
             self.entries.sort_unstable_by_key(|e| e.0);
         }
@@ -204,17 +229,20 @@ impl MiniPageBuilder {
             "duplicate series id in miniblock page"
         );
         let (n_series, page_min_ts, page_max_ts) = (self.entries.len(), self.min_ts, self.max_ts);
+        ensure!(
+            (page_max_ts as i128) - (page_min_ts as i128) <= u32::MAX as i128,
+            "miniblock timestamp span overflow"
+        );
         let (first_id, last_id) = (self.entries[0].0, self.entries[n_series - 1].0);
         ids_out.clear();
         ids_out.extend(self.entries.iter().map(|e| e.0));
         self.step_counts.clear();
         for &(_, s, len) in &self.entries {
             if len >= 2 {
-                let step = self.points[s as usize + 1]
-                    .0
-                    .wrapping_sub(self.points[s as usize].0) as u32;
-                if step > 0 {
-                    *self.step_counts.entry(step).or_insert(0) += 1;
+                let delta =
+                    (self.points[s as usize + 1].0 as i128) - (self.points[s as usize].0 as i128);
+                if (1..=u32::MAX as i128).contains(&delta) {
+                    *self.step_counts.entry(delta as u32).or_insert(0) += 1;
                 }
             }
         }
@@ -238,14 +266,22 @@ impl MiniPageBuilder {
             }
             let pts = &self.points[start as usize..start as usize + len as usize];
             let count = pts.len();
+            ensure!(
+                (1..=MINI_MAX_POINTS).contains(&count)
+                    && pts[0].0 >= page_min_ts
+                    && pts[count - 1].0 <= page_max_ts
+                    && pts.windows(2).all(|w| w[1].0 > w[0].0),
+                "invalid miniblock series timestamps"
+            );
             self.first_ts_rel
                 .push(((pts[0].0 as i128) - (page_min_ts as i128)) as u32);
             let mut meta = 0u8;
             if count > 1 {
-                let step0 = (pts[1].0 as i128 - pts[0].0 as i128) as u32;
+                let step0_i128 = (pts[1].0 as i128) - (pts[0].0 as i128);
+                let step0 = step0_i128 as u32;
                 let regular = pts
                     .windows(2)
-                    .all(|w| (w[1].0 as i128 - w[0].0 as i128) as u32 == step0);
+                    .all(|w| (w[1].0 as i128) - (w[0].0 as i128) == step0_i128);
                 if regular && step0 == step_hint && step_hint > 0 {
                     meta |= MINI_STEP_HINT;
                 } else if regular && step0 > 0 {
@@ -254,7 +290,7 @@ impl MiniPageBuilder {
                 } else {
                     self.ts_deltas.extend(
                         pts.windows(2)
-                            .map(|w| (w[1].0 as i128 - w[0].0 as i128) as u32),
+                            .map(|w| ((w[1].0 as i128) - (w[0].0 as i128)) as u32),
                     );
                 }
             }
@@ -338,8 +374,8 @@ impl MiniHeader {
         let (step_hint, page_min_ts) = (le_u32(&raw[16..]), le_u64(&raw[20..]) as i64);
         ensure!(
             (1..=MINI_MAX_SERIES).contains(&n_series)
-                && n_ts_deltas <= n_series * (max_pts - 1)
-                && (n_series..=n_series * max_pts).contains(&n_values),
+                && n_ts_deltas <= n_series.saturating_mul(max_pts - 1)
+                && (n_series..=n_series.saturating_mul(max_pts)).contains(&n_values),
             "invalid miniblock counts"
         );
         let n_blocks = n_series.div_ceil(BLOCK_SIZE);
@@ -354,29 +390,113 @@ impl MiniHeader {
             .and_then(|v| v.checked_add(n_values.checked_mul(8)?))
             .ok_or_else(|| anyhow::anyhow!("miniblock size overflow"))?;
         ensure!(raw.len() == expected, "miniblock page length mismatch");
+
+        // Validate strictly ascending unique series IDs (required for binary search).
+        let ids_start = HEADER_LEN;
+        let ids_end = ids_start + n_series * 4;
+        let series_ids = &raw[ids_start..ids_end];
+        let mut prev_id = le_u32(series_ids);
+        for i in 1..n_series {
+            let id = le_u32(&series_ids[i * 4..]);
+            ensure!(id > prev_id, "unsorted or duplicate miniblock series ids");
+            prev_id = id;
+        }
+
+        // Validate metadata, exact block prefix sums, exact stream lengths, and timestamp bounds.
+        let after_meta = match version {
+            MiniVersion::V1 => ids_end + n_series,
+            MiniVersion::V2 => ids_end + n_series * 2,
+        };
+        let p_ts_pfx = after_meta + n_series * 4;
+        let p_val_pfx = p_ts_pfx + n_blocks * 4;
+        let p_ts_deltas = p_val_pfx + n_blocks * 4;
+        let p_vals = p_ts_deltas + n_ts_deltas * 4;
+        let first_ts_planes = &raw[after_meta..p_ts_pfx];
+        let ts_delta_prefix = &raw[p_ts_pfx..p_val_pfx];
+        let val_prefix = &raw[p_val_pfx..p_ts_deltas];
+        let ts_delta_planes = &raw[p_ts_deltas..p_vals];
+
+        let (mut ts_sum, mut val_sum) = (0usize, 0usize);
+        let check_entry = |i: usize,
+                           count_m1: u8,
+                           meta: u8,
+                           ts_sum: &mut usize,
+                           val_sum: &mut usize|
+         -> Result<()> {
+            if i.is_multiple_of(BLOCK_SIZE) {
+                let b = i / BLOCK_SIZE;
+                ensure!(
+                    le_u32(&ts_delta_prefix[b * 4..]) as usize == *ts_sum
+                        && le_u32(&val_prefix[b * 4..]) as usize == *val_sum,
+                    "corrupt miniblock block prefix sum"
+                );
+            }
+            let td = ts_delta_count(count_m1, meta);
+            let vc = val_count(count_m1, meta);
+            let next_ts = ts_sum
+                .checked_add(td)
+                .filter(|&v| v <= n_ts_deltas)
+                .ok_or_else(|| anyhow::anyhow!("miniblock stream offset out of bounds"))?;
+            let next_val = val_sum
+                .checked_add(vc)
+                .filter(|&v| v <= n_values)
+                .ok_or_else(|| anyhow::anyhow!("miniblock stream offset out of bounds"))?;
+
+            let mut cur =
+                page_min_ts as i128 + read_u32_plane(first_ts_planes, n_series, i) as i128;
+            ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+            let count = count_m1 as usize + 1;
+            if count > 1 {
+                if meta & MINI_STEP_HINT != 0 {
+                    cur += (count - 1) as i128 * step_hint as i128;
+                    ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+                } else if meta & MINI_CUSTOM_STEP != 0 {
+                    let step = read_u32_plane(ts_delta_planes, n_ts_deltas, *ts_sum);
+                    ensure!(step > 0, "invalid miniblock timestamp delta");
+                    cur += (count - 1) as i128 * step as i128;
+                    ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+                } else {
+                    for k in 0..count - 1 {
+                        let d = read_u32_plane(ts_delta_planes, n_ts_deltas, *ts_sum + k);
+                        ensure!(d > 0, "invalid miniblock timestamp delta");
+                        cur += d as i128;
+                        ensure!(cur <= i64::MAX as i128, "miniblock timestamp overflow");
+                    }
+                }
+            }
+            *ts_sum = next_ts;
+            *val_sum = next_val;
+            Ok(())
+        };
+
         match version {
             MiniVersion::V1 => {
-                let metas_start = HEADER_LEN + n_series * 4;
-                let metas = &raw[metas_start..metas_start + n_series];
-                ensure!(
-                    metas.iter().all(|&m| validate_v1_meta(m, step_hint)),
-                    "corrupt miniblock series metadata"
-                );
+                let metas = &raw[ids_end..after_meta];
+                for (i, &raw_meta) in metas.iter().enumerate() {
+                    ensure!(
+                        validate_v1_meta(raw_meta, step_hint),
+                        "corrupt miniblock series metadata"
+                    );
+                    let (count_m1, meta) = unpack_v1_meta(raw_meta);
+                    check_entry(i, count_m1, meta, &mut ts_sum, &mut val_sum)?;
+                }
             }
             MiniVersion::V2 => {
-                let counts_start = HEADER_LEN + n_series * 4;
-                let metas_start = counts_start + n_series;
-                let counts = &raw[counts_start..metas_start];
-                let metas = &raw[metas_start..metas_start + n_series];
-                ensure!(
-                    counts
-                        .iter()
-                        .zip(metas)
-                        .all(|(&c, &m)| validate_meta(c, m, step_hint)),
-                    "corrupt miniblock series metadata"
-                );
+                let counts = &raw[ids_end..ids_end + n_series];
+                let metas = &raw[ids_end + n_series..after_meta];
+                for (i, (&count_m1, &meta)) in counts.iter().zip(metas).enumerate() {
+                    ensure!(
+                        validate_meta(count_m1, meta, step_hint),
+                        "corrupt miniblock series metadata"
+                    );
+                    check_entry(i, count_m1, meta, &mut ts_sum, &mut val_sum)?;
+                }
             }
         }
+        ensure!(
+            ts_sum == n_ts_deltas && val_sum == n_values,
+            "miniblock stream length mismatch"
+        );
         Ok(Self {
             n_series,
             n_ts_deltas,
@@ -463,20 +583,11 @@ impl<'a> MiniPageView<'a> {
     }
     #[inline]
     fn read_u32_plane(p: &[u8], s: usize, i: usize) -> u32 {
-        u32::from_le_bytes([p[i], p[s + i], p[2 * s + i], p[3 * s + i]])
+        read_u32_plane(p, s, i)
     }
     #[inline]
     fn read_u64_plane(p: &[u8], s: usize, i: usize) -> u64 {
-        u64::from_le_bytes([
-            p[i],
-            p[s + i],
-            p[2 * s + i],
-            p[3 * s + i],
-            p[4 * s + i],
-            p[5 * s + i],
-            p[6 * s + i],
-            p[7 * s + i],
-        ])
+        read_u64_plane(p, s, i)
     }
     #[inline]
     fn check_meta(&self, count_m1: u8, meta: u8) -> Result<()> {
@@ -519,16 +630,15 @@ impl<'a> MiniPageView<'a> {
         let (count_m1, meta) = self.entry_meta(idx);
         self.check_meta(count_m1, meta)?;
         let (td, vc) = (ts_delta_count(count_m1, meta), val_count(count_m1, meta));
-        ensure!(
-            ts_off.saturating_add(td) <= self.h.n_ts_deltas
-                && val_off.saturating_add(vc) <= self.h.n_values,
-            "miniblock stream offset out of bounds"
-        );
+        let (next_ts, next_val) = match (ts_off.checked_add(td), val_off.checked_add(vc)) {
+            (Some(nt), Some(nv)) if nt <= self.h.n_ts_deltas && nv <= self.h.n_values => (nt, nv),
+            _ => bail!("miniblock stream offset out of bounds"),
+        };
         if let Some(c) = cur {
             *c = MiniCursor {
                 next_idx: idx + 1,
-                ts_off: ts_off + td,
-                val_off: val_off + vc,
+                ts_off: next_ts,
+                val_off: next_val,
             };
         }
         Ok((ts_off, val_off))
@@ -657,15 +767,17 @@ pub(in crate::storage) fn encode_v1_page(
     let mut step_counts: HashMap<u32, u32> = HashMap::new();
     for &(_, pts) in &entries {
         ensure!(
-            !pts.is_empty() && pts.len() <= MINI_V1_MAX_POINTS,
-            "v1 miniblock requires 1..=16 points"
+            !pts.is_empty()
+                && pts.len() <= MINI_V1_MAX_POINTS
+                && pts.windows(2).all(|w| w[1].0 > w[0].0),
+            "v1 miniblock requires 1..=16 strictly ascending points"
         );
         page_min_ts = page_min_ts.min(pts[0].0);
         page_max_ts = page_max_ts.max(pts[pts.len() - 1].0);
         if pts.len() >= 2 {
-            let step = pts[1].0.wrapping_sub(pts[0].0) as u32;
-            if step > 0 {
-                *step_counts.entry(step).or_insert(0) += 1;
+            let delta = (pts[1].0 as i128) - (pts[0].0 as i128);
+            if (1..=u32::MAX as i128).contains(&delta) {
+                *step_counts.entry(delta as u32).or_insert(0) += 1;
             }
         }
     }
@@ -694,10 +806,11 @@ pub(in crate::storage) fn encode_v1_page(
         first_ts_rel.push(((pts[0].0 as i128) - (page_min_ts as i128)) as u32);
         let mut meta = (count - 1) as u8;
         if count > 1 {
-            let step0 = (pts[1].0 as i128 - pts[0].0 as i128) as u32;
+            let step0_i128 = (pts[1].0 as i128) - (pts[0].0 as i128);
+            let step0 = step0_i128 as u32;
             let regular = pts
                 .windows(2)
-                .all(|w| (w[1].0 as i128 - w[0].0 as i128) as u32 == step0);
+                .all(|w| (w[1].0 as i128) - (w[0].0 as i128) == step0_i128);
             if regular && step0 == step_hint && step_hint > 0 {
                 meta |= MINI_V1_STEP_HINT;
             } else if regular && step0 > 0 {
@@ -706,7 +819,7 @@ pub(in crate::storage) fn encode_v1_page(
             } else {
                 ts_deltas.extend(
                     pts.windows(2)
-                        .map(|w| (w[1].0 as i128 - w[0].0 as i128) as u32),
+                        .map(|w| ((w[1].0 as i128) - (w[0].0 as i128)) as u32),
                 );
             }
         }
@@ -1214,6 +1327,189 @@ mod tests {
             view.decode_all_pairs_cursor(i, &mut cur, &mut got).unwrap();
             let want: Vec<[u64; 2]> = pts.iter().map(|&(t, b)| [t as u64, b]).collect();
             assert_eq!(got, want, "mismatch for id={id} len={}", pts.len());
+        }
+    }
+
+    #[test]
+    fn miniblock_rejects_unsorted_ids_bad_prefixes_zero_deltas_and_ts_overflow_v1_and_v2() {
+        let base_ts = 1_700_000_000_000i64;
+        // Build a valid >BLOCK_SIZE (70 series) page for BOTH v1 and v2 to test prefix tables & IDs.
+        let cases_v1: Vec<(SeriesId, Vec<(i64, u64)>)> = (0..70u32)
+            .map(|s| {
+                let pts = if s % 3 == 0 {
+                    vec![
+                        (base_ts, 1.0f64.to_bits()),
+                        (base_ts + 1000, 2.0f64.to_bits()),
+                    ]
+                } else if s % 3 == 1 {
+                    vec![
+                        (base_ts, 3.0f64.to_bits()),
+                        (base_ts + 2500, 3.0f64.to_bits()),
+                        (base_ts + 5000, 3.0f64.to_bits()),
+                    ]
+                } else {
+                    vec![
+                        (base_ts, 4.0f64.to_bits()),
+                        (base_ts + 1200, 5.0f64.to_bits()),
+                        (base_ts + 3100, 6.0f64.to_bits()),
+                    ]
+                };
+                (s * 2 + 10, pts)
+            })
+            .collect();
+        let (v1_raw, _) = encode_v1_page(&cases_v1).unwrap();
+        let mut b = MiniPageBuilder::new();
+        for (id, pts) in &cases_v1 {
+            let refs: Vec<_> = pts
+                .iter()
+                .map(|&(ts, bits)| SampleRef {
+                    ts,
+                    bits,
+                    detail: &[],
+                })
+                .collect();
+            b.push(*id, &refs);
+        }
+        let mut v2_raw = Vec::new();
+        b.finish(&mut v2_raw, &mut Vec::new()).unwrap();
+
+        for (label, raw, overhead_after_ids) in [
+            ("v1", &v1_raw, cases_v1.len()),
+            ("v2", &v2_raw, cases_v1.len() * 2),
+        ] {
+            let n = cases_v1.len();
+            let nb = n.div_ceil(BLOCK_SIZE);
+            let p_ids = HEADER_LEN;
+            let p_ts_pfx = p_ids + n * 4 + overhead_after_ids + n * 4;
+            let p_val_pfx = p_ts_pfx + nb * 4;
+            let p_ts_deltas = p_val_pfx + nb * 4;
+
+            // 1. Unsorted series IDs (swap series 0 and series 1).
+            let mut unsorted = raw.clone();
+            let id0 = unsorted[p_ids..p_ids + 4].to_vec();
+            let id1 = unsorted[p_ids + 4..p_ids + 8].to_vec();
+            unsorted[p_ids..p_ids + 4].copy_from_slice(&id1);
+            unsorted[p_ids + 4..p_ids + 8].copy_from_slice(&id0);
+            assert!(
+                MiniHeader::parse(&unsorted).is_err(),
+                "{label}: unsorted series_ids must fail"
+            );
+
+            // 2. Duplicate series IDs.
+            let mut dup = raw.clone();
+            dup[p_ids + 4..p_ids + 8].copy_from_slice(&id0);
+            assert!(
+                MiniHeader::parse(&dup).is_err(),
+                "{label}: duplicate series_ids must fail"
+            );
+
+            // 3. Non-zero ts_delta_prefix[0] (would silently desync MiniCursor::default()!).
+            let mut bad_pfx0 = raw.clone();
+            bad_pfx0[p_ts_pfx..p_ts_pfx + 4].copy_from_slice(&1u32.to_le_bytes());
+            assert!(
+                MiniHeader::parse(&bad_pfx0).is_err(),
+                "{label}: nonzero ts_delta_prefix[0] must fail"
+            );
+
+            // 4. Non-zero val_prefix[0].
+            let mut bad_vpfx0 = raw.clone();
+            bad_vpfx0[p_val_pfx..p_val_pfx + 4].copy_from_slice(&1u32.to_le_bytes());
+            assert!(
+                MiniHeader::parse(&bad_vpfx0).is_err(),
+                "{label}: nonzero val_prefix[0] must fail"
+            );
+
+            // 5. Corrupt block-1 ts_delta_prefix and val_prefix (non-monotonic / mismatched sum).
+            let mut bad_pfx1 = raw.clone();
+            bad_pfx1[p_ts_pfx + 4..p_ts_pfx + 8].copy_from_slice(&0u32.to_le_bytes());
+            assert!(
+                MiniHeader::parse(&bad_pfx1).is_err(),
+                "{label}: inconsistent ts_delta_prefix[1] must fail"
+            );
+            let mut bad_vpfx1 = raw.clone();
+            bad_vpfx1[p_val_pfx + 4..p_val_pfx + 8].copy_from_slice(&999_999u32.to_le_bytes());
+            assert!(
+                MiniHeader::parse(&bad_vpfx1).is_err(),
+                "{label}: out-of-bounds val_prefix[1] must fail"
+            );
+
+            // 6. Zero timestamp delta in ts_delta_planes.
+            let n_ts = le_u32(&raw[8..]) as usize;
+            assert!(n_ts > 0);
+            let mut zero_delta = raw.clone();
+            for byte_plane in 0..4 {
+                zero_delta[p_ts_deltas + byte_plane * n_ts] = 0;
+            }
+            assert!(
+                MiniHeader::parse(&zero_delta).is_err(),
+                "{label}: zero timestamp delta must fail"
+            );
+
+            // 7. i64::MAX timestamp overflow via page_min_ts + step_hint multiplication (point 0 & 1 fit, point 2 overflows!).
+            let mut ts_overflow = raw.clone();
+            ts_overflow[20..28].copy_from_slice(&(i64::MAX - 3_000).to_le_bytes());
+            assert!(
+                MiniHeader::parse(&ts_overflow).is_err(),
+                "{label}: page_min_ts + step_hint/delta overflow must fail"
+            );
+            // Also test first_ts_rel + page_min_ts overflow directly.
+            let mut ts_first_overflow = raw.clone();
+            ts_first_overflow[20..28].copy_from_slice(&(i64::MAX - 500).to_le_bytes());
+            assert!(
+                MiniHeader::parse(&ts_first_overflow).is_err(),
+                "{label}: page_min_ts + first_ts_rel overflow must fail"
+            );
+
+            // 8. n_series == 0 and n_series > MINI_MAX_SERIES.
+            let mut zero_series = raw.clone();
+            zero_series[4..8].copy_from_slice(&0u32.to_le_bytes());
+            assert!(MiniHeader::parse(&zero_series).is_err());
+            let mut huge_series = raw.clone();
+            huge_series[4..8].copy_from_slice(&((MINI_MAX_SERIES as u32) + 1).to_le_bytes());
+            assert!(MiniHeader::parse(&huge_series).is_err());
+        }
+
+        // 9. V2 mutually exclusive STEP_HINT | CUSTOM_STEP must be rejected.
+        let mut combo_v2 = v2_raw.clone();
+        combo_v2[HEADER_LEN + cases_v1.len() * 4 + cases_v1.len()] |=
+            MINI_STEP_HINT | MINI_CUSTOM_STEP;
+        assert!(MiniHeader::parse(&combo_v2).is_err());
+
+        // 10. Extreme valid timestamps near i64::MIN and i64::MAX round-trip bit-exactly!
+        for base in [i64::MIN, i64::MAX - 10_000] {
+            let mut bx = MiniPageBuilder::new();
+            let edge_pts = [
+                SampleRef {
+                    ts: base,
+                    bits: (-0.0f64).to_bits(),
+                    detail: &[],
+                },
+                SampleRef {
+                    ts: base + 5_000,
+                    bits: kernel::STALE_BITS,
+                    detail: &[],
+                },
+                SampleRef {
+                    ts: base + 10_000,
+                    bits: f64::MAX.to_bits(),
+                    detail: &[],
+                },
+            ];
+            assert!(eligible(&edge_pts) && bx.can_fit(1, &edge_pts, 64 * 1024));
+            bx.push(1, &edge_pts);
+            let mut buf = Vec::new();
+            bx.finish(&mut buf, &mut Vec::new()).unwrap();
+            let view = MiniPageView::parse(&buf).unwrap();
+            let mut got = Vec::new();
+            view.decode_all_pairs(0, &mut got).unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    [base as u64, (-0.0f64).to_bits()],
+                    [(base + 5_000) as u64, kernel::STALE_BITS],
+                    [(base + 10_000) as u64, f64::MAX.to_bits()],
+                ]
+            );
         }
     }
 }

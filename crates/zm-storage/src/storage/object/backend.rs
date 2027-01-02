@@ -15,8 +15,8 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::fs::{self, File};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Weak,
@@ -31,9 +31,57 @@ use std::{
 use tokio::{runtime::Handle, sync::Semaphore};
 
 pub(super) const RAW_CHUNK: u64 = 8 << 20;
+const MAX_CRED_FILE_BYTES: usize = 1024 * 1024; // 1 MiB strict credential file cap
+const MAX_CRED_CACHE_ENTRIES: usize = 1024;
 type Stamp = ([u64; 3], [i64; 4]);
 type CredEntry = (Stamp, Hash, Arc<[u8]>);
 type PoolKey = (TenantId, String, u64, Role);
+
+#[inline]
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+fn valid_root(root: &str, is_fs: bool) -> bool {
+    if root.is_empty() || root.contains(['\\', '\0']) || has_control_chars(root) {
+        return false;
+    }
+    if root.split('/').any(|c| c == ".." || c == ".") {
+        return false;
+    }
+    if is_fs {
+        Path::new(root).is_absolute()
+    } else {
+        !root.starts_with('/')
+    }
+}
+
+fn valid_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && !bucket.contains(['/', '\\', '?', '#', '@'])
+        && !bucket.contains("..")
+        && !bucket.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn valid_endpoint(ep: &str) -> bool {
+    let rest = ep
+        .strip_prefix("https://")
+        .or_else(|| ep.strip_prefix("http://"));
+    let Some(host) = rest else {
+        return false;
+    };
+    !host.is_empty()
+        && !ep.contains(['@', '?', '#'])
+        && !ep.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn valid_region(region: &str) -> bool {
+    !region.is_empty() && !region.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn valid_cred_token(tok: &str) -> bool {
+    !tok.is_empty() && !has_control_chars(tok)
+}
 
 #[derive(Deserialize)]
 struct KeyPairCreds {
@@ -70,7 +118,8 @@ fn parse_gcs_credential_b64(raw: &[u8]) -> Result<String> {
                 ensure!(inner.is_object(), "GCS service_account_json must be object");
                 s.as_bytes().to_vec()
             }
-            serde_json::Value::Object(_) => serde_json::to_vec(wrapped)?,
+            serde_json::Value::Object(_) => serde_json::to_vec(wrapped)
+                .map_err(|_| anyhow!("invalid GCS service_account_json object"))?,
             _ => bail!("invalid GCS service_account_json field"),
         };
         return Ok(BASE64_STANDARD.encode(sa_bytes));
@@ -78,7 +127,7 @@ fn parse_gcs_credential_b64(raw: &[u8]) -> Result<String> {
     let has_type = obj
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|t| !t.is_empty());
+        .is_some_and(|t| !t.is_empty() && !has_control_chars(t));
     ensure!(
         has_type,
         "GCS credentials missing service_account_json or type"
@@ -86,10 +135,38 @@ fn parse_gcs_credential_b64(raw: &[u8]) -> Result<String> {
     Ok(BASE64_STANDARD.encode(raw))
 }
 
+#[inline]
+fn sanitize_operator_err(service: &'static str, err: opendal::Error) -> anyhow::Error {
+    anyhow!(
+        "failed to initialize {service} object store operator ({})",
+        err.kind()
+    )
+}
+
 fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Operator> {
+    ensure!(
+        valid_root(root, s.service == Service::Fs),
+        "invalid object store root"
+    );
+    if let Some(raw) = raw_creds {
+        ensure!(
+            raw.len() <= MAX_CRED_FILE_BYTES,
+            "object credentials exceed size limit"
+        );
+    }
+    if let Some(k) = &s.encryption_key_ref {
+        ensure!(
+            !k.is_empty() && !has_control_chars(k),
+            "invalid object encryption key reference"
+        );
+    }
     match s.service {
-        Service::Fs => Ok(Operator::new(services::Fs::default().root(root))?),
+        Service::Fs => Operator::new(services::Fs::default().root(root))
+            .map_err(|e| sanitize_operator_err("fs", e)),
         Service::S3 => {
+            ensure!(valid_bucket(&s.bucket), "invalid S3 bucket");
+            ensure!(valid_region(&s.region), "invalid S3 region");
+            ensure!(valid_endpoint(&s.endpoint), "invalid S3 endpoint");
             let mut b = services::S3::default()
                 .root(root)
                 .bucket(&s.bucket)
@@ -99,24 +176,27 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                 let c: KeyPairCreds =
                     serde_json::from_slice(raw).map_err(|_| anyhow!("bad S3 creds"))?;
                 let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
-                ensure!(!ak.is_empty() && !sk.is_empty(), "empty S3 creds");
+                ensure!(valid_cred_token(ak) && valid_cred_token(sk), "bad S3 creds");
                 b = b
                     .disable_config_load()
                     .disable_ec2_metadata()
                     .access_key_id(ak)
                     .secret_access_key(sk);
                 if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    ensure!(valid_cred_token(tok), "bad S3 creds");
                     b = b.session_token(tok);
                 }
             }
             if let Some(k) = &s.encryption_key_ref {
                 b = b.server_side_encryption_with_customer_managed_kms_key(k);
             }
-            Ok(Operator::new(b)?)
+            Operator::new(b).map_err(|e| sanitize_operator_err("s3", e))
         }
         Service::Gcs => {
+            ensure!(valid_bucket(&s.bucket), "invalid GCS bucket");
             let mut b = services::Gcs::default().root(root).bucket(&s.bucket);
             if !s.endpoint.is_empty() {
+                ensure!(valid_endpoint(&s.endpoint), "invalid GCS endpoint");
                 b = b.endpoint(&s.endpoint);
             }
             if let Some(raw) = raw_creds {
@@ -126,21 +206,28 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                     .disable_vm_metadata()
                     .credential(&b64);
             }
-            Ok(Operator::new(b)?)
+            Operator::new(b).map_err(|e| sanitize_operator_err("gcs", e))
         }
         Service::Azblob => {
+            ensure!(valid_bucket(&s.bucket), "invalid Azure Blob container");
             let ep = s.resolved_endpoint();
+            ensure!(valid_endpoint(&ep), "invalid Azure Blob endpoint");
             let mut b = services::Azblob::default()
                 .root(root)
                 .container(&s.bucket)
                 .endpoint(&ep);
             if !s.account_name.is_empty() {
+                ensure!(
+                    valid_bucket(&s.account_name),
+                    "invalid Azure Blob account_name"
+                );
                 b = b.account_name(&s.account_name);
             }
             if let Some(raw) = raw_creds {
                 let c: AzblobCreds =
                     serde_json::from_slice(raw).map_err(|_| anyhow!("bad Azure Blob creds"))?;
                 if let Some(acct) = c.account_name.as_deref().filter(|v| !v.is_empty()) {
+                    ensure!(valid_bucket(acct), "bad Azure Blob creds");
                     b = b.account_name(acct);
                 }
                 let ak = c.account_key.as_deref().filter(|v| !v.is_empty());
@@ -150,15 +237,19 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                     "Azure Blob creds require account_key or sas_token"
                 );
                 if let Some(ak) = ak {
+                    ensure!(valid_cred_token(ak), "bad Azure Blob creds");
                     b = b.account_key(ak);
                 }
                 if let Some(sas) = sas {
+                    ensure!(valid_cred_token(sas), "bad Azure Blob creds");
                     b = b.sas_token(sas);
                 }
             }
-            Ok(Operator::new(b)?)
+            Operator::new(b).map_err(|e| sanitize_operator_err("azblob", e))
         }
         Service::Oss => {
+            ensure!(valid_bucket(&s.bucket), "invalid OSS bucket");
+            ensure!(valid_endpoint(&s.endpoint), "invalid OSS endpoint");
             let mut b = services::Oss::default()
                 .root(root)
                 .bucket(&s.bucket)
@@ -167,9 +258,13 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                 let c: KeyPairCreds =
                     serde_json::from_slice(raw).map_err(|_| anyhow!("bad OSS creds"))?;
                 let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
-                ensure!(!ak.is_empty() && !sk.is_empty(), "empty OSS creds");
+                ensure!(
+                    valid_cred_token(ak) && valid_cred_token(sk),
+                    "bad OSS creds"
+                );
                 b = b.access_key_id(ak).access_key_secret(sk);
                 if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    ensure!(valid_cred_token(tok), "bad OSS creds");
                     b = b.security_token(tok);
                 }
             }
@@ -178,9 +273,11 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                     .server_side_encryption("KMS")
                     .server_side_encryption_key_id(k);
             }
-            Ok(Operator::new(b)?)
+            Operator::new(b).map_err(|e| sanitize_operator_err("oss", e))
         }
         Service::Cos => {
+            ensure!(valid_bucket(&s.bucket), "invalid COS bucket");
+            ensure!(valid_endpoint(&s.endpoint), "invalid COS endpoint");
             let mut b = services::Cos::default()
                 .root(root)
                 .bucket(&s.bucket)
@@ -189,13 +286,17 @@ fn build_operator(s: &Store, root: &str, raw_creds: Option<&[u8]>) -> Result<Ope
                 let c: KeyPairCreds =
                     serde_json::from_slice(raw).map_err(|_| anyhow!("bad COS creds"))?;
                 let (ak, sk) = (&c.access_key_id, &c.secret_access_key);
-                ensure!(!ak.is_empty() && !sk.is_empty(), "empty COS creds");
+                ensure!(
+                    valid_cred_token(ak) && valid_cred_token(sk),
+                    "bad COS creds"
+                );
                 b = b.disable_config_load().secret_id(ak).secret_key(sk);
                 if let Some(tok) = c.session_token.as_deref().filter(|t| !t.is_empty()) {
+                    ensure!(valid_cred_token(tok), "bad COS creds");
                     b = b.security_token(tok);
                 }
             }
-            Ok(Operator::new(b)?)
+            Operator::new(b).map_err(|e| sanitize_operator_err("cos", e))
         }
     }
 }
@@ -248,7 +349,12 @@ impl Lane {
             && let Ok(d) = Duration::try_from_secs_f64(bytes as f64 / r as f64)
         {
             let mut n = self.next.lock();
-            *n = (*n).max(Instant::now()) + d;
+            if let Some(next) = (*n)
+                .max(Instant::now())
+                .checked_add(d.min(Duration::from_secs(3600)))
+            {
+                *n = next;
+            }
         }
     }
     pub fn delay(&self) -> Duration {
@@ -419,21 +525,57 @@ impl Pool {
         self.cache.clear(id)
     }
     pub(super) fn load_creds(&self, path: &Path) -> Result<(Hash, Arc<[u8]>)> {
-        if let Ok(m) = fs::metadata(path)
-            && let Some((old, fp, raw)) = self.creds.lock().get(path)
-            && *old == stamp(&m)
+        let Ok(m) = fs::metadata(path) else {
+            self.creds.lock().remove(path);
+            bail!("cannot load object credentials");
+        };
+        if !m.file_type().is_file() || m.len() > MAX_CRED_FILE_BYTES as u64 {
+            self.creds.lock().remove(path);
+            bail!("cannot load object credentials");
+        }
+        let st = stamp(&m);
+        if let Some((old, fp, raw)) = self.creds.lock().get(path)
+            && *old == st
         {
             return Ok((*fp, raw.clone()));
         }
         let mut raw = Vec::new();
-        let res = File::open(path)
-            .and_then(|mut f| Ok((stamp(&f.metadata()?), f.read_to_end(&mut raw)?)));
-        let Ok((s, _)) = res else {
+        let res = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|f| {
+                let fm = f.metadata()?;
+                if !fm.file_type().is_file() || fm.len() > MAX_CRED_FILE_BYTES as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid credential file",
+                    ));
+                }
+                let s = stamp(&fm);
+                f.take(MAX_CRED_FILE_BYTES as u64 + 1)
+                    .read_to_end(&mut raw)?;
+                if raw.len() > MAX_CRED_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "credential file too large",
+                    ));
+                }
+                Ok(s)
+            });
+        let Ok(s) = res else {
             self.creds.lock().remove(path);
             bail!("cannot load object credentials");
         };
         let (fp, raw): (Hash, Arc<[u8]>) = (sha256(&raw), raw.into());
-        self.creds.lock().insert(path.into(), (s, fp, raw.clone()));
+        let mut cache = self.creds.lock();
+        if !cache.contains_key(path) && cache.len() >= MAX_CRED_CACHE_ENTRIES {
+            cache.retain(|p, _| fs::metadata(p).is_ok_and(|mm| mm.file_type().is_file()));
+            if cache.len() >= MAX_CRED_CACHE_ENTRIES {
+                cache.pop_first();
+            }
+        }
+        cache.insert(path.into(), (s, fp, raw.clone()));
         Ok((fp, raw))
     }
 }
@@ -526,7 +668,17 @@ impl Binding {
             return Ok(op.clone());
         }
         let op = build_operator(s, &root, cfg.as_deref())?;
-        self.pool.clients.lock().insert(key, (fp, op.clone()));
+        let max_clients = self
+            .pool
+            .limits
+            .max_open_tenants
+            .saturating_mul(16)
+            .max(256);
+        let mut clients = self.pool.clients.lock();
+        if !clients.contains_key(&key) && clients.len() >= max_clients {
+            clients.pop_first();
+        }
+        clients.insert(key, (fp, op.clone()));
         Ok(op)
     }
     async fn client(&self, r: &Reference, role: Role) -> Result<Operator> {
@@ -628,7 +780,7 @@ impl Binding {
         let mut h = super::raw::start_hash(hdr)?;
         let (mut orig, mut off) = (super::raw::start_hash(&r.header)?, 0);
         while off < r.size {
-            let end = (off + RAW_CHUNK).min(r.size);
+            let end = off.saturating_add(RAW_CHUNK).min(r.size);
             let data = self.read_range(r, off..end, true).await?;
             h.update(&data);
             orig.update(&data);
@@ -682,7 +834,7 @@ impl Binding {
                             self.enabled.load(Ordering::Relaxed),
                             "archive writer revoked"
                         );
-                        let end = (off + max).min(r.size);
+                        let end = off.saturating_add(max).min(r.size);
                         let data = match file {
                             Some(f) => {
                                 let mut b = vec![0; (end - off) as usize];
@@ -1224,4 +1376,155 @@ async fn multi_cloud_operator_construction_file_and_ambient_modes() {
         pool.creds.lock().is_empty(),
         "ambient mode must bypass static credential file cache"
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn object_backend_credential_hardening_no_secret_leaks_and_bounds() {
+    #[allow(deprecated)]
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    opendal::HttpTransporter::install_default(ReqwestTransport::default());
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(&Platform::default(), "sec", dir.path());
+
+    // 1. Oversized credential file (> 1 MiB) is rejected without loading into cache.
+    let big_cred = dir.path().join("big.json");
+    fs::write(&big_cred, vec![b'a'; MAX_CRED_FILE_BYTES + 1]).unwrap();
+    assert!(pool.load_creds(&big_cred).is_err());
+    assert!(!pool.creds.lock().contains_key(&big_cred));
+
+    // 2. Directory as credential_ref is rejected cleanly.
+    let cred_dir = dir.path().join("cred_dir");
+    fs::create_dir(&cred_dir).unwrap();
+    assert!(pool.load_creds(&cred_dir).is_err());
+
+    // 3. FIFO (named pipe) as credential_ref is rejected immediately without hanging!
+    let fifo = dir.path().join("cred.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert!(pool.load_creds(&fifo).is_err());
+
+    // 4. Symlink to a regular credential file (e.g. Kubernetes Secret mount) STILL works!
+    let real_cred = dir.path().join("..data_creds.json");
+    let link_cred = dir.path().join("k8s_creds.json");
+    let body = br#"{"access_key_id":"AKIA_K8S","secret_access_key":"SECRET_K8S"}"#;
+    fs::write(&real_cred, body).unwrap();
+    std::os::unix::fs::symlink(&real_cred, &link_cred).unwrap();
+    let (_, loaded) = pool.load_creds(&link_cred).unwrap();
+    assert_eq!(loaded.as_ref(), body);
+
+    // 5. Credential secrets NEVER leak in anyhow error messages across ALL remote backends!
+    let mk_store = |service: Service, endpoint: &str, account_name: &str| Store {
+        service,
+        version: 1,
+        root: "archive".into(),
+        bucket: "sec-bucket".into(),
+        endpoint: endpoint.into(),
+        region: "us-east-1".into(),
+        credential_mode: CredentialMode::File,
+        account_name: account_name.into(),
+        credential_ref: PathBuf::from("/tmp/c.json"),
+        read_credential_ref: None,
+        delete_credential_ref: None,
+        encryption_key_ref: None,
+        allowed_tenants: Default::default(),
+        previous: vec![],
+    };
+    let secret_cases: Vec<(Store, Vec<u8>, &[&str])> = vec![
+        (
+            mk_store(Service::S3, "https://s3.us-east-1.amazonaws.com", ""),
+            br#"{"access_key_id":"AKIA_LEAK_TEST","secret_access_key":"S3_SUPER_SECRET_XYZ\nINJECT","session_token":"S3_SESSION_TOK_999"}"#.to_vec(),
+            &["S3_SUPER_SECRET_XYZ", "S3_SESSION_TOK_999", "AKIA_LEAK_TEST"],
+        ),
+        (
+            mk_store(Service::Gcs, "", ""),
+            br#"{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nGCS_PRIVATE_KEY_CANARY_12345\n-----END PRIVATE KEY-----"}"#.to_vec(),
+            &["GCS_PRIVATE_KEY_CANARY_12345"],
+        ),
+        (
+            mk_store(Service::Gcs, "", ""),
+            br#"{"service_account_json":"not-json-GCS_WRAP_SECRET_777"}"#.to_vec(),
+            &["GCS_WRAP_SECRET_777"],
+        ),
+        (
+            mk_store(Service::Azblob, "", "zmacct"),
+            br#"{"account_key":"AZ_ACCOUNT_KEY_CANARY_888\r\n","sas_token":"AZ_SAS_CANARY_999"}"#.to_vec(),
+            &["AZ_ACCOUNT_KEY_CANARY_888", "AZ_SAS_CANARY_999"],
+        ),
+        (
+            mk_store(Service::Azblob, "", "zmacct"),
+            br#"{"account_key":"!!!NOT_VALID_BASE64_AZ_CANARY_555!!!"}"#.to_vec(),
+            &["AZ_CANARY_555"],
+        ),
+        (
+            mk_store(Service::Oss, "https://oss-cn-hangzhou.aliyuncs.com", ""),
+            br#"{"access_key_id":"LTAI_CANARY","access_key_secret":"OSS_SECRET_CANARY_333\n","security_token":"OSS_STS_CANARY_444"}"#.to_vec(),
+            &["OSS_SECRET_CANARY_333", "OSS_STS_CANARY_444"],
+        ),
+        (
+            mk_store(Service::Cos, "https://cos.ap-guangzhou.myqcloud.com", ""),
+            br#"{"secret_id":"AKID_CANARY","secret_key":"COS_SECRET_CANARY_666\n","security_token":"COS_CAM_CANARY_777"}"#.to_vec(),
+            &["COS_SECRET_CANARY_666", "COS_CAM_CANARY_777"],
+        ),
+    ];
+    for (store, raw, canaries) in secret_cases {
+        if let Err(err) = build_operator(&store, "archive/c/tenants/1", Some(&raw)) {
+            let display = format!("{err:#}");
+            let debug = format!("{err:?}");
+            for canary in canaries {
+                assert!(
+                    !display.contains(canary) && !debug.contains(canary),
+                    "secret canary `{canary}` leaked in error: display={display:?} debug={debug:?}"
+                );
+            }
+        }
+    }
+
+    // 6. Path traversal, invalid endpoints, and bad buckets are rejected by build_operator.
+    let s3_ok = mk_store(Service::S3, "https://s3.us-east-1.amazonaws.com", "");
+    assert!(build_operator(&s3_ok, "archive/../escape/tenants/1", None).is_err());
+    assert!(build_operator(&s3_ok, "/leading-slash/tenants/1", None).is_err());
+    let mut s3_bad_ep = s3_ok.clone();
+    s3_bad_ep.endpoint = "https://user:pass@evil.example.com".into();
+    assert!(build_operator(&s3_bad_ep, "archive/c/tenants/1", None).is_err());
+    let mut s3_bad_bucket = s3_ok.clone();
+    s3_bad_bucket.bucket = "bad/bucket".into();
+    assert!(build_operator(&s3_bad_bucket, "archive/c/tenants/1", None).is_err());
+    let az_no_ep = mk_store(Service::Azblob, "", "");
+    assert!(build_operator(&az_no_ep, "archive/c/tenants/1", None).is_err());
+
+    // 7. Lane::debit never panics on extreme byte counts (Instant overflow guard).
+    let lane = Lane {
+        archive: Arc::new(Semaphore::new(1)),
+        cold: Semaphore::new(1),
+        rate: Some(1),
+        next: Mutex::new(Instant::now()),
+    };
+    lane.debit(u64::MAX);
+    assert!(lane.delay() <= Duration::from_secs(3601));
+
+    // 8. Concurrent credential loads + rotation across 8 threads stay consistent without panics.
+    let rot_path = dir.path().join("rot.json");
+    fs::write(&rot_path, body).unwrap();
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let p = pool.clone();
+        let path = rot_path.clone();
+        let tmp = dir.path().join(format!("rot-{t}.tmp"));
+        handles.push(std::thread::spawn(move || {
+            for i in 0..40usize {
+                if t == 0 {
+                    let next =
+                        format!(r#"{{"access_key_id":"AKIA_{i}","secret_access_key":"SEC_{i}"}}"#);
+                    fs::write(&tmp, next.as_bytes()).unwrap();
+                    let _ = fs::rename(&tmp, &path);
+                }
+                let _ = p.load_creds(&path);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
 }

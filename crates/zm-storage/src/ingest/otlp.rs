@@ -6,7 +6,13 @@ use crate::{
     model::{
         self, Batch, DELTA, HISTOGRAM, Key, Labels, MAX_SERIES_BYTES, Metadata, MetricKind, NAME,
     },
-    storage::{ExemplarInput, WriteError},
+    storage::{
+        ExemplarInput, WriteError,
+        exemplars::{
+            MAX_EXEMPLAR_LABEL_BYTES, MAX_EXEMPLAR_LABELS, MAX_EXEMPLARS_PER_REQUEST,
+            MAX_EXEMPLARS_PER_SERIES, MAX_REQUEST_EXEMPLAR_BYTES,
+        },
+    },
     wire::{self, Count, Span, ZeroCount},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -45,6 +51,7 @@ impl Converted {
 }
 
 const MAX_ATTR_DEPTH: usize = 32;
+const MAX_OTLP_ID_BYTES: usize = 64;
 
 fn push_capped(out: &mut String, s: &str) -> Result<()> {
     ensure!(
@@ -196,6 +203,7 @@ struct Stream<'a> {
     hist_buf: Vec<u8>,
     exemplar_mode: ExemplarMode,
     exemplars: Vec<ExemplarInput>,
+    exemplar_bytes: usize,
     exemplars_dropped: usize,
     exemplars_rejected: usize,
 }
@@ -222,42 +230,122 @@ impl Stream<'_> {
             }
             ExemplarMode::Store => {}
         }
+        let total_in = raw.len();
+        if self.exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+            || self.exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+        {
+            self.exemplars_dropped += total_in;
+            return;
+        }
         let series_labels: Vec<(String, String)> = model::labels(b.key_bytes(key))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        for ex in raw {
+        let series_bytes: usize = series_labels.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(48)
+        });
+        let mut stored_for_series = 0usize;
+        for (idx, ex) in raw.into_iter().enumerate() {
+            if stored_for_series >= MAX_EXEMPLARS_PER_SERIES
+                || self.exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+                || self.exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+            {
+                self.exemplars_dropped += total_in - idx;
+                break;
+            }
             let Some(val) = ex.value.map(|v| match v {
                 otlp_exemplar::Value::AsDouble(d) => d,
                 otlp_exemplar::Value::AsInt(n) => n as f64,
             }) else {
+                self.exemplars_dropped += 1;
                 continue;
             };
+            if ex.filtered_attributes.len() > MAX_EXEMPLAR_LABELS
+                || ex.trace_id.len() > MAX_OTLP_ID_BYTES
+                || ex.span_id.len() > MAX_OTLP_ID_BYTES
+            {
+                self.exemplars_dropped += 1;
+                continue;
+            }
             let ts_ms = if ex.time_unix_nano > 0 {
                 (ex.time_unix_nano / 1_000_000) as i64
             } else {
                 fallback_ts_ms
             };
-            let mut ex_labels = Vec::with_capacity(ex.filtered_attributes.len() + 2);
+            let mut map = BTreeMap::<String, String>::new();
+            let mut ex_bytes = 0usize;
+            let mut oversized = false;
+            let mut insert_bounded = |k: String, v: String| -> bool {
+                if let Some(prev) = map.get(&k) {
+                    let next = ex_bytes.saturating_sub(prev.len()).saturating_add(v.len());
+                    if next > MAX_EXEMPLAR_LABEL_BYTES {
+                        return false;
+                    }
+                    ex_bytes = next;
+                    map.insert(k, v);
+                    true
+                } else {
+                    if map.len() >= MAX_EXEMPLAR_LABELS {
+                        return false;
+                    }
+                    let next = ex_bytes.saturating_add(k.len()).saturating_add(v.len());
+                    if next > MAX_EXEMPLAR_LABEL_BYTES {
+                        return false;
+                    }
+                    ex_bytes = next;
+                    map.insert(k, v);
+                    true
+                }
+            };
             for kv in &ex.filtered_attributes {
                 if kv.key.is_empty() || kv.key == NAME {
                     continue;
                 }
+                if kv.key.len() > MAX_EXEMPLAR_LABEL_BYTES {
+                    oversized = true;
+                    break;
+                }
                 if let Some(av) = kv.value.as_ref()
                     && let Ok(v) = any(av, 0)
                     && !v.is_empty()
+                    && (v.len() > MAX_EXEMPLAR_LABEL_BYTES
+                        || !insert_bounded(kv.key.clone(), v.into_owned()))
                 {
-                    ex_labels.push((kv.key.clone(), v.into_owned()));
+                    oversized = true;
+                    break;
                 }
             }
-            if !ex.trace_id.is_empty() && ex.trace_id.iter().any(|&b| b != 0) {
-                ex_labels.push(("trace_id".into(), hex_encode(&ex.trace_id)));
+            if !oversized
+                && !ex.trace_id.is_empty()
+                && ex.trace_id.iter().any(|&b| b != 0)
+                && !insert_bounded("trace_id".into(), hex_encode(&ex.trace_id))
+            {
+                oversized = true;
             }
-            if !ex.span_id.is_empty() && ex.span_id.iter().any(|&b| b != 0) {
-                ex_labels.push(("span_id".into(), hex_encode(&ex.span_id)));
+            if !oversized
+                && !ex.span_id.is_empty()
+                && ex.span_id.iter().any(|&b| b != 0)
+                && !insert_bounded("span_id".into(), hex_encode(&ex.span_id))
+            {
+                oversized = true;
             }
+            if oversized {
+                self.exemplars_dropped += 1;
+                continue;
+            }
+            let entry_bytes = series_bytes.saturating_add(ex_bytes).saturating_add(64);
+            if !self.exemplars.is_empty()
+                && self.exemplar_bytes.saturating_add(entry_bytes) > MAX_REQUEST_EXEMPLAR_BYTES
+            {
+                self.exemplars_dropped += total_in - idx;
+                break;
+            }
+            self.exemplar_bytes = self.exemplar_bytes.saturating_add(entry_bytes);
+            stored_for_series += 1;
             self.exemplars.push(ExemplarInput {
                 series_labels: series_labels.clone(),
-                exemplar_labels: ex_labels,
+                exemplar_labels: map.into_iter().collect(),
                 value: val,
                 ts_ms,
             });
@@ -522,7 +610,7 @@ pub fn convert(req: Request) -> Result<Converted> {
 }
 
 pub fn convert_with_mode(req: Request, exemplar_mode: ExemplarMode) -> Result<Converted> {
-    let (mut out, mut hist_buf) = (Converted::default(), Vec::new());
+    let (mut out, mut hist_buf, mut exemplar_bytes) = (Converted::default(), Vec::new(), 0usize);
     let push_nonempty = |dst: &mut Vec<(String, String)>, k: &str, v: String| {
         if !v.is_empty() {
             dst.push((k.into(), v));
@@ -578,6 +666,7 @@ pub fn convert_with_mode(req: Request, exemplar_mode: ExemplarMode) -> Result<Co
                     hist_buf: std::mem::take(&mut hist_buf),
                     exemplar_mode,
                     exemplars: std::mem::take(&mut out.exemplars),
+                    exemplar_bytes,
                     exemplars_dropped: out.exemplars_dropped,
                     exemplars_rejected: out.exemplars_rejected,
                 };
@@ -600,6 +689,7 @@ pub fn convert_with_mode(req: Request, exemplar_mode: ExemplarMode) -> Result<Co
                 }
                 hist_buf = stream.hist_buf;
                 out.exemplars = stream.exemplars;
+                exemplar_bytes = stream.exemplar_bytes;
                 out.exemplars_dropped = stream.exemplars_dropped;
                 out.exemplars_rejected = stream.exemplars_rejected;
                 if out.batch.len() > n {
@@ -877,5 +967,133 @@ mod tests {
         assert_eq!(rejected.batch.len(), 3);
         assert!(rejected.exemplars.is_empty());
         assert_eq!(rejected.exemplars_rejected, 3);
+    }
+
+    #[test]
+    fn otlp_exemplar_dos_bounds_drop_malicious_exemplars_without_rejecting_metrics() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, ResourceMetrics, ScopeMetrics,
+        };
+        let base_ns = 1_700_000_000_000_000_000u64;
+
+        // 1. Oversized trace_id / span_id, >64 filtered_attributes, and >4096B attribute value.
+        let huge_trace = OtlpExemplar {
+            trace_id: vec![0xaa; 1024],
+            time_unix_nano: base_ns,
+            value: Some(otlp_exemplar::Value::AsDouble(1.0)),
+            ..Default::default()
+        };
+        let huge_span = OtlpExemplar {
+            span_id: vec![0xbb; 1024],
+            time_unix_nano: base_ns,
+            value: Some(otlp_exemplar::Value::AsDouble(2.0)),
+            ..Default::default()
+        };
+        let too_many_attrs = OtlpExemplar {
+            filtered_attributes: (0..MAX_EXEMPLAR_LABELS + 5)
+                .map(|i| KeyValue {
+                    key: format!("k{i}"),
+                    value: Some(AnyValue {
+                        value: Some(Value::StringValue("v".into())),
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            time_unix_nano: base_ns,
+            value: Some(otlp_exemplar::Value::AsDouble(3.0)),
+            ..Default::default()
+        };
+        let huge_attr_val = OtlpExemplar {
+            filtered_attributes: vec![KeyValue {
+                key: "payload".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("x".repeat(MAX_EXEMPLAR_LABEL_BYTES + 1))),
+                }),
+                ..Default::default()
+            }],
+            time_unix_nano: base_ns,
+            value: Some(otlp_exemplar::Value::AsDouble(4.0)),
+            ..Default::default()
+        };
+        let nan_ex = OtlpExemplar {
+            trace_id: vec![1, 2, 3, 4],
+            time_unix_nano: base_ns,
+            value: Some(otlp_exemplar::Value::AsDouble(f64::NAN)),
+            ..Default::default()
+        };
+        let inf_ex = OtlpExemplar {
+            trace_id: vec![5, 6, 7, 8],
+            time_unix_nano: base_ns + 1_000_000,
+            value: Some(otlp_exemplar::Value::AsDouble(f64::INFINITY)),
+            ..Default::default()
+        };
+        let req = Request {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "otlp_dos_gauge".into(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                time_unix_nano: base_ns,
+                                value: Some(number_data_point::Value::AsDouble(1.0)),
+                                exemplars: vec![
+                                    huge_trace,
+                                    huge_span,
+                                    too_many_attrs,
+                                    huge_attr_val,
+                                    nan_ex,
+                                    inf_ex,
+                                ],
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let conv = convert_with_mode(req, ExemplarMode::Store).unwrap();
+        assert_eq!(conv.rejected, 0);
+        assert_eq!(conv.batch.len(), 1);
+        assert_eq!(conv.exemplars.len(), 2);
+        assert_eq!(conv.exemplars_dropped, 4);
+        assert!(conv.exemplars[0].value.is_nan());
+        assert!(conv.exemplars[1].value.is_infinite());
+
+        // 2. Flood of exemplars on a single series is capped at MAX_EXEMPLARS_PER_SERIES.
+        let flood_req = Request {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "otlp_flood_gauge".into(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                time_unix_nano: base_ns,
+                                value: Some(number_data_point::Value::AsDouble(1.0)),
+                                exemplars: (0..MAX_EXEMPLARS_PER_SERIES + 200)
+                                    .map(|i| OtlpExemplar {
+                                        trace_id: (i as u32 + 1).to_be_bytes().to_vec(),
+                                        time_unix_nano: base_ns + i as u64 * 1_000_000,
+                                        value: Some(otlp_exemplar::Value::AsDouble(i as f64)),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let flood = convert_with_mode(flood_req, ExemplarMode::Store).unwrap();
+        assert_eq!(flood.rejected, 0);
+        assert_eq!(flood.batch.len(), 1);
+        assert_eq!(flood.exemplars.len(), MAX_EXEMPLARS_PER_SERIES);
+        assert_eq!(flood.exemplars_dropped, 200);
     }
 }

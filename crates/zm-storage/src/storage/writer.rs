@@ -50,18 +50,30 @@ impl Outcome {
     }
 }
 
+const MAX_OFFENDER_NAME_BYTES: usize = 256;
+
+#[inline]
+fn bounded_offender_name(s: &str) -> Arc<str> {
+    if s.len() <= MAX_OFFENDER_NAME_BYTES {
+        Arc::from(s)
+    } else {
+        let end = s.floor_char_boundary(MAX_OFFENDER_NAME_BYTES);
+        Arc::from(&s[..end])
+    }
+}
+
 #[derive(Clone)]
 enum CardinalityReject {
     Metric {
-        metric: String,
+        metric: Arc<str>,
         reason: &'static str,
     },
     Label {
-        label: String,
+        label: Arc<str>,
         reason: &'static str,
     },
     Shape {
-        metric: String,
+        metric: Arc<str>,
         reason: &'static str,
     },
 }
@@ -109,6 +121,7 @@ fn check_series_cardinality<'a>(
     key: &'a [u8],
     cfg: &CardinalityConfig,
     pending: Option<&mut PendingCardinality<'a>>,
+    commit_pending: bool,
 ) -> std::result::Result<(), CardinalityReject> {
     if !cfg.is_active() {
         return Ok(());
@@ -122,7 +135,7 @@ fn check_series_cardinality<'a>(
         && pairs.len() > max_labels
     {
         return Err(CardinalityReject::Shape {
-            metric: metric.to_owned(),
+            metric: bounded_offender_name(metric),
             reason: "series exceeds max_label_names_per_series",
         });
     }
@@ -130,7 +143,7 @@ fn check_series_cardinality<'a>(
         && pairs.iter().any(|&(_, v)| v.len() > max_vlen)
     {
         return Err(CardinalityReject::Shape {
-            metric: metric.to_owned(),
+            metric: bounded_offender_name(metric),
             reason: "label value exceeds max_label_value_len",
         });
     }
@@ -142,7 +155,7 @@ fn check_series_cardinality<'a>(
             .unwrap_or(0);
         if cat.metric_series_count(metric).saturating_add(added) >= lim {
             return Err(CardinalityReject::Metric {
-                metric: metric.to_owned(),
+                metric: bounded_offender_name(metric),
                 reason: "per-metric series cardinality limit reached",
             });
         }
@@ -166,13 +179,13 @@ fn check_series_cardinality<'a>(
             .unwrap_or(0);
         if cat.label_value_count(k).saturating_add(added) >= lim {
             return Err(CardinalityReject::Label {
-                label: k.to_owned(),
+                label: bounded_offender_name(k),
                 reason: "per-label value cardinality limit reached",
             });
         }
         new_label_vals.push((k, v));
     }
-    if let Some(p) = pending {
+    if commit_pending && let Some(p) = pending {
         if metric_lim.is_some() {
             *p.metric_added.entry(metric).or_insert(0) += 1;
         }
@@ -663,6 +676,7 @@ impl Writer {
                         key_bytes,
                         cardinality,
                         Some(&mut pending_card),
+                        true,
                     ) {
                         return Ok(Some(SummaryReject::Cardinality(rej)));
                     }
@@ -683,10 +697,10 @@ impl Writer {
         cardinality: &CardinalityConfig,
         created: &mut Vec<usize>,
     ) -> Result<Vec<PreSlot>> {
-        let (mut uniq, mut pt_slot, mut last_ptr) = (
+        let (mut uniq, mut pt_slot, mut last_key) = (
             Vec::<(usize, u64, &[u8])>::new(),
             Vec::with_capacity(batch.points.len()),
-            None,
+            None::<(*const u8, usize)>,
         );
         for (i, item) in batch.points.iter().enumerate() {
             if item.key.resolved().is_some() || item.ts < cutoff {
@@ -694,8 +708,9 @@ impl Writer {
                 continue;
             }
             let key = batch.key_bytes(item.key);
-            if last_ptr != Some(key.as_ptr()) {
-                last_ptr = Some(key.as_ptr());
+            let cur_key = (key.as_ptr(), key.len());
+            if last_key != Some(cur_key) {
+                last_key = Some(cur_key);
                 uniq.push((i, item.key.hash, key));
             }
             pt_slot.push((uniq.len() - 1) as u32);
@@ -727,8 +742,13 @@ impl Writer {
             {
                 rej_map[u] = Some(r);
             } else if enforce_card
-                && let Err(rej) =
-                    check_series_cardinality(cat, k, cardinality, Some(&mut card_pending))
+                && let Err(rej) = check_series_cardinality(
+                    cat,
+                    k,
+                    cardinality,
+                    Some(&mut card_pending),
+                    missing.len() < avail,
+                )
             {
                 let r = rej_unique.len();
                 rej_unique.push((h, k, rej));
@@ -1013,7 +1033,9 @@ impl Writer {
                     } else if let Some(id) = cat.find(item.key.hash, key) {
                         id
                     } else {
-                        if let Err(rej) = check_series_cardinality(&cat, key, &cardinality, None) {
+                        if let Err(rej) =
+                            check_series_cardinality(&cat, key, &cardinality, None, false)
+                        {
                             rej.record(core, request.received);
                             result.reject(i, rej.reason());
                             continue;

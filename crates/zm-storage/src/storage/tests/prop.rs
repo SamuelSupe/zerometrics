@@ -10,8 +10,12 @@ use crate::{
     storage::{
         codec::{
             self,
-            miniblock::{MINI_MAX_POINTS, MiniCursor, MiniHeader, MiniPageBuilder, MiniPageView},
+            miniblock::{
+                MINI_MAGIC, MINI_MAGIC_V1, MINI_MAX_POINTS, MINI_MAX_SERIES, MiniCursor,
+                MiniHeader, MiniPageBuilder, MiniPageView, encode_v1_page,
+            },
         },
+        exemplars::{EXEMPLARS_FILE, ExemplarStore},
         floats::Column,
         head::{Head, LatestSummary},
         journal::{Journal, SERIES, WAL},
@@ -1712,6 +1716,341 @@ fn prop_bug41_floats_empty_range_safe() {
                 col.slice_range(*pos..*pos, &mut scratch).is_empty(),
                 "pos..pos slice empty"
             );
+            Ok(())
+        },
+    );
+}
+
+/// Security fuzz/property test: untrusted `MINI` (v1) & `MIN2` (v2) buffers (random bytes,
+/// OOM-crafted headers, truncations, bit-flips across >BLOCK_SIZE pages) NEVER panic or OOM,
+/// and any buffer accepted by `MiniHeader::parse` decodes consistently across cursor & direct APIs.
+#[test]
+fn prop_sec_miniblock_v1_v2_untrusted_fuzz_zero_panics() {
+    let base_ts = 1_700_000_000_000i64;
+    let seed_series: Vec<(SeriesId, Vec<(i64, u64)>)> = (0..72u32)
+        .map(|s| {
+            let pts = match s % 4 {
+                0 => vec![(base_ts + s as i64 * 10, (-0.0f64).to_bits())],
+                1 => vec![
+                    (base_ts, (s as f64).to_bits()),
+                    (base_ts + 15_000, (s as f64).to_bits()),
+                    (base_ts + 30_000, (s as f64).to_bits()),
+                ],
+                2 => vec![
+                    (base_ts + 500, crate::kernel::STALE_BITS),
+                    (base_ts + 10_500, f64::INFINITY.to_bits()),
+                    (base_ts + 20_500, 0x7ff8_1234_5678_9abc),
+                ],
+                _ => vec![
+                    (base_ts + 100, 1.0f64.to_bits()),
+                    (base_ts + 1_300, 2.0f64.to_bits()),
+                    (base_ts + 4_900, 3.0f64.to_bits()),
+                ],
+            };
+            (s * 3 + 1, pts)
+        })
+        .collect();
+    let (v1_base, _) = encode_v1_page(&seed_series).unwrap();
+    let mut mb = MiniPageBuilder::new();
+    for (id, pts) in &seed_series {
+        let refs: Vec<_> = pts
+            .iter()
+            .map(|&(ts, bits)| SampleRef {
+                ts,
+                bits,
+                detail: &[],
+            })
+            .collect();
+        mb.push(*id, &refs);
+    }
+    let mut v2_base = Vec::new();
+    mb.finish(&mut v2_base, &mut Vec::new()).unwrap();
+
+    // Deterministic OOM-crafted header bombs (must reject immediately in O(1), 0 allocations).
+    for magic in [MINI_MAGIC_V1, MINI_MAGIC] {
+        for (ns, nts, nval, step, min_ts) in [
+            (0u32, 0u32, 0u32, 0u32, 0i64),
+            (u32::MAX, u32::MAX, u32::MAX, u32::MAX, i64::MAX),
+            (
+                (MINI_MAX_SERIES as u32) + 1,
+                0,
+                (MINI_MAX_SERIES as u32) + 1,
+                1,
+                0,
+            ),
+            (1, u32::MAX, 1, 1, 0),
+            (1, 0, u32::MAX, 1, 0),
+            (8192, 8192 * 63, 8192 * 64, u32::MAX, i64::MAX),
+        ] {
+            let mut bomb = Vec::with_capacity(28);
+            bomb.extend_from_slice(&magic.to_le_bytes());
+            bomb.extend_from_slice(&ns.to_le_bytes());
+            bomb.extend_from_slice(&nts.to_le_bytes());
+            bomb.extend_from_slice(&nval.to_le_bytes());
+            bomb.extend_from_slice(&step.to_le_bytes());
+            bomb.extend_from_slice(&min_ts.to_le_bytes());
+            assert!(MiniHeader::parse(&bomb).is_err());
+            assert!(MiniPageView::parse(&bomb).is_err());
+        }
+    }
+
+    check(
+        "sec_miniblock_untrusted_fuzz",
+        256,
+        |r| {
+            let mode = r.next_usize(4);
+            match mode {
+                0 => {
+                    // Pure random buffer with valid or random magic.
+                    let len = r.next_usize(512);
+                    let mut buf: Vec<u8> = (0..len).map(|_| (r.next_u32() & 0xff) as u8).collect();
+                    if buf.len() >= 4 && r.bool() {
+                        let m = if r.bool() { MINI_MAGIC } else { MINI_MAGIC_V1 };
+                        buf[..4].copy_from_slice(&m.to_le_bytes());
+                    }
+                    buf
+                }
+                1 => {
+                    // Truncated valid v1 or v2 page.
+                    let src = if r.bool() { &v1_base } else { &v2_base };
+                    let cut = r.next_usize(src.len());
+                    src[..cut].to_vec()
+                }
+                2 => {
+                    // Mutated/bit-flipped v1 or v2 page (1..=8 byte flips).
+                    let mut buf = if r.bool() {
+                        v1_base.clone()
+                    } else {
+                        v2_base.clone()
+                    };
+                    let flips = 1 + r.next_usize(8);
+                    for _ in 0..flips {
+                        let pos = r.next_usize(buf.len());
+                        buf[pos] ^= (1u8 << r.next_usize(8)) | (r.next_u32() as u8);
+                    }
+                    buf
+                }
+                _ => {
+                    // Header-forged buffer with valid length but random body.
+                    let is_v2 = r.bool();
+                    let n_series = 1 + r.next_usize(8);
+                    let n_ts = r.next_usize(n_series * 4 + 1);
+                    let n_val = n_series + r.next_usize(n_series * 4 + 1);
+                    let n_blocks = n_series.div_ceil(64);
+                    let overhead = if is_v2 { 10 } else { 9 };
+                    let total = 28 + n_series * overhead + n_blocks * 8 + n_ts * 4 + n_val * 8;
+                    let mut buf: Vec<u8> =
+                        (0..total).map(|_| (r.next_u32() & 0xff) as u8).collect();
+                    let magic = if is_v2 { MINI_MAGIC } else { MINI_MAGIC_V1 };
+                    buf[0..4].copy_from_slice(&magic.to_le_bytes());
+                    buf[4..8].copy_from_slice(&(n_series as u32).to_le_bytes());
+                    buf[8..12].copy_from_slice(&(n_ts as u32).to_le_bytes());
+                    buf[12..16].copy_from_slice(&(n_val as u32).to_le_bytes());
+                    buf
+                }
+            }
+        },
+        |buf| {
+            if buf.len() > 28 {
+                vec![buf[..buf.len() / 2].to_vec()]
+            } else {
+                vec![]
+            }
+        },
+        |buf| -> Result<()> {
+            if let Ok(view) = MiniPageView::parse(buf) {
+                let mut cur = MiniCursor::default();
+                let mut pairs_cur = Vec::new();
+                let mut pairs_direct = Vec::new();
+                for i in 0..view.series_count() {
+                    if i > 0 {
+                        ensure!(view.id(i) > view.id(i - 1), "series ids must be ascending");
+                    }
+                    let _ = view.has_point_in(i, i64::MIN, i64::MAX)?;
+                    view.decode_all_pairs_cursor(i, &mut cur, &mut pairs_cur)?;
+                    view.decode_all_pairs(i, &mut pairs_direct)?;
+                    ensure!(
+                        pairs_cur == pairs_direct,
+                        "cursor and direct decode diverged at idx={i}"
+                    );
+                    ensure!(
+                        pairs_cur
+                            .windows(2)
+                            .all(|w| (w[0][0] as i64) < (w[1][0] as i64)),
+                        "decoded timestamps not strictly ascending"
+                    );
+                }
+                // Out-of-bounds index must return Err, never panic.
+                ensure!(
+                    view.has_point_in(view.series_count(), i64::MIN, i64::MAX)
+                        .is_err()
+                );
+                ensure!(
+                    view.decode_series(
+                        view.series_count(),
+                        i64::MIN,
+                        i64::MAX,
+                        &mut pairs_direct,
+                        false
+                    )
+                    .is_err()
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Security property test: IEEE-754 edge values (-0.0, StaleNaN, custom NaN, ±Inf, f64::MIN/MAX,
+/// subnormals) and extreme i64::MIN / i64::MAX timestamps preserve 0-ULP bit parity across v1 & v2.
+#[test]
+fn prop_sec_miniblock_v1_v2_edge_ieee754_and_extreme_timestamps() {
+    const EDGE_BITS: [u64; 10] = [
+        (-0.0f64).to_bits(),
+        0.0f64.to_bits(),
+        crate::kernel::STALE_BITS,
+        0x7ff8_1234_5678_9abc,
+        0xfff8_fedc_ba98_7654,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::MIN.to_bits(),
+        f64::MAX.to_bits(),
+        f64::MIN_POSITIVE.to_bits() >> 1, // subnormal
+    ];
+    check(
+        "sec_miniblock_ieee754_extreme_ts",
+        128,
+        |r| {
+            let anchor = match r.next_usize(4) {
+                0 => i64::MIN,
+                1 => i64::MAX - 1_000_000,
+                2 => -500_000,
+                _ => 1_700_000_000_000,
+            };
+            let n_series = 1 + r.next_usize(10);
+            let mut series = Vec::with_capacity(n_series);
+            for s in 0..n_series {
+                let len = 1 + r.next_usize(16);
+                let mut t = anchor + r.range_i64(0, 10_000);
+                let mut pts = Vec::with_capacity(len);
+                let regular = r.bool();
+                let step = r.range_i64(1, 20_000);
+                for k in 0..len {
+                    if k > 0 {
+                        let d = if regular {
+                            step
+                        } else {
+                            r.range_i64(1, 20_000)
+                        };
+                        match t.checked_add(d) {
+                            Some(nt) => t = nt,
+                            None => break,
+                        }
+                    }
+                    pts.push((t, *r.choose(&EDGE_BITS)));
+                }
+                series.push(((s as SeriesId) * 5 + 1, pts));
+            }
+            series
+        },
+        |s| {
+            shrink_vec(s, |_| vec![])
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect()
+        },
+        |series| -> Result<()> {
+            // V1 encode + parse + cursor decode
+            let (v1_raw, _) = encode_v1_page(series)?;
+            let v1_view = MiniPageView::parse(&v1_raw)?;
+            // V2 encode + parse + cursor decode
+            let mut mb = MiniPageBuilder::new();
+            for (id, pts) in series {
+                let refs: Vec<_> = pts
+                    .iter()
+                    .map(|&(ts, bits)| SampleRef {
+                        ts,
+                        bits,
+                        detail: &[],
+                    })
+                    .collect();
+                ensure!(codec::miniblock::eligible(&refs) && mb.can_fit(*id, &refs, usize::MAX));
+                mb.push(*id, &refs);
+            }
+            let mut v2_raw = Vec::new();
+            mb.finish(&mut v2_raw, &mut Vec::new())?;
+            let v2_view = MiniPageView::parse(&v2_raw)?;
+
+            let (mut c1, mut c2) = (MiniCursor::default(), MiniCursor::default());
+            let (mut out1, mut out2) = (Vec::new(), Vec::new());
+            for (i, (id, pts)) in series.iter().enumerate() {
+                let want: Vec<[u64; 2]> = pts.iter().map(|&(t, b)| [t as u64, b]).collect();
+                ensure!(v1_view.id(i) == *id && v2_view.id(i) == *id);
+                v1_view.decode_all_pairs_cursor(i, &mut c1, &mut out1)?;
+                v2_view.decode_all_pairs_cursor(i, &mut c2, &mut out2)?;
+                ensure!(out1 == want, "v1 0-ULP parity mismatch for id={id}");
+                ensure!(out2 == want, "v2 0-ULP parity mismatch for id={id}");
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Security fuzz/property test: untrusted `exemplars.bin` (`ZMEX0001`) files with valid CRCs,
+/// forged huge length prefixes, invalid UTF-8, and random mutations NEVER panic or OOM on open.
+#[test]
+fn prop_sec_exemplar_snapshot_fuzz_zero_panics_and_no_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::ExemplarConfig {
+        mode: crate::config::ExemplarMode::Store,
+        max_entries: 64,
+        retention: Duration::from_secs(3600),
+    };
+    let now = 1_700_000_000_000i64;
+    check(
+        "sec_exemplar_snapshot_fuzz",
+        192,
+        |r| {
+            let mode = r.next_usize(3);
+            let mut payload = Vec::new();
+            match mode {
+                0 => {
+                    // Valid-CRC OOM bomb with forged huge u64 counts.
+                    let n_words = 1 + r.next_usize(8);
+                    for _ in 0..n_words {
+                        let w =
+                            *r.choose(&[0u64, 1, 2, 65, 257, 1_000_000, 1_000_000_000, u64::MAX]);
+                        payload.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                1 => {
+                    let len = r.next_usize(256);
+                    payload = (0..len).map(|_| (r.next_u32() & 0xff) as u8).collect();
+                }
+                _ => {
+                    // Forged prefix followed by random trailing bytes.
+                    payload.extend_from_slice(&1u64.to_le_bytes());
+                    let len = r.next_usize(128);
+                    payload.extend((0..len).map(|_| (r.next_u32() & 0xff) as u8));
+                }
+            }
+            let mut file_bytes = Vec::with_capacity(8 + payload.len() + 4);
+            file_bytes.extend_from_slice(b"ZMEX0001");
+            file_bytes.extend_from_slice(&payload);
+            file_bytes.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+            file_bytes
+        },
+        |b| {
+            if b.len() > 16 {
+                vec![b[..16].to_vec()]
+            } else {
+                vec![]
+            }
+        },
+        |bytes| -> Result<()> {
+            std::fs::write(dir.path().join(EXEMPLARS_FILE), bytes)?;
+            let store = ExemplarStore::open(dir.path(), &cfg, now);
+            ensure!(store.len() <= cfg.max_entries, "store exceeded max_entries");
             Ok(())
         },
     );

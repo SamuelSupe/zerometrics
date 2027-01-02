@@ -607,3 +607,178 @@ async fn golden_v07_mini_v1_segment_opens_queries_compacts_to_min2_and_reopens_b
         }
     }
 }
+
+#[tokio::test]
+async fn golden_v07_mini_v1_ieee754_and_extreme_timestamp_upgrade_parity() {
+    // Prove 0-ULP IEEE-754 parity (-0.0, StaleNaN, custom NaN payloads, ±Inf, f64::MIN/MAX,
+    // subnormals) and extreme i64::MIN & near-i64::MAX timestamps across v0.7.0 MINI -> MIN2
+    // compaction upgrade and reopen under VerifySegments::Full.
+    for (anchor, write_base, received) in [
+        (i64::MIN, 1_700_000_000_000i64, 1_700_001_000_000i64),
+        (i64::MAX - 500_000, i64::MAX - 200_000, i64::MAX),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::with_capacity(16);
+        let mut defs_buf = Vec::new();
+        let mut latest = LatestSummary::new(2);
+
+        let edge_pts_0 = vec![
+            (anchor, (-0.0f64).to_bits()),
+            (anchor + 10_000, STALE_BITS),
+            (anchor + 20_000, 0x7ff8_dead_beef_cafe),
+            (anchor + 30_000, 0xfff8_0123_4567_89ab),
+            (anchor + 40_000, f64::INFINITY.to_bits()),
+            (anchor + 50_000, f64::NEG_INFINITY.to_bits()),
+            (anchor + 60_000, f64::MIN.to_bits()),
+            (anchor + 70_000, f64::MAX.to_bits()),
+            (anchor + 80_000, f64::MIN_POSITIVE.to_bits() >> 1),
+        ];
+        let edge_pts_1 = vec![
+            (anchor + 5_000, (-0.0f64).to_bits()),
+            (anchor + 25_000, (-0.0f64).to_bits()),
+            (anchor + 45_000, (-0.0f64).to_bits()),
+        ];
+        let mut expected = [edge_pts_0.clone(), edge_pts_1.clone()];
+
+        for (s, pts) in expected.iter().enumerate() {
+            let inst = format!("edge-{s}");
+            let mut key = Vec::new();
+            crate::model::encode_key(
+                &mut [(NAME, "v07_edge_ieee"), ("instance", &inst)],
+                &mut key,
+            )
+            .unwrap();
+            let sid = catalog
+                .insert(crate::model::fingerprint(&key), &key)
+                .unwrap();
+            assert_eq!(sid, s as u32);
+            dictionary::define(&mut defs_buf, &key);
+            latest.record(
+                sid,
+                Last {
+                    ts: pts.last().unwrap().0,
+                    sub_ns: 0,
+                    flags: 0,
+                },
+            );
+        }
+
+        let mut defs_journal = Journal::new(dir.path(), "series.log", journal::SERIES).unwrap();
+        dictionary::append(&mut defs_journal, &defs_buf, true).unwrap();
+        defs_journal.sync().unwrap();
+        drop(defs_journal);
+        checkpoint::write_latest(dir.path(), 1, &latest).unwrap();
+
+        let (mini_raw, (mf, ml, mlo, mhi)) =
+            encode_v1_page(&[(0, edge_pts_0), (1, edge_pts_1)]).unwrap();
+        assert_eq!(le_u32(&mini_raw), MINI_MAGIC_V1);
+
+        let seg_name = "part-0000000000000001-0.zms";
+        let part = write_v07_segment(
+            dir.path(),
+            seg_name,
+            0,
+            vec![RawPageSpec {
+                kind: PAGE_KIND_MINIBLOCK,
+                raw: mini_raw,
+                first: mf,
+                last: ml,
+                lo: mlo,
+                hi: mhi,
+                series_ids: vec![0, 1],
+                points: 12,
+            }],
+            false,
+            false,
+        );
+        let mut manifest = Manifest::empty(None);
+        (manifest.through, manifest.count, manifest.series) = (1, part.count, 2);
+        manifest.parts.push(part);
+        manifest.publish(dir.path()).unwrap();
+
+        let cfg = Config {
+            data_dir: dir.path().into(),
+            verify_segments: VerifySegments::Full,
+            segment_compression: SegmentCompression::Auto,
+            expected_series: 16,
+            ..Default::default()
+        };
+        {
+            let db = Database::open(cfg.clone()).unwrap();
+            // Append 4 small MIN2 waves and checkpoint each to trigger L0->L1 compaction.
+            for wave in 0..4i64 {
+                let mut b = Batch::default();
+                let t = write_base + wave * 10_000;
+                for (s, exp_row) in expected.iter_mut().enumerate() {
+                    let inst = format!("edge-{s}");
+                    let k = b
+                        .key(&mut [(NAME, "v07_edge_ieee"), ("instance", &inst)])
+                        .unwrap();
+                    let bits = if wave == 0 {
+                        (-0.0f64).to_bits()
+                    } else if wave == 1 {
+                        STALE_BITS
+                    } else {
+                        (wave as f64 + s as f64).to_bits()
+                    };
+                    b.push(
+                        k,
+                        SampleRef {
+                            ts: t,
+                            bits,
+                            detail: &[],
+                        },
+                    )
+                    .unwrap();
+                    exp_row.push((t, bits));
+                }
+                let out = db.write_at(b, received).await.unwrap();
+                assert_eq!(
+                    out.rejected, 0,
+                    "wave={wave} anchor={anchor} rejected: {out:?}"
+                );
+                db.checkpoint().await.unwrap();
+            }
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while db.overview().merges == 0
+                    || Manifest::open(dir.path())
+                        .unwrap()
+                        .parts
+                        .iter()
+                        .any(|p| p.file == seg_name)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("compaction did not upgrade extreme-ts v0.7.0 MINI segment");
+        }
+
+        let post = Manifest::open(dir.path()).unwrap();
+        assert!(post.parts.iter().all(|p| p.file != seg_name));
+        for part in &post.parts {
+            for m in inspect_segment_miniblock_magics(&dir.path().join(&part.file)) {
+                assert_eq!(m, MINI_MAGIC);
+            }
+        }
+
+        let reopened = Database::open(cfg).unwrap();
+        let rows = reopened
+            .snapshot()
+            .query_rows(&[0, 1], i64::MIN, i64::MAX, 16 << 20, || Ok(()))
+            .unwrap();
+        for (s, want) in expected.iter().enumerate() {
+            match &rows[s] {
+                Selected::Plain(got) => {
+                    let pairs: Vec<(i64, u64)> = got.iter().map(|&[t, b]| (t as i64, b)).collect();
+                    assert_eq!(
+                        &pairs, want,
+                        "0-ULP mismatch for anchor={anchor} series={s}"
+                    );
+                }
+                Selected::Detailed(_) => panic!("expected plain float rows"),
+            }
+        }
+    }
+}

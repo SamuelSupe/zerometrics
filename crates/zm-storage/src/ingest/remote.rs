@@ -2,7 +2,13 @@ use super::histogram::validate;
 use crate::{
     config::ExemplarMode,
     model::{Batch, HISTOGRAM, Key, Labels, MAX_LABELS, Metadata, MetricKind, NAME, SampleRef},
-    storage::{Database, ExemplarInput, Outcome, WriteError},
+    storage::{
+        Database, ExemplarInput, Outcome, WriteError,
+        exemplars::{
+            MAX_EXEMPLAR_LABEL_BYTES, MAX_EXEMPLAR_LABELS, MAX_EXEMPLARS_PER_REQUEST,
+            MAX_EXEMPLARS_PER_SERIES, MAX_REQUEST_EXEMPLAR_BYTES,
+        },
+    },
     wire::{self, Histogram, Sample},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -287,10 +293,20 @@ fn validate_series_labels(labels: &mut Labels<'_>) -> Result<Vec<(String, String
         .collect())
 }
 
+#[inline]
+fn series_label_bytes(labels: &[(String, String)]) -> usize {
+    labels.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(48)
+    })
+}
+
 fn add_v1_series(
     batch: &mut Batch,
     exemplars: &mut Vec<ExemplarInput>,
     dropped: &mut usize,
+    exemplar_bytes: &mut usize,
     mode: ExemplarMode,
     ts: wire::TimeSeries,
 ) -> Result<()> {
@@ -304,22 +320,70 @@ fn add_v1_series(
             ExemplarMode::Reject => bail!("exemplars are rejected by configuration"),
             ExemplarMode::Drop => *dropped += ts.exemplars.len(),
             ExemplarMode::Store => {
-                let series_labels = validate_series_labels(&mut l)?;
-                for ex in ts.exemplars {
-                    ensure!(ex.labels.len() <= MAX_LABELS, "too many exemplar labels");
-                    let mut ex_labels = Vec::with_capacity(ex.labels.len());
-                    for lbl in ex.labels {
-                        ensure!(!lbl.name.is_empty(), "empty exemplar label name");
-                        if !lbl.value.is_empty() {
-                            ex_labels.push((lbl.name, lbl.value));
+                let total_in = ts.exemplars.len();
+                if exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+                    || *exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+                {
+                    *dropped += total_in;
+                } else {
+                    let series_labels = validate_series_labels(&mut l)?;
+                    let series_bytes = series_label_bytes(&series_labels);
+                    for (idx, ex) in ts.exemplars.into_iter().enumerate() {
+                        if idx >= MAX_EXEMPLARS_PER_SERIES
+                            || exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+                            || *exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+                        {
+                            *dropped += total_in - idx;
+                            break;
                         }
+                        ensure!(
+                            ex.labels.len() <= MAX_EXEMPLAR_LABELS,
+                            "too many exemplar labels"
+                        );
+                        let ex_bytes = {
+                            let mut seen = smallvec::SmallVec::<[&str; 8]>::new();
+                            let mut total_b = 0usize;
+                            for lbl in &ex.labels {
+                                ensure!(!lbl.name.is_empty(), "empty exemplar label name");
+                                ensure!(
+                                    !seen.contains(&lbl.name.as_str()),
+                                    "duplicate exemplar label name"
+                                );
+                                seen.push(lbl.name.as_str());
+                                if !lbl.value.is_empty() {
+                                    total_b = total_b
+                                        .saturating_add(lbl.name.len())
+                                        .saturating_add(lbl.value.len());
+                                    ensure!(
+                                        total_b <= MAX_EXEMPLAR_LABEL_BYTES,
+                                        "exemplar labels exceed size limit"
+                                    );
+                                }
+                            }
+                            total_b
+                        };
+                        let entry_bytes = series_bytes.saturating_add(ex_bytes).saturating_add(64);
+                        if !exemplars.is_empty()
+                            && exemplar_bytes.saturating_add(entry_bytes)
+                                > MAX_REQUEST_EXEMPLAR_BYTES
+                        {
+                            *dropped += total_in - idx;
+                            break;
+                        }
+                        let mut ex_labels = Vec::with_capacity(ex.labels.len());
+                        for lbl in ex.labels {
+                            if !lbl.value.is_empty() {
+                                ex_labels.push((lbl.name, lbl.value));
+                            }
+                        }
+                        *exemplar_bytes = exemplar_bytes.saturating_add(entry_bytes);
+                        exemplars.push(ExemplarInput {
+                            series_labels: series_labels.clone(),
+                            exemplar_labels: ex_labels,
+                            value: ex.value,
+                            ts_ms: ex.timestamp,
+                        });
                     }
-                    exemplars.push(ExemplarInput {
-                        series_labels: series_labels.clone(),
-                        exemplar_labels: ex_labels,
-                        value: ex.value,
-                        ts_ms: ex.timestamp,
-                    });
                 }
             }
         }
@@ -405,10 +469,11 @@ fn parse_v2_labels<'a>(
 type DecodedParts = (Batch, Vec<ExemplarInput>, usize);
 
 fn decode_v1_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<DecodedParts>> {
-    let (mut batch, mut labels, mut exemplars, mut dropped) = (
+    let (mut batch, mut labels, mut exemplars, mut dropped, mut exemplar_bytes) = (
         Batch::with_capacity((data.len() / 120).min(32768)),
         smallvec::SmallVec::new(),
         Vec::new(),
+        0usize,
         0usize,
     );
     while !data.is_empty() {
@@ -428,7 +493,16 @@ fn decode_v1_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<Decode
                 }
                 let res = wire::TimeSeries::decode(raw_ts)
                     .map_err(Into::into)
-                    .and_then(|d| add_v1_series(&mut batch, &mut exemplars, &mut dropped, mode, d));
+                    .and_then(|d| {
+                        add_v1_series(
+                            &mut batch,
+                            &mut exemplars,
+                            &mut dropped,
+                            &mut exemplar_bytes,
+                            mode,
+                            d,
+                        )
+                    });
                 if let Err(e) = res {
                     return Some(Err(e));
                 }
@@ -460,10 +534,11 @@ fn decode_v2_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<Decode
     if syms.first().is_none_or(|s| !s.is_empty()) {
         return None;
     }
-    let (mut batch, mut labels, mut exemplars, mut dropped) = (
+    let (mut batch, mut labels, mut exemplars, mut dropped, mut exemplar_bytes) = (
         Batch::with_capacity((data.len() / 64).min(32768)),
         smallvec::SmallVec::new(),
         Vec::new(),
+        0usize,
         0usize,
     );
     while !data.is_empty() {
@@ -481,7 +556,17 @@ fn decode_v2_stream(mut data: &[u8], mode: ExemplarMode) -> Option<Result<Decode
         }
         if wire::TimeSeriesV2::decode(raw_ts)
             .map_err(Into::into)
-            .and_then(|d| add_v2_series(&mut batch, &mut exemplars, &mut dropped, mode, &syms, d))
+            .and_then(|d| {
+                add_v2_series(
+                    &mut batch,
+                    &mut exemplars,
+                    &mut dropped,
+                    &mut exemplar_bytes,
+                    mode,
+                    &syms,
+                    d,
+                )
+            })
             .is_err()
         {
             return None;
@@ -494,6 +579,7 @@ fn add_v2_series(
     batch: &mut Batch,
     exemplars: &mut Vec<ExemplarInput>,
     dropped: &mut usize,
+    exemplar_bytes: &mut usize,
     mode: ExemplarMode,
     symbols: &[&[u8]],
     ts: wire::TimeSeriesV2,
@@ -544,27 +630,67 @@ fn add_v2_series(
             ExemplarMode::Reject => bail!("exemplars are rejected by configuration"),
             ExemplarMode::Drop => *dropped += ts.exemplars.len(),
             ExemplarMode::Store => {
-                let series_labels = validate_series_labels(&mut labels)?;
-                for ex in ts.exemplars {
-                    ensure!(
-                        ex.labels_refs.len().is_multiple_of(2)
-                            && ex.labels_refs.len() <= 2 * MAX_LABELS,
-                        "invalid v2 exemplar label refs"
-                    );
-                    let mut ex_labels = Vec::with_capacity(ex.labels_refs.len() / 2);
-                    for &[k_ref, v_ref] in ex.labels_refs.as_chunks::<2>().0 {
-                        let (k, v) = (get(k_ref)?, get(v_ref)?);
-                        ensure!(!k.is_empty(), "empty exemplar label name");
-                        if !v.is_empty() {
-                            ex_labels.push((k.to_owned(), v.to_owned()));
+                let total_in = ts.exemplars.len();
+                if exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+                    || *exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+                {
+                    *dropped += total_in;
+                } else {
+                    let series_labels = validate_series_labels(&mut labels)?;
+                    let series_bytes = series_label_bytes(&series_labels);
+                    let mut seen = smallvec::SmallVec::<[&str; 8]>::new();
+                    for (idx, ex) in ts.exemplars.into_iter().enumerate() {
+                        if idx >= MAX_EXEMPLARS_PER_SERIES
+                            || exemplars.len() >= MAX_EXEMPLARS_PER_REQUEST
+                            || *exemplar_bytes >= MAX_REQUEST_EXEMPLAR_BYTES
+                        {
+                            *dropped += total_in - idx;
+                            break;
                         }
+                        ensure!(
+                            ex.labels_refs.len().is_multiple_of(2)
+                                && ex.labels_refs.len() <= 2 * MAX_EXEMPLAR_LABELS,
+                            "invalid v2 exemplar label refs"
+                        );
+                        seen.clear();
+                        let mut ex_bytes = 0usize;
+                        let mut pairs = smallvec::SmallVec::<[(&str, &str); 8]>::with_capacity(
+                            ex.labels_refs.len() / 2,
+                        );
+                        for &[k_ref, v_ref] in ex.labels_refs.as_chunks::<2>().0 {
+                            let (k, v) = (get(k_ref)?, get(v_ref)?);
+                            ensure!(!k.is_empty(), "empty exemplar label name");
+                            ensure!(!seen.contains(&k), "duplicate exemplar label name");
+                            seen.push(k);
+                            if !v.is_empty() {
+                                ex_bytes = ex_bytes.saturating_add(k.len()).saturating_add(v.len());
+                                ensure!(
+                                    ex_bytes <= MAX_EXEMPLAR_LABEL_BYTES,
+                                    "exemplar labels exceed size limit"
+                                );
+                                pairs.push((k, v));
+                            }
+                        }
+                        let entry_bytes = series_bytes.saturating_add(ex_bytes).saturating_add(64);
+                        if !exemplars.is_empty()
+                            && exemplar_bytes.saturating_add(entry_bytes)
+                                > MAX_REQUEST_EXEMPLAR_BYTES
+                        {
+                            *dropped += total_in - idx;
+                            break;
+                        }
+                        let ex_labels: Vec<(String, String)> = pairs
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                            .collect();
+                        *exemplar_bytes = exemplar_bytes.saturating_add(entry_bytes);
+                        exemplars.push(ExemplarInput {
+                            series_labels: series_labels.clone(),
+                            exemplar_labels: ex_labels,
+                            value: ex.value,
+                            ts_ms: ex.timestamp,
+                        });
                     }
-                    exemplars.push(ExemplarInput {
-                        series_labels: series_labels.clone(),
-                        exemplar_labels: ex_labels,
-                        value: ex.value,
-                        ts_ms: ex.timestamp,
-                    });
                 }
             }
         }
@@ -601,11 +727,19 @@ pub fn decode_protobuf_with_exemplars(
             let mut batch = Batch::with_capacity(req.timeseries.len());
             let mut exemplars = Vec::new();
             let mut dropped = 0usize;
+            let mut exemplar_bytes = 0usize;
             for m in req.metadata {
                 push_v1_meta(&mut batch, m)?;
             }
             for ts in req.timeseries {
-                add_v1_series(&mut batch, &mut exemplars, &mut dropped, mode, ts)?;
+                add_v1_series(
+                    &mut batch,
+                    &mut exemplars,
+                    &mut dropped,
+                    &mut exemplar_bytes,
+                    mode,
+                    ts,
+                )?;
             }
             Ok((batch, exemplars, dropped))
         }
@@ -622,8 +756,17 @@ pub fn decode_protobuf_with_exemplars(
             let mut batch = Batch::with_capacity(req.timeseries.len());
             let mut exemplars = Vec::new();
             let mut dropped = 0usize;
+            let mut exemplar_bytes = 0usize;
             for ts in req.timeseries {
-                add_v2_series(&mut batch, &mut exemplars, &mut dropped, mode, &syms, ts)?;
+                add_v2_series(
+                    &mut batch,
+                    &mut exemplars,
+                    &mut dropped,
+                    &mut exemplar_bytes,
+                    mode,
+                    &syms,
+                    ts,
+                )?;
             }
             Ok((batch, exemplars, dropped))
         }
@@ -1076,5 +1219,255 @@ mod tests {
         assert!(
             decode_protobuf_with_exemplars(&v2_body, Version::V2, ExemplarMode::Reject).is_err()
         );
+    }
+
+    #[test]
+    fn remote_write_v1_and_v2_exemplar_dos_bounds_and_special_floats() {
+        use wire::*;
+
+        // 1. V1: reject > MAX_EXEMPLAR_LABELS, > MAX_EXEMPLAR_LABEL_BYTES, and duplicate label names.
+        let mk_v1 = |ex_labels: Vec<Label>| {
+            WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![Label {
+                        name: NAME.into(),
+                        value: "ex_dos_v1".into(),
+                    }],
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: 1_700_000_000_000,
+                        ..Default::default()
+                    }],
+                    exemplars: vec![Exemplar {
+                        labels: ex_labels,
+                        value: 1.0,
+                        timestamp: 1_700_000_000_000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let too_many = (0..=MAX_EXEMPLAR_LABELS)
+            .map(|i| Label {
+                name: format!("k{i}"),
+                value: "v".into(),
+            })
+            .collect();
+        assert!(
+            decode_protobuf_with_exemplars(&mk_v1(too_many), Version::V1, ExemplarMode::Store)
+                .is_err()
+        );
+
+        let too_large = vec![Label {
+            name: "trace_id".into(),
+            value: "a".repeat(MAX_EXEMPLAR_LABEL_BYTES),
+        }];
+        assert!(
+            decode_protobuf_with_exemplars(&mk_v1(too_large), Version::V1, ExemplarMode::Store)
+                .is_err()
+        );
+
+        let dup = vec![
+            Label {
+                name: "trace_id".into(),
+                value: "a".into(),
+            },
+            Label {
+                name: "trace_id".into(),
+                value: "b".into(),
+            },
+        ];
+        assert!(
+            decode_protobuf_with_exemplars(&mk_v1(dup), Version::V1, ExemplarMode::Store).is_err()
+        );
+
+        // 2. V1: per-series flood cap drops excess exemplars without dropping healthy samples,
+        //    and NaN / ±Inf exemplar values decode safely.
+        let mut flood_exs: Vec<Exemplar> = (0..MAX_EXEMPLARS_PER_SERIES + 150)
+            .map(|i| Exemplar {
+                labels: vec![Label {
+                    name: "trace_id".into(),
+                    value: format!("t{i}"),
+                }],
+                value: match i {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => f64::NEG_INFINITY,
+                    3 => f64::MIN,
+                    4 => f64::MAX,
+                    _ => i as f64,
+                },
+                timestamp: 1_700_000_000_000 + i as i64,
+            })
+            .collect();
+        let flood_v1 = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![Label {
+                    name: NAME.into(),
+                    value: "ex_flood_v1".into(),
+                }],
+                samples: vec![Sample {
+                    value: 42.0,
+                    timestamp: 1_700_000_000_000,
+                    ..Default::default()
+                }],
+                exemplars: std::mem::take(&mut flood_exs),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let (b1, ex1, drop1) =
+            decode_protobuf_with_exemplars(&flood_v1, Version::V1, ExemplarMode::Store).unwrap();
+        assert_eq!(b1.len(), 1);
+        assert_eq!(ex1.len(), MAX_EXEMPLARS_PER_SERIES);
+        assert_eq!(drop1, 150);
+        assert!(ex1[0].value.is_nan());
+        assert_eq!(ex1[1].value, f64::INFINITY);
+        assert_eq!(ex1[2].value, f64::NEG_INFINITY);
+        assert_eq!(ex1[3].value.to_bits(), f64::MIN.to_bits());
+        assert_eq!(ex1[4].value.to_bits(), f64::MAX.to_bits());
+
+        // 2b. V1: per-request flood cap across many series stops at MAX_EXEMPLARS_PER_REQUEST.
+        let req_flood_v1 = WriteRequest {
+            timeseries: (0..25usize)
+                .map(|s| TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: NAME.into(),
+                            value: "ex_req_flood".into(),
+                        },
+                        Label {
+                            name: "s".into(),
+                            value: s.to_string(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: s as f64,
+                        timestamp: 1_700_000_000_000,
+                        ..Default::default()
+                    }],
+                    exemplars: (0..MAX_EXEMPLARS_PER_SERIES)
+                        .map(|i| Exemplar {
+                            labels: vec![Label {
+                                name: "trace_id".into(),
+                                value: format!("t{s}_{i}"),
+                            }],
+                            value: i as f64,
+                            timestamp: 1_700_000_000_000 + i as i64,
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let (brf, exrf, drf) =
+            decode_protobuf_with_exemplars(&req_flood_v1, Version::V1, ExemplarMode::Store)
+                .unwrap();
+        assert_eq!(brf.len(), 25);
+        assert_eq!(exrf.len(), MAX_EXEMPLARS_PER_REQUEST);
+        assert_eq!(
+            drf,
+            25 * MAX_EXEMPLARS_PER_SERIES - MAX_EXEMPLARS_PER_REQUEST
+        );
+
+        // 3. V2: reject > MAX_EXEMPLAR_LABEL_BYTES & duplicate labels via symbol table,
+        //    and bound V2 symbol-table memory amplification across many series/exemplars.
+        let big_val = "z".repeat(MAX_EXEMPLAR_LABEL_BYTES + 1);
+        let bad_v2 = WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "m".into(),
+                "trace_id".into(),
+                big_val,
+            ],
+            timeseries: vec![TimeSeriesV2 {
+                labels_refs: vec![1, 2],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1_700_000_000_000,
+                    ..Default::default()
+                }],
+                exemplars: vec![ExemplarV2 {
+                    labels_refs: vec![3, 4],
+                    value: 1.0,
+                    timestamp: 1_700_000_000_000,
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        assert!(decode_protobuf_with_exemplars(&bad_v2, Version::V2, ExemplarMode::Store).is_err());
+
+        let dup_v2 = WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "m".into(),
+                "trace_id".into(),
+                "a".into(),
+            ],
+            timeseries: vec![TimeSeriesV2 {
+                labels_refs: vec![1, 2],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1_700_000_000_000,
+                    ..Default::default()
+                }],
+                exemplars: vec![ExemplarV2 {
+                    labels_refs: vec![3, 4, 3, 4],
+                    value: 1.0,
+                    timestamp: 1_700_000_000_000,
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        assert!(decode_protobuf_with_exemplars(&dup_v2, Version::V2, ExemplarMode::Store).is_err());
+
+        // V2 amplification bomb: large 40 KiB series label cloned across 1000 exemplars stays bounded
+        // by MAX_EXEMPLARS_PER_SERIES and MAX_REQUEST_EXEMPLAR_BYTES.
+        let wide_series_val = "s".repeat(40_000);
+        let amp_v2 = WriteRequestV2 {
+            symbols: vec![
+                "".into(),
+                NAME.into(),
+                "amp_metric".into(),
+                "big".into(),
+                wide_series_val,
+                "trace_id".into(),
+                "tr".into(),
+            ],
+            timeseries: (0..4u32)
+                .map(|s| TimeSeriesV2 {
+                    labels_refs: vec![1, 2, 3, 4],
+                    samples: vec![Sample {
+                        value: s as f64,
+                        timestamp: 1_700_000_000_000 + s as i64 * 1000,
+                        ..Default::default()
+                    }],
+                    exemplars: (0..300)
+                        .map(|i| ExemplarV2 {
+                            labels_refs: vec![5, 6],
+                            value: i as f64,
+                            timestamp: 1_700_000_000_000 + i as i64,
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .encode_to_vec();
+        let (b_amp, ex_amp, drop_amp) =
+            decode_protobuf_with_exemplars(&amp_v2, Version::V2, ExemplarMode::Store).unwrap();
+        assert_eq!(b_amp.len(), 4);
+        assert!(ex_amp.len() <= MAX_EXEMPLARS_PER_REQUEST);
+        assert!(ex_amp.len() * 40_000 <= MAX_REQUEST_EXEMPLAR_BYTES + 40_000);
+        assert_eq!(ex_amp.len() + drop_amp, 4 * 300);
     }
 }

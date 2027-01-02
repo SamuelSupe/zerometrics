@@ -3,25 +3,32 @@
 use crate::{
     catalog::Matcher,
     config::{ExemplarConfig, ExemplarMode},
-    model::{self, MAX_LABELS, NAME},
-    storage::journal::{atomic_file, le_u32},
+    model::{self, MAX_LABELS, MAX_SERIES_BYTES, NAME},
+    storage::journal::{le_u32, sync_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
-    io::Write,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     path::Path,
     sync::Arc,
 };
 
 pub(super) const EXEMPLARS_FILE: &str = "exemplars.bin";
 const EXEMPLAR_MAGIC: &[u8; 8] = b"ZMEX0001";
-const MAX_EXEMPLAR_LABELS: usize = 64;
-const MAX_EXEMPLAR_LABEL_BYTES: usize = 4096;
+pub(crate) const MAX_EXEMPLAR_LABELS: usize = 64;
+pub(crate) const MAX_EXEMPLAR_LABEL_BYTES: usize = 4096;
+pub(crate) const MAX_EXEMPLARS_PER_SERIES: usize = 256;
+pub(crate) const MAX_EXEMPLARS_PER_REQUEST: usize = 4096;
+pub(crate) const MAX_REQUEST_EXEMPLAR_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXEMPLAR_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRIES: usize = 10_000_000;
+const MIN_PERSISTED_EXEMPLAR_BYTES: usize = 40;
+const MAX_FUTURE_SKEW_MS: i64 = 15 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExemplarInput {
@@ -75,7 +82,11 @@ fn deserialize_ts_seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64,
     if !secs.is_finite() {
         return Err(serde::de::Error::custom("non-finite exemplar timestamp"));
     }
-    Ok((secs * 1000.0).round() as i64)
+    let ms = (secs * 1000.0).round();
+    if !ms.is_finite() || ms < i64::MIN as f64 || ms >= (i64::MAX as f64) {
+        return Err(serde::de::Error::custom("exemplar timestamp out of range"));
+    }
+    Ok(ms as i64)
 }
 
 /// Prometheus `/api/v1/query_exemplars` exemplar entry.
@@ -113,7 +124,7 @@ pub struct ExemplarSeries {
 #[derive(Clone)]
 struct RingEntry {
     seq: u64,
-    series_id: u32,
+    series_id: u64,
     exemplar_labels: Vec<(String, String)>,
     value: f64,
     ts_ms: i64,
@@ -126,7 +137,7 @@ struct SeriesBucket {
     seqs: VecDeque<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct PersistedExemplar {
     series_labels: Vec<(String, String)>,
     exemplar_labels: Vec<(String, String)>,
@@ -135,7 +146,7 @@ struct PersistedExemplar {
     ingested_ms: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct PersistedSnapshot {
     entries: Vec<PersistedExemplar>,
 }
@@ -146,9 +157,9 @@ struct Inner {
     head_seq: u64,
     next_seq: u64,
     max_ts: i64,
-    next_series_id: u32,
-    series: HashMap<u32, SeriesBucket>,
-    series_by_key: HashMap<Vec<u8>, u32>,
+    next_series_id: u64,
+    series: HashMap<u64, SeriesBucket>,
+    series_by_key: HashMap<Vec<u8>, u64>,
     version: u64,
     persisted_version: u64,
 }
@@ -178,7 +189,9 @@ impl Inner {
         let ts_cut = if self.max_ts == i64::MIN {
             i64::MIN
         } else {
-            self.max_ts.saturating_sub(ret)
+            self.max_ts
+                .min(now_ms.saturating_add(MAX_FUTURE_SKEW_MS))
+                .saturating_sub(ret)
         };
         let ingest_cut = now_ms.saturating_sub(ret);
         Some((ts_cut, ingest_cut))
@@ -192,21 +205,53 @@ impl Inner {
         entry.ts_ms < ts_cut || entry.ingested_ms < ingest_cut
     }
 
+    fn alloc_series_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_series_id;
+            self.next_series_id = self.next_series_id.wrapping_add(1);
+            if !self.series.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        let cap = self.config.max_entries;
+        if cap == 0 {
+            self.ring.shrink_to_fit();
+            self.series.shrink_to_fit();
+            self.series_by_key.shrink_to_fit();
+            return;
+        }
+        let threshold = cap.saturating_mul(4).max(64);
+        if self.ring.capacity() > threshold {
+            self.ring.shrink_to(cap);
+        }
+        if self.series.capacity() > threshold {
+            self.series.shrink_to(self.series.len().max(cap.min(64)));
+        }
+        if self.series_by_key.capacity() > threshold {
+            self.series_by_key
+                .shrink_to(self.series_by_key.len().max(cap.min(64)));
+        }
+    }
+
     fn pop_oldest(&mut self) -> bool {
         let Some(old) = self.ring.pop_front() else {
             return false;
         };
         self.head_seq = self.ring.front().map_or(self.next_seq, |e| e.seq);
+        let mut remove_series = false;
         if let Some(bucket) = self.series.get_mut(&old.series_id) {
             if bucket.seqs.front() == Some(&old.seq) {
                 bucket.seqs.pop_front();
             } else if let Some(pos) = bucket.seqs.iter().position(|&s| s == old.seq) {
                 bucket.seqs.remove(pos);
             }
-            if bucket.seqs.is_empty() {
-                let removed = self.series.remove(&old.series_id).unwrap();
-                self.series_by_key.remove(&removed.key_bytes);
-            }
+            remove_series = bucket.seqs.is_empty();
+        }
+        if remove_series && let Some(removed) = self.series.remove(&old.series_id) {
+            self.series_by_key.remove(&removed.key_bytes);
         }
         true
     }
@@ -244,6 +289,7 @@ impl Inner {
                 self.max_ts = i64::MIN;
                 self.version += 1;
             }
+            self.shrink_if_oversized();
             return before;
         }
         let has_expired =
@@ -256,6 +302,7 @@ impl Inner {
             if removed > 0 {
                 self.version += 1;
             }
+            self.shrink_if_oversized();
             return removed;
         }
 
@@ -283,8 +330,7 @@ impl Inner {
             let sid = match self.series_by_key.get(&key_bytes) {
                 Some(&id) => id,
                 None => {
-                    let id = self.next_series_id;
-                    self.next_series_id = self.next_series_id.wrapping_add(1);
+                    let id = self.alloc_series_id();
                     self.series_by_key.insert(key_bytes.clone(), id);
                     self.series.insert(
                         id,
@@ -302,13 +348,16 @@ impl Inner {
             entry.seq = seq;
             entry.series_id = sid;
             self.max_ts = self.max_ts.max(entry.ts_ms);
-            self.series.get_mut(&sid).unwrap().seqs.push_back(seq);
+            if let Some(bucket) = self.series.get_mut(&sid) {
+                bucket.seqs.push_back(seq);
+            }
             self.ring.push_back(entry);
         }
         let removed = before.saturating_sub(self.ring.len());
         if removed > 0 {
             self.version += 1;
         }
+        self.shrink_if_oversized();
         removed
     }
 
@@ -330,9 +379,15 @@ impl Inner {
             return false;
         };
 
-        // Advance max_ts first and reject exemplars already older than the event-time retention window.
-        let effective_max = self.max_ts.max(ts_ms);
+        // Reject future-poisoned exemplars beyond MAX_FUTURE_SKEW_MS and those older than retention.
         let ret = i64::try_from(self.config.retention.as_millis()).unwrap_or(i64::MAX);
+        if ret > 0 && ts_ms > ingested_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+            return false;
+        }
+        let effective_max = self
+            .max_ts
+            .max(ts_ms)
+            .min(ingested_ms.saturating_add(MAX_FUTURE_SKEW_MS));
         if ret > 0 && ts_ms < effective_max.saturating_sub(ret) {
             return false;
         }
@@ -342,7 +397,8 @@ impl Inner {
             && let Some(bucket) = self.series.get(&sid)
             && let Some(&last_seq) = bucket.seqs.back()
             && last_seq >= self.head_seq
-            && let Some(last) = self.ring.get((last_seq - self.head_seq) as usize)
+            && let Ok(off) = usize::try_from(last_seq - self.head_seq)
+            && let Some(last) = self.ring.get(off)
             && last.ts_ms == ts_ms
             && last.value.to_bits() == value.to_bits()
             && last.exemplar_labels == ex_labels
@@ -361,8 +417,7 @@ impl Inner {
         let sid = match self.series_by_key.get(&key_bytes) {
             Some(&id) => id,
             None => {
-                let id = self.next_series_id;
-                self.next_series_id = self.next_series_id.wrapping_add(1);
+                let id = self.alloc_series_id();
                 self.series_by_key.insert(key_bytes.clone(), id);
                 self.series.insert(
                     id,
@@ -389,7 +444,9 @@ impl Inner {
             ts_ms,
             ingested_ms,
         });
-        self.series.get_mut(&sid).unwrap().seqs.push_back(seq);
+        if let Some(bucket) = self.series.get_mut(&sid) {
+            bucket.seqs.push_back(seq);
+        }
         self.version += 1;
         true
     }
@@ -448,15 +505,134 @@ where
     })
 }
 
+fn read_snapshot_file_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "exemplars.bin is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_EXEMPLAR_SNAPSHOT_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "exemplars.bin exceeds maximum snapshot size",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "exemplars.bin is not a regular file",
+        ));
+    }
+    if fmeta.len() > MAX_EXEMPLAR_SNAPSHOT_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "exemplars.bin exceeds maximum snapshot size",
+        ));
+    }
+    let mut bytes =
+        Vec::with_capacity(fmeta.len().min(MAX_EXEMPLAR_SNAPSHOT_BYTES as u64) as usize);
+    file.take(MAX_EXEMPLAR_SNAPSHOT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_EXEMPLAR_SNAPSHOT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "exemplars.bin exceeds maximum snapshot size",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+#[inline]
+fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (head, tail) = cur
+        .split_at_checked(n)
+        .context("truncated exemplars.bin payload")?;
+    *cur = tail;
+    Ok(head)
+}
+
+#[inline]
+fn take_u64(cur: &mut &[u8]) -> Result<u64> {
+    let b = take_bytes(cur, 8)?;
+    Ok(u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+#[inline]
+fn take_i64(cur: &mut &[u8]) -> Result<i64> {
+    let b = take_bytes(cur, 8)?;
+    Ok(i64::from_le_bytes(b.try_into().unwrap()))
+}
+
+#[inline]
+fn take_f64(cur: &mut &[u8]) -> Result<f64> {
+    let b = take_bytes(cur, 8)?;
+    Ok(f64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn take_string(cur: &mut &[u8], max_bytes: usize) -> Result<String> {
+    let len_u64 = take_u64(cur)?;
+    ensure!(
+        len_u64 <= max_bytes as u64 && len_u64 <= cur.len() as u64,
+        "exemplars.bin string length out of bounds"
+    );
+    let raw = take_bytes(cur, len_u64 as usize)?;
+    let s = std::str::from_utf8(raw).context("invalid UTF-8 in exemplars.bin")?;
+    Ok(s.to_owned())
+}
+
+fn take_label_pairs(
+    cur: &mut &[u8],
+    max_pairs: usize,
+    max_total_bytes: usize,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let n_u64 = take_u64(cur)?;
+    ensure!(
+        n_u64 <= max_pairs as u64 && n_u64 <= (cur.len() / 16) as u64,
+        "exemplars.bin label count out of bounds"
+    );
+    let n = n_u64 as usize;
+    out.clear();
+    let mut total_bytes = 0usize;
+    for _ in 0..n {
+        let k = take_string(cur, max_total_bytes)?;
+        let v = take_string(cur, max_total_bytes)?;
+        total_bytes = total_bytes.saturating_add(k.len() + v.len());
+        ensure!(
+            total_bytes <= max_total_bytes,
+            "exemplars.bin labels exceed byte limit"
+        );
+        out.push((k, v));
+    }
+    Ok(())
+}
+
 /// Thread-safe bounded exemplar ring + per-series index.
 pub struct ExemplarStore {
     inner: RwLock<Inner>,
+    persist_lock: Mutex<()>,
 }
 
 impl ExemplarStore {
     pub fn new(config: ExemplarConfig) -> Self {
         Self {
             inner: RwLock::new(Inner::new(config)),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -464,8 +640,8 @@ impl ExemplarStore {
     pub fn open(dir: &Path, config: &ExemplarConfig, now_ms: i64) -> Self {
         let store = Self::new(config.clone());
         let path = dir.join(EXEMPLARS_FILE);
-        match fs::read(&path) {
-            Ok(bytes) => {
+        match read_snapshot_file_bounded(&path) {
+            Ok(Some(bytes)) => {
                 if let Err(err) = store.load_snapshot_bytes(&bytes, now_ms) {
                     tracing::warn!(
                         %err,
@@ -474,7 +650,7 @@ impl ExemplarStore {
                     );
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(None) => {}
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -486,7 +662,12 @@ impl ExemplarStore {
         store
     }
 
+    /// Zero-OOM streaming decoder for `ZMEX0001` (exact bincode 1.3 fixint wire format).
     fn load_snapshot_bytes(&self, bytes: &[u8], now_ms: i64) -> Result<()> {
+        ensure!(
+            bytes.len() <= MAX_EXEMPLAR_SNAPSHOT_BYTES,
+            "exemplars.bin exceeds maximum snapshot size"
+        );
         ensure!(
             bytes.len() >= EXEMPLAR_MAGIC.len() + 4 && &bytes[..8] == EXEMPLAR_MAGIC,
             "invalid exemplars.bin header"
@@ -497,29 +678,54 @@ impl ExemplarStore {
             crc32fast::hash(payload) == want_crc,
             "corrupt exemplars.bin checksum"
         );
-        let snap: PersistedSnapshot =
-            bincode::deserialize(payload).context("invalid exemplars.bin payload")?;
-        let mut inner = self.inner.write();
-        let ret = i64::try_from(inner.config.retention.as_millis()).unwrap_or(i64::MAX);
+
+        let cfg = self.inner.read().config.clone();
+        let mut loaded = Inner::new(cfg);
+        let ret = i64::try_from(loaded.config.retention.as_millis()).unwrap_or(i64::MAX);
         let ingest_cut = if ret > 0 {
             now_ms.saturating_sub(ret)
         } else {
             i64::MIN
         };
-        for item in snap.entries {
-            if ret > 0 && item.ingested_ms < ingest_cut {
+
+        let mut cur = payload;
+        let entry_count = take_u64(&mut cur)?;
+        ensure!(
+            entry_count <= MAX_SNAPSHOT_ENTRIES as u64
+                && entry_count <= (cur.len() / MIN_PERSISTED_EXEMPLAR_BYTES) as u64,
+            "exemplars.bin entry count out of bounds"
+        );
+
+        let mut series_labels = Vec::new();
+        let mut exemplar_labels = Vec::new();
+        for _ in 0..entry_count {
+            take_label_pairs(&mut cur, MAX_LABELS, MAX_SERIES_BYTES, &mut series_labels)?;
+            take_label_pairs(
+                &mut cur,
+                MAX_EXEMPLAR_LABELS,
+                MAX_EXEMPLAR_LABEL_BYTES,
+                &mut exemplar_labels,
+            )?;
+            let value = take_f64(&mut cur)?;
+            let ts_ms = take_i64(&mut cur)?;
+            let ingested_ms = take_i64(&mut cur)?;
+            if ret > 0 && ingested_ms < ingest_cut {
                 continue;
             }
-            inner.push_one(
-                &item.series_labels,
-                &item.exemplar_labels,
-                item.value,
-                item.ts_ms,
-                item.ingested_ms,
+            let clamped_ingested = ingested_ms.min(now_ms);
+            loaded.push_one(
+                &series_labels,
+                &exemplar_labels,
+                value,
+                ts_ms,
+                clamped_ingested,
             );
         }
-        inner.compact(now_ms);
-        inner.persisted_version = inner.version;
+        ensure!(cur.is_empty(), "trailing bytes in exemplars.bin payload");
+
+        loaded.compact(now_ms);
+        loaded.persisted_version = loaded.version;
+        *self.inner.write() = loaded;
         Ok(())
     }
 
@@ -624,7 +830,10 @@ impl ExemplarStore {
                 if seq < inner.head_seq {
                     continue;
                 }
-                let Some(entry) = inner.ring.get((seq - inner.head_seq) as usize) else {
+                let Ok(off) = usize::try_from(seq - inner.head_seq) else {
+                    continue;
+                };
+                let Some(entry) = inner.ring.get(off) else {
                     continue;
                 };
                 if entry.ts_ms < lo_ms || entry.ts_ms > hi_ms || Inner::is_expired(entry, cutoffs) {
@@ -663,6 +872,7 @@ impl ExemplarStore {
 
     /// Atomically persist live exemplars to `<dir>/exemplars.bin` if dirty.
     pub fn persist(&self, dir: &Path, now_ms: i64) -> Result<bool> {
+        let _persist_guard = self.persist_lock.lock();
         let (version, entries) = {
             let mut inner = self.inner.write();
             inner.compact(now_ms);
@@ -695,7 +905,16 @@ impl ExemplarStore {
         buf.extend_from_slice(EXEMPLAR_MAGIC);
         buf.extend_from_slice(&payload);
         buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-        atomic_file(dir, EXEMPLARS_FILE, |f| Ok(f.write_all(&buf)?))?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".exemplars.bin.")
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .context("create temp exemplars.bin")?;
+        tmp.as_file_mut().write_all(&buf)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(EXEMPLARS_FILE))
+            .map_err(|e| anyhow::Error::new(e.error).context("rename exemplars.bin"))?;
+        sync_dir(dir)?;
         let mut inner = self.inner.write();
         if inner.persisted_version < version {
             inner.persisted_version = version;
@@ -810,5 +1029,249 @@ mod tests {
         fs::write(&path, &bad).unwrap();
         let safe = ExemplarStore::open(dir.path(), &cfg, base + 5_000);
         assert!(safe.is_empty());
+    }
+
+    fn wrap_snapshot_payload(payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(EXEMPLAR_MAGIC.len() + payload.len() + 4);
+        buf.extend_from_slice(EXEMPLAR_MAGIC);
+        buf.extend_from_slice(payload);
+        buf.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn snapshot_decoder_rejects_oom_bombs_invalid_utf8_trailing_bytes_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ExemplarConfig {
+            mode: ExemplarMode::Store,
+            max_entries: 16,
+            retention: Duration::from_secs(3600),
+        };
+        let now = 1_700_000_000_000i64;
+        let store = ExemplarStore::new(cfg.clone());
+
+        // 1. OOM bomb: entries.len() = 1_000_000_000 on an 8-byte payload (valid magic + valid CRC!).
+        let bomb_entries = wrap_snapshot_payload(&1_000_000_000u64.to_le_bytes());
+        assert!(store.load_snapshot_bytes(&bomb_entries, now).is_err());
+
+        // 2. OOM bomb: 1 entry with series_labels.len() = 1_000_000 (padded to >= 40 bytes).
+        let mut p_series_bomb = Vec::new();
+        p_series_bomb.extend_from_slice(&1u64.to_le_bytes()); // entries = 1
+        p_series_bomb.extend_from_slice(&1_000_000u64.to_le_bytes()); // series_labels = 1_000_000
+        p_series_bomb.extend_from_slice(&[0u8; 64]);
+        assert!(
+            store
+                .load_snapshot_bytes(&wrap_snapshot_payload(&p_series_bomb), now)
+                .is_err()
+        );
+
+        // 3. OOM bomb: 1 entry with str_len = 1_000_000_000.
+        let mut p_str_bomb = Vec::new();
+        p_str_bomb.extend_from_slice(&1u64.to_le_bytes()); // entries = 1
+        p_str_bomb.extend_from_slice(&1u64.to_le_bytes()); // series_labels = 1
+        p_str_bomb.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // key len = 1e9
+        p_str_bomb.extend_from_slice(&[0u8; 64]);
+        assert!(
+            store
+                .load_snapshot_bytes(&wrap_snapshot_payload(&p_str_bomb), now)
+                .is_err()
+        );
+
+        // 4. Invalid UTF-8 in label string (with valid CRC!).
+        let mut p_utf8 = Vec::new();
+        p_utf8.extend_from_slice(&1u64.to_le_bytes());
+        p_utf8.extend_from_slice(&1u64.to_le_bytes());
+        p_utf8.extend_from_slice(&2u64.to_le_bytes());
+        p_utf8.extend_from_slice(&[0xff, 0xfe]); // invalid UTF-8
+        p_utf8.extend_from_slice(&1u64.to_le_bytes());
+        p_utf8.extend_from_slice(b"v");
+        p_utf8.extend_from_slice(&0u64.to_le_bytes());
+        p_utf8.extend_from_slice(&0f64.to_le_bytes());
+        p_utf8.extend_from_slice(&now.to_le_bytes());
+        p_utf8.extend_from_slice(&now.to_le_bytes());
+        assert!(
+            store
+                .load_snapshot_bytes(&wrap_snapshot_payload(&p_utf8), now)
+                .is_err()
+        );
+
+        // 5. Trailing garbage bytes after a valid snapshot must be rejected.
+        let mut valid_payload = bincode::serialize(&PersistedSnapshot { entries: vec![] }).unwrap();
+        valid_payload.push(0x42);
+        assert!(
+            store
+                .load_snapshot_bytes(&wrap_snapshot_payload(&valid_payload), now)
+                .is_err()
+        );
+
+        // 6. Symlink at exemplars.bin must be rejected cleanly on open (starts empty, no crash).
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real_target.bin");
+            let valid_empty = wrap_snapshot_payload(
+                &bincode::serialize(&PersistedSnapshot {
+                    entries: vec![PersistedExemplar {
+                        series_labels: vec![(NAME.into(), "sym_metric".into())],
+                        exemplar_labels: vec![("trace_id".into(), "t1".into())],
+                        value: 1.0,
+                        ts_ms: now,
+                        ingested_ms: now,
+                    }],
+                })
+                .unwrap(),
+            );
+            fs::write(&target, &valid_empty).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(EXEMPLARS_FILE)).unwrap();
+            let opened = ExemplarStore::open(dir.path(), &cfg, now);
+            assert!(
+                opened.is_empty(),
+                "symlinked exemplars.bin must be ignored safely"
+            );
+            fs::remove_file(dir.path().join(EXEMPLARS_FILE)).unwrap();
+        }
+
+        // 7. Oversized snapshot (> MAX_EXEMPLAR_SNAPSHOT_BYTES) is rejected without OOM.
+        {
+            let big = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.path().join(EXEMPLARS_FILE))
+                .unwrap();
+            big.set_len(MAX_EXEMPLAR_SNAPSHOT_BYTES as u64 + 1).unwrap();
+            drop(big);
+            let opened = ExemplarStore::open(dir.path(), &cfg, now);
+            assert!(opened.is_empty());
+            fs::remove_file(dir.path().join(EXEMPLARS_FILE)).unwrap();
+        }
+
+        // 8. Directory at exemplars.bin path is ignored safely without panicking.
+        {
+            fs::create_dir(dir.path().join(EXEMPLARS_FILE)).unwrap();
+            let opened = ExemplarStore::open(dir.path(), &cfg, now);
+            assert!(opened.is_empty());
+        }
+    }
+
+    #[test]
+    fn future_timestamp_cannot_poison_max_ts_and_special_floats_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ExemplarConfig {
+            mode: ExemplarMode::Store,
+            max_entries: 16,
+            retention: Duration::from_secs(60),
+        };
+        let store = ExemplarStore::new(cfg.clone());
+        let now = 1_700_000_000_000i64;
+
+        // Seed legitimate exemplar + special floats (NaN, +Inf, -Inf, -0.0).
+        let out = store
+            .record(
+                &[
+                    sample("lat", "prod", "t_ok", 1.5, now - 1_000),
+                    sample("lat", "prod", "t_nan", f64::NAN, now - 900),
+                    sample("lat", "prod", "t_pinf", f64::INFINITY, now - 800),
+                    sample("lat", "prod", "t_ninf", f64::NEG_INFINITY, now - 700),
+                    sample("lat", "prod", "t_negz", -0.0, now - 600),
+                ],
+                now,
+            )
+            .unwrap();
+        assert_eq!(out.stored, 5);
+
+        // Adversarial future-timestamp poison (i64::MAX) must be dropped without evicting valid entries!
+        let poison = store
+            .record(&[sample("lat", "prod", "t_poison", 99.0, i64::MAX)], now)
+            .unwrap();
+        assert_eq!(poison.stored, 0);
+        assert_eq!(store.len(), 5);
+
+        // Subsequent normal exemplar still accepted!
+        let after = store
+            .record(&[sample("lat", "prod", "t_after", 2.5, now)], now)
+            .unwrap();
+        assert_eq!(after.stored, 1);
+        assert_eq!(store.len(), 6);
+
+        // Persist, reopen, query, and verify valid JSON rendering for NaN / ±Inf / -0.0.
+        assert!(store.persist(dir.path(), now).unwrap());
+        let reopened = ExemplarStore::open(dir.path(), &cfg, now + 1_000);
+        assert_eq!(reopened.len(), 6);
+        let res = reopened
+            .query::<fn(usize, &str) -> bool>(&[], now - 10_000, now + 10_000, 0, now + 1_000)
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        let json = serde_json::to_value(&res[0]).unwrap();
+        let vals: Vec<&str> = json["exemplars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["1.5", "NaN", "+Inf", "-Inf", "-0", "2.5"]);
+    }
+
+    #[test]
+    fn concurrent_insert_evict_query_hot_shrink_and_persist_no_deadlock_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ExemplarStore::new(ExemplarConfig {
+            mode: ExemplarMode::Store,
+            max_entries: 128,
+            retention: Duration::from_secs(60),
+        }));
+        let base = 1_700_000_000_000i64;
+        let mut threads = Vec::new();
+        for w in 0..4usize {
+            let st = store.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..200i64 {
+                    let item = sample(
+                        &format!("m_{}", (w + i as usize) % 8),
+                        "prod",
+                        &format!("tr-{w}-{i}"),
+                        i as f64,
+                        base + i * 10,
+                    );
+                    let _ = st.record(&[item], base + i * 10 + 100);
+                }
+            }));
+        }
+        {
+            let st = store.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..80i64 {
+                    let _ = st.query::<fn(usize, &str) -> bool>(
+                        &[],
+                        base,
+                        base + 50_000,
+                        32,
+                        base + i * 20,
+                    );
+                }
+            }));
+        }
+        {
+            let st = store.clone();
+            let d = dir.path().to_path_buf();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..40usize {
+                    let cap = if i % 2 == 0 { 16 } else { 128 };
+                    let live = st.update_config(
+                        &ExemplarConfig {
+                            mode: ExemplarMode::Store,
+                            max_entries: cap,
+                            retention: Duration::from_secs(if i % 3 == 0 { 1 } else { 60 }),
+                        },
+                        base + 2_000 + (i as i64) * 20,
+                    );
+                    assert!(live <= cap);
+                    let _ = st.persist(&d, base + 2_000 + (i as i64) * 20);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(store.len() <= store.config().max_entries);
     }
 }

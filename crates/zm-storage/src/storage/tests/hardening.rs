@@ -498,3 +498,430 @@ async fn local_metered_read_charges_persist_across_restart_under_concurrency() -
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cardinality_zero_limits_and_max_series_preregister_isolation() {
+    use crate::config::CardinalityConfig;
+
+    let base_ts = 1_700_000_000_000i64;
+
+    // 1. Seed one existing series, then test every Some(0) limit individually:
+    //    existing series MUST keep accepting writes while all brand-new series are cleanly rejected.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(config(&dir)).unwrap();
+    {
+        let mut seed = Batch::default();
+        let k = seed
+            .key(&mut [(NAME, "existing_m"), ("env", "prod")])
+            .unwrap();
+        seed.push(k, SampleRef::float(base_ts, 1.0)).unwrap();
+        assert_eq!(
+            db.write_at(seed, base_ts + 1_000).await.unwrap().inserted,
+            1
+        );
+    }
+
+    let zero_cases = [
+        (
+            "max_series_per_metric=0",
+            CardinalityConfig {
+                max_series_per_metric: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            "max_values_per_label=0",
+            CardinalityConfig {
+                max_values_per_label: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            "max_label_names_per_series=0",
+            CardinalityConfig {
+                max_label_names_per_series: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            "max_label_value_len=0",
+            CardinalityConfig {
+                max_label_value_len: Some(0),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (idx, (label, card)) in zero_cases.into_iter().enumerate() {
+        db.update_cardinality_config(card).unwrap();
+        let t = base_ts + (idx as i64 + 1) * 10_000;
+        let mut b = Batch::default();
+        let k_ex = b.key(&mut [(NAME, "existing_m"), ("env", "prod")]).unwrap();
+        b.push(k_ex, SampleRef::float(t, 2.0)).unwrap();
+        let tag = format!("new_{idx}");
+        let k_new = b.key(&mut [(NAME, "brand_new_m"), ("k", &tag)]).unwrap();
+        b.push(k_new, SampleRef::float(t, 3.0)).unwrap();
+        let out = db.write_at(b, t + 1_000).await.unwrap();
+        assert_eq!(
+            out.inserted, 1,
+            "{label}: existing series must still insert"
+        );
+        assert_eq!(out.rejected, 1, "{label}: new series must be rejected");
+    }
+    assert_eq!(db.snapshot().series_count(), 1);
+
+    // 2. Regression test: preregister_batch must NOT poison pending cardinality counts when
+    //    `max_series` (`avail`) is exhausted before cardinality limits are reached!
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = config(&dir2);
+    cfg2.max_series = 2;
+    cfg2.cardinality = CardinalityConfig {
+        max_series_per_metric: Some(3),
+        max_values_per_label: Some(3),
+        ..Default::default()
+    };
+    let db2 = Database::open(cfg2).unwrap();
+    let mut b = Batch::default();
+    for i in 0..4usize {
+        let env = format!("e{i}");
+        let k = b.key(&mut [(NAME, "capped_m"), ("env", &env)]).unwrap();
+        b.push(k, SampleRef::float(base_ts, i as f64)).unwrap();
+    }
+    let out = db2.write_at(b, base_ts + 1_000).await.unwrap();
+    assert_eq!(out.inserted, 2);
+    assert_eq!(out.rejected, 2);
+    assert_eq!(
+        out.first_error.as_deref(),
+        Some("active series limit reached")
+    );
+    let cstat = db2.cardinality_status();
+    assert_eq!(
+        cstat.rejected_total, 0,
+        "max_series exhaustion must not falsely count as cardinality rejection: {cstat:?}"
+    );
+}
+
+#[tokio::test]
+async fn cardinality_offender_flood_stays_strictly_bounded() {
+    use crate::config::CardinalityConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.cardinality = CardinalityConfig {
+        max_series_per_metric: Some(0),
+        max_values_per_label: Some(0),
+        max_label_value_len: Some(128),
+        ..Default::default()
+    };
+    let db = Database::open(cfg).unwrap();
+    let base_ts = 1_700_000_000_000i64;
+
+    // Flood 10,000 unique rejected metric names + huge 8 KiB metric/label names across batches.
+    let pad = "x".repeat(8_000);
+    for chunk in 0..50usize {
+        let mut b = Batch::default();
+        for j in 0..200usize {
+            let id = chunk * 200 + j;
+            let metric = if id % 100 == 0 {
+                format!("huge_metric_{id}_{pad}")
+            } else {
+                format!("flood_metric_{id}")
+            };
+            let k = b.key(&mut [(NAME, &metric), ("env", "e")]).unwrap();
+            b.push(k, SampleRef::float(base_ts + chunk as i64, id as f64))
+                .unwrap();
+        }
+        let out = db.write_at(b, base_ts + 10_000).await.unwrap();
+        assert_eq!(out.inserted, 0);
+        assert_eq!(out.rejected, 200);
+    }
+
+    // Flood unique rejected label names as well.
+    db.update_cardinality_config(CardinalityConfig {
+        max_values_per_label: Some(0),
+        ..Default::default()
+    })
+    .unwrap();
+    for chunk in 0..10usize {
+        let mut b = Batch::default();
+        for j in 0..200usize {
+            let id = chunk * 200 + j;
+            let lbl = if id % 50 == 0 {
+                format!("huge_lbl_{id}_{pad}")
+            } else {
+                format!("flood_lbl_{id}")
+            };
+            let k = b.key(&mut [(NAME, "lbl_flood_m"), (&lbl, "v")]).unwrap();
+            b.push(k, SampleRef::float(base_ts + 20_000, id as f64))
+                .unwrap();
+        }
+        let out = db.write_at(b, base_ts + 30_000).await.unwrap();
+        assert_eq!(out.rejected, 200);
+    }
+
+    let status = db.cardinality_status();
+    assert_eq!(status.rejected_total, 12_000);
+    assert!(
+        status.top_offending_metrics.len() <= 256,
+        "offending metrics must stay capped at <= 256, got {}",
+        status.top_offending_metrics.len()
+    );
+    assert!(
+        status.top_offending_labels.len() <= 256,
+        "offending labels must stay capped at <= 256, got {}",
+        status.top_offending_labels.len()
+    );
+    assert!(status.recent_rejections.len() <= 64);
+    for entry in status
+        .top_offending_metrics
+        .iter()
+        .chain(&status.top_offending_labels)
+    {
+        assert!(
+            entry.name.len() <= 256,
+            "offender name must be truncated <= 256B, got {}B",
+            entry.name.len()
+        );
+    }
+    for ev in &status.recent_rejections {
+        assert!(
+            ev.target.len() <= 256,
+            "event target must be truncated <= 256B, got {}B",
+            ev.target.len()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_8_thread_cardinality_exemplars_and_hot_reload_stress() {
+    use crate::{
+        config::{CardinalityConfig, ExemplarConfig, ExemplarMode},
+        ingest::remote,
+        wire,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = super::super::now_ms();
+    let base_ts = now - 60_000;
+    let mut initial_card = CardinalityConfig {
+        max_series_per_metric: Some(8),
+        max_values_per_label: Some(64),
+        max_label_names_per_series: Some(8),
+        max_label_value_len: Some(64),
+        ..Default::default()
+    };
+    initial_card.metric_limits.insert("healthy_a".into(), 100);
+    initial_card.metric_limits.insert("healthy_b".into(), 100);
+
+    let mut cfg = config(&dir);
+    cfg.expected_series = 256;
+    cfg.cardinality = initial_card;
+    cfg.exemplars = ExemplarConfig {
+        mode: ExemplarMode::Store,
+        max_entries: 64,
+        retention: Duration::from_secs(3600),
+    };
+    let db = Database::open(cfg).unwrap();
+
+    // Seed pre-registered existing series (including one on the runaway metric!) that MUST keep
+    // accepting samples continuously regardless of cardinality saturation or hot reloads.
+    {
+        let mut seed = Batch::default();
+        for i in 0..8usize {
+            let tag = format!("seed_{i}");
+            let k = seed
+                .key(&mut [(NAME, "runaway_burst"), ("uid", &tag)])
+                .unwrap();
+            seed.push(k, SampleRef::float(base_ts, i as f64)).unwrap();
+        }
+        let kh0 = seed.key(&mut [(NAME, "healthy_a"), ("slot", "0")]).unwrap();
+        let kh1 = seed.key(&mut [(NAME, "healthy_b"), ("slot", "0")]).unwrap();
+        seed.push(kh0, SampleRef::float(base_ts, 1.0)).unwrap();
+        seed.push(kh1, SampleRef::float(base_ts, 2.0)).unwrap();
+        assert_eq!(db.write_at(seed, now).await.unwrap().inserted, 10);
+    }
+
+    let healthy_inserted = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+
+    // Threads 1-2: Runaway high-cardinality attackers (new uids + shape violations + unique metrics).
+    for attacker in 0..2usize {
+        let db = db.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..40usize {
+                let mut b = Batch::default();
+                let ts = base_ts + 5_000 + (round as i64) * 50;
+                for j in 0..20usize {
+                    let uid = format!("atk_{attacker}_{round}_{j}");
+                    let k = b
+                        .key(&mut [(NAME, "runaway_burst"), ("uid", &uid)])
+                        .unwrap();
+                    b.push(k, SampleRef::float(ts, j as f64)).unwrap();
+                }
+                let long_val = "z".repeat(96);
+                let ks = b
+                    .key(&mut [(NAME, "shape_attacker"), ("bad", &long_val)])
+                    .unwrap();
+                b.push(ks, SampleRef::float(ts, 1.0)).unwrap();
+                // Trigger per-label value cardinality saturation on an isolated attacker label.
+                for j in 0..4usize {
+                    let lbl_m = format!("atk_lbl_metric_{attacker}_{round}_{j}");
+                    let lbl_v = format!("lv_{attacker}_{round}_{j}");
+                    let kl = b
+                        .key(&mut [(NAME, &lbl_m), ("attacker_lbl", &lbl_v)])
+                        .unwrap();
+                    b.push(kl, SampleRef::float(ts, 2.0 + j as f64)).unwrap();
+                }
+                let _ = db.write_at(b, now).await.unwrap();
+            }
+        }));
+    }
+
+    // Threads 3-4: Healthy sibling writers + existing-series updates (MUST achieve 100% delivery!).
+    for w in 0..2usize {
+        let db = db.clone();
+        let ok_cnt = healthy_inserted.clone();
+        tasks.push(tokio::spawn(async move {
+            let metric = if w == 0 { "healthy_a" } else { "healthy_b" };
+            let seed_uid = format!("seed_{w}");
+            for round in 0..40usize {
+                let mut b = Batch::default();
+                let ts = base_ts + 10_000 + (round as i64) * 100 + w as i64;
+                let slot = format!("s_{}", round % 4);
+                let kh = b.key(&mut [(NAME, metric), ("slot", &slot)]).unwrap();
+                b.push(kh, SampleRef::float(ts, round as f64)).unwrap();
+                // Existing series of saturated runaway metric MUST still accept updates!
+                let ke = b
+                    .key(&mut [(NAME, "runaway_burst"), ("uid", &seed_uid)])
+                    .unwrap();
+                b.push(ke, SampleRef::float(ts, 100.0 + round as f64))
+                    .unwrap();
+                let out = db.write_at(b, now).await.unwrap();
+                assert_eq!(
+                    out.rejected, 0,
+                    "healthy sibling or existing series was rejected under attack: {out:?}"
+                );
+                ok_cnt.fetch_add(out.inserted, Relaxed);
+            }
+        }));
+    }
+
+    // Threads 5-6: Remote Write v1 exemplar ingestors + exemplar queries.
+    for ex_w in 0..2usize {
+        let db = db.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..30usize {
+                let ts = base_ts + 20_000 + (round as i64) * 100 + ex_w as i64;
+                let body = wire::WriteRequest {
+                    timeseries: vec![wire::TimeSeries {
+                        labels: vec![
+                            wire::Label {
+                                name: NAME.into(),
+                                value: if ex_w == 0 {
+                                    "healthy_a".into()
+                                } else {
+                                    "healthy_b".into()
+                                },
+                            },
+                            wire::Label {
+                                name: "slot".into(),
+                                value: "0".into(),
+                            },
+                        ],
+                        samples: vec![wire::Sample {
+                            value: round as f64,
+                            timestamp: ts,
+                            ..Default::default()
+                        }],
+                        exemplars: vec![wire::Exemplar {
+                            labels: vec![wire::Label {
+                                name: "trace_id".into(),
+                                value: format!("tr-{ex_w}-{round}"),
+                            }],
+                            value: if round % 10 == 0 {
+                                f64::NAN
+                            } else {
+                                round as f64
+                            },
+                            timestamp: ts,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let raw = prost::Message::encode_to_vec(&body);
+                let _ = remote::write_protobuf(&db, &raw, remote::Version::V1, now).await;
+                let _ = db.snapshot().query_exemplars::<fn(usize, &str) -> bool>(
+                    &[],
+                    base_ts,
+                    now + 60_000,
+                    16,
+                );
+            }
+        }));
+    }
+
+    // Thread 7: Live update_runtime_config hot-reloader (tightens/loosens limits + shrinks exemplars).
+    {
+        let db = db.clone();
+        tasks.push(tokio::spawn(async move {
+            for step in 0..30usize {
+                let mut next = db.runtime_controls();
+                next.cardinality.max_series_per_metric = Some(if step % 2 == 0 { 8 } else { 12 });
+                next.cardinality.max_values_per_label = Some(if step % 2 == 0 { 64 } else { 80 });
+                next.cardinality
+                    .metric_limits
+                    .insert("healthy_a".into(), 100);
+                next.cardinality
+                    .metric_limits
+                    .insert("healthy_b".into(), 100);
+                next.exemplars.max_entries = if step % 3 == 0 { 16 } else { 64 };
+                next.exemplars.retention =
+                    Duration::from_secs(if step % 4 == 0 { 300 } else { 3600 });
+                db.update_runtime_config(next).unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }));
+    }
+
+    // Thread 8: Periodic checkpoint + cardinality/TSDB status observer.
+    {
+        let db = db.clone();
+        tasks.push(tokio::spawn(async move {
+            for step in 0..10usize {
+                let cs = db.cardinality_status();
+                assert!(cs.top_offending_metrics.len() <= 256);
+                assert!(cs.top_offending_labels.len() <= 256);
+                assert!(cs.recent_rejections.len() <= 64);
+                let _ = db.tsdb_status(10);
+                if step % 3 == 0 {
+                    let _ = db.checkpoint().await;
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for t in tasks {
+            t.await.unwrap();
+        }
+    })
+    .await
+    .expect("8-thread concurrent cardinality/exemplar/reload stress timed out or deadlocked");
+
+    assert_eq!(
+        healthy_inserted.load(Relaxed),
+        2 * 40 * 2,
+        "100% of healthy sibling and existing-series writes must succeed"
+    );
+    let final_status = db.cardinality_status();
+    assert!(final_status.rejected_metric > 0);
+    assert!(final_status.rejected_label > 0);
+    assert!(final_status.rejected_shape > 0);
+    assert!(final_status.rejected_total > 0);
+    assert!(final_status.top_offending_metrics.len() <= 256);
+    assert!(final_status.top_offending_labels.len() <= 256);
+    assert!(db.overview().exemplars_stored <= db.exemplar_config().max_entries);
+}
