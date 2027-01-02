@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage source build for standalone ZeroAgent 0.8.0 (ultra-lightweight collector binary only)
+# Multi-stage source build for standalone ZeroAgent 0.8.1 (ultra-lightweight collector binary only)
 
 ARG RUST_IMAGE=rust:1.95-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
@@ -44,7 +44,7 @@ RUN cargo build --release --locked --bin zeroagent && \
 FROM ${RUNTIME_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="ZeroAgent" \
       org.opencontainers.image.description="Lightweight Prometheus, OTLP & multi-protocol metric collector with io_uring persistent disk spool and Remote Write v2/Zstd" \
-      org.opencontainers.image.version="0.8.0" \
+      org.opencontainers.image.version="0.8.1" \
       org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
       org.opencontainers.image.licenses="Apache-2.0"
 

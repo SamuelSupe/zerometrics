@@ -4,16 +4,18 @@
 class Zerometrics < Formula
   desc "High-performance Prometheus & OTLP TSDB and ZeroAgent collector with io_uring"
   homepage "https://github.com/SamuelSupe/zerometrics"
-  version "0.8.0"
+  version "0.8.1"
   license "Apache-2.0"
 
   on_linux do
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zerometrics-0.8.0-linux-aarch64.tar.gz"
-      sha256 "ca60856d708bf4c059f2a6edb64e975e2deb17f081080d0be6bed29958fa718d"
+      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zerometrics-0.8.1-linux-aarch64.tar.gz"
+      # Updated by Stage 2 after building final v0.8.1 release tarballs
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
-      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.0/zerometrics-0.8.0-linux-x86_64.tar.gz"
-      sha256 "688c0f565e6df0b6f95bf68fc9512b2398c7de894bd60e42ecb69ed354db3829"
+      url "https://github.com/SamuelSupe/zerometrics/releases/download/v0.8.1/zerometrics-0.8.1-linux-x86_64.tar.gz"
+      # Updated by Stage 2 after building final v0.8.1 release tarballs
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 

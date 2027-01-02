@@ -13,12 +13,12 @@ For each `ZeroMetricsCluster` custom resource, the reconciler manages:
 | ConfigMap | `<name>-config` | Deterministic YAML cluster configuration with SHA-256 `zerometrics.io/config-hash` annotation |
 | Storage StatefulSet | `<name>-storage` | RF3+ HA `zm-storage` tier with PVCs, failure-domain zones, ambient IAM or Secret-mounted object storage credentials |
 | Gateway Deployments | `<name>-insert`, `<name>-select` | Horizontally scalable stateless ingestion and query tiers |
-| Managed Collector Tier (`spec.agent`) | `<name>-agent`, `<name>-agent-config` | Optional consistent-hash sharded `zeroagent` (`v0.8.0`) StatefulSet + PVC disk spool auto-wired to `<name>-insert:8428/api/v1/write` via Remote Write v2 + Zstd |
+| Managed Collector Tier (`spec.agent`) | `<name>-agent`, `<name>-agent-config` | Optional consistent-hash sharded `zeroagent` (`v0.8.1`) StatefulSet + PVC disk spool auto-wired to `<name>-insert:8428/api/v1/write` via Remote Write v2 + Zstd |
 
-Default v0.8.0 container images:
-- Operator controller: `ghcr.io/samuelsupe/zerometrics-operator:0.8.0`
-- ZeroMetrics TSDB / cluster nodes: `ghcr.io/samuelsupe/zerometrics:0.8.0`
-- ZeroAgent collector tier: `ghcr.io/samuelsupe/zeroagent:0.8.0`
+Default v0.8.1 container images:
+- Operator controller: `ghcr.io/samuelsupe/zerometrics-operator:0.8.1`
+- ZeroMetrics TSDB / cluster nodes: `ghcr.io/samuelsupe/zerometrics:0.8.1`
+- ZeroAgent collector tier: `ghcr.io/samuelsupe/zeroagent:0.8.1`
 
 ## Quickstart
 

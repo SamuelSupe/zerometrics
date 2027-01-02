@@ -26,7 +26,7 @@ import (
 const (
 	inClusterTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	inClusterCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-	defaultUserAgent   = "zm-operator/0.8.0"
+	defaultUserAgent   = "zm-operator/0.8.1"
 	defaultHTTPTimeout = 30 * time.Second
 	tokenRefreshPeriod = 60 * time.Second
 

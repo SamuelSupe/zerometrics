@@ -1,4 +1,4 @@
-# ZeroMetrics 0.8.0 + ZeroAgent 0.8.0 end-to-end collection stack
+# ZeroMetrics 0.8.1 + ZeroAgent 0.8.1 end-to-end collection stack
 # Run from deploy/docker/:
 #   docker compose -f docker-compose.agent.yml up -d
 #
@@ -14,7 +14,7 @@
 
 services:
   zerometrics-init:
-    image: ${ZM_IMAGE:-zerometrics:0.8.0}
+    image: ${ZM_IMAGE:-zerometrics:0.8.1}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
@@ -32,7 +32,7 @@ services:
     restart: "no"
 
   zerometrics:
-    image: ${ZM_IMAGE:-zerometrics:0.8.0}
+    image: ${ZM_IMAGE:-zerometrics:0.8.1}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
@@ -65,7 +65,7 @@ services:
     restart: unless-stopped
 
   zeroagent-init:
-    image: ${ZA_IMAGE:-zeroagent:0.8.0}
+    image: ${ZA_IMAGE:-zeroagent:0.8.1}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.zeroagent
@@ -122,7 +122,7 @@ services:
     restart: "no"
 
   zeroagent:
-    image: ${ZA_IMAGE:-zeroagent:0.8.0}
+    image: ${ZA_IMAGE:-zeroagent:0.8.1}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.zeroagent

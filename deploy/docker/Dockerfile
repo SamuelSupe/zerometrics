@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage source build for ZeroMetrics 0.8.0 (Rust + Zerolang kernels + ZeroAgent + Go zmmigrate)
+# Multi-stage source build for ZeroMetrics 0.8.1 (Rust + Zerolang kernels + ZeroAgent + Go zmmigrate)
 
 ARG RUST_IMAGE=rust:1.95-bookworm
 ARG GO_IMAGE=golang:1.24-bookworm
@@ -65,7 +65,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
 FROM ${RUNTIME_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="ZeroMetrics" \
       org.opencontainers.image.description="High-performance Prometheus & OTLP time-series database with native Linux io_uring, Zerolang kernels, and ZeroAgent" \
-      org.opencontainers.image.version="0.8.0" \
+      org.opencontainers.image.version="0.8.1" \
       org.opencontainers.image.source="https://github.com/SamuelSupe/zerometrics" \
       org.opencontainers.image.licenses="Apache-2.0"
 

@@ -19,7 +19,7 @@ const (
 	Resource   = "zerometricsclusters"
 
 	DefaultImage   = "ghcr.io/samuelsupe/zerometrics"
-	DefaultVersion = "0.8.0"
+	DefaultVersion = "0.8.1"
 
 	DefaultStorageReplicas int32 = 3
 	DefaultInsertReplicas  int32 = 2

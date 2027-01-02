@@ -392,17 +392,17 @@ func TestSpecAgent_DefaultAndValidate_Valid(t *testing.T) {
 	if spec.Agent.SpoolVolumeSize != "10Gi" || spec.Agent.ScrapeInterval != "15s" {
 		t.Fatalf("unexpected agent defaults: spool=%q interval=%q", spec.Agent.SpoolVolumeSize, spec.Agent.ScrapeInterval)
 	}
-	if got := spec.Agent.ImageRef("0.8.0"); got != "ghcr.io/samuelsupe/zeroagent:0.8.0" {
+	if got := spec.Agent.ImageRef("0.8.1"); got != "ghcr.io/samuelsupe/zeroagent:0.8.1" {
 		t.Fatalf("unexpected default agent image ref: %q", got)
 	}
 
 	// Verify explicit registry port without tag vs explicit tag.
 	aPort := AgentSpec{Image: "registry.internal:5000/obs/zeroagent"}
-	if got := aPort.ImageRef("0.8.0"); got != "registry.internal:5000/obs/zeroagent:0.8.0" {
+	if got := aPort.ImageRef("0.8.1"); got != "registry.internal:5000/obs/zeroagent:0.8.1" {
 		t.Fatalf("unexpected registry-port agent image ref: %q", got)
 	}
 	aTagged := AgentSpec{Image: "ghcr.io/acme/zeroagent:custom-v1"}
-	if got := aTagged.ImageRef("0.8.0"); got != "ghcr.io/acme/zeroagent:custom-v1" {
+	if got := aTagged.ImageRef("0.8.1"); got != "ghcr.io/acme/zeroagent:custom-v1" {
 		t.Fatalf("expected explicit tag preserved, got %q", got)
 	}
 

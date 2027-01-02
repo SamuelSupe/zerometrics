@@ -1,4 +1,4 @@
-# Default values for ZeroMetrics 0.8.0 Helm Chart.
+# Default values for ZeroMetrics 0.8.1 Helm Chart.
 
 # Deployment topology: "standalone" or "cluster" (3+ zm-storage + zm-insert + zm-select)
 mode: standalone
@@ -9,7 +9,7 @@ replicaCount: 1
 image:
   repository: ghcr.io/samuelsupe/zerometrics
   # Defaults to Chart.appVersion when empty
-  tag: "0.8.0"
+  tag: "0.8.1"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

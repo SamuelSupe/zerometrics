@@ -1,5 +1,5 @@
 Name:           zerometrics
-Version:        0.8.0
+Version:        0.8.1
 Release:        1%{?dist}
 Summary:        High-performance Prometheus & OTLP time-series database
 License:        Apache-2.0
@@ -114,6 +114,9 @@ exit 0
 %doc %{_docdir}/%{name}
 
 %changelog
+* Sat Jan 02 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.8.1-1
+- Release ZeroMetrics 0.8.1 with streaming PromQL wave refund, parallel histogram/topk/join/label_replace evaluation, storage and catalog optimizations, Blocks singleflight deadlock fixes, adaptive Wave-1 topk sizing, and ZeroAgent 0.8.1 performance and parity improvements.
+
 * Sat Jan 02 2027 ZeroMetrics Maintainers <maintainers@zerometrics.dev> - 0.8.0-1
 - Release ZeroMetrics 0.8.0 with MIN2 compaction upgrade, embedded Web UI, exemplars, cardinality limiter, OIDC/RBAC, ambient cloud IAM, online auto-resharding, and companion ZeroAgent 0.8.0 packaging.
 

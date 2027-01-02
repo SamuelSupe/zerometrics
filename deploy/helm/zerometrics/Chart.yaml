@@ -2,8 +2,8 @@ apiVersion: v2
 name: zerometrics
 description: High-performance Prometheus & OTLP time-series database with native Linux io_uring and Zerolang kernels
 type: application
-version: 0.8.0
-appVersion: "0.8.0"
+version: 0.8.1
+appVersion: "0.8.1"
 home: https://github.com/SamuelSupe/zerometrics
 sources:
   - https://github.com/SamuelSupe/zerometrics

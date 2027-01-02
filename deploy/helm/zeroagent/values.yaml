@@ -1,4 +1,4 @@
-# Default values for ZeroAgent 0.8.0 Helm Chart.
+# Default values for ZeroAgent 0.8.1 Helm Chart.
 
 # Workload mode: "deployment", "daemonset", or "statefulset".
 # - deployment:  stateless push collector or single-replica scraper
@@ -13,7 +13,7 @@ replicas: 1
 image:
   repository: ghcr.io/samuelsupe/zeroagent
   # Defaults to Chart.appVersion when empty
-  tag: "0.8.0"
+  tag: "0.8.1"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
