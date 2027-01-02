@@ -35,6 +35,28 @@ type DecodeJob = (Key, Arc<CachedPage>, Vec<(usize, usize)>);
 const MAX_SKIP_HITS_IN_WAVE: usize = 64;
 const PAR_DECODE_BATCH_PAGES: usize = 32;
 
+/// Isolated pure-CPU leaf thread pool for cold page decompression on non-Rayon callers.
+///
+/// Tasks submitted here NEVER touch `Blocks` shard locks, `InflightSlot::wait()`, or the
+/// global Rayon pool. This preserves multi-core cold decompression speedup for single-thread
+/// callers while making pool-starvation deadlocks impossible even if all global Rayon workers
+/// are blocked in `InflightSlot::wait()` waiting on this caller's `LeaderGuard`s.
+fn decode_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = rayon::current_num_threads().min(8);
+        if n <= 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("zm-page-dec-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 pub(in crate::storage) fn next_id() -> u64 {
     static ID: AtomicU64 = AtomicU64::new(1);
     ID.fetch_add(1, Relaxed)
@@ -291,6 +313,12 @@ struct ColdWave<'a> {
     items: Vec<WaveItem<'a>>,
     read_plans: Vec<zm_core::io_uring::OwnedReadPlan>,
     miss_count: usize,
+}
+impl ColdWave<'_> {
+    #[inline]
+    fn has_waits(&self) -> bool {
+        self.items.iter().any(|it| matches!(it, WaveItem::Wait(_)))
+    }
 }
 
 impl Blocks {
@@ -687,8 +715,13 @@ impl Blocks {
         span_bytes: impl Fn(usize) -> &'s [u8] + Sync,
         stats: &Stats,
         allow_parallel: bool,
-        on_page: &mut impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
+        has_next_wave: bool,
+        on_page: &mut impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize, bool) -> Result<()>,
     ) -> Result<()> {
+        debug_assert!(
+            !has_next_wave || !wave.has_waits(),
+            "Wave K+1 LeaderGuards must never be pre-claimed while Wave K has Wait items"
+        );
         let decode_miss =
             |(off_idx, read_idx, in_off): (usize, usize, usize)| -> Result<Arc<CachedPage>> {
                 let idx_m = &seg.pages[plan.pages[wave.start_plan_idx + off_idx].page_idx];
@@ -711,17 +744,25 @@ impl Blocks {
                 WaveItem::Hit(_) | WaveItem::Resolved(_) | WaveItem::Wait(_) => None,
             })
             .collect();
-        let decoded: Vec<Arc<CachedPage>> =
-            if allow_parallel && wave.miss_count >= if seg.is_zstd() { 4 } else { 8 } {
+        // Step 1 (wait-free w.r.t. InflightSlot and global Rayon): decode all Leader pages
+        // sequentially when already on a Rayon worker, or via the isolated leaf-only
+        // `decode_pool()` for external callers. Never touch the global Rayon pool while
+        // any `LeaderGuard` is live!
+        let use_par_decode = allow_parallel
+            && rayon::current_thread_index().is_none()
+            && wave.miss_count >= if seg.is_zstd() { 4 } else { 8 };
+        let decoded: Vec<Arc<CachedPage>> = if use_par_decode && let Some(pool) = decode_pool() {
+            pool.install(|| {
                 jobs.into_par_iter()
                     .map(decode_miss)
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                jobs.into_iter()
-                    .map(decode_miss)
-                    .collect::<Result<Vec<_>>>()?
-            };
-        // Publish ALL leader pages and wake peers BEFORE waiting on any Wait item (prevents deadlocks).
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            jobs.into_iter()
+                .map(decode_miss)
+                .collect::<Result<Vec<_>>>()?
+        };
+        // Publish ALL leader pages and wake peers BEFORE waiting on any Wait item or invoking `on_page`.
         let mut dec_it = decoded.into_iter();
         for item in &mut wave.items {
             if let WaveItem::Leader { guard, .. } = item {
@@ -734,6 +775,11 @@ impl Blocks {
                 *item = WaveItem::Resolved(cached);
             }
         }
+        // Step 2: every `LeaderGuard` in `wave` has been published and dropped.
+        // Permit downstream global-Rayon work (e.g. `flush_decode_batch`) ONLY when
+        // no Wave K+1 `LeaderGuard`s are held (`!has_next_wave`) and not on a Rayon worker.
+        let cb_allow_parallel =
+            allow_parallel && !has_next_wave && rayon::current_thread_index().is_none();
         for (off_idx, item) in wave.items.iter().enumerate() {
             let hit_m = &plan.pages[wave.start_plan_idx + off_idx];
             let idx_m = &seg.pages[hit_m.page_idx];
@@ -752,7 +798,13 @@ impl Blocks {
                 },
                 WaveItem::Leader { .. } => unreachable!("all leaders published above"),
             };
-            on_page(&page, idx_m, plan.iter_ks(hit_m), plan.ks_len(hit_m))?;
+            on_page(
+                &page,
+                idx_m,
+                plan.iter_ks(hit_m),
+                plan.ks_len(hit_m),
+                cb_allow_parallel,
+            )?;
         }
         Ok(())
     }
@@ -762,12 +814,36 @@ impl Blocks {
         &self,
         seg: &Segment,
         ids: &[u32],
-        (lo, hi): (i64, i64),
+        range: (i64, i64),
         buf: &mut Buffers,
         stats: &Stats,
         check: &impl Fn() -> Result<()>,
         allow_parallel: bool,
         mut on_page: impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_pages_inner(
+            seg,
+            ids,
+            range,
+            buf,
+            stats,
+            check,
+            allow_parallel,
+            |page, idx, ks, ks_len, _| on_page(page, idx, ks, ks_len),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_pages_inner(
+        &self,
+        seg: &Segment,
+        ids: &[u32],
+        (lo, hi): (i64, i64),
+        buf: &mut Buffers,
+        stats: &Stats,
+        check: &impl Fn() -> Result<()>,
+        allow_parallel: bool,
+        mut on_page: impl FnMut(&Arc<CachedPage>, &Index, HitKsIter<'_>, usize, bool) -> Result<()>,
     ) -> Result<()> {
         let mut plan = std::mem::take(&mut buf.plan);
         seg.plan_pages(ids, lo, hi, &mut plan);
@@ -778,6 +854,7 @@ impl Blocks {
             }
             let local_file = seg.local_file();
             let uring_active = local_file.is_some() && zm_core::io_uring::is_active();
+            let direct_allow_parallel = allow_parallel && rayon::current_thread_index().is_none();
             let (mut prefetched, mut i) = (0usize, 0usize);
             while i < total {
                 check()?;
@@ -787,14 +864,26 @@ impl Blocks {
                 let guard_i = match self.claim_or_get(key_i) {
                     ProbeResult::Hit(page) => {
                         stats.query_block_hits.fetch_add(1, Relaxed);
-                        on_page(&page, idx_i, plan.iter_ks(hit_i), plan.ks_len(hit_i))?;
+                        on_page(
+                            &page,
+                            idx_i,
+                            plan.iter_ks(hit_i),
+                            plan.ks_len(hit_i),
+                            direct_allow_parallel,
+                        )?;
                         i += 1;
                         continue;
                     }
                     ProbeResult::Wait(slot) => {
                         if let Some(page) = slot.wait() {
                             stats.query_block_hits.fetch_add(1, Relaxed);
-                            on_page(&page, idx_i, plan.iter_ks(hit_i), plan.ks_len(hit_i))?;
+                            on_page(
+                                &page,
+                                idx_i,
+                                plan.iter_ks(hit_i),
+                                plan.ks_len(hit_i),
+                                direct_allow_parallel,
+                            )?;
                             i += 1;
                         }
                         continue;
@@ -815,7 +904,13 @@ impl Blocks {
                         None => page,
                     };
                     stats.query_block_misses.fetch_add(1, Relaxed);
-                    on_page(&page, idx_i, plan.iter_ks(hit_i), plan.ks_len(hit_i))?;
+                    on_page(
+                        &page,
+                        idx_i,
+                        plan.iter_ks(hit_i),
+                        plan.ks_len(hit_i),
+                        direct_allow_parallel,
+                    )?;
                     i += 1;
                     continue;
                 };
@@ -827,13 +922,21 @@ impl Blocks {
                 let mut wave = self
                     .plan_cold_wave(seg, &plan, i, Some(guard_i), limits)
                     .expect("miss planned");
-                if uring_active && (wave.read_plans.len() >= 2 || wave.end_plan_idx < total) {
+                if uring_active
+                    && (wave.read_plans.len() >= 2
+                        || (wave.end_plan_idx < total && !wave.has_waits()))
+                {
                     let last = run_uring_waves(
                         file,
                         (&mut buf.io_buf, &mut buf.io_buf_next),
                         wave,
                         |w| &w.read_plans,
                         |w| {
+                            // Never pre-claim Wave K+1 LeaderGuards while Wave K has Wait items:
+                            // doing so would hold Wave K+1 guards across `slot.wait()` (AB-BA deadlock).
+                            if w.has_waits() {
+                                return None;
+                            }
                             self.plan_cold_wave(
                                 seg,
                                 &plan,
@@ -849,7 +952,7 @@ impl Blocks {
                             }
                         },
                         check,
-                        |w, c| {
+                        |w, c, has_next| {
                             self.process_wave(
                                 seg,
                                 &plan,
@@ -857,6 +960,7 @@ impl Blocks {
                                 |si| c.slice(si),
                                 stats,
                                 allow_parallel,
+                                has_next,
                                 &mut on_page,
                             )
                         },
@@ -877,6 +981,7 @@ impl Blocks {
                     |_| dst,
                     stats,
                     allow_parallel,
+                    false,
                     &mut on_page,
                 )?;
                 i = wave.end_plan_idx;
@@ -973,13 +1078,18 @@ impl Blocks {
         words: &mut Vec<u64>,
         pairs: &mut Vec<[u64; 2]>,
         one: &mut Vec<(usize, Option<Arc<Column>>)>,
+        allow_parallel: bool,
         visit: &mut impl FnMut(usize, &Arc<Column>) -> Result<()>,
     ) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
         let total_cols: usize = batch.iter().map(|(_, _, t)| t.len()).sum();
-        if batch.len() >= 4 && total_cols >= 512 {
+        if allow_parallel
+            && rayon::current_thread_index().is_none()
+            && batch.len() >= 4
+            && total_cols >= 512
+        {
             let res: Vec<_> = batch
                 .par_iter()
                 .map_init(
@@ -1026,7 +1136,7 @@ impl Blocks {
         );
         let (mut batch, mut one) = (Vec::<DecodeJob>::new(), Vec::new());
         let result = (|| -> Result<()> {
-            self.visit_pages(
+            self.visit_pages_inner(
                 seg,
                 ids,
                 (lo, hi),
@@ -1034,7 +1144,7 @@ impl Blocks {
                 stats,
                 check,
                 true,
-                |page, idx, ks, ks_len| {
+                |page, idx, ks, ks_len, cb_allow_parallel| {
                     let mut targets = Vec::new();
                     let arr = batch.is_empty().then(|| page.cols.get()).flatten();
                     for_each_matching_col(PageRef::from_cached(page), ids, ks, ks_len, |k, c| {
@@ -1057,14 +1167,26 @@ impl Blocks {
                         batch.push(((seg.cache_id, idx.offset), page.clone(), targets));
                         if batch.len() >= PAR_DECODE_BATCH_PAGES {
                             self.flush_decode_batch(
-                                &mut batch, &mut words, &mut pairs, &mut one, &mut visit,
+                                &mut batch,
+                                &mut words,
+                                &mut pairs,
+                                &mut one,
+                                cb_allow_parallel,
+                                &mut visit,
                             )?;
                         }
                     }
                     Ok(())
                 },
             )?;
-            self.flush_decode_batch(&mut batch, &mut words, &mut pairs, &mut one, &mut visit)
+            self.flush_decode_batch(
+                &mut batch,
+                &mut words,
+                &mut pairs,
+                &mut one,
+                rayon::current_thread_index().is_none(),
+                &mut visit,
+            )
         })();
         (buf.words, buf.pairs) = (words, pairs);
         result

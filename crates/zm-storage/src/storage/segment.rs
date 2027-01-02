@@ -275,7 +275,7 @@ pub(super) fn run_uring_waves<W>(
     mut next_fn: impl FnMut(&W) -> Option<W>,
     mut after_submit: impl FnMut(&W),
     check: &impl Fn() -> Result<()>,
-    mut on_wave: impl FnMut(&mut W, &zm_core::io_uring::CompletedReads) -> Result<()>,
+    mut on_wave: impl FnMut(&mut W, &zm_core::io_uring::CompletedReads, bool) -> Result<()>,
 ) -> Result<W> {
     let (mut a, mut b) = (std::mem::take(slabs.0), std::mem::take(slabs.1));
     let res = (|| -> Result<W> {
@@ -296,7 +296,7 @@ pub(super) fn run_uring_waves<W>(
                 }
                 None => None,
             };
-            on_wave(&mut cur, &done)?;
+            on_wave(&mut cur, &done, flight.is_some())?;
             let recycled = done.into_slab();
             let Some(flight) = flight else {
                 a = recycled;
@@ -932,7 +932,7 @@ impl Segment {
                             }
                         },
                         &|| Ok(()),
-                        |w, c| {
+                        |w, c, _| {
                             w.1.iter().enumerate().try_for_each(|(si, &(s, e, base))| {
                                 visit_span(c.slice(si), base, &plan.pages[s..e])
                             })
@@ -1050,7 +1050,7 @@ impl Segment {
                 |w| (w.1 < spans.len()).then(|| build(w.1, URING_WAVE_MAX_BYTES)),
                 |_| {},
                 &|| Ok(()),
-                |w, c| {
+                |w, c, _| {
                     let ws = &spans[w.0..w.1];
                     let f = |(ci, &(b, e, p)): (
                         usize,

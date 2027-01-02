@@ -2809,3 +2809,471 @@ async fn label_values_limit_early_exit() {
         "limit=50 must exit early without reading half of {total_pages} pages (got {misses_limited} misses)"
     );
 }
+
+#[tokio::test]
+async fn blocks_singleflight_rayon_multiwave_stress() {
+    use parking_lot::{Condvar, Mutex};
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let _lock = IO_URING_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base_ts = 1_700_000_000_000i64;
+
+    fn sample_bits(sid: u32, k: i64) -> u64 {
+        let mut x = (sid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (k as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        if (sid.wrapping_add(k as u32)).is_multiple_of(257) {
+            (-0.0f64).to_bits()
+        } else {
+            0x3ff0_0000_0000_0000 | (x & 0x000f_ffff_ffff_ffff)
+        }
+    }
+    fn hash_pts(pts: &[(i64, u64)]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (pts.len() as u64);
+        for &(ts, bits) in pts {
+            h ^= (ts as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(13).wrapping_mul(0x100_0000_01b3);
+            h ^= bits;
+            h = h.rotate_left(7).wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
+    // 1. Build a clustered segment containing BOTH clustered MIN2 and Standard pages (> 4.5 MiB ->
+    //    multiple io_uring double-buffered waves).
+    let clustered_mini_series = 5_600u32;
+    let clustered_std_series = 800u32;
+    let clustered_total = clustered_mini_series + clustered_std_series;
+    let mut cat = Catalog::with_capacity(clustered_total as usize);
+    let mut head = Head::for_series(clustered_total as usize);
+    let mut key_buf = Vec::new();
+    for s in 0..clustered_total {
+        let is_mini = s < clustered_mini_series;
+        let metric = if is_mini {
+            format!("sf_mini_{}", s % 4)
+        } else {
+            format!("sf_std_{}", s % 4)
+        };
+        let svc = format!("svc-{:02}", s % 16);
+        let pod = format!("pod-{s:05}");
+        key_buf.clear();
+        crate::model::encode_key(
+            &mut [(NAME, &metric), ("pod", &pod), ("service", &svc)],
+            &mut key_buf,
+        )
+        .unwrap();
+        let id = cat
+            .insert(crate::model::fingerprint(&key_buf), &key_buf)
+            .unwrap();
+        let n_pts = if is_mini { 56i64 } else { 520i64 };
+        for k in 0..n_pts {
+            let bits = sample_bits(id, k);
+            head.append(
+                id,
+                SampleRef::float(base_ts + k * 15_000, f64::from_bits(bits)),
+                false,
+            );
+        }
+    }
+    let cat_lock = parking_lot::RwLock::new(cat);
+    let mut latest = LatestSummary::new(clustered_total as usize);
+    let seg_clustered = Arc::new(
+        segment::seal(
+            dir.path(),
+            "stress-clustered.zms".into(),
+            &head,
+            false,
+            &mut latest,
+            Some(&cat_lock),
+            0,
+            false,
+        )
+        .unwrap(),
+    );
+    assert!(seg_clustered.is_clustered());
+    let c_mini = seg_clustered
+        .pages
+        .iter()
+        .filter(|p| p.kind == segment::PAGE_KIND_MINIBLOCK)
+        .count();
+    let c_std = seg_clustered
+        .pages
+        .iter()
+        .filter(|p| p.kind == segment::PAGE_KIND_STANDARD)
+        .count();
+    assert!(
+        c_mini >= 16 && c_std >= 16,
+        "clustered segment must contain both MIN2 ({c_mini}) and Standard ({c_std}) pages"
+    );
+    assert!(
+        seg_clustered.part.size > 4 * 1024 * 1024,
+        "clustered segment must exceed 4 MiB for multi-wave io_uring, got {}",
+        seg_clustered.part.size
+    );
+
+    // 2. Build an interleaved MIN2 + Standard segment with 280 pages (> 4.5 MiB -> multi-wave).
+    let mix_chunks = 140u32;
+    let std_per_chunk = 8u32;
+    let mixed_total = mix_chunks * (1 + std_per_chunk);
+    let part_mixed = segment::generate(dir.path(), "stress-mixed.zms".into(), 0, |out| {
+        let mut sid = 0u32;
+        for _ in 0..mix_chunks {
+            let mini_pts: Vec<_> = (0..50i64)
+                .map(|k| {
+                    SampleRef::float(base_ts + k * 15_000, f64::from_bits(sample_bits(sid, k)))
+                })
+                .collect();
+            out.add(sid, &mini_pts)?;
+            sid += 1;
+            for _ in 0..std_per_chunk {
+                let std_pts: Vec<_> = (0..560i64)
+                    .map(|k| {
+                        SampleRef::float(base_ts + k * 15_000, f64::from_bits(sample_bits(sid, k)))
+                    })
+                    .collect();
+                out.add(sid, &std_pts)?;
+                sid += 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let seg_mixed = Arc::new(segment::Segment::open(dir.path(), part_mixed).unwrap());
+    let m_mini = seg_mixed
+        .pages
+        .iter()
+        .filter(|p| p.kind == segment::PAGE_KIND_MINIBLOCK)
+        .count();
+    let m_std = seg_mixed
+        .pages
+        .iter()
+        .filter(|p| p.kind == segment::PAGE_KIND_STANDARD)
+        .count();
+    assert!(m_mini >= 140 && m_std >= 140);
+    assert!(
+        seg_mixed.part.size > 4 * 1024 * 1024,
+        "mixed segment must exceed 4 MiB for multi-wave io_uring, got {}",
+        seg_mixed.part.size
+    );
+    let total_pages = (seg_clustered.pages.len() + seg_mixed.pages.len()) as u64;
+    assert!(
+        total_pages >= 300,
+        "must exercise >= 300 combined MIN2 + Standard pages, got {total_pages}"
+    );
+
+    // 3. Compute exact uncached bit-for-bit reference digests per series for both segments.
+    let all_clustered: Arc<Vec<u32>> = Arc::new((0..clustered_total).collect());
+    let all_mixed: Arc<Vec<u32>> = Arc::new((0..mixed_total).collect());
+    let build_ref = |seg: &segment::Segment, ids: &[u32]| -> Arc<Vec<u64>> {
+        let mut rows = vec![Vec::new(); ids.len()];
+        seg.collect(
+            ids,
+            i64::MIN,
+            i64::MAX,
+            &mut rows,
+            &mut segment::Buffers::default(),
+        )
+        .unwrap();
+        let hashes: Vec<u64> = rows
+            .iter()
+            .map(|r| {
+                let pairs: Vec<(i64, u64)> = r.iter().map(|p| (p.ts, p.bits)).collect();
+                hash_pts(&pairs)
+            })
+            .collect();
+        Arc::new(hashes)
+    };
+    let ref_clustered = build_ref(&seg_clustered, &all_clustered);
+    let ref_mixed = build_ref(&seg_mixed, &all_mixed);
+
+    // Helper: scan `ids` via `Blocks::visit` and verify bit-exact parity against `ref_hashes`.
+    fn verify_visit(
+        blocks: &segment::cache::Blocks,
+        seg: &segment::Segment,
+        ids: &[u32],
+        ref_hashes: &[u64],
+        stats: &Stats,
+        buf: &mut segment::Buffers,
+    ) {
+        let mut cols: Vec<Vec<(i64, u64)>> = vec![Vec::new(); ids.len()];
+        let mut scratch = Vec::new();
+        blocks
+            .visit(
+                seg,
+                ids,
+                i64::MIN..=i64::MAX,
+                buf,
+                stats,
+                &|| Ok(()),
+                |k, col| {
+                    let bits = col.bits_all(&mut scratch);
+                    for (idx, &b) in bits.iter().enumerate() {
+                        cols[k].push((col.time_at(idx), b));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        for (k, &sid) in ids.iter().enumerate() {
+            assert_eq!(
+                hash_pts(&cols[k]),
+                ref_hashes[sid as usize],
+                "bit-for-bit parity mismatch on series {sid}"
+            );
+        }
+    }
+
+    // 4. Arm hard watchdog (terminates process if any deadlock stalls progress past 60s).
+    let watchdog_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let wd_handle = {
+        let ws = watchdog_state.clone();
+        std::thread::spawn(move || {
+            let (lock, cv) = &*ws;
+            let mut done = lock.lock();
+            let timeout = Duration::from_secs(60);
+            let deadline = std::time::Instant::now() + timeout;
+            while !*done {
+                if cv.wait_until(&mut done, deadline).timed_out() && !*done {
+                    eprintln!(
+                        "DEADLOCK WATCHDOG TRIGGERED after {timeout:?} in blocks_singleflight_rayon_multiwave_stress"
+                    );
+                    std::process::abort();
+                }
+            }
+        })
+    };
+
+    // 5. Run 10 cold rounds with a dedicated 16-thread Rayon pool + global Rayon pool + external threads.
+    let m_before = crate::io_uring::metrics();
+    let t0 = std::time::Instant::now();
+    let pool16 = rayon::ThreadPoolBuilder::new()
+        .num_threads(16)
+        .thread_name(|i| format!("sf-stress-{i}"))
+        .build()
+        .unwrap();
+
+    // Round 0: Pure 16-thread Rayon barrier-synchronized full overlap -> exact 16x -> 1x dedup proof!
+    {
+        let blocks = Arc::new(segment::cache::Blocks::new(128));
+        let stats = Arc::new(Stats::default());
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        pool16.broadcast(|_| {
+            let mut buf = segment::Buffers::default();
+            barrier.wait();
+            verify_visit(
+                &blocks,
+                &seg_clustered,
+                &all_clustered,
+                &ref_clustered,
+                &stats,
+                &mut buf,
+            );
+            verify_visit(
+                &blocks, &seg_mixed, &all_mixed, &ref_mixed, &stats, &mut buf,
+            );
+        });
+        let misses = stats.query_block_misses.load(Relaxed);
+        let hits = stats.query_block_hits.load(Relaxed);
+        assert_eq!(
+            misses, total_pages,
+            "16-thread Rayon singleflight must coalesce {total_pages} cold pages to 1x misses, got {misses}"
+        );
+        assert_eq!(
+            hits,
+            total_pages * 15,
+            "remaining 15 Rayon workers must resolve as coalesced hits (expected {}, got {hits})",
+            total_pages * 15
+        );
+    }
+
+    // Rounds 1..10: Staggered overlapping multi-wave scans across 16 Rayon threads + 2 external
+    // non-Rayon threads (and mid-wave cancellation on rounds 4 & 8), clearing cache every round.
+    let blocks = Arc::new(segment::cache::Blocks::new(128));
+    for round in 1..10usize {
+        blocks.evict_segment(seg_clustered.cache_id);
+        blocks.evict_segment(seg_mixed.cache_id);
+        assert_eq!(blocks.bytes(), 0, "round {round}: cache must start cold");
+        let stats = Arc::new(Stats::default());
+        let with_cancel = round == 4 || round == 8;
+        let start_flag = Arc::new(AtomicBool::new(false));
+
+        // Spawn 2 external non-Rayon threads to stress external-vs-Rayon pool interaction.
+        let mut ext_handles = Vec::new();
+        for ext_idx in 0..2usize {
+            let (b, sc, sm, ac, am, rc, rm, st, sf) = (
+                blocks.clone(),
+                seg_clustered.clone(),
+                seg_mixed.clone(),
+                all_clustered.clone(),
+                all_mixed.clone(),
+                ref_clustered.clone(),
+                ref_mixed.clone(),
+                stats.clone(),
+                start_flag.clone(),
+            );
+            ext_handles.push(std::thread::spawn(move || {
+                while !sf.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let mut buf = segment::Buffers::default();
+                if ext_idx == 0 {
+                    verify_visit(&b, &sc, &ac, &rc, &st, &mut buf);
+                    verify_visit(&b, &sm, &am, &rm, &st, &mut buf);
+                } else {
+                    // Exercise direct visit_pages path concurrently with Blocks::visit.
+                    let mut pages_seen = 0usize;
+                    b.visit_pages(
+                        &sm,
+                        &am,
+                        (i64::MIN, i64::MAX),
+                        &mut buf,
+                        &st,
+                        &|| Ok(()),
+                        true,
+                        |_p, _idx, _ks, _n| {
+                            pages_seen += 1;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(pages_seen, sm.pages.len());
+                    verify_visit(&b, &sc, &ac, &rc, &st, &mut buf);
+                }
+            }));
+        }
+
+        let run_worker = |worker_idx: usize| {
+            let mut buf = segment::Buffers::default();
+            // Staggered overlapping subsets force Wave K of worker A to overlap Wave K+1 of worker B.
+            let c_start = ((worker_idx + round) % 8) * (clustered_total as usize / 10);
+            let m_start = ((worker_idx * 3 + round) % 10) * (mixed_total as usize / 12);
+            let c_ids: Vec<u32> = if worker_idx.is_multiple_of(4) {
+                all_clustered.as_ref().clone()
+            } else if worker_idx % 4 == 1 {
+                all_clustered[c_start..].to_vec()
+            } else {
+                all_clustered[c_start / 2..]
+                    .iter()
+                    .step_by(2)
+                    .copied()
+                    .collect()
+            };
+            let m_ids: Vec<u32> = if worker_idx.is_multiple_of(3) {
+                all_mixed.as_ref().clone()
+            } else if worker_idx % 3 == 1 {
+                all_mixed[m_start..].to_vec()
+            } else {
+                all_mixed[m_start / 2..]
+                    .iter()
+                    .step_by(2)
+                    .copied()
+                    .collect()
+            };
+
+            if with_cancel && worker_idx == 3 {
+                let ticks = AtomicUsize::new(0);
+                let _ = blocks.visit_pages(
+                    &seg_mixed,
+                    &all_mixed,
+                    (i64::MIN, i64::MAX),
+                    &mut buf,
+                    &stats,
+                    &|| {
+                        if ticks.fetch_add(1, Relaxed) >= 2 {
+                            anyhow::bail!("simulated mid-wave cancellation");
+                        }
+                        Ok(())
+                    },
+                    true,
+                    |_p, _idx, _ks, _n| Ok(()),
+                );
+            }
+
+            if (worker_idx + round).is_multiple_of(2) {
+                verify_visit(
+                    &blocks,
+                    &seg_clustered,
+                    &c_ids,
+                    &ref_clustered,
+                    &stats,
+                    &mut buf,
+                );
+                verify_visit(&blocks, &seg_mixed, &m_ids, &ref_mixed, &stats, &mut buf);
+            } else {
+                verify_visit(&blocks, &seg_mixed, &m_ids, &ref_mixed, &stats, &mut buf);
+                verify_visit(
+                    &blocks,
+                    &seg_clustered,
+                    &c_ids,
+                    &ref_clustered,
+                    &stats,
+                    &mut buf,
+                );
+            }
+        };
+
+        start_flag.store(true, std::sync::atomic::Ordering::Release);
+        if round.is_multiple_of(2) {
+            // Hammer the GLOBAL Rayon thread pool concurrently with the 2 external threads.
+            (0..16usize).into_par_iter().for_each(run_worker);
+        } else {
+            // Hammer the dedicated 16-thread Rayon pool concurrently with the 2 external threads.
+            let barrier = std::sync::Barrier::new(16);
+            pool16.broadcast(|ctx| {
+                barrier.wait();
+                run_worker(ctx.index());
+            });
+        }
+        for h in ext_handles {
+            h.join().unwrap();
+        }
+
+        let misses = stats.query_block_misses.load(Relaxed);
+        let hits = stats.query_block_hits.load(Relaxed);
+        if !with_cancel {
+            assert_eq!(
+                misses, total_pages,
+                "round {round}: expected exact 1x singleflight dedup ({total_pages} misses), got {misses}"
+            );
+        } else {
+            // Even with a mid-wave aborted leader, misses stay near 1x (never 16x!).
+            assert!(
+                misses <= total_pages * 2,
+                "round {round} (with cancel): expected near-1x misses (<= {}), got {misses}",
+                total_pages * 2
+            );
+        }
+        assert!(
+            hits >= total_pages * 6,
+            "round {round}: expected heavy coalesced hits, got {hits}"
+        );
+    }
+
+    let m_after = crate::io_uring::metrics();
+    if crate::io_uring::is_active() {
+        assert!(
+            m_after.read_ops > m_before.read_ops,
+            "expected live io_uring read_ops during multi-wave stress (before={}, after={})",
+            m_before.read_ops,
+            m_after.read_ops
+        );
+    }
+    eprintln!(
+        "blocks_singleflight_rayon_multiwave_stress: pages={total_pages} (clustered={c_mini}m+{c_std}s, mixed={m_mini}m+{m_std}s), uring_active={}, uring_reads={}, elapsed={:.2}s",
+        crate::io_uring::is_active(),
+        m_after.read_ops - m_before.read_ops,
+        t0.elapsed().as_secs_f64(),
+    );
+
+    // Disarm and join watchdog cleanly.
+    {
+        let (lock, cv) = &*watchdog_state;
+        *lock.lock() = true;
+        cv.notify_all();
+    }
+    wd_handle.join().unwrap();
+}
